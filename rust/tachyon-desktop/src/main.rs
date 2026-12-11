@@ -223,7 +223,11 @@ fn main() {
         RunEvent::Exit => {
             let state = app.state::<App>();
             if state.server.owns_process() {
-                state.server.stop_and_wait(Duration::from_secs(5));
+                // Past the grace the server is killed; a shorter wait would
+                // let the app exit first and leave the server running.
+                state
+                    .server
+                    .stop_and_wait(server::STOP_GRACE + Duration::from_secs(3));
             }
         }
         #[cfg(target_os = "macos")]
