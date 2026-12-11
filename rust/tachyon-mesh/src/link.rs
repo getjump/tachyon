@@ -44,7 +44,10 @@ fn psk(token: &[u8]) -> [u8; 32] {
 fn handshake(token: &[u8], initiator: bool) -> io::Result<snow::HandshakeState> {
     let key = psk(token);
     let params = NOISE.parse().map_err(noise)?;
-    let b = snow::Builder::new(params).psk(0, &key).prologue(PROLOGUE);
+    let b = snow::Builder::new(params)
+        .psk(0, &key)
+        .and_then(|b| b.prologue(PROLOGUE))
+        .map_err(noise)?;
     if initiator {
         b.build_initiator()
     } else {
