@@ -69,6 +69,7 @@ without loading anything (`docs/MESH.md`).
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_PORTABLE_CHUNK` | `256` | prefill chunk in tokens; cancellation is checked between chunks |
+| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the weights of the next two layers and the experts a step routed to (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
 | `RAYON_NUM_THREADS` | all cores | worker threads |
 
 ## ZAYA

@@ -47,6 +47,20 @@ pub struct Linear {
     pub weights: Weights,
 }
 
+impl Linear {
+    /// The mapped byte ranges a product with this layer reads.
+    pub fn ranges(&self) -> Vec<Bytes> {
+        match &self.weights {
+            Weights::Quantized(q) => vec![
+                q.packed.clone(),
+                q.scales.bytes.clone(),
+                q.biases.bytes.clone(),
+            ],
+            Weights::Dense(f) => vec![f.bytes.clone()],
+        }
+    }
+}
+
 /// One linear of a batch handed to [`Kernels::linears`]: `y = x W^T` with
 /// `x: [rows, w.cols]`, `y: [rows, w.rows]`.
 pub struct LinearJob<'a> {

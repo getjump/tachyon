@@ -16,6 +16,8 @@ use tachyon_model::qwen4::config::{OutputGate, PleConfig, Qwen4Config};
 
 use crate::device::{Act, AttnShape, ConvShape, Device, ExpertBank, GdnShape};
 use crate::kernels::{Linear, QuantWeights, Weights};
+use crate::prefetch;
+use crate::weights::{Access, advise};
 
 /// The id of a weight read only on the host (the token embedding, the n-gram
 /// tables): it never reaches a device or kernel set.
@@ -383,6 +385,13 @@ impl<D: Device> Model<D> {
             _ => return Err(Error::InvalidConfig("checkpoint has no lm_head".into())),
         };
         let embed = if first { embed } else { None };
+        if own_head
+            && prefetch::enabled()
+            && let Some(e) = &embed
+        {
+            // One row a token. Tied, the same bytes are the dense head.
+            advise(&e.ranges(), Access::Random);
+        }
         let mixer = if last {
             Some(ld.gated("model.hyper_connection_mixer", false, c)?)
         } else {
@@ -498,7 +507,7 @@ impl<D: Device> Model<D> {
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, Error> {
         let mut h = dev.upload(&self.embed_rows(ids)?)?;
-        self.run_layers(dev, st, &mut h, ids)?;
+        self.run_layers(dev, st, &mut h, ids, want_logits)?;
         if !want_logits {
             dev.sync()?;
             return Ok(None);
@@ -529,16 +538,21 @@ impl<D: Device> Model<D> {
     }
 
     /// Runs this span's layers on the hyper streams `h` of `ids`, after the
-    /// state's tokens, and advances the state.
+    /// state's tokens, and advances the state. `head`: the step reads the
+    /// head next (read ahead with the last layers).
     pub(crate) fn run_layers(
         &self,
         dev: &D,
         st: &mut State<D::Buf>,
         h: &mut D::Buf,
         ids: &[u32],
+        head: bool,
     ) -> Result<(), Error> {
         let offset = st.len;
-        for (layer, ls) in self.layers.iter().zip(st.layers.iter_mut()) {
+        self.prefetch(dev, 0, head);
+        self.prefetch(dev, 1, head);
+        for (i, (layer, ls)) in self.layers.iter().zip(st.layers.iter_mut()).enumerate() {
+            self.prefetch(dev, i + 2, head);
             self.layer(dev, layer, ls, h, ids, offset)?;
         }
         st.len += ids.len();
@@ -555,6 +569,34 @@ impl<D: Device> Model<D> {
         let (x, _) = self.gated_residual(dev, mixer, hyper, 1)?;
         let logits = dev.linear(&lm_head.w, &x, 1)?;
         dev.download(&logits)
+    }
+
+    /// Hints the weights of stage `stage` of this span: its layers `0..n`,
+    /// then the head (`n`) when the step reads it. The routed experts are not
+    /// known ahead; the device hints them after routing.
+    fn prefetch(&self, dev: &D, stage: usize, head: bool) {
+        let n = self.layers.len();
+        if stage < n {
+            let l = &self.layers[stage];
+            let mut w = Vec::with_capacity(16);
+            if let Some(p) = &l.ple {
+                w.extend([&p.key.w, &p.value.w]);
+            }
+            w.extend([&l.attn_hc.down.w, &l.attn_hc.up.w]);
+            match &l.mixer {
+                Mixer::Attn(a) => w.extend([&a.q.w, &a.k.w, &a.v.w, &a.o.w]),
+                Mixer::DeltaNet(g) => w.extend([&g.qkv.w, &g.z.w, &g.b.w, &g.a.w, &g.out.w]),
+            }
+            w.extend([&l.mlp_hc.down.w, &l.mlp_hc.up.w]);
+            let m = &l.moe;
+            w.extend([&m.sh_gate.w, &m.sh_up.w, &m.sh_down.w, &m.sh_g.w]);
+            dev.prefetch(&w);
+        } else if stage == n
+            && head
+            && let (Some(mixer), Some(lm_head)) = (&self.mixer, &self.lm_head)
+        {
+            dev.prefetch(&[&mixer.down.w, &mixer.up.w, &lm_head.w]);
+        }
     }
 
     fn layer(
@@ -803,6 +845,11 @@ fn load_ple<D: Device>(
             )));
         }
         tables.push(t);
+    }
+    if prefetch::enabled() {
+        // A step gathers a few rows of each table.
+        let ranges: Vec<_> = tables.iter().flat_map(Linear::ranges).collect();
+        advise(&ranges, Access::Random);
     }
     let width = c.hc * c.hidden;
     Ok(Ple {

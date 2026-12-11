@@ -20,7 +20,9 @@
 use tachyon_core::Error;
 
 use crate::kernels::{Attention, Gdn, Kernels, Linear};
+use crate::prefetch::{self, Prefetcher};
 use crate::reference;
+use crate::weights::{self, Access};
 
 /// The activation applied to a gate before it multiplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +133,12 @@ pub trait Device: Send {
 
     /// Called once per MoE layer at load.
     fn experts(&mut self, bank: ExpertBank) -> Result<Self::Experts, Error>;
+
+    /// A hint that `weights` run soon (the model sends each layer's weights
+    /// two layers ahead): a device that reads weights in place from the
+    /// mapping starts reading them now. Default: nothing, for a device that
+    /// copied its weights at load.
+    fn prefetch(&self, _weights: &[&Self::Weight]) {}
 
     /// `y[r] = W x[r]`: `x: [rows, cols]` in, `[rows, rows_of_W]` out.
     fn linear(&self, w: &Self::Weight, x: &Self::Buf, rows: usize) -> Result<Self::Buf, Error>;
@@ -423,11 +431,15 @@ pub trait Device: Send {
 /// in place.
 pub struct Host {
     kernels: Box<dyn Kernels>,
+    /// Reads ahead what the next layers and the chosen experts need when the
+    /// mapping is not all in RAM; `None` with `TACHYON_PORTABLE_PREFETCH=0`.
+    prefetch: Option<Prefetcher>,
 }
 
 impl Host {
     pub fn new(kernels: Box<dyn Kernels>) -> Self {
-        Self { kernels }
+        let prefetch = Prefetcher::start(prefetch::threads());
+        Self { kernels, prefetch }
     }
 
     pub fn kernels(&self) -> &dyn Kernels {
@@ -472,10 +484,23 @@ impl Device for Host {
     }
 
     fn experts(&mut self, bank: ExpertBank) -> Result<ExpertBank, Error> {
-        for w in bank.gate.iter().chain(&bank.up).chain(&bank.down) {
+        let all = || bank.gate.iter().chain(&bank.up).chain(&bank.down);
+        for w in all() {
             self.kernels.prepare(w)?;
         }
+        if self.prefetch.is_some() {
+            // A step reads a few experts of 256, each prefetched whole: a
+            // fault should not also read the neighbouring experts around it.
+            let ranges: Vec<_> = all().flat_map(Linear::ranges).collect();
+            weights::advise(&ranges, Access::Random);
+        }
         Ok(bank)
+    }
+
+    fn prefetch(&self, weights: &[&Linear]) {
+        if let Some(p) = &self.prefetch {
+            p.request(weights.iter().flat_map(|w| w.ranges()).collect());
+        }
     }
 
     fn linear(&self, w: &Linear, x: &Vec<f32>, rows: usize) -> Result<Vec<f32>, Error> {
@@ -483,7 +508,18 @@ impl Device for Host {
     }
 
     fn moe(&self, e: &ExpertBank, x: &Vec<f32>, rows: usize) -> Result<Vec<f32>, Error> {
-        reference::moe(e, x, rows, |jobs| self.kernels.linears(jobs))
+        let groups = reference::route(e, x, rows);
+        if let Some(p) = &self.prefetch {
+            // In compute order, so the first expert's pages come first.
+            let mut ranges = Vec::new();
+            for (i, _) in groups.iter().enumerate().filter(|(_, g)| !g.is_empty()) {
+                for w in [&e.gate[i], &e.up[i], &e.down[i]] {
+                    ranges.extend(w.ranges());
+                }
+            }
+            p.request(ranges);
+        }
+        reference::moe_routed(e, x, rows, &groups, |jobs| self.kernels.linears(jobs))
     }
 
     fn rms_norm(

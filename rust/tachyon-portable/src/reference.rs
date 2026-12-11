@@ -573,21 +573,28 @@ pub fn moe(
     rows: usize,
     linears: impl Fn(&mut [LinearJob<'_>]) -> Result<(), Error>,
 ) -> Result<Vec<f32>, Error> {
+    let groups = route(bank, x, rows);
+    moe_routed(bank, x, rows, &groups, linears)
+}
+
+/// The routing of [`moe`]: for each expert, the rows that chose it and their
+/// weights, rows in order.
+pub fn route(bank: &ExpertBank, x: &[f32], rows: usize) -> Vec<Vec<(usize, f32)>> {
     let (ne, d, top) = (bank.experts(), bank.hidden(), bank.top_k);
     assert_eq!(x.len(), rows * d, "moe input");
     let mut logits = vec![0f32; rows * ne];
-    let route = |(i, l): (usize, &mut f32)| {
+    let logit = |(i, l): (usize, &mut f32)| {
         let (r, e) = (i / ne, i % ne);
         *l = dot(&bank.router[e * d..(e + 1) * d], &x[r * d..(r + 1) * d]);
     };
     if rows * ne * d < SERIAL_WORK {
-        logits.iter_mut().enumerate().for_each(route);
+        logits.iter_mut().enumerate().for_each(logit);
     } else {
         logits
             .par_iter_mut()
             .enumerate()
             .with_min_len(16)
-            .for_each(route);
+            .for_each(logit);
     }
     let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
     let mut order: Vec<usize> = (0..ne).collect();
@@ -599,6 +606,19 @@ pub fn moe(
             groups[e].push((r, (logits[e] - max).exp() / sum));
         }
     }
+    groups
+}
+
+/// [`moe`] over a routing from [`route`].
+pub fn moe_routed(
+    bank: &ExpertBank,
+    x: &[f32],
+    rows: usize,
+    groups: &[Vec<(usize, f32)>],
+    linears: impl Fn(&mut [LinearJob<'_>]) -> Result<(), Error>,
+) -> Result<Vec<f32>, Error> {
+    let d = bank.hidden();
+    assert_eq!(x.len(), rows * d, "moe input");
     let active: Vec<(usize, &[(usize, f32)])> = groups
         .iter()
         .enumerate()

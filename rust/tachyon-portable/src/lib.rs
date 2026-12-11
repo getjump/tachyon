@@ -12,6 +12,7 @@ pub mod kernels;
 mod model;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
+mod prefetch;
 pub mod reference;
 #[cfg(feature = "mesh")]
 pub mod stage;

@@ -153,8 +153,9 @@ impl Stage for PortableStage {
         } else {
             self.hyper_in(&input.act, s)?
         };
+        let head = self.is_last() && input.want != Want::Nothing;
         self.model
-            .run_layers(&self.dev, &mut self.state, &mut h, &input.ids)?;
+            .run_layers(&self.dev, &mut self.state, &mut h, &input.ids, head)?;
         if !self.is_last() {
             return Ok(StepOut::Act(vec![Tensor {
                 dtype: WireDType::BF16,

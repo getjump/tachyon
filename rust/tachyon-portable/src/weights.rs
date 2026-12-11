@@ -42,6 +42,72 @@ impl Bytes {
     }
 }
 
+/// How mapped weights will be read: a hint to the OS, a no-op where it has
+/// none (non-Unix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Read soon: start reading the pages in the background now.
+    WillNeed,
+    /// Read in scattered pieces: a fault reads its own page, not the pages
+    /// around it.
+    Random,
+}
+
+/// The largest range one `WillNeed` hint covers. Linux reads at most
+/// max(read-ahead window, largest device request) for one `MADV_WILLNEED`
+/// and drops the rest; 128 KiB is the default window, so longer ranges are
+/// hinted in pieces of this size.
+const WILLNEED_PIECE: usize = 128 << 10;
+
+/// Hints `access` for every range, merging ranges that touch inside one
+/// shard into one span first (expert slices of a bank are adjacent).
+pub fn advise(ranges: &[Bytes], access: Access) {
+    for (map, start, len) in spans(ranges) {
+        match access {
+            Access::WillNeed => {
+                let mut off = 0;
+                while off < len {
+                    let n = WILLNEED_PIECE.min(len - off);
+                    hint(map, start + off, n, access);
+                    off += n;
+                }
+            }
+            Access::Random => hint(map, start, len, access),
+        }
+    }
+}
+
+/// Ranges merged into maximal spans per shard, in shard and offset order.
+fn spans(ranges: &[Bytes]) -> Vec<(&Mmap, usize, usize)> {
+    let mut sorted: Vec<&Bytes> = ranges.iter().filter(|b| b.len > 0).collect();
+    sorted.sort_by_key(|b| (Arc::as_ptr(&b.map) as usize, b.start));
+    let mut out: Vec<(&Mmap, usize, usize)> = Vec::new();
+    for b in sorted {
+        if let Some((map, start, len)) = out.last_mut()
+            && std::ptr::eq(*map, &*b.map)
+            && b.start <= *start + *len
+        {
+            *len = (*len).max(b.start + b.len - *start);
+            continue;
+        }
+        out.push((&*b.map, b.start, b.len));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn hint(map: &Mmap, start: usize, len: usize, access: Access) {
+    let advice = match access {
+        Access::WillNeed => memmap2::Advice::WillNeed,
+        Access::Random => memmap2::Advice::Random,
+    };
+    // A hint: a refusal changes how fast pages arrive, not what they hold.
+    let _ = map.advise_range(advice, start, len);
+}
+
+#[cfg(not(unix))]
+fn hint(_map: &Mmap, _start: usize, _len: usize, _access: Access) {}
+
 /// A float array stored as BF16, F16 or F32, widened to f32 on read.
 #[derive(Clone)]
 pub struct Floats {
@@ -225,5 +291,61 @@ impl Checkpoint {
 
     pub fn mapped_bytes(&self) -> u64 {
         self.maps.iter().map(|m| m.len() as u64).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapped(len: usize) -> Arc<Mmap> {
+        let path = std::env::temp_dir().join(format!(
+            "tachyon-portable-spans-{}-{len}",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![7u8; len]).unwrap();
+        let file = File::open(&path).unwrap();
+        // SAFETY: a private temp file nothing else writes.
+        let map = Arc::new(unsafe { Mmap::map(&file) }.unwrap());
+        std::fs::remove_file(&path).unwrap();
+        map
+    }
+
+    fn range(map: &Arc<Mmap>, start: usize, len: usize) -> Bytes {
+        Bytes {
+            map: map.clone(),
+            start,
+            len,
+        }
+    }
+
+    #[test]
+    fn spans_merge_touching_ranges_per_shard() {
+        let a = mapped(1 << 20);
+        let b = mapped(1 << 19);
+        let ranges = [
+            range(&a, 300, 100),
+            range(&b, 0, 64),
+            range(&a, 0, 100),
+            range(&a, 100, 50),
+            range(&a, 120, 10),
+            range(&a, 500, 0),
+            range(&b, 64, 64),
+        ];
+        let mut got: Vec<(bool, usize, usize)> = spans(&ranges)
+            .into_iter()
+            .map(|(m, s, l)| (std::ptr::eq(m, &*a), s, l))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![(false, 0, 128), (true, 0, 150), (true, 300, 100)]);
+    }
+
+    #[test]
+    fn hints_leave_the_bytes_alone() {
+        let a = mapped(3 << 20);
+        let all = [range(&a, 0, a.len()), range(&a, 12345, 1 << 20)];
+        advise(&all, Access::Random);
+        advise(&all, Access::WillNeed);
+        assert!(a.iter().all(|&x| x == 7));
     }
 }
