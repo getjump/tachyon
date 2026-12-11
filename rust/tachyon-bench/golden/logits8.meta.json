@@ -1,0 +1,25 @@
+{
+  "file": "logits8.f32",
+  "shape": [
+    8,
+    248320
+  ],
+  "dtype": "float32",
+  "byte_order": "little",
+  "order": "C",
+  "count": 1986560,
+  "min": -14.9375,
+  "max": 9.125,
+  "prompt_ids": [
+    248045,
+    8678,
+    198,
+    24342,
+    286,
+    4879,
+    369,
+    716
+  ],
+  "model": "~/.cache/qwen4-35b",
+  "mlx": "0.32.4"
+}

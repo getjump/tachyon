@@ -1,0 +1,24 @@
+{
+  "schema": "tachyon-soak-fixture/1",
+  "fixture": "dryrun-10min-qwen4-4bit",
+  "bucket_s": 10.0,
+  "thermal_interval_s": 1.0,
+  "token_hash": 11400714819323198485,
+  "power_source": "wall_meter",
+  "template": {
+    "decode_tps": 86.5,
+    "itl_ms_p50": 11.4,
+    "itl_ms_p95": 13.2,
+    "itl_ms_p99": 15.6,
+    "peak_wired_bytes": 31500000000,
+    "requests": 80,
+    "generated_tokens": 5120,
+    "wall_watts": 31.2,
+    "swapouts": 0,
+    "cpu_speed_limit": 100,
+    "thermal_level": 0,
+    "pressure": "nominal"
+  },
+  "drift": {},
+  "events": []
+}

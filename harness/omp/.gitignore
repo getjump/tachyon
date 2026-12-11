@@ -1,0 +1,7 @@
+*.db
+*.db-shm
+*.db-wal
+sessions/
+logs/
+cache/
+blobs/

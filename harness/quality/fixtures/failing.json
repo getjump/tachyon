@@ -1,0 +1,73 @@
+{
+  "schema": "tachyon-quality-fixture/1",
+  "fixture": "failing-q4-kv",
+  "simulated": true,
+  "token_hashes": [11400714819323198485],
+  "kld": {
+    "16384": {
+      "samples": [0.0059, 0.0061, 0.0060, 0.0063, 0.0058, 0.0062, 0.0060, 0.0061]
+    },
+    "32768": {
+      "samples": [0.0118, 0.0123, 0.0120, 0.0126, 0.0117, 0.0122, 0.0121, 0.0124]
+    },
+    "65536": {
+      "samples": [0.0300, 0.0310, 0.0320, 0.0305, 0.0315, 0.0308, 0.0312, 0.0311]
+    }
+  },
+  "ruler": {
+    "16384": {
+      "niah_single_1": 0.96,
+      "niah_multikey_1": 0.94,
+      "niah_multivalue": 0.93,
+      "vt": 0.92,
+      "qa_1": 0.90
+    },
+    "32768": {
+      "niah_single_1": 0.95,
+      "niah_multikey_1": 0.92,
+      "niah_multivalue": 0.91,
+      "vt": 0.91,
+      "qa_1": 0.88
+    },
+    "65536": {
+      "niah_single_1": 0.92,
+      "niah_multikey_1": 0.88,
+      "niah_multivalue": 0.86,
+      "vt": 0.87,
+      "qa_1": 0.83
+    }
+  },
+  "tasks": {
+    "gsm8k": {"n": 64, "correct": 48, "score": 0.75},
+    "ceval": {"n": 64, "correct": 46, "score": 0.71875}
+  },
+  "baseline": {
+    "ruler": {
+      "16384": {
+        "niah_single_1": 0.99,
+        "niah_multikey_1": 0.97,
+        "niah_multivalue": 0.96,
+        "vt": 0.95,
+        "qa_1": 0.93
+      },
+      "32768": {
+        "niah_single_1": 0.98,
+        "niah_multikey_1": 0.95,
+        "niah_multivalue": 0.94,
+        "vt": 0.94,
+        "qa_1": 0.91
+      },
+      "65536": {
+        "niah_single_1": 0.96,
+        "niah_multikey_1": 0.92,
+        "niah_multivalue": 0.90,
+        "vt": 0.91,
+        "qa_1": 0.87
+      }
+    },
+    "tasks": {
+      "gsm8k": {"score": 0.796875},
+      "ceval": {"score": 0.765625}
+    }
+  }
+}

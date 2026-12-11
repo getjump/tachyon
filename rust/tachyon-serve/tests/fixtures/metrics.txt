@@ -1,0 +1,18 @@
+# HELP tachyon_ttft_ms Mean time to first token, milliseconds.
+# TYPE tachyon_ttft_ms gauge
+tachyon_ttft_ms 7.5
+# HELP tachyon_itl_ms Mean inter-token latency, milliseconds.
+# TYPE tachyon_itl_ms gauge
+tachyon_itl_ms 3
+# HELP tachyon_queue_depth Requests waiting for admission.
+# TYPE tachyon_queue_depth gauge
+tachyon_queue_depth 4
+# HELP tachyon_kv_occupancy_ratio KV cache occupancy, 0 to 1.
+# TYPE tachyon_kv_occupancy_ratio gauge
+tachyon_kv_occupancy_ratio 0.25
+# HELP tachyon_prefix_hit_ratio Prefix cache hit rate, 0 to 1.
+# TYPE tachyon_prefix_hit_ratio gauge
+tachyon_prefix_hit_ratio 0.75
+# HELP tachyon_swap_bytes Bytes swapped out of the KV cache.
+# TYPE tachyon_swap_bytes gauge
+tachyon_swap_bytes 1024

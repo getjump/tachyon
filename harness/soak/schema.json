@@ -1,0 +1,285 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tachyon.local/harness/soak/schema.json",
+  "title": "tachyon-soak/1 report",
+  "description": "R19 sustained-performance report emitted by harness/soak/run.py. Buckets are 10 s by default; ITL is in ms; wall J/token integrates wall watts over bucket wall time.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "generated_at", "mode", "simulated", "gate", "ok", "env",
+    "config", "swap", "energy", "thermal", "samples", "metrics", "assertions"
+  ],
+  "properties": {
+    "schema": { "const": "tachyon-soak/1" },
+    "generated_at": { "type": "string" },
+    "mode": { "enum": ["dry-run", "runner"] },
+    "simulated": { "type": "boolean" },
+    "gate": { "type": "boolean" },
+    "ok": { "type": "boolean" },
+    "env": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python", "platform", "machine", "cpu", "physical_memory_bytes",
+        "backend", "model", "model_sha256", "mlx_version", "runner_cmd",
+        "max_mb_per_buffer", "memory_limit_bytes", "cache_limit_bytes",
+        "wired_limit_bytes", "memory_cap_gb", "limits_applied", "limits_source",
+        "quiet_host", "swapouts_before", "swap_used_bytes_before"
+      ],
+      "properties": {
+        "python": { "type": "string" },
+        "platform": { "type": "string" },
+        "machine": { "type": "string" },
+        "cpu": { "type": "string" },
+        "physical_memory_bytes": { "type": "integer", "minimum": 0 },
+        "backend": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "model_sha256": { "type": ["string", "null"] },
+        "mlx_version": { "type": ["string", "null"] },
+        "runner_cmd": { "type": ["string", "null"] },
+        "max_mb_per_buffer": { "type": "integer", "minimum": 1 },
+        "memory_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "wired_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "memory_cap_gb": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "limits_applied": { "type": "boolean" },
+        "limits_source": { "type": "string" },
+        "quiet_host": { "type": "boolean" },
+        "swapouts_before": { "type": "integer", "minimum": 0 },
+        "swap_used_bytes_before": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "duration_s", "warmup_s", "interval_s", "bucket_s", "concurrency",
+        "workload", "max_tokens", "prompt_tokens", "temperature", "seed",
+        "swap_gate", "min_speed_limit", "thermal_serious_level",
+        "require_energy", "max_mb_per_buffer", "runner_timeout_s",
+        "prompt_sha256"
+      ],
+      "properties": {
+        "duration_s": { "type": "number", "exclusiveMinimum": 0 },
+        "warmup_s": { "type": "number", "minimum": 0 },
+        "interval_s": { "type": "number", "exclusiveMinimum": 0 },
+        "bucket_s": { "type": "number", "exclusiveMinimum": 0 },
+        "concurrency": { "type": "integer", "minimum": 1 },
+        "workload": { "enum": ["queue_batched", "dependent_chain"] },
+        "max_tokens": { "type": "integer", "minimum": 1 },
+        "prompt_tokens": { "type": "integer", "minimum": 1 },
+        "temperature": { "type": "number", "minimum": 0 },
+        "seed": { "type": "integer" },
+        "swap_gate": { "const": true },
+        "min_speed_limit": { "type": "integer", "minimum": 1 },
+        "thermal_serious_level": { "type": "integer", "minimum": 1 },
+        "require_energy": { "type": "boolean" },
+        "max_mb_per_buffer": { "type": "integer", "minimum": 1 },
+        "runner_timeout_s": { "type": "number", "exclusiveMinimum": 0 },
+        "prompt_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "swap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "before", "after", "swapouts_delta", "swap_used_bytes_delta",
+        "ok", "source"
+      ],
+      "properties": {
+        "before": { "$ref": "#/$defs/snapshot" },
+        "after": { "$ref": "#/$defs/snapshot" },
+        "swapouts_delta": { "type": "integer" },
+        "swap_used_bytes_delta": { "type": "integer" },
+        "ok": { "type": "boolean" },
+        "source": { "enum": ["vm_stat", "synthetic"] }
+      }
+    },
+    "energy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source", "wall_joules", "generated_tokens", "j_per_token",
+        "j_per_1k_tokens", "comparable_to_b1", "note", "sampled", "ok"
+      ],
+      "properties": {
+        "source": { "type": ["string", "null"] },
+        "wall_joules": { "type": ["number", "null"], "minimum": 0 },
+        "generated_tokens": { "type": "integer", "minimum": 0 },
+        "j_per_token": { "type": ["number", "null"], "minimum": 0 },
+        "j_per_1k_tokens": { "type": ["number", "null"], "minimum": 0 },
+        "comparable_to_b1": { "type": "boolean" },
+        "note": { "type": "string" },
+        "sampled": { "type": "boolean" },
+        "ok": { "type": "boolean" }
+      }
+    },
+    "thermal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "samples", "invalid_events", "valid", "peak_wired_bytes", "source"
+      ],
+      "properties": {
+        "samples": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "t_s", "phase", "cpu_speed_limit", "thermal_level",
+              "pressure", "note", "source"
+            ],
+            "properties": {
+              "t_s": { "type": "number", "minimum": 0 },
+              "phase": { "type": "string" },
+              "cpu_speed_limit": { "type": ["integer", "null"], "minimum": 0 },
+              "thermal_level": { "type": ["integer", "null"], "minimum": 0 },
+              "pressure": { "type": ["string", "null"] },
+              "note": { "type": ["string", "null"] },
+              "source": { "type": "string" }
+            }
+          }
+        },
+        "invalid_events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "t_s", "phase", "cpu_speed_limit", "thermal_level",
+              "pressure", "note", "source", "reason"
+            ],
+            "properties": {
+              "t_s": { "type": "number" },
+              "phase": { "type": "string" },
+              "cpu_speed_limit": { "type": ["integer", "null"], "minimum": 0 },
+              "thermal_level": { "type": ["integer", "null"], "minimum": 0 },
+              "pressure": { "type": ["string", "null"] },
+              "note": { "type": ["string", "null"] },
+              "source": { "type": "string" },
+              "reason": { "type": "string" }
+            }
+          }
+        },
+        "valid": { "type": "boolean" },
+        "peak_wired_bytes": { "type": "integer", "minimum": 0 },
+        "source": { "type": "string" }
+      }
+    },
+    "samples": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "t_s", "requests", "generated_tokens", "wall_s", "decode_tps",
+          "itl_ms_p50", "itl_ms_p95", "itl_ms_p99", "peak_wired_bytes",
+          "swapouts", "wall_watts", "token_hash", "cpu_speed_limit",
+          "thermal_level", "pressure"
+        ],
+        "properties": {
+          "t_s": { "type": "number", "minimum": 0 },
+          "requests": { "type": "integer", "minimum": 0 },
+          "generated_tokens": { "type": "integer", "minimum": 0 },
+          "wall_s": { "type": "number", "exclusiveMinimum": 0 },
+          "decode_tps": { "type": "number", "minimum": 0 },
+          "itl_ms_p50": { "type": "number", "minimum": 0 },
+          "itl_ms_p95": { "type": "number", "minimum": 0 },
+          "itl_ms_p99": { "type": "number", "minimum": 0 },
+          "peak_wired_bytes": { "type": "integer", "minimum": 0 },
+          "swapouts": { "type": "integer", "minimum": 0 },
+          "wall_watts": { "type": ["number", "null"], "minimum": 0 },
+          "token_hash": { "type": "integer", "minimum": 0 },
+          "cpu_speed_limit": { "type": ["integer", "null"], "minimum": 0 },
+          "thermal_level": { "type": ["integer", "null"], "minimum": 0 },
+          "pressure": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wall_s", "requests", "generated_tokens", "decode_tps", "itl_ms",
+        "itl_p99_first_min_ms", "itl_p99_last_min_ms", "itl_p99_decay_ratio",
+        "peak_wired_bytes", "wired_growth_pct", "swapouts_delta",
+        "swap_used_bytes_delta", "retention_pct", "time_to_settle_s",
+        "token_hash", "token_hash_stable", "token_hashes"
+      ],
+      "properties": {
+        "wall_s": { "type": "number", "minimum": 0 },
+        "requests": { "type": "integer", "minimum": 0 },
+        "generated_tokens": { "type": "integer", "minimum": 0 },
+        "decode_tps": { "$ref": "#/$defs/stats" },
+        "itl_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["p50", "p95", "p99", "max"],
+          "properties": {
+            "p50": { "type": "number", "minimum": 0 },
+            "p95": { "type": "number", "minimum": 0 },
+            "p99": { "type": "number", "minimum": 0 },
+            "max": { "type": "number", "minimum": 0 }
+          }
+        },
+        "itl_p99_first_min_ms": { "type": "number", "minimum": 0 },
+        "itl_p99_last_min_ms": { "type": "number", "minimum": 0 },
+        "itl_p99_decay_ratio": { "type": ["number", "null"], "minimum": 0 },
+        "peak_wired_bytes": { "type": "integer", "minimum": 0 },
+        "wired_growth_pct": { "type": "number" },
+        "swapouts_delta": { "type": "integer" },
+        "swap_used_bytes_delta": { "type": "integer" },
+        "retention_pct": { "type": ["number", "null"], "minimum": 0 },
+        "time_to_settle_s": { "type": ["number", "null"], "minimum": 0 },
+        "token_hash": { "type": "integer", "minimum": 0 },
+        "token_hash_stable": { "type": "boolean" },
+        "token_hashes": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "assertions": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "ok", "detail"],
+        "properties": {
+          "name": { "type": "string" },
+          "ok": { "type": "boolean" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["swapouts", "swap_used_bytes", "wired_bytes"],
+      "properties": {
+        "swapouts": { "type": "integer", "minimum": 0 },
+        "swap_used_bytes": { "type": "integer", "minimum": 0 },
+        "wired_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n", "mean", "median", "p50", "p95", "p99", "min", "max", "sd"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 0 },
+        "mean": { "type": "number" },
+        "median": { "type": "number" },
+        "p50": { "type": "number" },
+        "p95": { "type": "number" },
+        "p99": { "type": "number" },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "sd": { "type": "number", "minimum": 0 }
+      }
+    }
+  }
+}

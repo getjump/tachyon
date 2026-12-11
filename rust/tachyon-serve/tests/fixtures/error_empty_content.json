@@ -1,0 +1,1 @@
+{"error":{"message":"message content must not be empty","type":"invalid_request_error","param":"messages[0].content","code":"empty_content"}}

@@ -1,0 +1,291 @@
+//! Torch backend vs mlx_lm on the tiny synthetic checkpoint in `fixtures/tiny`
+//! (made by `fixtures/gen_tiny.py`): prefill logits, then teacher-forced decode
+//! along the reference's greedy tokens.
+//!
+//! Two references: `reference_logits.f32` is mlx_lm with bf16 activations on
+//! Metal (what tachyon's MLX path matches), `truth_f32_logits.f32` the same
+//! quantized weights with f32 activations on the CPU. Both bf16
+//! implementations approximate the f32 truth with their own rounding order
+//! (MLX: fused GDN and a quantized matmul that applies scale and bias per
+//! group; here: int4 tinygemm with the zero point `bias + 8 * scale` rounded
+//! to bf16), so the torch-vs-MLX distance is the sum of two noise terms and
+//! says little on its own. The criterion is therefore:
+//!
+//! * the same greedy token as mlx_lm on every step;
+//! * torch is no further from the f32 truth than MLX bf16 is, within a
+//!   factor: worst max|torch - truth| <= TRUTH_FACTOR * worst max|mlx - truth|.
+//!   Measured on this fixture (torch 2.15.0, M-series Mac): MLX
+//!   bf16 reaches 0.129 (step 7); torch CPU 0.058, torch MPS 0.090, while the
+//!   torch-vs-MLX distance peaks at 0.152 (step 7, MLX's own outlier);
+//! * a loose absolute sanity bound against mlx_lm (MAX_ABS_VS_MLX) that a
+//!   wrong formula (sign, missing norm, swapped nibble) exceeds by far.
+use std::path::PathBuf;
+
+use tachyon_torch::{Device, TorchGraph};
+
+const TRUTH_FACTOR: f32 = 1.5;
+const MAX_ABS_VS_MLX: f32 = 0.25;
+
+struct Reference {
+    prompt: Vec<u32>,
+    greedy: Vec<u32>,
+    rows: Vec<Vec<f32>>,
+    truth: Vec<Vec<f32>>,
+}
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/tiny")
+}
+
+fn reference() -> Reference {
+    let dir = fixture();
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
+            .unwrap();
+    let ids = |k: &str| -> Vec<u32> {
+        meta[k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect()
+    };
+    let vocab = meta["vocab"].as_u64().unwrap() as usize;
+    let rows = |file: &str| -> Vec<Vec<f32>> {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let floats: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        floats.chunks(vocab).map(<[f32]>::to_vec).collect()
+    };
+    Reference {
+        prompt: ids("prompt"),
+        greedy: ids("greedy"),
+        rows: rows("reference_logits.f32"),
+        truth: rows("truth_f32_logits.f32"),
+    }
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, x) in v.iter().enumerate() {
+        if *x > v[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+fn max_abs(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+fn run(device: Device, gdn_chunk: Option<u32>) {
+    let reference = reference();
+    assert_eq!(reference.rows.len(), reference.greedy.len() + 1);
+    assert_eq!(reference.truth.len(), reference.rows.len());
+    let mut graph = TorchGraph::load(fixture(), device).expect("load tiny checkpoint");
+    if let Some(chunk) = gdn_chunk {
+        graph.set_gdn_chunk(chunk);
+    }
+    let device = format!("{device} gdn_chunk={gdn_chunk:?}");
+    eprintln!("{}", graph.model().summary());
+    let logits = graph.prefill(&reference.prompt).unwrap();
+    let mut steps = vec![logits];
+    for &token in &reference.greedy {
+        steps.push(graph.decode(token).unwrap());
+    }
+    let (mut vs_mlx, mut vs_truth, mut mlx_vs_truth) = (0.0f32, 0.0f32, 0.0f32);
+    for (i, got) in steps.iter().enumerate() {
+        let (mlx, truth) = (&reference.rows[i], &reference.truth[i]);
+        let (a, b, c) = (max_abs(got, mlx), max_abs(got, truth), max_abs(mlx, truth));
+        vs_mlx = vs_mlx.max(a);
+        vs_truth = vs_truth.max(b);
+        mlx_vs_truth = mlx_vs_truth.max(c);
+        eprintln!(
+            "{device} step {i}: |torch-mlx| {a:.4} |torch-f32| {b:.4} |mlx-f32| {c:.4} argmax {} vs {}",
+            argmax(got),
+            argmax(mlx)
+        );
+        assert_eq!(
+            argmax(got),
+            argmax(mlx),
+            "{device} step {i}: greedy token differs"
+        );
+    }
+    eprintln!(
+        "{device}: worst |torch-mlx| {vs_mlx:.4} |torch-f32| {vs_truth:.4} |mlx-f32| {mlx_vs_truth:.4}"
+    );
+    assert!(
+        vs_truth <= TRUTH_FACTOR * mlx_vs_truth,
+        "{device}: torch is {vs_truth} from the f32 truth, MLX bf16 {mlx_vs_truth}"
+    );
+    assert!(vs_mlx <= MAX_ABS_VS_MLX, "{device}: {vs_mlx} from mlx_lm");
+
+    // Greedy generation through the engine's token path agrees too.
+    let mut graph2 = graph;
+    let first = graph2.prefill_token(&reference.prompt).unwrap();
+    let mut tokens = vec![first];
+    for _ in 1..reference.greedy.len() {
+        let next = graph2.decode_token(*tokens.last().unwrap()).unwrap();
+        tokens.push(next);
+    }
+    assert_eq!(
+        tokens, reference.greedy,
+        "{device}: greedy continuation differs"
+    );
+}
+
+#[test]
+fn tiny_cpu_matches_mlx_lm() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    run(Device::Cpu, None);
+}
+
+/// The 13-token prompt as 4 chunks of 4 (the last one padded) and through the
+/// token-by-token recurrence: both meet the same criterion as the default
+/// (one padded chunk of 64).
+#[test]
+fn tiny_cpu_gdn_chunk4_and_recurrent() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    run(Device::Cpu, Some(4));
+    run(Device::Cpu, Some(0));
+}
+
+/// Chunked and recurrent prefill compute the same recurrence: their logits
+/// differ only by f32 summation order and the bf16 rounding after it.
+#[test]
+fn gdn_chunked_prefill_matches_recurrent() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    let mut devices = vec![Device::Cpu];
+    if tachyon_torch::mps_available() {
+        devices.push(Device::Mps);
+    }
+    if tachyon_torch::cuda_available() {
+        devices.push(Device::Cuda(0));
+    }
+    let reference = reference();
+    // A longer prompt than the fixture's, so several chunks carry state.
+    let prompt: Vec<u32> = (0..70u32).map(|i| (i * 37 + 11) % 512).collect();
+    for device in devices {
+        let mut graph = TorchGraph::load(fixture(), device).unwrap();
+        let mut rows = Vec::new();
+        for chunk in [0u32, 4, 16, 64] {
+            graph.set_gdn_chunk(chunk);
+            let mut steps = vec![graph.prefill(&prompt).unwrap()];
+            for &t in &reference.greedy[..3] {
+                steps.push(graph.decode(t).unwrap());
+            }
+            rows.push((chunk, steps));
+        }
+        let (_, base) = &rows[0];
+        for (chunk, steps) in &rows[1..] {
+            let worst = steps
+                .iter()
+                .zip(base)
+                .map(|(a, b)| max_abs(a, b))
+                .fold(0.0f32, f32::max);
+            eprintln!("{device}: chunk {chunk} vs recurrent: max|dlogit| {worst:.5}");
+            for (i, (a, b)) in steps.iter().zip(base).enumerate() {
+                assert_eq!(argmax(a), argmax(b), "{device} chunk {chunk} step {i}");
+            }
+            assert!(worst <= 0.05, "{device} chunk {chunk}: {worst}");
+        }
+    }
+}
+
+#[test]
+fn tiny_mps_matches_mlx_lm() {
+    if !tachyon_torch::mps_available() {
+        eprintln!("SKIP: no MPS");
+        return;
+    }
+    run(Device::Mps, None);
+    run(Device::Mps, Some(4));
+}
+
+#[test]
+fn tiny_cuda_matches_mlx_lm() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    run(Device::Cuda(0), None);
+    run(Device::Cuda(0), Some(4));
+}
+
+#[test]
+fn int4_pack_matches_dequantize() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    let mut devices = vec![Device::Cpu];
+    if tachyon_torch::mps_available() {
+        devices.push(Device::Mps);
+    }
+    if tachyon_torch::cuda_available() {
+        devices.push(Device::Cuda(0));
+    }
+    for device in devices {
+        let report = tachyon_torch::selftest_int4(device).unwrap();
+        eprintln!("{device}: {report}");
+    }
+}
+
+#[test]
+fn errors_are_reported_not_thrown() {
+    if !tachyon_torch::linked() {
+        assert!(TorchGraph::load(fixture(), Device::Cpu).is_err());
+        return;
+    }
+    let mut graph = TorchGraph::load(fixture(), Device::Cpu).unwrap();
+    assert!(graph.decode(1).is_err(), "decode before prefill");
+    assert!(graph.prefill(&[]).is_err(), "empty prompt");
+    assert!(
+        graph.prefill(&[100_000]).is_err(),
+        "token outside the vocabulary"
+    );
+    // The failed prefill left no inconsistent state behind: a fresh one works.
+    assert!(graph.prefill(&[1, 2, 3]).is_ok());
+    assert!("cuda:x".parse::<Device>().is_err());
+}
+
+/// The same greedy continuation through the engine's `DecodeGraph` trait.
+#[cfg(feature = "engine")]
+#[test]
+fn decode_graph_trait_drives_the_backend() {
+    use tachyon_engine::worker::DecodeGraph;
+
+    fn greedy<G: DecodeGraph>(g: &mut G, prompt: &[u32], n: usize) -> Vec<u32> {
+        let mut out = vec![g.prefill_token(prompt).unwrap()];
+        while out.len() < n {
+            let next = g.decode_token(*out.last().unwrap()).unwrap();
+            out.push(next);
+        }
+        out
+    }
+
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    let reference = reference();
+    let mut graph = TorchGraph::load(fixture(), Device::Cpu).unwrap();
+    let got = greedy(&mut graph, &reference.prompt, reference.greedy.len());
+    assert_eq!(got, reference.greedy);
+}

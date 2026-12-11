@@ -1,0 +1,15 @@
+[package]
+name = "tachyon-cli"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+tachyon-mlx.workspace = true
+tachyon-model.workspace = true
+tachyon-serve.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }
+serde_json = "1"
+libc = "0.2"

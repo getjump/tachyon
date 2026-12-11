@@ -1,0 +1,2 @@
+# The tiny parity fixture is test data (made by fixtures/gen_tiny.py), not a model.
+!fixtures/tiny/*.safetensors

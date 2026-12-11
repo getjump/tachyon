@@ -1,0 +1,38 @@
+[package]
+name = "tachyon-testkit-fuzz"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tachyon-testkit = { path = ".." }
+
+[[bin]]
+name = "loader_header"
+path = "fuzz_targets/loader_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokenizer"
+path = "fuzz_targets/tokenizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone workspace: cargo-fuzz requires the fuzz crate to be detached from
+# the tachyon workspace.
+[workspace]

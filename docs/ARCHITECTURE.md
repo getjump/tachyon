@@ -1,0 +1,78 @@
+# Architecture
+
+## Request path
+
+```text
+HTTP client
+  -> tachyon-serve   axum router, protocol adapters (Chat, Completions,
+                     Responses, Messages, Embeddings), SSE, MCP
+  -> Backend trait   protocol-neutral GenerateRequest -> stream of Deltas
+  -> engine thread   GraphEngine: owns the model, sampling, structured
+                     output, stop sequences, cancellation, loop guard
+  -> ModelGraph      tachyon-engine: decode loop, prefill chunks, prefix
+                     snapshots, speculative rounds
+  -> Model           tachyon-model: Qwen4 graph, loader, tokenizer
+  -> tachyon-mlx     cxx bridge into MLX C++ and custom Metal kernels
+```
+
+Adapters only translate wire formats; everything below the `Backend` trait is
+protocol-neutral. Model output goes through one streaming parser that splits
+the reasoning block from the answer and turns Qwen tool-call markup into
+protocol tool calls.
+
+## One owner thread
+
+MLX handles are `!Send`, so the model is built, used and dropped on one
+dedicated thread. HTTP handlers exchange plain data with it over channels:
+generations stream deltas back, control operations (the MCP tools) queue
+behind running generations and return JSON. Token ids are the only thing that
+crosses back from the graph. The reasoning and the measured costs behind this
+choice are in `docs/adr/0002-execution-model.md`.
+
+## Decode step
+
+- One commit per decode step, with `async_eval` so the wait overlaps the next
+  step's graph construction.
+- Sampling runs in the graph; only the chosen token id is read back.
+- MLX command-buffer caps are set before MLX initializes (`docs/CONFIG.md`);
+  set later they would be ignored.
+- Prefill commits per chunk; the chunk is the scheduling unit.
+
+## Prefix reuse
+
+After a prefill the engine keeps snapshots of the model state at chunk
+boundaries. A new prompt that extends a stored prefix restores the snapshot
+and prefills only the tail. Snapshots live in RAM (a few slots, bounded by a
+token budget) and optionally on disk, keyed by the checkpoint, the ablation
+sidecar and every switch that changes numerics.
+
+## Memory
+
+The default path reads all weights into memory (~32 GB for Qwen4-35B-A3B
+4-bit). With `TACHYON_MEM_BUDGET` the loader plans for a smaller machine: it
+sizes the prefill chunk, prefix slots and MLX cache to the budget, keeps a
+cache of hot routed experts and reads the rest from disk on demand.
+
+## Speculative decoding
+
+An MTP draft head or a DFlash draft model proposes several tokens; the target
+model verifies them in one batched pass and keeps the longest agreeing prefix.
+Verification is exact, so greedy output matches plain decoding token for
+token.
+
+## Crates
+
+| crate | role |
+|---|---|
+| `tachyon-core` | shared types: dtypes, configs, quant specs, errors |
+| `tachyon-mlx` | MLX bridge (cxx), direct Metal kernels, device probe |
+| `tachyon-model` | Qwen4 loader, graph, tokenizer, chat template, sampler |
+| `tachyon-kernels` | custom kernels and dispatch buckets |
+| `tachyon-engine` | decode loop, commit policy, prefix store, speculation; also model-free paged-cache, admission and memory-plan layers, tested on their own but not yet used by the decode loop |
+| `tachyon-serve` | HTTP/SSE server, adapters, output parser, MCP |
+| `tachyon-cli` | `probe`, `serve`, `mcp`, ablation sidecar tools |
+| `tachyon-bench` | benchmark harness and probes |
+| `tachyon-testkit` | unit, property, differential and chaos tests |
+| `tachyon-formats` | GGUF parser and reference dequantizers |
+| `tachyon-torch` | libtorch backend (experimental) |
+| `tachyon-io` | file and SSD read helpers |

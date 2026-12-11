@@ -1,0 +1,143 @@
+# tachyon
+
+A latency-first LLM inference engine and server for Apple Silicon. The host is
+Rust; the math runs in MLX (C++/Metal) through a thin `cxx` bridge. No Python
+at runtime.
+
+Status: research-grade. One model family is supported end to end,
+Qwen4-35B-A3B (hybrid gated-delta attention + MoE, 4-bit MLX checkpoint), and
+the numbers below come from one machine, an M4 Pro with 48 GB. APIs, flags and
+on-disk formats can change without notice.
+
+## What it does
+
+- **Native decode loop.** One MLX owner thread, one commit per decode step,
+  in-graph sampling, no per-op host round trips (`docs/adr/0002-execution-model.md`).
+- **OpenAI and Anthropic compatible server.** `/v1/chat/completions`,
+  `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/models`, plus `/health`, `/ready`, `/metrics`. Streaming over SSE,
+  reasoning returned inline, as a separate field or hidden. Optional MCP
+  endpoint for introspection and runtime control (`serve --mcp`).
+  Native tool calls and JSON Schema structured output (`docs/API.md`).
+- **Prefix reuse.** Prompt-prefix snapshots in RAM, with optional SSD
+  persistence, so an agent's repeated system prompt is not prefilled again.
+- **Speculative decoding** that keeps greedy output exact: an MTP draft head
+  or a DFlash draft model.
+- **Memory first.** A hard budget instead of swapping, preallocated KV,
+  no-copy mmap weights, and a mode that streams experts from disk.
+- **Sampling.** Temperature, top-k, top-p, min-p, seeded RNG, logprobs,
+  presence/frequency penalties and a reasoning loop guard.
+- **Directional ablation.** An optional runtime sidecar that projects one
+  direction out of the residual stream, e.g. to suppress refusals, without
+  rewriting weights. Off by default; no sidecar ships (`docs/ABLATION.md`).
+- **Experimental.** A libtorch backend crate (library only, not wired into
+  the CLI) and a GPU + ANE prefill split (`TACHYON_ANE_PREFILL`).
+
+## Measured
+
+Qwen4-35B-A3B 4-bit, M4 Pro 48 GB, MLX 0.32.5, greedy decode with
+`qwen4_speed` (short prompt) and real coding-agent turns (long contexts):
+
+| context | decode ms/token | decode tok/s |
+|---:|---:|---:|
+| 34 tokens | 11.5-12.0 | 84-87 |
+| 18.4k | 14.1 | ~71 |
+| 33k-42k | 17.3-19.2 | 52-58 |
+
+The short-prompt rows were taken while other processes were swapping, so
+they do not meet the benchmark rules below; treat them as +-5%.
+
+Speed claims follow the rules in `CONTRIBUTING.md`: interleaved A/B arms in
+one process, token-hash parity, no swap.
+
+## Requirements
+
+- macOS on Apple Silicon. 48 GB of unified memory for the 35B model (it is
+  ~32 GB resident).
+- Rust (edition 2024) and Python 3 for the MLX library.
+- The 4-bit MLX checkpoint `mlx-community/Qwen4-35B-A3B-4bit` (affine, group
+  64) in `~/.cache/qwen4-35b` or the directory named by `TACHYON_QWEN4_DIR`
+  (`docs/RUN.md`).
+
+## Build and run
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install mlx==0.32.5
+cd rust
+cargo build --release -p tachyon-cli
+./target/release/tachyon-cli probe
+./target/release/tachyon-cli serve --addr 127.0.0.1:9000
+```
+
+`build.rs` finds MLX in `.venv` at the repo root; set `MLX_ROOT` to the `mlx`
+package directory to use another install. Load takes ~10 s. Then:
+
+```bash
+curl -s http://127.0.0.1:9000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"qwen4-35b","messages":[{"role":"user","content":"Say hi in one word."}],"max_tokens":16}'
+```
+
+`docs/RUN.md` covers server flags, coding-agent setup and troubleshooting;
+`harness/ondemand/` runs the server as an on-demand LaunchAgent that loads the
+model on the first request and unloads it when idle.
+
+## Tests
+
+```bash
+cd rust
+cargo test --workspace
+```
+
+Tests that load the 32 GB checkpoint skip unless `TACHYON_RUN_QWEN4=1` is
+set; tests that only read `tokenizer.json` or shard headers run whenever the
+checkpoint directory exists. Never run the model tests beside another process that holds the model: two 32 GB
+loads at once can push macOS into a watchdog panic. `CONTRIBUTING.md` has
+the details.
+
+## Layout
+
+```text
+rust/
+  tachyon-core/      shared types: dtypes, configs, quant specs
+  tachyon-mlx/       MLX bridge (cxx), direct Metal kernels, probe
+  tachyon-model/     Qwen4 loader, graph, tokenizer, sampler
+  tachyon-kernels/   custom Metal kernels and dispatch buckets
+  tachyon-engine/    decode loop, commit policy, prefix store, speculation
+  tachyon-serve/     HTTP/SSE server, API adapters, MCP
+  tachyon-cli/       probe, serve, mcp bridge, ablation sidecar tools
+  tachyon-bench/     interleaved benchmark harness and probes
+  tachyon-testkit/   unit, property, differential and chaos tests
+  tachyon-formats/   GGUF parser and reference decoders
+  tachyon-torch/     libtorch backend (experimental, library only)
+  tachyon-io/        file and SSD I/O helpers
+  tachyon-desktop/   tray app: downloads, runs and configures the server (own workspace)
+bench/               mlx-lm comparison and agent-session replay scripts
+harness/             on-demand LaunchAgent, quality and soak harnesses
+tools/               bench guard, ANE model builder
+third_party/         license texts of copied code (see NOTICE)
+docs/                user and contributor docs, ADRs
+```
+
+## Documentation
+
+| doc | what |
+|---|---|
+| `docs/RUN.md` | model, build, serve, clients, on-demand mode, troubleshooting |
+| `docs/CONFIG.md` | flags and environment variables |
+| `docs/API.md` | endpoints and request fields |
+| `docs/MCP.md` | MCP tools, limits, intervention vectors |
+| `docs/ARCHITECTURE.md` | request path, threading, prefix reuse, memory, crates |
+| `docs/ABLATION.md` | directional ablation sidecar: training and serving |
+| `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
+| `docs/adr/` | architecture decisions |
+| `CONTRIBUTING.md` | tests, exactness and benchmark rules |
+| `SECURITY.md` | network exposure, MCP control, reporting issues |
+
+## Non-goals
+
+Training, fine-tuning, mobile, Windows, a model hub.
+
+## License
+
+Apache-2.0, see `LICENSE`. Third-party components and their licenses are
+listed in `NOTICE`.

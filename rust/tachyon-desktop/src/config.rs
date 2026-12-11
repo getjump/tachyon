@@ -1,0 +1,233 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+pub const DEFAULT_PROFILE: &str = "Default";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub binary: String,
+    pub models_dir: String,
+    pub hf_token: String,
+    pub hf_endpoint: String,
+    pub remote_url: String,
+    pub agent_cwd: String,
+    pub stop_on_quit: bool,
+    pub active_profile: String,
+    pub profiles: BTreeMap<String, Profile>,
+    pub model_paths: BTreeMap<String, String>,
+    pub custom_models: Vec<CustomModel>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Profile {
+    pub values: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomModel {
+    pub repo: String,
+    pub kind: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        for (name, values) in presets() {
+            profiles.insert(
+                name.to_string(),
+                Profile {
+                    values: values
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                },
+            );
+        }
+        Self {
+            binary: String::new(),
+            models_dir: String::new(),
+            hf_token: String::new(),
+            hf_endpoint: String::new(),
+            remote_url: String::new(),
+            agent_cwd: String::new(),
+            stop_on_quit: true,
+            active_profile: DEFAULT_PROFILE.into(),
+            profiles,
+            model_paths: BTreeMap::new(),
+            custom_models: Vec::new(),
+        }
+    }
+}
+
+pub fn presets() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    vec![
+        (DEFAULT_PROFILE, vec![]),
+        (
+            "Coding agents",
+            vec![
+                (
+                    "TACHYON_SAMPLING_DEFAULTS",
+                    r#"{"temperature":1.0,"top_p":0.95,"top_k":20}"#,
+                ),
+                ("TACHYON_PREFIX_BUDGET", "196608"),
+                ("TACHYON_IDLE_CLEAR_CACHE", "1"),
+                ("TACHYON_CACHE_LIMIT_MB", "256"),
+            ],
+        ),
+        (
+            "Low memory",
+            vec![("TACHYON_MEM_BUDGET", "20"), ("TACHYON_PREFIX_SLOTS", "2")],
+        ),
+        ("Mock (no model)", vec![("--backend", "mock")]),
+    ]
+}
+
+impl Config {
+    pub fn profile(&self) -> Profile {
+        self.profiles
+            .get(&self.active_profile)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        if !self.models_dir.trim().is_empty() {
+            return expand_home(self.models_dir.trim());
+        }
+        home().join(".cache")
+    }
+
+    pub fn hf_endpoint(&self) -> String {
+        let e = self.hf_endpoint.trim().trim_end_matches('/');
+        if e.is_empty() {
+            std::env::var("HF_ENDPOINT")
+                .ok()
+                .map(|v| v.trim_end_matches('/').to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "https://huggingface.co".into())
+        } else {
+            e.to_string()
+        }
+    }
+
+    pub fn hf_token(&self) -> Option<String> {
+        let t = self.hf_token.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+        if let Ok(t) = std::env::var("HF_TOKEN") {
+            if !t.trim().is_empty() {
+                return Some(t.trim().to_string());
+            }
+        }
+        let hf_home = std::env::var_os("HF_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".cache/huggingface"));
+        std::fs::read_to_string(hf_home.join("token"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+pub fn home() -> PathBuf {
+    dirs::home_dir().unwrap_or_default()
+}
+
+pub fn expand_home(p: &str) -> PathBuf {
+    if p == "~" {
+        return home();
+    }
+    if let Some(rest) = p.strip_prefix("~/") {
+        return home().join(rest);
+    }
+    PathBuf::from(p)
+}
+
+pub struct Store {
+    path: PathBuf,
+    cfg: RwLock<Config>,
+}
+
+impl Store {
+    pub fn load(path: PathBuf) -> Self {
+        let cfg = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Config>(&b).ok())
+            .unwrap_or_default();
+        let mut cfg = cfg;
+        if cfg.profiles.is_empty() {
+            cfg.profiles = Config::default().profiles;
+        }
+        if !cfg.profiles.contains_key(&cfg.active_profile) {
+            cfg.active_profile = cfg.profiles.keys().next().cloned().unwrap_or_default();
+        }
+        Self {
+            path,
+            cfg: RwLock::new(cfg),
+        }
+    }
+
+    pub fn get(&self) -> Config {
+        self.cfg.read().unwrap().clone()
+    }
+
+    pub fn update<R>(&self, f: impl FnOnce(&mut Config) -> R) -> Result<R, String> {
+        let mut guard = self.cfg.write().unwrap();
+        let mut next = guard.clone();
+        let out = f(&mut next);
+        write_private(&self.path, &serde_json::to_vec_pretty(&next).unwrap())
+            .map_err(|e| format!("cannot save {}: {e}", self.path.display()))?;
+        *guard = next;
+        Ok(out)
+    }
+}
+
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_round_trips_and_repairs_active_profile() {
+        let dir = std::env::temp_dir().join(format!("tachyon-desktop-cfg-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let store = Store::load(path.clone());
+        assert_eq!(store.get().active_profile, DEFAULT_PROFILE);
+        store
+            .update(|c| {
+                c.active_profile = "gone".into();
+                c.hf_endpoint = "https://mirror.example/".into();
+            })
+            .unwrap();
+        let again = Store::load(path);
+        assert_ne!(again.get().active_profile, "gone");
+        assert!(again.get().profiles.contains_key(&again.get().active_profile));
+        assert_eq!(again.get().hf_endpoint(), "https://mirror.example");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

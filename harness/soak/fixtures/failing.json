@@ -1,0 +1,36 @@
+{
+  "schema": "tachyon-soak-fixture/1",
+  "fixture": "failing-thermal-leak-decay",
+  "bucket_s": 10.0,
+  "thermal_interval_s": 1.0,
+  "token_hash": 11400714819323198485,
+  "power_source": "wall_meter",
+  "template": {
+    "decode_tps": 86.5,
+    "itl_ms_p50": 11.4,
+    "itl_ms_p95": 13.2,
+    "itl_ms_p99": 15.6,
+    "peak_wired_bytes": 31500000000,
+    "requests": 80,
+    "generated_tokens": 5120,
+    "wall_watts": 31.2,
+    "swapouts": 0,
+    "cpu_speed_limit": 100,
+    "thermal_level": 0,
+    "pressure": "nominal"
+  },
+  "drift": {
+    "tps_pct_per_bucket": -0.005,
+    "itl_p99_pct_per_bucket": 0.006,
+    "wired_pct_per_bucket": 0.0015,
+    "swapouts_per_bucket": 0.5
+  },
+  "events": [
+    {
+      "t_s": 200.0,
+      "cpu_speed_limit": 80,
+      "thermal_level": 2,
+      "pressure": "serious"
+    }
+  ]
+}

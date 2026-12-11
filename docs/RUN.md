@@ -1,0 +1,108 @@
+# Running tachyon
+
+## Model
+
+tachyon serves a 4-bit MLX conversion of Qwen4-35B-A3B
+(`Qwen4MoeForConditionalGeneration`, affine quantization, group 64): 32.15 GB
+in 7 safetensors shards, plus `config.json`, `tokenizer.json` and
+`chat_template.jinja`, published as `mlx-community/Qwen4-35B-A3B-4bit`:
+
+```bash
+hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir ~/.cache/qwen4-35b
+```
+
+Another directory works too: point `TACHYON_QWEN4_DIR` at it.
+
+It needs ~32 GB resident, so a 48 GB Mac is the practical minimum without a
+memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
+keeps hot experts in RAM and reads the rest from disk, slower but without
+swapping (`docs/CONFIG.md`).
+
+## Build
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install mlx==0.32.5
+cd rust
+cargo build --release -p tachyon-cli
+./target/release/tachyon-cli probe
+```
+
+`probe` prints the MLX version, the device and a small quantized-matmul
+timing; if it fails, the MLX install is the problem, not the model.
+
+## Serve
+
+```bash
+cd rust
+./target/release/tachyon-cli serve --addr 127.0.0.1:9000
+```
+
+Wait for `tachyon serve: ready on http://127.0.0.1:9000/v1`. Load takes about
+10 s. Run one model process at a time: two copies of the weights do not fit.
+
+Past the checkpoint's indexer budget (2048 tokens) the model switches to
+sparse (picked-key) attention, as the reference does; tachyon runs it on the
+GPU (`TACHYON_QSA`, on by default). Without the indexer weights or Metal it
+refuses those lengths unless `TACHYON_DENSE_LONG` allows a dense fallback,
+which diverges from the reference above the budget (`docs/CONFIG.md`).
+
+Prefix reuse is on by default: a prompt that extends an earlier one restores
+a snapshot and prefills only the new tokens, so an agent's long system prompt
+is paid for once. Snapshots also persist on disk across restarts
+(`docs/CONFIG.md`, "Prefix reuse").
+
+## Clients
+
+Any OpenAI-compatible client works with base URL `http://127.0.0.1:9000/v1`,
+any API key, and model `qwen4-35b`. Anthropic Messages clients use base URL
+`http://127.0.0.1:9000`. Endpoints and request fields: `docs/API.md`.
+
+```bash
+curl -s http://127.0.0.1:9000/v1/models
+curl -s http://127.0.0.1:9000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"qwen4-35b","messages":[{"role":"user","content":"Say hi in one word."}],"max_tokens":16}'
+```
+
+Clients that send no sampling parameters get greedy decoding. For reasoning
+models that can loop; set defaults that match the model card:
+
+```bash
+TACHYON_SAMPLING_DEFAULTS='{"temperature":1.0,"top_p":0.95,"top_k":20}' \
+  ./target/release/tachyon-cli serve
+```
+
+`harness/omp/` holds a profile for the omp coding agent. It points at the
+on-demand proxy (`127.0.0.1:9010`, below); for a server started by hand,
+change `baseUrl` in `harness/omp/models.yml` to port 9000.
+
+```bash
+PI_CODING_AGENT_DIR="$PWD/harness/omp" omp --model tachyon/qwen4-35b
+```
+
+## Desktop app
+
+`rust/tachyon-desktop` is a tray app that downloads models, runs
+`tachyon-cli serve` with a chosen profile and opens coding agents pointed at
+it. It does not link MLX and runs on macOS, Windows and Linux; away from an
+Apple Silicon Mac it runs the Mock profile or connects to a remote server.
+Build and usage: `rust/tachyon-desktop/README.md`.
+
+## On demand
+
+`harness/ondemand/` runs tachyon as a macOS LaunchAgent: a small proxy listens
+on `127.0.0.1:9010`, starts the server on the first request, and stops it
+after 15 idle minutes so the 32 GB are free the rest of the time.
+`harness/ondemand/install.sh` builds, pins the binary and loads the agent;
+`--uninstall` removes it.
+
+## Troubleshooting
+
+- `checkpoint absent`: pass `--model DIR` or set `TACHYON_QWEN4_DIR`.
+- `model_not_found`: the request `model` must equal `--model-id`
+  (`qwen4-35b` by default).
+- `address already in use`: another server holds the port; stop it rather
+  than loading a second copy of the weights.
+- Empty or garbled output: check that the checkpoint directory has
+  `tokenizer.json` and `chat_template.jinja`.
+- Heavy swapping during load: close large apps or set `TACHYON_MEM_BUDGET`.

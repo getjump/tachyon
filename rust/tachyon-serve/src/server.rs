@@ -1,0 +1,482 @@
+//! Axum wiring: state, routes, health/readiness, listener.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::anthropic;
+use crate::backend::{Backend, Health, Metrics};
+use crate::chat;
+use crate::completions;
+use crate::error::ApiError;
+use crate::ids::Ids;
+use crate::responses;
+
+/// One upstream provider for proxy fallback.
+///
+/// `base_url` is the origin (scheme + host + port). Incoming paths and query
+/// strings are appended verbatim, so an OpenAI upstream is
+/// `http://127.0.0.1:9000` and requests keep `/v1/chat/completions`.
+#[derive(Clone, Debug)]
+pub struct UpstreamConfig {
+    pub name: String,
+    pub base_url: String,
+    /// Replaces inbound `authorization` / `x-api-key` when set.
+    pub api_key: Option<String>,
+    /// Model ids this provider advertises in `GET /v1/models`.
+    pub models: Vec<String>,
+}
+
+impl UpstreamConfig {
+    pub fn new(name: impl Into<String>, base_url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key: None,
+            models: Vec::new(),
+        }
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    pub fn with_models(mut self, models: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.models = models.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// Where Chat Completions put the model's reasoning block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReasoningOutput {
+    /// In `content`, wrapped in the think tags (what in-band clients such as
+    /// OMP's Qwen dialect parse).
+    #[default]
+    Inline,
+    /// In `reasoning_content` (vLLM / DeepSeek convention); `content` holds
+    /// only the answer.
+    Field,
+    /// Dropped; `content` holds only the answer.
+    Hidden,
+}
+
+impl ReasoningOutput {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "inline" => Some(Self::Inline),
+            "field" => Some(Self::Field),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+}
+
+/// MCP endpoint settings (`/mcp` on the same listener).
+#[derive(Clone, Debug, Default)]
+pub struct McpConfig {
+    pub enabled: bool,
+    /// Required `Authorization: Bearer` token, when set.
+    pub token: Option<String>,
+    /// Expose the mutating tools (sampling defaults, cache, steering).
+    pub allow_control: bool,
+    /// Checkpoint directory for weight introspection.
+    pub model_dir: Option<std::path::PathBuf>,
+    /// `Host` values accepted besides loopback (DNS-rebinding guard).
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Adapter tuning. `created_at` is fixed in tests so goldens stay stable.
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub created_at: Option<u64>,
+    pub max_body_bytes: usize,
+    pub default_max_tokens: usize,
+    /// Upstream providers. Empty means unknown model ids stay 404s.
+    pub upstreams: Vec<UpstreamConfig>,
+    pub reasoning: ReasoningOutput,
+    pub mcp: McpConfig,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            created_at: None,
+            max_body_bytes: 2 * 1024 * 1024,
+            default_max_tokens: 256,
+            upstreams: Vec::new(),
+            reasoning: ReasoningOutput::default(),
+            mcp: McpConfig::default(),
+        }
+    }
+}
+
+/// Shared handler state. The backend is always a trait object, so the engine
+/// can be swapped without touching the adapters.
+#[derive(Clone)]
+pub struct AppState {
+    pub backend: Arc<dyn Backend>,
+    pub ids: Arc<Ids>,
+    pub config: ServerConfig,
+}
+
+impl AppState {
+    pub fn new(backend: impl Backend) -> Self {
+        Self {
+            backend: Arc::new(backend),
+            ids: Arc::new(Ids::default()),
+            config: ServerConfig::default(),
+        }
+    }
+
+    pub fn with_config(mut self, config: ServerConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn created_at(&self) -> u64 {
+        self.config.created_at.unwrap_or_else(|| now_secs())
+    }
+
+    /// Local models take precedence; an unknown id is served by the first
+    /// upstream that advertises it, else by the first configured upstream.
+    pub fn upstream_for(&self, model: &str) -> Option<&UpstreamConfig> {
+        if model.is_empty() || self.backend.models().iter().any(|m| m == model) {
+            return None;
+        }
+        self.config
+            .upstreams
+            .iter()
+            .find(|u| u.models.iter().any(|m| m == model))
+            .or_else(|| self.config.upstreams.first())
+    }
+
+    /// Merged local + configured upstream model ids, in stable order.
+    pub fn model_ids(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .backend
+            .models()
+            .into_iter()
+            .map(|id| (id, "tachyon".to_string()))
+            .collect();
+        for upstream in &self.config.upstreams {
+            for id in &upstream.models {
+                if !out.iter().any(|(known, _)| known == id) {
+                    out.push((id.clone(), upstream.name.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn router(self) -> Router {
+        app(self)
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Build the router. `/health` is process liveness; `/ready` reports whether
+/// the engine can serve a model right now.
+pub fn app(state: AppState) -> Router {
+    let mcp = state.config.mcp.enabled.then(|| mcp_router(&state));
+    let router = Router::new()
+        .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/completions", post(completions::create_completion))
+        .route("/v1/responses", post(responses::create_response))
+        .route("/v1/messages", post(anthropic::create_message))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model_detail))
+        .route("/metrics", get(metrics))
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .fallback(not_found)
+        .with_state(state);
+    match mcp {
+        Some(mcp) => router.merge(mcp),
+        None => router,
+    }
+}
+
+/// `/mcp`, behind the bearer token when one is configured.
+fn mcp_router(state: &AppState) -> Router {
+    let token: Option<Arc<str>> = state.config.mcp.token.as_deref().map(Arc::from);
+    Router::new()
+        .route_service("/mcp", crate::mcp::service(state))
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let token = token.clone();
+                async move {
+                    if let Some(expected) = token {
+                        let given = req
+                            .headers()
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("Bearer "))
+                            .unwrap_or("");
+                        if !constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [(header::WWW_AUTHENTICATE, "Bearer")],
+                                "missing or invalid bearer token",
+                            )
+                                .into_response();
+                        }
+                    }
+                    next.run(req).await
+                }
+            },
+        ))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Serve until the listener fails.
+pub async fn serve(addr: SocketAddr, state: AppState) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app(state)).await
+}
+
+/// Parse a JSON body, enforcing the configured limit. Parse failures become
+/// OpenAI `invalid_json` errors rather than axum's plain-text rejection.
+pub fn parse_body<T: DeserializeOwned>(body: &Bytes, max: usize) -> Result<T, ApiError> {
+    if body.len() > max {
+        return Err(ApiError::payload_too_large(max));
+    }
+    serde_json::from_slice(body).map_err(|e| ApiError::invalid_json(&e.to_string()))
+}
+
+/// Reject model ids the backend does not advertise.
+pub fn check_model(state: &AppState, model: &str) -> Result<(), ApiError> {
+    if model.is_empty() || !state.backend.models().iter().any(|m| m == model) {
+        return Err(ApiError::model_not_found(model));
+    }
+    Ok(())
+}
+
+/// Read the routing model id without validating the rest of the body.
+///
+/// The body limit is enforced before parsing, so oversized proxied requests
+/// still fail with the standard envelope. Missing or non-string models yield
+/// `None` and the adapter's own validation reports `missing_model`.
+pub fn peek_model(body: &Bytes, max: usize) -> Result<Option<String>, ApiError> {
+    if body.len() > max {
+        return Err(ApiError::payload_too_large(max));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| ApiError::invalid_json(&e.to_string()))?;
+    Ok(value
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.is_empty())
+        .map(str::to_string))
+}
+
+/// Standard generation defaults shared by all adapters.
+pub fn default_max_tokens(state: &AppState) -> usize {
+    state.config.default_max_tokens.max(1)
+}
+
+#[derive(Serialize)]
+struct HealthBody {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct ModelList {
+    object: &'static str,
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Serialize)]
+struct ModelEntry {
+    id: String,
+    object: &'static str,
+    created: u64,
+    owned_by: String,
+}
+
+/// `GET /v1/models` — local ids followed by configured upstream ids.
+async fn models(State(state): State<AppState>) -> Json<ModelList> {
+    let created = state.created_at();
+    Json(ModelList {
+        object: "list",
+        data: state
+            .model_ids()
+            .into_iter()
+            .map(|(id, owned_by)| ModelEntry {
+                id,
+                object: "model",
+                created,
+                owned_by,
+            })
+            .collect(),
+    })
+}
+
+/// `GET /v1/models/{id}`: one entry, or the OpenAI 404 envelope.
+async fn model_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.model_ids().into_iter().find(|(m, _)| *m == id) {
+        Some((id, owned_by)) => Json(ModelEntry {
+            id,
+            object: "model",
+            created: state.created_at(),
+            owned_by,
+        })
+        .into_response(),
+        None => ApiError::model_not_found(&id).into_response(),
+    }
+}
+
+/// `POST /v1/embeddings`: proxied when the model belongs to an upstream;
+/// the local decoder-only chat model has no embedding head, so it refuses
+/// rather than returning pooled hidden states nobody trained for retrieval.
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let model = match peek_model(&body, state.config.max_body_bytes) {
+        Ok(model) => model,
+        Err(err) => return err.into_response(),
+    };
+    if let Some(upstream) = model.as_deref().and_then(|m| state.upstream_for(m)) {
+        return match crate::proxy::forward(upstream, &uri, &headers, body).await {
+            Ok(response) => response,
+            Err(err) => err.into_response(),
+        };
+    }
+    ApiError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "invalid_request_error",
+        "Embeddings are not supported: the local model is a decoder-only chat model without an \
+         embedding head. Configure an upstream embedding model instead.",
+        Some("model"),
+        Some("unsupported_endpoint"),
+    )
+    .into_response()
+}
+
+/// `GET /metrics` — Prometheus text exposition backed by the backend trait.
+async fn metrics(State(state): State<AppState>) -> Response {
+    let body = metrics_text(&state.backend.metrics());
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+fn metrics_text(metrics: &Metrics) -> String {
+    let mut out = String::with_capacity(640);
+    gauge(
+        &mut out,
+        "tachyon_ttft_ms",
+        "Mean time to first token, milliseconds.",
+        metrics.ttft_ms,
+    );
+    gauge(
+        &mut out,
+        "tachyon_itl_ms",
+        "Mean inter-token latency, milliseconds.",
+        metrics.itl_ms,
+    );
+    gauge(
+        &mut out,
+        "tachyon_queue_depth",
+        "Requests waiting for admission.",
+        metrics.queue_depth as f64,
+    );
+    gauge(
+        &mut out,
+        "tachyon_kv_occupancy_ratio",
+        "KV cache occupancy, 0 to 1.",
+        metrics.kv_occupancy,
+    );
+    gauge(
+        &mut out,
+        "tachyon_prefix_hit_ratio",
+        "Prefix cache hit rate, 0 to 1.",
+        metrics.prefix_hit_rate,
+    );
+    gauge(
+        &mut out,
+        "tachyon_swap_bytes",
+        "Bytes swapped out of the KV cache.",
+        metrics.swap_bytes as f64,
+    );
+    out
+}
+
+fn gauge(out: &mut String, name: &str, help: &str, value: f64) {
+    out.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+    ));
+}
+
+#[derive(Serialize)]
+struct ReadyBody {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+async fn health() -> impl IntoResponse {
+    (StatusCode::OK, Json(HealthBody { status: "ok" }))
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    match state.backend.health() {
+        Health::Ready => (
+            StatusCode::OK,
+            Json(ReadyBody {
+                status: "ready",
+                reason: None,
+            }),
+        )
+            .into_response(),
+        Health::ModelUnloaded => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ReadyBody {
+                status: "not_ready",
+                reason: Some("model_unloaded"),
+            }),
+        )
+            .into_response(),
+        Health::EngineDead => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ReadyBody {
+                status: "not_ready",
+                reason: Some("engine_dead"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn not_found() -> ApiError {
+    ApiError::not_found()
+}

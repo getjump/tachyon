@@ -1,0 +1,66 @@
+# Contributing
+
+## Build
+
+macOS on Apple Silicon, Rust (edition 2024), Python 3 for the MLX library.
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install mlx==0.32.5
+cd rust
+cargo build --workspace --all-targets
+```
+
+`build.rs` finds MLX in `.venv` at the repo root; `MLX_ROOT` overrides it.
+
+## Tests
+
+The default gate needs no model:
+
+```bash
+cd rust
+cargo test --workspace
+```
+
+It covers unit, integration, property, differential (tokenizer against
+Python goldens), chaos (failing prefill, cache exhaustion, panicking sampler)
+and fuzz-smoke tests. Tests that read only `tokenizer.json` or shard headers
+also run when the checkpoint directory exists.
+
+Tests that load the 32 GB checkpoint are opt-in. Run them alone, one process,
+never beside another process that holds the model:
+
+```bash
+cd rust
+TACHYON_RUN_QWEN4=1 cargo test -p tachyon-model -- --test-threads=1
+TACHYON_RUN_QWEN4=1 cargo test -p tachyon-engine --lib -- --ignored --test-threads=1
+```
+
+Fuzz targets live in `rust/tachyon-testkit/fuzz` (seed corpora checked in)
+and `rust/tachyon-formats/fuzz`; run them with `cargo fuzz run <target>`.
+
+## Changes that touch numerics
+
+A change to the model graph, a kernel or the decode loop must keep the output
+identical: the same greedy tokens (the benches print a token hash) and, for
+the parity tests, the same logits. If a change trades exactness for speed it
+has to be opt-in behind a switch and say so.
+
+## Performance claims
+
+A speed number in a commit or a doc needs:
+
+- both arms in one process, interleaved A B A B, so thermal drift and
+  background load hit both equally;
+- the same token hash in both arms;
+- no swap during the run (`tools/bench-guard.sh` takes the GPU lock and marks
+  a run invalid past 256 MB of swap-outs);
+- the median and the spread over at least 5 repetitions, the machine, the
+  MLX version and the exact command.
+
+`rust/tachyon-bench` has the harness (`BenchConfig`, `RunResult`,
+`token_hash`); `qwen4_speed` is the canonical decode/prefill probe.
+
+## Style
+
+Run `cargo fmt`; new code adds no compiler or clippy warnings. Commit
+messages: a `component: what changed` subject, a body that says why.

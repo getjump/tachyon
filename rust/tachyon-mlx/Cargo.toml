@@ -1,0 +1,14 @@
+[package]
+name = "tachyon-mlx"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+cxx = "1"
+tachyon-core.workspace = true
+
+[build-dependencies]
+cxx-build = "1"

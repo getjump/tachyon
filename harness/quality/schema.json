@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tachyon.local/harness/quality/schema.json",
+  "title": "tachyon-quality/1 report",
+  "description": "R18 quality report emitted by harness/quality/run.py. KLD is in nats/token against the fp16-KV reference; RULER and task scores are fractions in 0..1; drop_points are percentage points.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "generated_at", "mode", "simulated", "gate", "ok", "env",
+    "config", "kld", "ruler", "tasks", "determinism", "assertions"
+  ],
+  "properties": {
+    "schema": { "const": "tachyon-quality/1" },
+    "generated_at": { "type": "string" },
+    "mode": { "enum": ["dry-run", "runner"] },
+    "simulated": { "type": "boolean" },
+    "gate": { "type": "boolean" },
+    "ok": { "type": "boolean" },
+    "env": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python", "platform", "machine", "cpu", "physical_memory_bytes",
+        "backend", "model", "model_sha256", "mlx_version", "runner_cmd",
+        "max_mb_per_buffer", "memory_limit_bytes", "cache_limit_bytes",
+        "wired_limit_bytes", "memory_cap_gb", "limits_applied", "limits_source",
+        "quiet_host", "swapouts_before", "swap_used_bytes_before"
+      ],
+      "properties": {
+        "python": { "type": "string" },
+        "platform": { "type": "string" },
+        "machine": { "type": "string" },
+        "cpu": { "type": "string" },
+        "physical_memory_bytes": { "type": "integer", "minimum": 0 },
+        "backend": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "model_sha256": { "type": ["string", "null"] },
+        "mlx_version": { "type": ["string", "null"] },
+        "runner_cmd": { "type": ["string", "null"] },
+        "max_mb_per_buffer": { "type": "integer", "minimum": 1 },
+        "memory_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "wired_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "memory_cap_gb": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "limits_applied": { "type": "boolean" },
+        "limits_source": { "type": "string" },
+        "quiet_host": { "type": "boolean" },
+        "swapouts_before": { "type": "integer", "minimum": 0 },
+        "swap_used_bytes_before": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contexts", "kld_samples", "kld_threshold_64k", "kv_quant", "quant",
+        "ruler_tasks", "ruler_n", "task_names", "task_n", "max_drop_points",
+        "task_max_drop_points", "seed", "max_mb_per_buffer", "runner_timeout_s",
+        "suite_sha256"
+      ],
+      "properties": {
+        "contexts": {
+          "type": "array", "minItems": 1,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "kld_samples": { "type": "integer", "minimum": 1 },
+        "kld_threshold_64k": { "type": "number", "exclusiveMinimum": 0 },
+        "kv_quant": { "enum": ["q8", "q4", "none"] },
+        "quant": { "type": "string" },
+        "ruler_tasks": {
+          "type": "array", "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "ruler_n": { "type": "integer", "minimum": 1 },
+        "task_names": {
+          "type": "array", "minItems": 1,
+          "items": { "enum": ["gsm8k", "ceval"] }
+        },
+        "task_n": { "type": "integer", "minimum": 1 },
+        "max_drop_points": { "type": "number", "minimum": 0 },
+        "task_max_drop_points": { "type": "number", "minimum": 0 },
+        "seed": { "type": "integer" },
+        "max_mb_per_buffer": { "type": "integer", "minimum": 1 },
+        "runner_timeout_s": { "type": "number", "exclusiveMinimum": 0 },
+        "suite_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "kld": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "candidate", "threshold_64k", "contexts", "ok"],
+      "properties": {
+        "reference": { "const": "fp16-kv" },
+        "candidate": { "enum": ["q8", "q4", "none"] },
+        "threshold_64k": { "type": "number", "exclusiveMinimum": 0 },
+        "contexts": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "context_tokens", "n", "mean", "median", "max", "sd", "ci95",
+              "p95", "threshold", "ok"
+            ],
+            "properties": {
+              "context_tokens": { "type": "integer", "minimum": 1 },
+              "n": { "type": "integer", "minimum": 1 },
+              "mean": { "type": "number", "minimum": 0 },
+              "median": { "type": "number", "minimum": 0 },
+              "max": { "type": "number", "minimum": 0 },
+              "sd": { "type": "number", "minimum": 0 },
+              "ci95": { "type": "number", "minimum": 0 },
+              "p95": { "type": "number", "minimum": 0 },
+              "threshold": { "type": "number", "exclusiveMinimum": 0 },
+              "ok": { "type": "boolean" }
+            }
+          }
+        },
+        "ok": { "type": "boolean" }
+      }
+    },
+    "ruler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contexts", "ok"],
+      "properties": {
+        "contexts": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "context_tokens", "n", "tasks", "aggregate",
+              "baseline_aggregate", "drop_points", "ok"
+            ],
+            "properties": {
+              "context_tokens": { "type": "integer", "minimum": 1 },
+              "n": { "type": "integer", "minimum": 1 },
+              "tasks": {
+                "type": "array", "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["task", "accuracy", "baseline", "drop_points", "ok"],
+                  "properties": {
+                    "task": { "type": "string" },
+                    "accuracy": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "baseline": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+                    "drop_points": { "type": ["number", "null"] },
+                    "ok": { "type": "boolean" }
+                  }
+                }
+              },
+              "aggregate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "baseline_aggregate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+              "drop_points": { "type": ["number", "null"] },
+              "ok": { "type": "boolean" }
+            }
+          }
+        },
+        "ok": { "type": "boolean" }
+      }
+    },
+    "tasks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "n", "correct", "score", "baseline", "drop_points", "ok"],
+        "properties": {
+          "name": { "enum": ["gsm8k", "ceval"] },
+          "n": { "type": "integer", "minimum": 1 },
+          "correct": { "type": "integer", "minimum": 0 },
+          "score": { "type": "number", "minimum": 0, "maximum": 1 },
+          "baseline": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "drop_points": { "type": ["number", "null"] },
+          "ok": { "type": "boolean" }
+        }
+      }
+    },
+    "determinism": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token_hashes", "unique", "stable", "ok"],
+      "properties": {
+        "token_hashes": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "unique": { "type": "integer", "minimum": 0 },
+        "stable": { "type": "boolean" },
+        "ok": { "type": "boolean" }
+      }
+    },
+    "assertions": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "ok", "detail"],
+        "properties": {
+          "name": { "type": "string" },
+          "ok": { "type": "boolean" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

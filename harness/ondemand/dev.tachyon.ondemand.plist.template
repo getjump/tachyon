@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.tachyon.ondemand</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>@LAUNCHER_PATH@</string>
+    <string>--listen</string><string>127.0.0.1:9010</string>
+    <string>--backend-port</string><string>9011</string>
+    <string>--idle-seconds</string><string>900</string>
+    <string>--min-available-gb</string><string>22</string>
+    <string>--swap-reserve-gb</string><string>10</string>
+    <string>--state-dir</string><string>@HOME@/.local/state/tachyon-ondemand</string>
+    <string>--models</string><string>@MODELS@</string>
+    <string>--</string>
+    <string>@TACHYON_CLI@</string>
+    <string>serve</string>
+    <string>--ablation</string><string>@ABLATION_FILE@</string>
+    <string>--ablation-default</string><string>off</string>
+    <string>--mcp-control</string>
+    <!-- reasoning_content, not <think> inline: omp uses native tools for tachyon -->
+    <string>--reasoning</string><string>field</string>
+  </array>
+  <!-- Without a ProcessType launchd applies its default resource limits; the
+       backend (a child of this job) then hit kIOGPUCommandBufferCallbackErrorTimeout
+       on an 8.9k-token prompt that the same binary served from a shell. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>WorkingDirectory</key>
+  <string>@HOME@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <!-- Memory. mlock keeps the weights resident under pressure (README).
+         No TACHYON_WIRED_MB: with the weights locked, `max` only keeps the
+         caches wired longer, with no speed gain. The MLX buffer cache is capped
+         at 256 MB and dropped between requests. TACHYON_PREFIX_BUDGET counts
+         tokens of RAM snapshots (~21 KB each). The eviction keeps the anchor
+         and the two newest tips, which needs anchor + 2 x context: the default
+         131072 holds ~49k contexts, 196608 (~4.2 GB at most) holds 64k. -->
+    <key>TACHYON_PREFIX_BUDGET</key>
+    <string>196608</string>
+    <key>TACHYON_MLOCK_WEIGHTS</key>
+    <string>1</string>
+    <key>TACHYON_IDLE_CLEAR_CACHE</key>
+    <string>1</string>
+    <key>TACHYON_CACHE_LIMIT_MB</key>
+    <string>256</string>
+    <!-- Sampling for clients that send none (omp): Qwen4-35B-A3B card values,
+         thinking mode, and non-thinking mode for requests with reasoning off. -->
+    <key>TACHYON_SAMPLING_DEFAULTS</key>
+    <string>{"temperature": 1.0, "top_p": 0.95, "top_k": 20}</string>
+    <key>TACHYON_SAMPLING_DEFAULTS_OFF</key>
+    <string>{"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}</string>
+    <!-- Reasoning loop guard: on the first detection
+         raise the presence penalty on device and close reasoning only if the
+         loop persists for another window. -->
+    <key>TACHYON_LOOP_ESCALATE</key>
+    <string>{"presence_penalty": 1.5}</string>
+    <!-- Prefix snapshots on SSD (~1 GB per 50k tokens). Swap lives on the same
+         volume: keep the store small and stop writing while less than 12 GB
+         plus the file would remain free. -->
+    <key>TACHYON_PREFIX_DISK_GB</key>
+    <string>6</string>
+    <key>TACHYON_PREFIX_DISK_RESERVE_GB</key>
+    <string>12</string>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/.local/state/tachyon-ondemand/launcher.log</string>
+  <key>StandardOutPath</key>
+  <string>@HOME@/.local/state/tachyon-ondemand/launcher.log</string>
+</dict>
+</plist>

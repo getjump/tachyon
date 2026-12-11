@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":1700000000,"model":"tachyon-mock","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":1700000000,"model":"tachyon-mock","choices":[{"index":0,"delta":{"content":"partial "},"logprobs":null,"finish_reason":null}]}
+
+data: {"error":{"message":"mock stream failure","type":"server_error","param":null,"code":"server_error"}}
+

@@ -1,0 +1,13 @@
+/target
+**/target
+.DS_Store
+models/
+*.safetensors
+!rust/tachyon-testkit/fuzz/corpus/**/*.safetensors
+*.gguf
+*.mlxfn
+*.log
+.venv/
+__pycache__/
+runs/
+

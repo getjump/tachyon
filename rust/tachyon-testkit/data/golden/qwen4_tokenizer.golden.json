@@ -1,0 +1,209 @@
+{
+  "cases": [
+    {
+      "text": "",
+      "ids": [],
+      "tokens": [],
+      "decoded": ""
+    },
+    {
+      "text": "hello world",
+      "ids": [
+        14556,
+        1814
+      ],
+      "tokens": [
+        "hello",
+        "Ġworld"
+      ],
+      "decoded": "hello world"
+    },
+    {
+      "text": "Write a short Python function that reverses a linked list.",
+      "ids": [
+        7734,
+        264,
+        2716,
+        12654,
+        709,
+        421,
+        16915,
+        287,
+        264,
+        10278,
+        1103,
+        13
+      ],
+      "tokens": [
+        "Write",
+        "Ġa",
+        "Ġshort",
+        "ĠPython",
+        "Ġfunction",
+        "Ġthat",
+        "Ġrevers",
+        "es",
+        "Ġa",
+        "Ġlinked",
+        "Ġlist",
+        "."
+      ],
+      "decoded": "Write a short Python function that reverses a linked list."
+    },
+    {
+      "text": "def f(x):\n    return x * 2\n",
+      "ids": [
+        727,
+        281,
+        2007,
+        1590,
+        198,
+        262,
+        460,
+        830,
+        348,
+        220,
+        17,
+        198
+      ],
+      "tokens": [
+        "def",
+        "Ġf",
+        "(x",
+        "):",
+        "Ċ",
+        "ĠĠĠ",
+        "Ġreturn",
+        "Ġx",
+        "Ġ*",
+        "Ġ",
+        "2",
+        "Ċ"
+      ],
+      "decoded": "def f(x):\n    return x * 2\n"
+    },
+    {
+      "text": "héllo 世界",
+      "ids": [
+        71,
+        17951,
+        379,
+        220,
+        96748
+      ],
+      "tokens": [
+        "h",
+        "Ã©l",
+        "lo",
+        "Ġ",
+        "ä¸ĸçķĮ"
+      ],
+      "decoded": "héllo 世界"
+    },
+    {
+      "text": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+      "ids": [
+        248045,
+        846,
+        198,
+        5834,
+        248046,
+        198,
+        248045,
+        74455,
+        198
+      ],
+      "tokens": [
+        "<|im_start|>",
+        "user",
+        "Ċ",
+        "hi",
+        "<|im_end|>",
+        "Ċ",
+        "<|im_start|>",
+        "assistant",
+        "Ċ"
+      ],
+      "decoded": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    }
+  ],
+  "chat": [
+    {
+      "user": "Write a short Python function that reverses a linked list.",
+      "rendered": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite a short Python function that reverses a linked list.<|im_end|>\n<|im_start|>assistant\n<think>",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        7734,
+        264,
+        2716,
+        12654,
+        709,
+        421,
+        16915,
+        287,
+        264,
+        10278,
+        1103,
+        13,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ],
+      "decoded": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite a short Python function that reverses a linked list.<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "user": "What is the capital of France?",
+      "rendered": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        3710,
+        369,
+        279,
+        6511,
+        314,
+        9338,
+        30,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ],
+      "decoded": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>"
+    }
+  ]
+}

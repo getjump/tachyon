@@ -1,0 +1,26 @@
+[package]
+name = "tachyon-torch"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+cxx = "1"
+memmap2 = "0.9"
+serde_json = "1"
+tachyon-core.workspace = true
+tachyon-engine = { workspace = true, optional = true }
+tachyon-model = { workspace = true, optional = true }
+
+[features]
+default = ["engine"]
+# The engine's DecodeGraph impl and tachyon-model's Qwen4Config type. Both
+# crates link MLX (macOS only), so a Linux/CUDA box builds with
+# --no-default-features: the same config parser is compiled from
+# tachyon-model's source file and TorchGraph keeps its inherent methods.
+engine = ["dep:tachyon-engine", "dep:tachyon-model"]
+
+[build-dependencies]
+cxx-build = "1"

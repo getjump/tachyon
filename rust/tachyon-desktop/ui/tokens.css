@@ -1,0 +1,90 @@
+/* tachyon tokens. Dark is the primary theme; light follows the OS setting. */
+:root {
+  --graphite-950: #0b0e13;
+  --graphite-900: #11151c;
+  --graphite-850: #171c24;
+  --graphite-800: #1d232d;
+  --graphite-700: #2a313c;
+  --graphite-500: #6b7585;
+  --graphite-300: #a3acb9;
+  --graphite-100: #e4e7ec;
+  --paper: #f5f6f8;
+  --white: #ffffff;
+  --cherenkov: #2fc4f2;
+  --cherenkov-deep: #0a6fa8;
+  --photon: #e9fbff;
+  --ok: #34c27f;
+  --ok-deep: #13784a;
+  --warn: #f2a93b;
+  --warn-deep: #8f5200;
+  --err: #f25f6b;
+  --err-deep: #b42633;
+
+  --bg: var(--graphite-950);
+  --surface: var(--graphite-900);
+  --surface-raised: var(--graphite-850);
+  --surface-hover: var(--graphite-800);
+  --border: var(--graphite-700);
+  --ink: var(--graphite-100);
+  --ink-muted: var(--graphite-300);
+  --ink-faint: var(--graphite-500);
+  --accent: var(--cherenkov);
+  --accent-ink: var(--graphite-950);
+  --accent-text: var(--cherenkov);
+  --accent-wash: rgba(47, 196, 242, 0.12);
+  --signal-ok: var(--ok);
+  --signal-warn: var(--warn);
+  --signal-err: var(--err);
+  --focus: rgba(47, 196, 242, 0.55);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Inter, Cantarell, Ubuntu, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --text-display: 600 26px/32px var(--font-sans);
+  --text-title: 600 16px/22px var(--font-sans);
+  --text-body: 400 13px/19px var(--font-sans);
+  --text-small: 400 12px/16px var(--font-sans);
+  --text-label: 600 11px/14px var(--font-sans);
+  --text-mono: 400 12px/18px var(--font-mono);
+  --text-metric: 600 22px/26px var(--font-mono);
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: var(--paper);
+    --surface: var(--white);
+    --surface-raised: var(--white);
+    --surface-hover: #eef0f3;
+    --border: #dde1e7;
+    --ink: var(--graphite-950);
+    --ink-muted: #4d5664;
+    --ink-faint: #8a93a1;
+    --accent: var(--cherenkov-deep);
+    --accent-ink: var(--white);
+    --accent-text: var(--cherenkov-deep);
+    --accent-wash: rgba(10, 111, 168, 0.09);
+    --signal-ok: var(--ok-deep);
+    --signal-warn: var(--warn-deep);
+    --signal-err: var(--err-deep);
+    --focus: rgba(10, 111, 168, 0.45);
+    --shadow-pop: 0 12px 32px rgba(15, 20, 30, 0.14), 0 0 0 1px rgba(15, 20, 30, 0.06);
+    color-scheme: light;
+  }
+}

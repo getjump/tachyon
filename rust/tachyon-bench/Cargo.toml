@@ -1,0 +1,18 @@
+[package]
+name = "tachyon-bench"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+libc = "0.2"
+tachyon-core.workspace = true
+tachyon-engine.workspace = true
+tachyon-io.workspace = true
+tachyon-model.workspace = true
+tachyon-serve.workspace = true
+tachyon-mlx.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

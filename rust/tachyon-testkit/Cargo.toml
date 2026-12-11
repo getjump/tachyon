@@ -1,0 +1,26 @@
+[package]
+name = "tachyon-testkit"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Deliberately explicit path + version deps (not `workspace = true`) so the
+# crate also builds as a standalone package before the parent wires it into
+# `rust/Cargo.toml`. When it becomes a workspace member these resolve to the
+# same crates the workspace uses.
+[dependencies]
+tachyon-core = { path = "../tachyon-core", version = "0.0.1" }
+tachyon-engine = { path = "../tachyon-engine", version = "0.0.1" }
+tachyon-model = { path = "../tachyon-model", version = "0.0.1" }
+tachyon-mlx = { path = "../tachyon-mlx", version = "0.0.1" }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+tokenizers = "0.21"
+
+[lib]
+name = "tachyon_testkit"
+path = "src/lib.rs"

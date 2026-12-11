@@ -1,0 +1,221 @@
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A GUI app started from the Finder, a desktop file or the Start menu gets
+/// a minimal PATH. Ask the login shell for the user's real one, then add
+/// the usual per-user install folders.
+pub fn user_path() -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    #[cfg(unix)]
+    if let Some(p) = login_shell_path() {
+        dirs.extend(p.split(':').map(String::from));
+    }
+    if let Ok(p) = std::env::var("PATH") {
+        dirs.extend(std::env::split_paths(&p).map(|d| d.display().to_string()));
+    }
+    let home = crate::config::home();
+    for extra in [".local/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin", ".opencode/bin", ".volta/bin"] {
+        dirs.push(home.join(extra).display().to_string());
+    }
+    #[cfg(unix)]
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.is_empty() && seen.insert(d.clone()));
+    std::env::join_paths(dirs.iter().map(PathBuf::from))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn login_shell_path() -> Option<String> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let mut child = std::process::Command::new(shell)
+        .args(["-l", "-c", "env"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            _ => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    use std::io::Read;
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.lines()
+        .find_map(|l| l.strip_prefix("PATH="))
+        .map(str::to_string)
+}
+
+pub fn which(name: &str, path: &str) -> Option<PathBuf> {
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
+            .split(';')
+            .map(|e| e.to_ascii_lowercase())
+            .chain(std::iter::once(String::new()))
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    std::env::split_paths(path).find_map(|dir| {
+        exts.iter()
+            .map(|e| dir.join(format!("{name}{e}")))
+            .find(|p| crate::server::executable(p))
+    })
+}
+
+pub const CLI_NAME: &str = if cfg!(windows) { "tachyon-cli.exe" } else { "tachyon-cli" };
+
+/// Finds `tachyon-cli`: the configured path, `$TACHYON_CLI`, next to this
+/// executable, a `target/release` build in a parent folder, then PATH.
+pub fn find_cli(configured: &str, path: &str) -> Option<PathBuf> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let p = crate::config::expand_home(configured);
+        return Some(p);
+    }
+    if let Some(p) = std::env::var_os("TACHYON_CLI").map(PathBuf::from) {
+        if crate::server::executable(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sib = dir.join(CLI_NAME);
+            if crate::server::executable(&sib) {
+                return Some(sib);
+            }
+        }
+        for anc in exe.ancestors().skip(1) {
+            let p = anc.join("target/release").join(CLI_NAME);
+            if crate::server::executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    which("tachyon-cli", path)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SystemView {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub mem_total: u64,
+    pub mem_available: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub engine_supported: bool,
+    pub server_rss: Option<u64>,
+}
+
+pub const ENGINE_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+pub struct Probe {
+    sys: sysinfo::System,
+}
+
+impl Probe {
+    pub fn new() -> Self {
+        Self {
+            sys: sysinfo::System::new(),
+        }
+    }
+
+    pub fn view(&mut self, server_pid: Option<u32>) -> SystemView {
+        self.sys.refresh_memory();
+        let server_rss = server_pid.and_then(|pid| {
+            let pid = sysinfo::Pid::from_u32(pid);
+            self.sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+            self.sys.process(pid).map(|p| p.memory())
+        });
+        SystemView {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            mem_total: self.sys.total_memory(),
+            mem_available: self.sys.available_memory(),
+            swap_total: self.sys.total_swap(),
+            swap_used: self.sys.used_swap(),
+            engine_supported: ENGINE_SUPPORTED,
+            server_rss,
+        }
+    }
+}
+
+pub fn reveal(path: &Path) -> Result<(), String> {
+    let target = if path.exists() {
+        path.to_path_buf()
+    } else {
+        path.ancestors()
+            .find(|p| p.exists())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| format!("{} does not exist", path.display()))?
+    };
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        if target.is_file() {
+            c.arg("-R");
+        }
+        c
+    } else if cfg!(windows) {
+        std::process::Command::new("explorer")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(&target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot open {}: {e}", target.display()))
+}
+
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+    };
+    for (bin, args) in candidates {
+        let Ok(mut child) = std::process::Command::new(bin)
+            .args(*args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+    }
+    Err("no clipboard tool found (wl-copy, xclip or xsel)".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn which_finds_sh() {
+        assert!(which("sh", "/usr/bin:/bin").is_some());
+        assert!(which("definitely-not-a-binary-xyz", "/usr/bin:/bin").is_none());
+    }
+}

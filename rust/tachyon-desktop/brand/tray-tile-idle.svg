@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>tachyon tray icon for Windows and Linux, server stopped</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0B0E13"/>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="13.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.14"/>
+  <path fill="#6B7585" d="M13.70 15.57 L39.88 15.57 L38.34 22.79 L12.16 22.79 Z"/>
+  <path fill="#6B7585" d="M23.90 22.79 L31.12 22.79 L25.36 49.88 L18.14 49.88 Z"/>
+  <circle fill="#A3ACB9" cx="46.78" cy="19.18" r="5.06"/>
+</svg>

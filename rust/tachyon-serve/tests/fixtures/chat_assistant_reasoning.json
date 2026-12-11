@@ -1,0 +1,1 @@
+{"id":"chatcmpl-0","object":"chat.completion","created":1700000000,"model":"tachyon-mock","choices":[{"index":0,"message":{"role":"assistant","content":"Hello world"},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}

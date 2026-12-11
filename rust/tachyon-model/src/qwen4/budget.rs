@@ -1,0 +1,471 @@
+//! Fat-free mode: `TACHYON_MEM_BUDGET=<GB>` bounds what the process holds
+//! for the model, and the rest of the checkpoint is streamed from disk.
+//!
+//! The budget (GB = 1e9 bytes) covers MLX device memory, active plus the
+//! reuse cache, the host buffers of in-flight expert reads and, on macOS, the
+//! rest of the process footprint (allocator heap, tokenizer, driver):
+//!
+//! ```text
+//! budget >= host + dense + live state + snapshots + scratch + MLX cache
+//!           + prefetch + overhead + expert cache
+//! ```
+//!
+//! - `host`: on macOS, `phys_footprint` minus MLX's bytes right after the
+//!   load (unified memory: MLX buffers are part of the footprint). On Linux
+//!   with a discrete GPU the budget bounds device memory and `host` is 0.
+//! - `dense`: every non-routed weight, measured (`memory().active`) right
+//!   after the load, when no expert is resident yet.
+//! - `live state`: KV for `max_context` tokens plus the GDN/PLE recurrent
+//!   state, twice (the decode step ahead keeps the previous state).
+//! - `snapshots`: prefix-reuse slots, each a state plus a KV copy.
+//! - `scratch`: activations of one prefill chunk plus the stacked union of
+//!   one layer's experts (the gather needs one `[union, ...]` tensor).
+//! - `expert cache`: the rest; LRU expert records, at least one layer's
+//!   routed union.
+//!
+//! Not counted: the binary, the tokenizer and the PLE n-gram tables, which are
+//! read through a file-backed mapping (clean page cache the kernel can drop,
+//! never swap).
+//!
+//! The plan fails closed at load when the budget cannot hold the fixed part
+//! plus one layer's union, and the expert cache checks MLX's counters before
+//! every layer ([`super::moe_cache::ExpertCache::set_guard`]): a run that
+//! outgrows its plan stops with an error instead of pushing the machine into
+//! swap.
+
+use tachyon_core::Error;
+use tachyon_core::config::LayerType;
+
+use super::config::Qwen4Config;
+use super::moe_cache::{DEFAULT_PREFETCH_BYTES, ExpertLayout, SideMode};
+
+type R<T> = Result<T, Error>;
+
+/// Activation bytes one prefill row keeps live at the widest point of a
+/// layer (hyper-connection stream, router, MoE rows, GDN chunk terms), with
+/// headroom. Calibrated against `memory().peak`.
+pub const ACT_BYTES_PER_ROW: usize = 192 << 10;
+/// MLX small allocations, router logits, id tables, Metal command buffers.
+pub const OVERHEAD_BYTES: usize = 96 << 20;
+/// Default context reserve when the model has no smaller limit of its own.
+pub const DEFAULT_MAX_CONTEXT: usize = 32_768;
+/// Chunk sizes tried, largest first, when `TACHYON_PREFILL_CHUNK` is unset.
+/// Under a budget the union of a 64+ row chunk is nearly every expert of a
+/// layer, so a larger chunk means fewer passes over the experts per prompt.
+const CHUNKS: [usize; 12] = [2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1];
+
+/// What the user asked for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BudgetRequest {
+    pub budget: usize,
+    pub max_context: Option<usize>,
+    pub prefill_chunk: Option<usize>,
+    pub prefix_slots: Option<usize>,
+    pub mlx_cache: Option<usize>,
+    pub prefetch: Option<usize>,
+    pub side_mode: Option<SideMode>,
+}
+
+fn env_usize(name: &str) -> R<Option<usize>> {
+    match std::env::var(name) {
+        Ok(v) if !v.is_empty() => v
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| Error::InvalidConfig(format!("{name}={v} is not a count"))),
+        _ => Ok(None),
+    }
+}
+
+impl BudgetRequest {
+    /// `TACHYON_MEM_BUDGET` (GB, required for fat-free mode), plus the knobs
+    /// the plan would otherwise pick: `TACHYON_MAX_CONTEXT`,
+    /// `TACHYON_PREFILL_CHUNK`, `TACHYON_PREFIX_SLOTS`, `TACHYON_CACHE_LIMIT_MB`,
+    /// `TACHYON_MOE_PREFETCH_MB`, `TACHYON_MOE_SIDE`.
+    pub fn from_env() -> R<Option<Self>> {
+        let Ok(raw) = std::env::var("TACHYON_MEM_BUDGET") else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let gb = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|g| g.is_finite() && *g > 0.0)
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!("TACHYON_MEM_BUDGET={raw} is not a positive GB value"))
+            })?;
+        Ok(Some(Self {
+            budget: (gb * 1e9) as usize,
+            max_context: env_usize("TACHYON_MAX_CONTEXT")?,
+            prefill_chunk: env_usize("TACHYON_PREFILL_CHUNK")?.map(|c| c.max(1)),
+            prefix_slots: env_usize("TACHYON_PREFIX_SLOTS")?,
+            mlx_cache: env_usize("TACHYON_CACHE_LIMIT_MB")?.map(|mb| mb << 20),
+            prefetch: env_usize("TACHYON_MOE_PREFETCH_MB")?.map(|mb| mb << 20),
+            side_mode: SideMode::from_env(),
+        }))
+    }
+}
+
+/// The model numbers a plan depends on; plain integers so the planner is a
+/// pure function.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelSizes {
+    pub dense: usize,
+    /// Largest expert record with its own scales/biases.
+    pub record_expert: usize,
+    /// Largest record of packed weights only.
+    pub record_layer: usize,
+    pub total_side: usize,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub kv_bytes_per_token: usize,
+    pub state_bytes: usize,
+    /// The longest context the model accepts without extra flags.
+    pub context_cap: usize,
+    /// Process memory outside MLX that the budget must also hold (macOS).
+    pub host: usize,
+}
+
+impl ModelSizes {
+    /// Everything but `dense`, from the config and the expert layout.
+    pub fn from_model(
+        cfg: &Qwen4Config,
+        layout: &ExpertLayout,
+        dense: usize,
+        context_cap: usize,
+        host: usize,
+    ) -> R<Self> {
+        let full = cfg
+            .layer_types
+            .iter()
+            .filter(|t| **t == LayerType::FullAttention)
+            .count();
+        let linear = cfg.layer_types.len() - full;
+        // bf16 keys and values, `[1, kv_heads, len, head_dim]` each.
+        let kv_bytes_per_token = full * 2 * cfg.n_kv_heads * cfg.head_dim * 2;
+        let la = &cfg.linear;
+        let conv_dim = 2 * la.num_key_heads * la.key_head_dim + la.num_value_heads * la.value_head_dim;
+        // f32 `[1, Hv, Dv, Dk]` recurrent state plus the bf16 conv tail.
+        let gdn = la.num_value_heads * la.value_head_dim * la.key_head_dim * 4
+            + la.conv_kernel_dim.saturating_sub(1) * conv_dim * 2;
+        // PLE short-conv tails, counted at f32 hidden width (an upper bound).
+        let ple: usize = cfg.ple.iter().map(|p| p.state_len * cfg.hidden * 4).sum();
+        Ok(Self {
+            dense,
+            record_expert: layout.max_record_bytes(SideMode::Expert)?,
+            record_layer: layout.max_record_bytes(SideMode::Layer)?,
+            total_side: layout.total_side_bytes()? as usize,
+            n_experts: cfg.n_experts,
+            top_k: cfg.top_k,
+            kv_bytes_per_token,
+            state_bytes: linear * gdn + ple,
+            context_cap,
+            host,
+        })
+    }
+}
+
+/// Where the budget goes. All sizes in bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub budget: usize,
+    pub host: usize,
+    pub dense: usize,
+    pub state: usize,
+    pub snapshots: usize,
+    pub scratch: usize,
+    pub mlx_cache: usize,
+    /// Host read buffers: 2x the prefetch cap (prefetch in flight plus one
+    /// group of synchronous misses).
+    pub prefetch: usize,
+    pub overhead: usize,
+    pub experts: usize,
+    pub side_mode: SideMode,
+    pub prefill_chunk: usize,
+    pub prefix_slots: usize,
+    pub max_context: usize,
+    /// Records one layer's routed union needs at `prefill_chunk` rows.
+    pub union: usize,
+    /// Expert records the cache holds at most.
+    pub capacity: usize,
+}
+
+/// This process's physical footprint (macOS `ri_phys_footprint`): what the
+/// kernel charges the process, MLX's unified-memory buffers included.
+#[cfg(target_os = "macos")]
+pub fn process_footprint() -> Option<usize> {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    // RUSAGE_INFO_V2: a 16-byte uuid, then u64 fields; 7 is ri_phys_footprint.
+    let mut buf = [0u64; 64];
+    let rc = unsafe { proc_pid_rusage(std::process::id() as i32, 2, buf.as_mut_ptr()) };
+    (rc == 0).then(|| buf[2 + 7] as usize)
+}
+
+/// Elsewhere the budget bounds MLX memory only (device memory on CUDA).
+#[cfg(not(target_os = "macos"))]
+pub fn process_footprint() -> Option<usize> {
+    None
+}
+
+fn gb(b: usize) -> f64 {
+    b as f64 / 1e9
+}
+
+impl Plan {
+    /// One line for logs and bench output.
+    pub fn summary(&self) -> String {
+        format!(
+            "budget {:.2} GB = host {:.2} + dense {:.2} + state {:.2} + snapshots {:.2} + scratch {:.2} + mlx cache {:.2} \
+             + prefetch {:.2} + overhead {:.2} + experts {:.2} ({} records, {:?} side, union {}); \
+             chunk {}, prefix slots {}, max context {}",
+            gb(self.budget),
+            gb(self.host),
+            gb(self.dense),
+            gb(self.state),
+            gb(self.snapshots),
+            gb(self.scratch),
+            gb(self.mlx_cache),
+            gb(self.prefetch),
+            gb(self.overhead),
+            gb(self.experts),
+            self.capacity,
+            self.side_mode,
+            self.union,
+            self.prefill_chunk,
+            self.prefix_slots,
+            self.max_context,
+        )
+    }
+
+    /// The hard limit the cache's guard enforces: everything but host
+    /// prefetch is MLX memory.
+    pub fn guard(&self) -> usize {
+        self.budget
+    }
+}
+
+fn union_records(m: &ModelSizes, rows: usize) -> usize {
+    m.n_experts.min(rows.saturating_mul(m.top_k)).max(1)
+}
+
+fn scratch_bytes(m: &ModelSizes, rows: usize) -> usize {
+    rows * ACT_BYTES_PER_ROW + union_records(m, rows) * m.record_expert
+}
+
+/// The longest context a plan must hold ([`ModelSizes::context_cap`]).
+/// With QSA serving past the indexer budget the model takes any length, so
+/// the plan reserves [`DEFAULT_MAX_CONTEXT`] (or `TACHYON_MAX_CONTEXT`);
+/// otherwise the indexer budget, or the dense fallback's cap
+/// (`TACHYON_DENSE_LONG`) when that is larger.
+pub fn context_cap(indexer_budget: usize, dense_long: usize, qsa: bool) -> usize {
+    if qsa {
+        return usize::MAX;
+    }
+    match dense_long {
+        0 => indexer_budget,
+        cap => cap.max(indexer_budget),
+    }
+}
+
+/// Split `req.budget` over the model. Fails with the full breakdown when the
+/// fixed part plus one layer's union does not fit.
+pub fn plan(req: &BudgetRequest, m: &ModelSizes) -> R<Plan> {
+    let budget = req.budget;
+    let max_context = req
+        .max_context
+        .unwrap_or(m.context_cap.min(DEFAULT_MAX_CONTEXT))
+        .max(1);
+    let prefix_slots = req.prefix_slots.unwrap_or(1).max(1);
+    let mlx_cache = req.mlx_cache.unwrap_or((256usize << 20).min(budget / 16));
+    // Host read buffers: the prefetch cap in flight plus one group of
+    // synchronous misses, which the cache reads in groups of the same size.
+    let prefetch = 2 * req.prefetch.unwrap_or(DEFAULT_PREFETCH_BYTES.min(budget / 32));
+    let kv = m.kv_bytes_per_token * max_context;
+    let state = 2 * (m.state_bytes + kv);
+    let snapshots = prefix_slots * (m.state_bytes + kv);
+    let fixed = m.host + m.dense + state + snapshots + mlx_cache + prefetch + OVERHEAD_BYTES;
+
+    let fits = |rows: usize| -> Option<usize> {
+        let scratch = scratch_bytes(m, rows);
+        let need = union_records(m, rows) * m.record_expert;
+        budget
+            .checked_sub(fixed + scratch)
+            .filter(|&left| left >= need)
+    };
+    let chunk = match req.prefill_chunk {
+        Some(c) => fits(c).map(|_| c),
+        None => CHUNKS.iter().copied().find(|&c| fits(c).is_some()),
+    };
+    let Some(prefill_chunk) = chunk else {
+        let rows = req.prefill_chunk.unwrap_or(*CHUNKS.last().expect("chunks"));
+        return Err(Error::InvalidConfig(format!(
+            "TACHYON_MEM_BUDGET={:.2} GB is too small: host {:.2} + dense {:.2} + state {:.2} (max context {max_context}) \
+             + snapshots {:.2} ({prefix_slots} slots) + mlx cache {:.2} + prefetch {:.2} + overhead {:.2} \
+             + scratch {:.2} and a {:.2} GB expert union at chunk {rows} need {:.2} GB; \
+             lower TACHYON_MAX_CONTEXT / TACHYON_PREFIX_SLOTS / TACHYON_PREFILL_CHUNK or raise the budget",
+            gb(budget),
+            gb(m.host),
+            gb(m.dense),
+            gb(state),
+            gb(snapshots),
+            gb(mlx_cache),
+            gb(prefetch),
+            gb(OVERHEAD_BYTES),
+            gb(scratch_bytes(m, rows)),
+            gb(union_records(m, rows) * m.record_expert),
+            gb(fixed + scratch_bytes(m, rows) + union_records(m, rows) * m.record_expert),
+        )));
+    };
+    let scratch = scratch_bytes(m, prefill_chunk);
+    let experts = budget - fixed - scratch;
+    let union = union_records(m, prefill_chunk);
+    let side_mode = req.side_mode.unwrap_or(if experts >= 2 * m.total_side {
+        SideMode::Layer
+    } else {
+        SideMode::Expert
+    });
+    let (record, pinned) = match side_mode {
+        SideMode::Layer => (m.record_layer, m.total_side),
+        SideMode::Expert => (m.record_expert, 0),
+    };
+    if experts < pinned + union * record {
+        return Err(Error::InvalidConfig(format!(
+            "TACHYON_MOE_SIDE=layer needs {:.2} GB of side stacks plus a {:.2} GB union; \
+             the expert cache has {:.2} GB",
+            gb(pinned),
+            gb(union * record),
+            gb(experts)
+        )));
+    }
+    Ok(Plan {
+        budget,
+        host: m.host,
+        dense: m.dense,
+        state,
+        snapshots,
+        scratch,
+        mlx_cache,
+        prefetch,
+        overhead: OVERHEAD_BYTES,
+        experts,
+        side_mode,
+        prefill_chunk,
+        prefix_slots,
+        max_context,
+        union,
+        capacity: (experts - pinned) / record.max(1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Qwen4-35B-A3B's numbers (dense measured on the M-series run).
+    fn qwen4() -> ModelSizes {
+        ModelSizes {
+            dense: 1_600_000_000,
+            record_expert: 3 * 524_288 + 6 * 32_768,
+            record_layer: 3 * 524_288,
+            total_side: 40 * 256 * 6 * 32_768,
+            n_experts: 256,
+            top_k: 8,
+            kv_bytes_per_token: 10 * 2 * 2 * 256 * 2,
+            state_bytes: 30 * (32 * 128 * 128 * 4 + 3 * 8192 * 2),
+            context_cap: 2048,
+            host: 0,
+        }
+    }
+
+    fn req(gb: f64) -> BudgetRequest {
+        BudgetRequest {
+            budget: (gb * 1e9) as usize,
+            ..Default::default()
+        }
+    }
+
+    fn total(p: &Plan) -> usize {
+        p.host + p.dense + p.state + p.snapshots + p.scratch + p.mlx_cache + p.prefetch + p.overhead + p.experts
+    }
+
+    #[test]
+    fn the_parts_sum_to_the_budget() {
+        for gb in [3.0, 8.0, 16.0, 40.0] {
+            let p = plan(&req(gb), &qwen4()).expect("plan");
+            eprintln!("{gb} GB: {}", p.summary());
+            assert_eq!(total(&p), p.budget, "{}", p.summary());
+            assert!(p.capacity >= p.union, "{}", p.summary());
+        }
+    }
+
+    #[test]
+    fn small_budgets_stream_sides_per_expert_and_large_ones_pin_them() {
+        let small = plan(&req(3.0), &qwen4()).unwrap();
+        assert_eq!(small.side_mode, SideMode::Expert, "{}", small.summary());
+        let large = plan(&req(16.0), &qwen4()).unwrap();
+        assert_eq!(large.side_mode, SideMode::Layer, "{}", large.summary());
+        assert_eq!(large.prefill_chunk, 2048);
+        assert!(large.capacity > 6000, "{}", large.summary());
+    }
+
+    #[test]
+    fn the_chunk_shrinks_to_fit_and_an_explicit_one_is_kept() {
+        let small = plan(&req(3.0), &qwen4()).unwrap();
+        assert!(small.prefill_chunk < 2048, "{}", small.summary());
+        let mut r = req(16.0);
+        r.prefill_chunk = Some(256);
+        assert_eq!(plan(&r, &qwen4()).unwrap().prefill_chunk, 256);
+    }
+
+    #[test]
+    fn the_host_part_comes_out_of_the_expert_cache() {
+        let mut m = qwen4();
+        let without = plan(&req(8.0), &m).unwrap();
+        m.host = 1_000_000_000;
+        let with = plan(&req(8.0), &m).unwrap();
+        assert_eq!(total(&with), with.budget);
+        assert_eq!(without.experts - with.experts, 1_000_000_000, "{}", with.summary());
+    }
+
+    #[test]
+    fn too_small_a_budget_fails_with_the_breakdown() {
+        let err = plan(&req(1.5), &qwen4()).unwrap_err().to_string();
+        assert!(err.contains("too small"), "{err}");
+        assert!(err.contains("dense 1.60"), "{err}");
+        let mut r = req(3.0);
+        r.max_context = Some(1 << 20);
+        assert!(plan(&r, &qwen4()).is_err(), "a 1M-token KV reserve cannot fit 3 GB");
+    }
+
+    #[test]
+    fn qsa_lifts_the_context_cap_to_the_default_reserve() {
+        assert_eq!(context_cap(2048, 0, false), 2048);
+        assert_eq!(context_cap(2048, 8192, false), 8192);
+        assert_eq!(context_cap(2048, 1024, false), 2048);
+        assert_eq!(context_cap(2048, 0, true), usize::MAX);
+        let mut m = qwen4();
+        let short = plan(&req(8.0), &m).unwrap();
+        m.context_cap = context_cap(2048, 0, true);
+        for gb in [6.0, 8.0, 16.0] {
+            let p = plan(&req(gb), &m).unwrap();
+            eprintln!("{gb} GB, QSA: {}", p.summary());
+            assert_eq!(p.max_context, DEFAULT_MAX_CONTEXT, "{}", p.summary());
+            assert_eq!(total(&p), p.budget, "{}", p.summary());
+        }
+        let long = plan(&req(8.0), &m).unwrap();
+        assert!(long.experts < short.experts, "{} vs {}", long.summary(), short.summary());
+        let mut r = req(8.0);
+        r.max_context = Some(2048);
+        assert_eq!(plan(&r, &m).unwrap(), short, "TACHYON_MAX_CONTEXT still wins");
+    }
+
+    #[test]
+    fn forcing_layer_sides_into_a_small_budget_is_an_error() {
+        let mut r = req(3.0);
+        r.side_mode = Some(SideMode::Layer);
+        assert!(plan(&r, &qwen4()).is_err());
+    }
+}

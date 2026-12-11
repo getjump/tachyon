@@ -1,0 +1,1515 @@
+{
+ "mlx": "0.32.5",
+ "variant": "simdgroup_matrix",
+ "architecture": "applegpu_g16s",
+ "indexer": {
+  "hidden": 256,
+  "n_heads": 4,
+  "head_dim": 128,
+  "budget": 64,
+  "ratio": 4,
+  "rope_dim": 64,
+  "theta": 10000000.0,
+  "eps": 1e-06
+ },
+ "attention": {
+  "heads": 16,
+  "kv_heads": 2,
+  "head_dim": 256
+ },
+ "kernel_cases": [
+  {
+   "name": "kernel_topk2052",
+   "heads": 16,
+   "kv_heads": 2,
+   "dim": 256,
+   "L": 37,
+   "N": 900,
+   "topk": 2052,
+   "scale": 0.0625,
+   "seed": 11,
+   "out": {
+    "shape": [
+     16,
+     37,
+     256
+    ],
+    "dtype": "bfloat16",
+    "fnv": "f80f9535fcccc68f"
+   }
+  },
+  {
+   "name": "kernel_topk68",
+   "heads": 16,
+   "kv_heads": 2,
+   "dim": 256,
+   "L": 5,
+   "N": 300,
+   "topk": 68,
+   "scale": 0.0625,
+   "seed": 12,
+   "out": {
+    "shape": [
+     16,
+     5,
+     256
+    ],
+    "dtype": "bfloat16",
+    "fnv": "a9092bc0a9268c3a"
+   }
+  }
+ ],
+ "indexer_cases": [
+  {
+   "name": "indexer_chunks",
+   "batch": 1,
+   "seed": 21,
+   "schedule": [
+    50,
+    37,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    16,
+    17,
+    1,
+    1,
+    3,
+    2,
+    1
+   ],
+   "steps": [
+    {
+     "s": 50,
+     "selected": false
+    },
+    {
+     "s": 37,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       37,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "bd8b9c9e22e51025"
+     },
+     "valid": {
+      "shape": [
+       1,
+       37,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "a738ba44b59359d2"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "eba8dd3197b583c5"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "48a49e8bdff0f535"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "6ed21017779e0485"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "a8a9f28389bb38a4"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "8fe68f9c03313044"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "b1536d838ea3374f"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "c1027dcf9b94a234"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "b15007838ea05426"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "85be323036586545"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "48a49e8bdff0f535"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "bf394a42d1ec1e45"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "a8a9f28389bb38a4"
+     }
+    },
+    {
+     "s": 16,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       16,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "68fb013ac2f7fa05"
+     },
+     "valid": {
+      "shape": [
+       1,
+       16,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "4667873e0852c095"
+     }
+    },
+    {
+     "s": 17,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       17,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "207ce1172bd72464"
+     },
+     "valid": {
+      "shape": [
+       1,
+       17,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "acf217d425fb13bf"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "42928d9c77baa7f4"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "b15007838ea05426"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "08e13a56be858745"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "48a49e8bdff0f535"
+     }
+    },
+    {
+     "s": 3,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       3,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "0ca22ef98b9734f4"
+     },
+     "valid": {
+      "shape": [
+       1,
+       3,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "1af90455cf635ef9"
+     }
+    },
+    {
+     "s": 2,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       2,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "8ecda39595223a05"
+     },
+     "valid": {
+      "shape": [
+       1,
+       2,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "f14fa560753b03b4"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "ed8d2a3066425b84"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "b1536d838ea3374f"
+     }
+    }
+   ]
+  },
+  {
+   "name": "indexer_two_key_blocks",
+   "batch": 1,
+   "seed": 22,
+   "schedule": [
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    1024,
+    32,
+    1,
+    1,
+    20,
+    1
+   ],
+   "steps": [
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "9bb2bb58f43c2a81"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "c53b430882fd6b65"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "6a4199fb87f52c9d"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "41b01033fd30dd59"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "65ccebb9d19dba41"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "f120f36124efc3cd"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "3ae4fe35ae1a1329"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "65aa3d1c10842949"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "bc622b195945358d"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "b88b13e420df1f49"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "22c7b737f87a7d5d"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "1eb29c2dd3ed80cd"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "1225480c0f58d251"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "b26c9f4c3751d225"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "a14d71e473dc171d"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "bf54fc3f671fad65"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 1024,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "9d42b771a30beeb5"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1024,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "af40d950bfbec725"
+     }
+    },
+    {
+     "s": 32,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       32,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "e4d09df827f19081"
+     },
+     "valid": {
+      "shape": [
+       1,
+       32,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "a121b9401d5a2845"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "e0c9cdfc4f0eb0e1"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "a8a9f28389bb38a4"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "626c6e75a099b608"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "b1536d838ea3374f"
+     }
+    },
+    {
+     "s": 20,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       20,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "c3abaad153e00d88"
+     },
+     "valid": {
+      "shape": [
+       1,
+       20,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "f73a1ec98827d3b1"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "2673b5d62dc82c08"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "b15007838ea05426"
+     }
+    }
+   ]
+  },
+  {
+   "name": "indexer_batch2",
+   "batch": 2,
+   "seed": 23,
+   "schedule": [
+    30,
+    40,
+    1,
+    1,
+    5
+   ],
+   "steps": [
+    {
+     "s": 30,
+     "selected": false
+    },
+    {
+     "s": 40,
+     "selected": true,
+     "tok": {
+      "shape": [
+       2,
+       40,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "018309affa55f065"
+     },
+     "valid": {
+      "shape": [
+       2,
+       40,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "231d34b28b03b3cd"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       2,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "dc79a6e6cc4110e5"
+     },
+     "valid": {
+      "shape": [
+       2,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "92df28d3be8d0c55"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       2,
+       1,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "f043386469eac105"
+     },
+     "valid": {
+      "shape": [
+       2,
+       1,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "914a5168cb70c045"
+     }
+    },
+    {
+     "s": 5,
+     "selected": true,
+     "tok": {
+      "shape": [
+       2,
+       5,
+       68
+      ],
+      "dtype": "int32",
+      "fnv": "17a7b5a037dec5e5"
+     },
+     "valid": {
+      "shape": [
+       2,
+       5,
+       68
+      ],
+      "dtype": "bool",
+      "fnv": "e13adeff3ae460b5"
+     }
+    }
+   ]
+  },
+  {
+   "name": "indexer_budget2048",
+   "batch": 1,
+   "seed": 24,
+   "budget": 2048,
+   "schedule": [
+    2048,
+    2048,
+    1,
+    1,
+    17,
+    2048,
+    1
+   ],
+   "steps": [
+    {
+     "s": 2048,
+     "selected": false
+    },
+    {
+     "s": 2048,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       2048,
+       2052
+      ],
+      "dtype": "int32",
+      "fnv": "6733639f12f7b219"
+     },
+     "valid": {
+      "shape": [
+       1,
+       2048,
+       2052
+      ],
+      "dtype": "bool",
+      "fnv": "cc0b06a050b36b25"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       2052
+      ],
+      "dtype": "int32",
+      "fnv": "3102f04b687b03b5"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       2052
+      ],
+      "dtype": "bool",
+      "fnv": "f6ff1b5b39607f64"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       2052
+      ],
+      "dtype": "int32",
+      "fnv": "1d427190c4fc1be4"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       2052
+      ],
+      "dtype": "bool",
+      "fnv": "ffa8965b3e487e0f"
+     }
+    },
+    {
+     "s": 17,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       17,
+       2052
+      ],
+      "dtype": "int32",
+      "fnv": "6a0c50bc3b67e689"
+     },
+     "valid": {
+      "shape": [
+       1,
+       17,
+       2052
+      ],
+      "dtype": "bool",
+      "fnv": "d5edaddff0f6cc56"
+     }
+    },
+    {
+     "s": 2048,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       2048,
+       2052
+      ],
+      "dtype": "int32",
+      "fnv": "4e2153e31aa55299"
+     },
+     "valid": {
+      "shape": [
+       1,
+       2048,
+       2052
+      ],
+      "dtype": "bool",
+      "fnv": "f70b2082cc4aeb25"
+     }
+    },
+    {
+     "s": 1,
+     "selected": true,
+     "tok": {
+      "shape": [
+       1,
+       1,
+       2052
+      ],
+      "dtype": "int32",
+      "fnv": "fbdcb50d183c1a71"
+     },
+     "valid": {
+      "shape": [
+       1,
+       1,
+       2052
+      ],
+      "dtype": "bool",
+      "fnv": "96f9c7638f963bf5"
+     }
+    }
+   ]
+  }
+ ],
+ "attention_cases": [
+  {
+   "name": "attention_kernel",
+   "batch": 1,
+   "seed": 31,
+   "schedule": [
+    50,
+    37,
+    1,
+    1,
+    1,
+    20,
+    1,
+    2,
+    1
+   ],
+   "steps": [
+    {
+     "s": 50,
+     "out": {
+      "shape": [
+       1,
+       50,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "575ee007a8823fb5"
+     }
+    },
+    {
+     "s": 37,
+     "out": {
+      "shape": [
+       1,
+       37,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "68bc19b8ada6656d"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "b4f6d1d69846eea4"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "a3031b955e771f85"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "0c183e6045d93bb1"
+     }
+    },
+    {
+     "s": 20,
+     "out": {
+      "shape": [
+       1,
+       20,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "ca6eb02c80ece12d"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "6af255a434cf97ac"
+     }
+    },
+    {
+     "s": 2,
+     "out": {
+      "shape": [
+       1,
+       2,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "989c75dd2b4c23d7"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "d3ef56f1ed6abede"
+     }
+    }
+   ]
+  },
+  {
+   "name": "attention_masked_batch2",
+   "batch": 2,
+   "seed": 32,
+   "schedule": [
+    30,
+    40,
+    1,
+    1
+   ],
+   "steps": [
+    {
+     "s": 30,
+     "out": {
+      "shape": [
+       2,
+       30,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "038d8fef096bc6f7"
+     }
+    },
+    {
+     "s": 40,
+     "out": {
+      "shape": [
+       2,
+       40,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "9213346727eb5316"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       2,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "32c80257c6c19fa4"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       2,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "706bb7f1cf8b0e46"
+     }
+    }
+   ]
+  },
+  {
+   "name": "attention_below_then_above",
+   "batch": 1,
+   "seed": 33,
+   "schedule": [
+    30,
+    20,
+    30,
+    1,
+    1
+   ],
+   "steps": [
+    {
+     "s": 30,
+     "out": {
+      "shape": [
+       1,
+       30,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "fad19e7d73ed58c0"
+     }
+    },
+    {
+     "s": 20,
+     "out": {
+      "shape": [
+       1,
+       20,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "f41f9339d9c947cf"
+     }
+    },
+    {
+     "s": 30,
+     "out": {
+      "shape": [
+       1,
+       30,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "0ee9d6663e5525cd"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "c5c785630211ebc0"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "b6c65107529fefa2"
+     }
+    }
+   ]
+  },
+  {
+   "name": "attention_budget2048",
+   "batch": 1,
+   "seed": 34,
+   "budget": 2048,
+   "schedule": [
+    2048,
+    2047,
+    1,
+    1,
+    1,
+    30,
+    1
+   ],
+   "steps": [
+    {
+     "s": 2048,
+     "out": {
+      "shape": [
+       1,
+       2048,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "20b676e0d4c019a7"
+     }
+    },
+    {
+     "s": 2047,
+     "out": {
+      "shape": [
+       1,
+       2047,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "192896b3ad4a751a"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "4594dafc02848592"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "4cfddaf45dc6ab7c"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "ee8022f6472c65e3"
+     }
+    },
+    {
+     "s": 30,
+     "out": {
+      "shape": [
+       1,
+       30,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "4ff08d7552a93277"
+     }
+    },
+    {
+     "s": 1,
+     "out": {
+      "shape": [
+       1,
+       1,
+       256
+      ],
+      "dtype": "bfloat16",
+      "fnv": "7176d7bff3eb2c5d"
+     }
+    }
+   ]
+  }
+ ]
+}

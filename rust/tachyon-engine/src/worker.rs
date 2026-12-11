@@ -1,0 +1,278 @@
+//! Single-stream decode worker. The graph owns all MLX handles and must stay
+//! on one thread; this module never moves it. [`generate_on_thread`] is the
+//! supported way to get a graph onto a fresh thread: the graph is built there
+//! and only the generated ids cross back.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use crate::sample::SampleParams;
+use tachyon_core::Error;
+use tachyon_model::sampling::argmax;
+
+/// How a request uses the prefix snapshot store, declared by the client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrefixUse {
+    /// Nothing declared: hit and store like any request.
+    #[default]
+    Auto,
+    /// A side request on a conversation (title, composer prediction): it may
+    /// hit, but takes no snapshot and leaves nothing for the disk store.
+    ReadOnly,
+    /// A main turn of a conversation: its new tip replaces the tip it
+    /// extended, so one stream never holds two.
+    Main,
+}
+
+pub trait DecodeGraph {
+    /// Prefill the prompt and return the logits for the next token.
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, Error>;
+
+    /// Prefill and return the first greedy token without copying logits.
+    fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, Error> {
+        Ok(argmax(&self.prefill(tokens)?))
+    }
+    /// A flag the graph polls between prefill chunks; once it is set the
+    /// prefill stops at the next chunk boundary and returns
+    /// [`Error::Cancelled`], leaving the cache consistent (the prompt is not
+    /// resident; prefix snapshots taken so far stay usable). `None` clears it.
+    fn set_cancel(&mut self, _flag: Option<Arc<AtomicBool>>) {}
+
+    /// Structural split points for the next prefill of a `prompt_len`-token
+    /// prompt (chat turn boundaries), used once. Graphs without a chunk plan
+    /// ignore them.
+    fn set_prefill_splits(&mut self, _prompt_len: usize, _splits: Vec<usize>) {}
+
+    /// How the next prefill uses the prefix snapshot store, used once. Graphs
+    /// without a store ignore it.
+    fn set_prefix_use(&mut self, _use: PrefixUse) {}
+
+    /// Whether [`Self::prefill_token_sampled`] works: the graph can draw a
+    /// sampled token on the device and keep decoding one step ahead.
+    fn device_sampling_supported(&self) -> bool {
+        false
+    }
+
+    /// [`Self::prefill_token`] with a token drawn on the device from the
+    /// request's sampling parameters. The following [`Self::decode_token`]
+    /// calls keep drawing from the same state until the next prefill.
+    fn prefill_token_sampled(
+        &mut self,
+        _tokens: &[u32],
+        _params: &SampleParams,
+    ) -> Result<u32, Error> {
+        Err(Error::InvalidConfig(
+            "device sampling is not supported by this graph".into(),
+        ))
+    }
+
+    /// Change the presence and frequency penalties of the request being drawn
+    /// with [`Self::prefill_token_sampled`], for the draws not yet submitted
+    /// (decoding runs one step ahead). Fails when no device sampler is active.
+    fn set_sampling_penalties(&mut self, _presence: f32, _frequency: f32) -> Result<(), Error> {
+        Err(Error::InvalidConfig(
+            "device sampling is not supported by this graph".into(),
+        ))
+    }
+
+    /// Consume one token and return the next-token logits.
+    fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error>;
+
+    /// Consume one token and return its greedy token without copying logits.
+    fn decode_token(&mut self, token: u32) -> Result<u32, Error> {
+        Ok(argmax(&self.decode(token)?))
+    }
+
+    /// [`Self::decode_token`] for the last token the caller wants: no work is
+    /// prepared for a step that will not come.
+    fn decode_token_last(&mut self, token: u32) -> Result<u32, Error> {
+        self.decode_token(token)
+    }
+}
+
+pub struct Worker<G> {
+    graph: G,
+}
+
+impl<G: DecodeGraph> Worker<G> {
+    pub fn new(graph: G) -> Self {
+        Self { graph }
+    }
+
+    pub fn graph(&self) -> &G {
+        &self.graph
+    }
+
+    pub fn graph_mut(&mut self) -> &mut G {
+        &mut self.graph
+    }
+
+    /// Greedy sampling: [`argmax`] over the logits, ties resolved to the lowest
+    /// index, NaN ignored.
+    pub fn generate_greedy(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+    ) -> Result<Vec<u32>, Error> {
+        self.generate(prompt, max_tokens, argmax)
+    }
+
+    pub fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        mut sample: impl FnMut(&[f32]) -> u32,
+    ) -> Result<Vec<u32>, Error> {
+        if prompt.is_empty() {
+            return Err(Error::InvalidConfig("empty prompt".into()));
+        }
+        if max_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let mut logits = self.graph.prefill(prompt)?;
+        let mut out = Vec::with_capacity(max_tokens);
+        for i in 0..max_tokens {
+            let token = sample(&logits);
+            out.push(token);
+            if i + 1 < max_tokens {
+                logits = self.graph.decode(token)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Build the graph on a fresh thread, generate greedily there, and return only
+/// the ids.
+///
+/// This is the thread that owns the model: `tachyon_mlx::MlxArray` is
+/// `!Send + !Sync`, so a loaded checkpoint cannot be handed to another thread
+/// and must be created (and dropped) here. The caller moves in the loader and
+/// gets back plain token ids.
+pub fn generate_on_thread<G, F>(
+    make_graph: F,
+    prompt: Vec<u32>,
+    max_tokens: usize,
+) -> Result<Vec<u32>, Error>
+where
+    F: FnOnce() -> Result<G, Error> + Send + 'static,
+    G: DecodeGraph,
+{
+    let thread = std::thread::Builder::new()
+        .name("tachyon-decode".into())
+        .spawn(move || {
+            let mut worker = Worker::new(make_graph()?);
+            worker.generate_greedy(&prompt, max_tokens)
+        })
+        .map_err(|e| Error::Io(format!("decode thread: {e}")))?;
+    thread
+        .join()
+        .map_err(|_| Error::Io("decode thread panicked".into()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        prefill_calls: usize,
+        decode_calls: usize,
+    }
+
+    impl DecodeGraph for Fake {
+        fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, Error> {
+            self.prefill_calls += 1;
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+
+        fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
+            self.decode_calls += 1;
+            let mut v = vec![0.0; 3];
+            v[(token as usize + 1) % 3] = 1.0;
+            Ok(v)
+        }
+    }
+
+    #[test]
+    fn generates_exactly_max_tokens() {
+        let mut w = Worker::new(Fake {
+            prefill_calls: 0,
+            decode_calls: 0,
+        });
+        let out = w
+            .generate(&[1, 2, 3], 5, |logits| {
+                logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32
+            })
+            .unwrap();
+        assert_eq!(out.len(), 5);
+        assert_eq!(out, vec![0, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn rejects_empty_prompt_and_zero_tokens() {
+        let mut w = Worker::new(Fake {
+            prefill_calls: 0,
+            decode_calls: 0,
+        });
+        assert!(w.generate(&[], 1, |_| 0).is_err());
+        assert_eq!(w.generate(&[1], 0, |_| 0).unwrap(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn greedy_path_matches_argmax_sampling() {
+        let mut greedy = Worker::new(Fake {
+            prefill_calls: 0,
+            decode_calls: 0,
+        });
+        let mut explicit = Worker::new(Fake {
+            prefill_calls: 0,
+            decode_calls: 0,
+        });
+        let a = greedy.generate_greedy(&[1, 2, 3], 5).unwrap();
+        let b = explicit
+            .generate(&[1, 2, 3], 5, tachyon_model::sampling::argmax)
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, vec![0, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn generate_on_thread_builds_graph_on_the_decode_thread() {
+        use std::sync::{Arc, Mutex};
+
+        let caller = std::thread::current().id();
+        let built_on = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&built_on);
+        let out = generate_on_thread(
+            move || {
+                record.lock().unwrap().push(std::thread::current().id());
+                Ok(Fake {
+                    prefill_calls: 0,
+                    decode_calls: 0,
+                })
+            },
+            vec![1, 2, 3],
+            4,
+        )
+        .unwrap();
+        assert_eq!(out, vec![0, 1, 2, 0]);
+        let ids = built_on.lock().unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_ne!(ids[0], caller, "graph must be built on the decode thread");
+    }
+
+    #[test]
+    fn generate_on_thread_propagates_loader_errors() {
+        let result = generate_on_thread::<Fake, _>(
+            || Err(Error::InvalidConfig("no checkpoint".into())),
+            vec![1],
+            2,
+        );
+        assert!(result.is_err());
+    }
+}

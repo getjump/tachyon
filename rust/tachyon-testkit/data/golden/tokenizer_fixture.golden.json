@@ -1,0 +1,90 @@
+{
+  "cases": [
+    {
+      "text": "",
+      "ids": [],
+      "tokens": [],
+      "decoded": ""
+    },
+    {
+      "text": "hello world",
+      "ids": [
+        1,
+        2
+      ],
+      "tokens": [
+        "hello",
+        "world"
+      ],
+      "decoded": "hello world"
+    },
+    {
+      "text": "the quick brown fox",
+      "ids": [
+        3,
+        4,
+        5,
+        6
+      ],
+      "tokens": [
+        "the",
+        "quick",
+        "brown",
+        "fox"
+      ],
+      "decoded": "the quick brown fox"
+    },
+    {
+      "text": "hello <|im_start|>world<|im_end|>",
+      "ids": [
+        1,
+        7,
+        2,
+        8
+      ],
+      "tokens": [
+        "hello",
+        "<|im_start|>",
+        "world",
+        "<|im_end|>"
+      ],
+      "decoded": "hello <|im_start|> world <|im_end|>"
+    },
+    {
+      "text": "  hello\tworld\n",
+      "ids": [
+        1,
+        2
+      ],
+      "tokens": [
+        "hello",
+        "world"
+      ],
+      "decoded": "hello world"
+    },
+    {
+      "text": "héllo wörld",
+      "ids": [
+        0,
+        0
+      ],
+      "tokens": [
+        "<unk>",
+        "<unk>"
+      ],
+      "decoded": "<unk> <unk>"
+    },
+    {
+      "text": "hello, world!",
+      "ids": [
+        0,
+        0
+      ],
+      "tokens": [
+        "<unk>",
+        "<unk>"
+      ],
+      "decoded": "<unk> <unk>"
+    }
+  ]
+}

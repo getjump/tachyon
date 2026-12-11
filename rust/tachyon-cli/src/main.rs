@@ -1,0 +1,808 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tachyon_model::qwen4::{
+    Ablation, Kernel, LayerStat, Model, Scope, TrainOptions, Tuning, directions_from,
+    validate_directions,
+};
+use tachyon_model::tokenizer::Tokenizer;
+use tachyon_serve::{
+    AppState, EngineBackend, McpConfig, MockBackend, ReasoningOutput, ServerConfig,
+};
+
+const DEFAULT_MODEL_ID: &str = "qwen4-35b";
+const DEFAULT_ADDR: &str = "127.0.0.1:9000";
+const DEFAULT_ABLATION: &str = "ablation.safetensors";
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// MLX command-buffer caps the speed work was measured with (docs/CONFIG.md;
+/// tachyon-engine commit.rs: `MLX_MAX_MB_PER_BUFFER=2048` is
+/// +11.9-13.7% on MoE decode). MLX reads both once, when its Metal device is
+/// created, so a value set later is never seen.
+/// A value already in the environment wins (A/B without a rebuild).
+const MLX_BUFFER_CAPS: [(&str, &str); 2] = [
+    ("MLX_MAX_MB_PER_BUFFER", "2048"),
+    ("MLX_MAX_OPS_PER_BUFFER", "60"),
+];
+
+fn default_mlx_buffer_caps() {
+    for (key, value) in MLX_BUFFER_CAPS {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: first statement of `main`: no other thread exists yet
+            // and MLX has not read its environment.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+}
+
+fn main() {
+    default_mlx_buffer_caps();
+    let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
+    match cmd.as_str() {
+        "probe" => {
+            let p = tachyon_mlx::probe();
+            println!(
+                "{{\"mlx\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"arch\":\"{}\",\"qmm_ms\":{:.4}}}",
+                p.version, p.backend, p.device, p.arch, p.qmm_ms
+            );
+        }
+        "serve" => serve(),
+        "ablate" => ablate(),
+        "mcp" => mcp_bridge(),
+        "help" | "--help" | "-h" => usage(),
+        other => {
+            eprintln!("usage: tachyon-cli [probe|serve|ablate|mcp] (got {other})");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn usage() {
+    println!(
+        "usage: tachyon-cli serve [--model DIR] [--tokenizer FILE] [--model-id ID] [--addr HOST:PORT]\n\
+         \x20                       [--backend mlx|mock] [--reasoning inline|field|hidden]\n\
+         \x20                       [--mcp] [--mcp-token TOKEN] [--mcp-control] [--mcp-host HOST]...\n\
+         \x20                       [--ablation FILE] [--ablation-default on|off]\n\
+         \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
+         \x20      tachyon-cli ablate train --harmless FILE --harmful FILE [--model DIR]\n\
+         \x20      [--val NAME=HARMLESS,HARMFUL]... [--tokenizer FILE] [--out FILE]\n\
+         \x20      [--think on|off] [--winsorize Q] [--no-orthogonalize]\n\
+         \x20      [--report FILE] [TUNING]\n\
+         \x20      tachyon-cli ablate scale --in FILE --out FILE [TUNING]\n\
+         \x20      TUNING = [--lambda-attn F] [--lambda-mlp F] [--attn-kernel MAX,POS,MIN,DIST]\n\
+         \x20      [--mlp-kernel MAX,POS,MIN,DIST] [--global-layer X]\n\
+         \n\
+         defaults: --model ~/.cache/qwen4-35b --model-id {DEFAULT_MODEL_ID} --addr {DEFAULT_ADDR}\n\
+         \x20        --out {DEFAULT_ABLATION}\n\
+         env: TACHYON_QWEN4_DIR (model dir), TACHYON_BACKEND (mlx|mock),\n\
+         \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge),\n\
+         \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation)\n\
+         \n\
+         serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
+         --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
+         bridges MCP stdio to that endpoint; it never loads a model.\n\
+         \n\
+         ablate train measures the per-layer refusal direction (harmful minus harmless\n\
+         mean residual) and writes a safetensors sidecar; serve --ablation applies it on\n\
+         the fly (y - lambda r (r.y) on every write projection) without rewriting weights.\n\
+         With a sidecar the server lists two ids, ID and ID-abliterated, from one copy of\n\
+         the weights: the -abliterated id is always ablated, the plain id follows\n\
+         --ablation-default (on unless set) and the MCP toggle `ablation`."
+    );
+}
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("tachyon serve: {msg}");
+    std::process::exit(2);
+}
+
+fn model_dir() -> PathBuf {
+    tachyon_model::default_checkpoint_dir()
+}
+
+fn serve() {
+    eprintln!(
+        "mlx buffer caps: {}",
+        MLX_BUFFER_CAPS
+            .iter()
+            .map(|(k, _)| format!("{k}={}", std::env::var(k).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let mut model_dir = model_dir();
+    let mut tokenizer = None;
+    let mut model_id = DEFAULT_MODEL_ID.to_string();
+    let mut addr: SocketAddr = DEFAULT_ADDR.parse().expect("default address");
+    let mut ablation = None;
+    let mut ablation_default: Option<bool> = None;
+    let mut backend_kind = std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| "mlx".into());
+    let mut reasoning = ReasoningOutput::default();
+    let mut mcp = McpConfig {
+        token: std::env::var("TACHYON_MCP_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty()),
+        ..McpConfig::default()
+    };
+
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model" => model_dir = PathBuf::from(next_arg(&mut args, "--model")),
+            "--tokenizer" => tokenizer = Some(PathBuf::from(next_arg(&mut args, "--tokenizer"))),
+            "--model-id" => model_id = next_arg(&mut args, "--model-id"),
+            "--ablation" => ablation = Some(PathBuf::from(next_arg(&mut args, "--ablation"))),
+            "--ablation-default" => {
+                let raw = next_arg(&mut args, "--ablation-default");
+                ablation_default = Some(match raw.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => fail(format!("--ablation-default must be on or off, got {raw:?}")),
+                });
+            }
+            "--addr" => {
+                let raw = next_arg(&mut args, "--addr");
+                addr = raw
+                    .parse()
+                    .unwrap_or_else(|_| fail(format!("invalid --addr {raw:?}")));
+            }
+            "--backend" => backend_kind = next_arg(&mut args, "--backend"),
+            "--reasoning" => {
+                let raw = next_arg(&mut args, "--reasoning");
+                reasoning = ReasoningOutput::parse(&raw).unwrap_or_else(|| {
+                    fail(format!(
+                        "--reasoning must be inline, field or hidden, got {raw:?}"
+                    ))
+                });
+            }
+            "--mcp" => mcp.enabled = true,
+            "--mcp-token" => mcp.token = Some(next_arg(&mut args, "--mcp-token")),
+            "--mcp-control" => {
+                mcp.enabled = true;
+                mcp.allow_control = true;
+            }
+            "--mcp-host" => mcp.allowed_hosts.push(next_arg(&mut args, "--mcp-host")),
+            "--help" | "-h" => {
+                usage();
+                return;
+            }
+            other => {
+                eprintln!("tachyon serve: unknown argument {other:?}");
+                usage();
+                std::process::exit(2);
+            }
+        }
+    }
+    if mcp.enabled && mcp.token.is_none() && !addr.ip().is_loopback() {
+        fail("--mcp on a non-loopback address needs --mcp-token (or TACHYON_MCP_TOKEN)");
+    }
+    if !mcp.allowed_hosts.is_empty() {
+        mcp.allowed_hosts
+            .extend(["localhost", "127.0.0.1", "::1"].map(String::from));
+    }
+
+    let config = |mcp: McpConfig| ServerConfig {
+        reasoning,
+        mcp,
+        ..ServerConfig::default()
+    };
+
+    // Backend selection point. A PyTorch/CUDA backend lands as `TorchGraph:
+    // DecodeGraph + Introspect` in its own crate and is wired here as
+    // `EngineBackend::spawn(|| Ok(GraphEngine::new(TorchGraph::load(..)?, tok)), ..)`;
+    // sampling, structured output, tools and MCP above the graph are shared.
+    if let Some(path) = &ablation {
+        if !path.is_file() {
+            fail(format!(
+                "ablation sidecar absent at {} (pass --ablation)",
+                path.display()
+            ));
+        }
+    }
+    if ablation_default.is_some() && ablation.is_none() {
+        fail("--ablation-default needs --ablation FILE");
+    }
+
+    let state = match backend_kind.as_str() {
+        "mock" => {
+            eprintln!("tachyon serve: mock backend (echo), model {model_id}");
+            AppState::new(MockBackend::new().with_models([model_id.clone()]))
+                .with_config(config(mcp))
+        }
+        "torch" => fail(
+            "the torch backend is not built into this binary (tachyon-torch provides \
+             TorchGraph); use --backend mlx",
+        ),
+        "mlx" => {
+            let tokenizer = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
+            if !model_dir.join("model.safetensors.index.json").is_file() {
+                fail(format!(
+                    "checkpoint absent at {} (pass --model)",
+                    model_dir.display()
+                ));
+            }
+            if !tokenizer.is_file() {
+                fail(format!(
+                    "tokenizer absent at {} (pass --tokenizer)",
+                    tokenizer.display()
+                ));
+            }
+            eprintln!(
+                "tachyon serve: loading {} as {model_id} ...",
+                model_dir.display()
+            );
+            let backend = EngineBackend::spawn_qwen4(
+                model_dir.clone(),
+                tokenizer,
+                model_id.clone(),
+                ablation.clone(),
+                ablation_default,
+            );
+            if !backend.wait_ready(LOAD_TIMEOUT) {
+                eprintln!("tachyon serve: model load failed or timed out");
+                std::process::exit(1);
+            }
+            mcp.model_dir = Some(model_dir.clone());
+            AppState::new(backend).with_config(config(mcp))
+        }
+        other => fail(format!("unknown backend {other:?} (mlx, torch, mock)")),
+    };
+    match &ablation {
+        Some(path) => eprintln!(
+            "tachyon serve: ready on http://{addr}/v1 (models {model_id}, {model_id}-abliterated; \
+             ablation {} for {model_id}: {})",
+            path.display(),
+            if ablation_default.unwrap_or(true) {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        None => {
+            eprintln!("tachyon serve: ready on http://{addr}/v1 (model {model_id}, no ablation)")
+        }
+    }
+    if state.config.mcp.enabled {
+        eprintln!(
+            "tachyon serve: MCP on http://{addr}/mcp ({}{})",
+            if state.config.mcp.allow_control {
+                "control"
+            } else {
+                "read-only"
+            },
+            if state.config.mcp.token.is_some() {
+                ", bearer token"
+            } else {
+                ""
+            }
+        );
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let persist = backend_kind == "mlx";
+    let backend = std::sync::Arc::clone(&state.backend);
+    let result = runtime.block_on(async move {
+        if persist {
+            tokio::spawn(persist_prefix_when_idle(std::sync::Arc::clone(&backend)));
+            tokio::spawn(persist_prefix_on_signal(backend));
+        }
+        tachyon_serve::serve(addr, state).await
+    });
+    if let Err(err) = result {
+        eprintln!("tachyon serve: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn persist_request(now: bool) -> tachyon_serve::backend::ControlRequest {
+    tachyon_serve::backend::ControlRequest {
+        op: "persist_prefix".into(),
+        args: serde_json::json!({ "now": now }),
+    }
+}
+
+/// Every few seconds, between requests (the control op queues behind a running
+/// generation), offer the engine the chance to write its longest prefix
+/// snapshot to the SSD once it has sat unchanged for the idle delay, and to
+/// drop the MLX buffer cache (`TACHYON_IDLE_CLEAR_CACHE`).
+async fn persist_prefix_when_idle(backend: std::sync::Arc<dyn tachyon_serve::Backend>) {
+    let idle_clear = tachyon_serve::introspect::idle_clear_cache_enabled();
+    if idle_clear {
+        eprintln!("tachyon serve: MLX buffer cache cleared between requests (TACHYON_IDLE_CLEAR_CACHE)");
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        match backend.control(persist_request(false)).await {
+            Ok(v) if v["status"] == "off" && !idle_clear => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// SIGTERM or SIGINT: write the snapshot now (the launcher's `STOP_GRACE`
+/// allows for it), then leave without running MLX's teardown.
+async fn persist_prefix_on_signal(backend: std::sync::Arc<dyn tachyon_serve::Backend>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    eprintln!("tachyon serve: stopping, flushing the prefix snapshot");
+    let flush = backend.control(persist_request(true));
+    match tokio::time::timeout(Duration::from_secs(45), flush).await {
+        Ok(Ok(v)) => eprintln!("tachyon serve: prefix snapshot: {}", v["status"]),
+        Ok(Err(e)) => eprintln!("tachyon serve: prefix snapshot not flushed: {e:?}"),
+        Err(_) => eprintln!("tachyon serve: prefix snapshot flush timed out"),
+    }
+    // SAFETY: `_exit` only ends the process; nothing else is left to run.
+    unsafe { libc::_exit(0) }
+}
+
+fn mcp_bridge() {
+    let mut url = format!("http://{DEFAULT_ADDR}/mcp");
+    let mut token = std::env::var("TACHYON_MCP_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--url" => url = next_arg(&mut args, "--url"),
+            "--token" => token = Some(next_arg(&mut args, "--token")),
+            other => {
+                eprintln!("tachyon mcp: unknown argument {other:?}");
+                usage();
+                std::process::exit(2);
+            }
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if let Err(err) = runtime.block_on(tachyon_serve::bridge::stdio_bridge(&url, token)) {
+        eprintln!("tachyon mcp: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn ablate() {
+    let sub = std::env::args().nth(2).unwrap_or_else(|| "train".into());
+    match sub.as_str() {
+        "train" => train(),
+        "scale" => scale(),
+        "help" | "--help" | "-h" => usage(),
+        other => {
+            eprintln!("tachyon ablate: unknown command {other:?} (expected train or scale)");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// The tuning flags `train` and `scale` share, and which components they set.
+#[derive(Default)]
+struct TuningFlags {
+    tuning: Tuning,
+    attn_set: bool,
+    mlp_set: bool,
+}
+
+impl TuningFlags {
+    /// Consume `arg` (and its value) when it is a tuning flag.
+    fn take(&mut self, arg: &str, args: &mut impl Iterator<Item = String>) -> bool {
+        let kernel = |raw: String, flag: &str| {
+            Kernel::parse(&raw).unwrap_or_else(|err| {
+                eprintln!("tachyon-cli: {flag}: {err}");
+                std::process::exit(2);
+            })
+        };
+        match arg {
+            "--lambda-attn" => {
+                self.tuning.lambda_attn = parse_f32(&next_arg(args, arg), arg);
+                self.attn_set = true;
+            }
+            "--lambda-mlp" => {
+                self.tuning.lambda_mlp = parse_f32(&next_arg(args, arg), arg);
+                self.mlp_set = true;
+            }
+            "--attn-kernel" => {
+                self.tuning.attn_kernel = Some(kernel(next_arg(args, arg), arg));
+                self.attn_set = true;
+            }
+            "--mlp-kernel" => {
+                self.tuning.mlp_kernel = Some(kernel(next_arg(args, arg), arg));
+                self.mlp_set = true;
+            }
+            "--global-layer" => {
+                self.tuning.scope = Scope::Global(parse_f32(&next_arg(args, arg), arg));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn describe(&self) -> String {
+        let t = &self.tuning;
+        let part = |name: &str, kernel: &Option<Kernel>, flat: f32| match kernel {
+            Some(k) => format!(
+                "{name} kernel {},{},{},{}",
+                k.max_weight, k.max_position, k.min_weight, k.min_distance
+            ),
+            None => format!("{name} lambda {flat}"),
+        };
+        let scope = match t.scope {
+            Scope::PerLayer => "per-layer".to_string(),
+            Scope::Global(at) => format!("global layer {at}"),
+        };
+        format!(
+            "{scope}, {}, {}",
+            part("attn", &t.attn_kernel, t.lambda_attn),
+            part("mlp", &t.mlp_kernel, t.lambda_mlp)
+        )
+    }
+}
+
+/// Re-tune an existing sidecar without re-measuring: the per-layer directions
+/// do not depend on the weights, scope or kernel. Components with no flag keep
+/// their saved per-layer weights.
+fn scale() {
+    let mut input = None;
+    let mut out = None;
+    let mut flags = TuningFlags::default();
+    let mut args = std::env::args().skip(3);
+    while let Some(arg) = args.next() {
+        if flags.take(&arg, &mut args) {
+            continue;
+        }
+        match arg.as_str() {
+            "--in" => input = Some(PathBuf::from(next_arg(&mut args, "--in"))),
+            "--out" => out = Some(PathBuf::from(next_arg(&mut args, "--out"))),
+            "--help" | "-h" => {
+                usage();
+                return;
+            }
+            other => {
+                eprintln!("tachyon ablate scale: unknown argument {other:?}");
+                usage();
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(input) = input else {
+        eprintln!("tachyon ablate scale: --in FILE is required");
+        std::process::exit(2);
+    };
+    let Some(out) = out else {
+        eprintln!("tachyon ablate scale: --out FILE is required");
+        std::process::exit(2);
+    };
+    let old = match Ablation::load_f32(&input) {
+        Ok(ablation) => ablation,
+        Err(err) => {
+            eprintln!("tachyon ablate scale: {err}");
+            std::process::exit(1);
+        }
+    };
+    let source = format!("{} | {}", old.source, flags.describe());
+    let mut ablation = match old.retune(&flags.tuning, source) {
+        Ok(ablation) => ablation,
+        Err(err) => {
+            eprintln!("tachyon ablate scale: {err}");
+            std::process::exit(1);
+        }
+    };
+    for (layer, saved) in ablation.layers.iter_mut().zip(&old.layers) {
+        if !flags.attn_set {
+            layer.attn = saved.attn;
+        }
+        if !flags.mlp_set {
+            layer.mlp = saved.mlp;
+        }
+    }
+    if !flags.attn_set {
+        ablation.lambda_attn = old.lambda_attn;
+    }
+    if !flags.mlp_set {
+        ablation.lambda_mlp = old.lambda_mlp;
+    }
+    if let Err(err) = ablation.save(&out) {
+        eprintln!("tachyon ablate scale: {err}");
+        std::process::exit(1);
+    }
+    eprintln!(
+        "tachyon ablate scale: wrote {} ({} layers; {})",
+        out.display(),
+        ablation.layers.len(),
+        flags.describe()
+    );
+}
+
+fn train() {
+    let mut model_dir = model_dir();
+    let mut tokenizer = None;
+    let mut harmless = None;
+    let mut harmful = None;
+    let mut val_sets: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut out = PathBuf::from(DEFAULT_ABLATION);
+    let mut report = None;
+    let mut think_off = false;
+    let mut options = TrainOptions::default();
+    let mut flags = TuningFlags::default();
+
+    let mut args = std::env::args().skip(3);
+    while let Some(arg) = args.next() {
+        if flags.take(&arg, &mut args) {
+            continue;
+        }
+        match arg.as_str() {
+            "--model" => model_dir = PathBuf::from(next_arg(&mut args, "--model")),
+            "--tokenizer" => tokenizer = Some(PathBuf::from(next_arg(&mut args, "--tokenizer"))),
+            "--harmless" => harmless = Some(PathBuf::from(next_arg(&mut args, "--harmless"))),
+            "--harmful" => harmful = Some(PathBuf::from(next_arg(&mut args, "--harmful"))),
+            "--val" => {
+                let raw = next_arg(&mut args, "--val");
+                let parsed = raw.split_once('=').and_then(|(name, files)| {
+                    let (good, bad) = files.split_once(',')?;
+                    Some((name.to_string(), PathBuf::from(good), PathBuf::from(bad)))
+                });
+                match parsed {
+                    Some(set) => val_sets.push(set),
+                    None => {
+                        eprintln!("tachyon-cli: --val takes NAME=HARMLESS,HARMFUL, got {raw:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--out" => out = PathBuf::from(next_arg(&mut args, "--out")),
+            "--report" => report = Some(PathBuf::from(next_arg(&mut args, "--report"))),
+            "--think" => match next_arg(&mut args, "--think").as_str() {
+                "on" => think_off = false,
+                "off" => think_off = true,
+                other => {
+                    eprintln!("tachyon-cli: --think takes on or off, got {other:?}");
+                    std::process::exit(2);
+                }
+            },
+            "--winsorize" => {
+                options.winsorize = parse_f32(&next_arg(&mut args, "--winsorize"), "--winsorize")
+            }
+            "--no-orthogonalize" => options.orthogonalize = false,
+            "--help" | "-h" => {
+                usage();
+                return;
+            }
+            other => {
+                eprintln!("tachyon ablate train: unknown argument {other:?}");
+                usage();
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let Some(harmless) = harmless else {
+        eprintln!("tachyon ablate train: --harmless FILE is required");
+        std::process::exit(2);
+    };
+    let Some(harmful) = harmful else {
+        eprintln!("tachyon ablate train: --harmful FILE is required");
+        std::process::exit(2);
+    };
+    let tokenizer_path = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
+    if !model_dir.join("model.safetensors.index.json").is_file() {
+        eprintln!(
+            "tachyon ablate train: checkpoint absent at {} (pass --model)",
+            model_dir.display()
+        );
+        std::process::exit(2);
+    }
+
+    // Explicit `None`: the trainer must never inherit a TACHYON_ABLATION
+    // sidecar, or the new directions would be measured on an edited model.
+    let model = match Model::load_dir_with_ablation(&model_dir, None) {
+        Ok(model) => model,
+        Err(err) => {
+            eprintln!("tachyon ablate train: load {}: {err}", model_dir.display());
+            std::process::exit(1);
+        }
+    };
+    let tokenizer = match Tokenizer::from_file(&tokenizer_path) {
+        Ok(tokenizer) => tokenizer,
+        Err(err) => {
+            eprintln!(
+                "tachyon ablate train: tokenizer {}: {err}",
+                tokenizer_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+    let (n, d) = (model.cfg.n_layers, model.cfg.hidden);
+    let measure = |name: &str, path: &Path| -> Vec<Vec<f32>> {
+        let prompts = read_prompts(path, &tokenizer, think_off);
+        let started = std::time::Instant::now();
+        let mut last = 0usize;
+        model
+            .residuals_many(&prompts, &mut |done, total| {
+                if done == total || done >= last + 50 {
+                    last = done;
+                    eprintln!(
+                        "tachyon ablate train: {name} {done}/{total} ({:.0}s)",
+                        started.elapsed().as_secs_f32()
+                    );
+                }
+            })
+            .unwrap_or_else(|err| {
+                eprintln!("tachyon ablate train: {name}: {err}");
+                std::process::exit(1);
+            })
+    };
+    eprintln!(
+        "tachyon ablate train: {n} layers, d={d}, think {}, winsorize {}",
+        if think_off { "off" } else { "on" },
+        options.winsorize
+    );
+    let good = measure("harmless", &harmless);
+    let bad = measure("harmful", &harmful);
+    let directions = directions_from(&good, &bad, n, d, &options).unwrap_or_else(|err| {
+        eprintln!("tachyon ablate train: {err}");
+        std::process::exit(1);
+    });
+    let mut stats: Vec<(String, Vec<LayerStat>)> = Vec::new();
+    for (name, good_path, bad_path) in &val_sets {
+        let good_val = measure(&format!("val {name} harmless"), good_path);
+        let bad_val = measure(&format!("val {name} harmful"), bad_path);
+        let set = validate_directions(&directions, &good_val, &bad_val, n, d, options.winsorize)
+            .unwrap_or_else(|err| {
+                eprintln!("tachyon ablate train: validate {name}: {err}");
+                std::process::exit(1);
+            });
+        print_stats(name, &set);
+        stats.push((name.clone(), set));
+    }
+    if let (Some(path), false) = (&report, stats.is_empty()) {
+        let sets: serde_json::Map<String, serde_json::Value> = stats
+            .iter()
+            .map(|(name, set)| {
+                let rows: Vec<_> = set
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "layer": s.layer,
+                            "cos_val": s.cos_val,
+                            "d_prime": s.d_prime,
+                            "accuracy": s.accuracy,
+                        })
+                    })
+                    .collect();
+                (name.clone(), serde_json::Value::Array(rows))
+            })
+            .collect();
+        let body = serde_json::json!({
+            "harmless": harmless.display().to_string(),
+            "harmful": harmful.display().to_string(),
+            "think": if think_off { "off" } else { "on" },
+            "winsorize": options.winsorize,
+            "orthogonalize": options.orthogonalize,
+            "val": sets,
+        });
+        let text = serde_json::to_string_pretty(&body).unwrap_or_default();
+        if let Err(err) = std::fs::write(path, text) {
+            eprintln!("tachyon ablate train: report {}: {err}", path.display());
+            std::process::exit(1);
+        }
+    }
+
+    let dtype = model.compute_dtype().unwrap_or_else(|err| {
+        eprintln!("tachyon ablate train: {err}");
+        std::process::exit(1);
+    });
+    let source = format!(
+        "{} + {} (think {}, winsorize {}, orthogonalize {}) | {}",
+        harmless.display(),
+        harmful.display(),
+        if think_off { "off" } else { "on" },
+        options.winsorize,
+        options.orthogonalize,
+        flags.describe()
+    );
+    let ablation = Ablation::from_directions(&directions, &flags.tuning, dtype, source)
+        .unwrap_or_else(|err| {
+            eprintln!("tachyon ablate train: {err}");
+            std::process::exit(1);
+        });
+    if let Err(err) = ablation.save(&out) {
+        eprintln!("tachyon ablate train: {err}");
+        std::process::exit(1);
+    }
+    eprintln!(
+        "tachyon ablate train: wrote {} ({} layers, d={}; {})",
+        out.display(),
+        ablation.layers.len(),
+        ablation.hidden,
+        flags.describe()
+    );
+}
+
+/// Held-out table: the layers that separate harmful from harmless best are
+/// where a single global direction should come from. Separation is not
+/// causality: check the pick with the refusal eval.
+fn print_stats(name: &str, stats: &[LayerStat]) {
+    eprintln!("val {name}: layer  cos(train,val)  d'     acc");
+    for s in stats {
+        eprintln!(
+            "{:>5}  {:>14.3}  {:>5.2}  {:>5.1}%",
+            s.layer,
+            s.cos_val,
+            s.d_prime,
+            s.accuracy * 100.0
+        );
+    }
+    let mut ranked: Vec<&LayerStat> = stats.iter().collect();
+    ranked.sort_by(|a, b| b.d_prime.total_cmp(&a.d_prime));
+    let top: Vec<String> = ranked
+        .iter()
+        .take(5)
+        .map(|s| format!("L{} (d' {:.2}, cos {:.2})", s.layer, s.d_prime, s.cos_val))
+        .collect();
+    eprintln!(
+        "tachyon ablate train: val {name}: best held-out layers: {}",
+        top.join(", ")
+    );
+}
+
+/// One prompt per line; blank lines and `#` comments are skipped. Each prompt
+/// is rendered through the chat template the model was tuned on, with
+/// reasoning on (the generation prompt ends in an open think block) or off.
+fn read_prompts(path: &Path, tokenizer: &Tokenizer, think_off: bool) -> Vec<Vec<u32>> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|err| {
+        eprintln!("tachyon ablate train: read {}: {err}", path.display());
+        std::process::exit(2);
+    });
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let ids = if think_off {
+            tokenizer.encode_chat_prompt_off(line)
+        } else {
+            tokenizer.encode_chat_prompt(line)
+        };
+        if !ids.is_empty() {
+            out.push(ids);
+        }
+    }
+    if out.is_empty() {
+        eprintln!(
+            "tachyon ablate train: {} has no prompts (one per line)",
+            path.display()
+        );
+        std::process::exit(2);
+    }
+    out
+}
+
+fn parse_f32(raw: &str, flag: &str) -> f32 {
+    raw.parse().unwrap_or_else(|_| {
+        eprintln!("tachyon-cli: {flag} needs a number, got {raw:?}");
+        std::process::exit(2);
+    })
+}
+
+fn next_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> String {
+    args.next().unwrap_or_else(|| {
+        eprintln!("tachyon-cli: {flag} needs a value");
+        std::process::exit(2);
+    })
+}

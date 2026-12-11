@@ -1,0 +1,31 @@
+[workspace]
+members = [
+  "tachyon-core",
+  "tachyon-mlx",
+  "tachyon-model",
+  "tachyon-kernels",
+  "tachyon-engine",
+  "tachyon-bench",
+  "tachyon-serve",
+  "tachyon-cli",
+  "tachyon-testkit",
+  "tachyon-formats",
+  "tachyon-torch",
+  "tachyon-io",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tachyon-core = { path = "tachyon-core" }
+tachyon-mlx = { path = "tachyon-mlx" }
+tachyon-model = { path = "tachyon-model" }
+tachyon-kernels = { path = "tachyon-kernels" }
+tachyon-engine = { path = "tachyon-engine" }
+tachyon-bench = { path = "tachyon-bench" }
+tachyon-serve = { path = "tachyon-serve" }
+tachyon-io = { path = "tachyon-io" }

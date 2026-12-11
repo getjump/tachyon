@@ -1,0 +1,19 @@
+providers:
+  tachyon:
+    baseUrl: http://127.0.0.1:9010/v1
+    api: openai-completions
+    auth: none
+    models:
+      - id: qwen4-35b
+        name: Qwen4 35B A3B (tachyon)
+        api: openai-completions
+        reasoning: true
+        input: [text]
+        supportsTools: true
+        cost:
+          input: 0
+          output: 0
+          cacheRead: 0
+          cacheWrite: 0
+        contextWindow: 32768
+        maxTokens: 2048

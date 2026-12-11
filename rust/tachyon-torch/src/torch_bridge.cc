@@ -1,0 +1,1161 @@
+// Qwen4 (qwen4_exp) text forward pass in ATen, over the MLX 4-bit checkpoint.
+//
+// Follows mlx_lm/models/qwen4_exp/{layers,model}.py op for op: activations in
+// bf16, norms/rope/softplus/router/recurrence in f32 where the reference is.
+// Single sequence (batch 1). QSA sparse attention is not ported: attention is
+// dense at every length (the TACHYON_DENSE_LONG divergence past the budget).
+
+#include "torch_bridge.h"
+#include "tachyon-torch/src/ffi.rs.h"
+
+#include <ATen/ATen.h>
+#include <ATen/CPUGeneratorImpl.h>
+#include <ATen/Context.h>
+#include <c10/core/InferenceMode.h>
+#include <torch/version.h>
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
+
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace tachyon_torch {
+
+using at::Tensor;
+
+namespace {
+
+constexpr int32_t kOk = 0;
+constexpr int32_t kInvalid = 1;
+constexpr int32_t kRuntime = 2;
+constexpr int32_t kUnknown = 3;
+
+Status make_status(int32_t code, const std::string& message) {
+  return Status{code, rust::String::lossy(message)};
+}
+
+template <typename Fn>
+Status guarded(Fn&& fn) {
+  try {
+    c10::InferenceMode guard;
+    fn();
+    return make_status(kOk, "ok");
+  } catch (const std::invalid_argument& e) {
+    return make_status(kInvalid, e.what());
+  } catch (const c10::Error& e) {
+    return make_status(kRuntime, e.what_without_backtrace());
+  } catch (const std::exception& e) {
+    return make_status(kRuntime, e.what());
+  } catch (...) {
+    return make_status(kUnknown, "unknown C++ exception");
+  }
+}
+
+[[noreturn]] void fail(const std::string& message) {
+  throw std::invalid_argument(message);
+}
+
+// libtorch_cuda registers the CUDA kernels when it loads. A link with
+// --as-needed drops it (nothing references it directly), so load it here.
+void try_load_cuda() {
+#if defined(__linux__) && defined(TACHYON_TORCH_LIB_DIR)
+  if (!at::hasCUDA()) {
+    dlopen(TACHYON_TORCH_LIB_DIR "/libtorch_cuda.so", RTLD_NOW | RTLD_GLOBAL);
+  }
+#endif
+}
+
+c10::Device parse_device(const std::string& name) {
+  if (name.rfind("cuda", 0) == 0) {
+    try_load_cuda();
+    if (!at::hasCUDA()) {
+      fail("device " + name + ": this libtorch has no usable CUDA (CPU-only build, "
+           "no driver, or no GPU)");
+    }
+  }
+  if (name == "mps" && !at::hasMPS()) {
+    fail("device mps: MPS is not available");
+  }
+  return c10::Device(name);
+}
+
+at::ScalarType parse_dtype(const std::string& d) {
+  if (d == "BF16") return at::kBFloat16;
+  if (d == "F16") return at::kHalf;
+  if (d == "F32") return at::kFloat;
+  if (d == "U32" || d == "I32") return at::kInt;  // bit pattern kept
+  if (d == "I64" || d == "U64") return at::kLong;
+  if (d == "U8") return at::kByte;
+  if (d == "I8") return at::kChar;
+  if (d == "BOOL") return at::kBool;
+  fail("unsupported checkpoint dtype " + d);
+}
+
+// x * rsqrt(mean(x^2) + eps) in f32, rounded to the input dtype (mx.fast.rms_norm
+// without a weight).
+Tensor rms(const Tensor& x, double eps) {
+  auto xf = x.to(at::kFloat);
+  return (xf * at::rsqrt(xf.pow(2).mean(-1, true) + eps)).to(x.scalar_type());
+}
+
+// mx.fast.rms_norm(x, w): w * T(x * normalizer).
+Tensor rms_w(const Tensor& x, const Tensor& w, double eps) {
+  return rms(x, eps) * w;
+}
+
+// RMSNorm over `group`-wide slices, then the full-width weight.
+Tensor rms_group(const Tensor& x, const Tensor& w, int64_t group, double eps) {
+  auto shape = x.sizes().vec();
+  auto g = x.reshape({-1, shape.back() / group, group});
+  return rms(g, eps).reshape(shape) * w;
+}
+
+// MLX packs eight 4-bit values per uint32, value j at bits [4j, 4j+4).
+Tensor unpack_nibbles(const Tensor& q) {
+  std::vector<Tensor> parts;
+  parts.reserve(8);
+  for (int j = 0; j < 8; ++j) {
+    parts.push_back(at::bitwise_and(at::bitwise_right_shift(q, 4 * j), 15));
+  }
+  return at::stack(parts, -1).reshape({q.size(0), q.size(1) * 8});
+}
+
+// Affine dequantize: q * scale + bias per group, in f32.
+Tensor dequant(const Tensor& q, const Tensor& s, const Tensor& b, int64_t group) {
+  const int64_t rows = q.size(0);
+  const int64_t k = q.size(1) * 8;
+  auto vals = unpack_nibbles(q).to(at::kFloat).view({rows, k / group, group});
+  return (vals * s.to(at::kFloat).unsqueeze(-1) + b.to(at::kFloat).unsqueeze(-1))
+      .view({rows, k});
+}
+
+uint64_t nbytes(const Tensor& t) {
+  return t.defined() ? static_cast<uint64_t>(t.nbytes()) : 0;
+}
+
+/// A linear layer over an MLX 4-bit affine weight: torch's int4 pack where the
+/// device and shape allow, else the dequantized bf16 matrix.
+struct QLinear {
+  int64_t n = 0;
+  int64_t k = 0;
+  int64_t npad = 0;
+  int64_t group = 64;
+  int mode = 0;  // 0 dense bf16 [n, k]; 1 int4 CPU pack; 2 int4 CUDA/MPS pack
+  Tensor w;
+  Tensor sz;
+
+  bool defined() const {
+    return w.defined();
+  }
+
+  uint64_t bytes() const {
+    return nbytes(w) + nbytes(sz);
+  }
+
+  Tensor operator()(const Tensor& x) const {
+    auto shape = x.sizes().vec();
+    shape.back() = n;
+    auto x2 = x.reshape({-1, k}).contiguous();
+    Tensor y;
+    if (mode == 0) {
+      y = at::matmul(x2, w.t());
+    } else if (mode == 1) {
+      y = at::_weight_int4pack_mm_for_cpu(x2, w, group, sz);
+    } else {
+      y = at::_weight_int4pack_mm(x2, w, group, sz);
+    }
+    if (npad != n) {
+      y = y.narrow(1, 0, n);
+    }
+    return y.reshape(shape);
+  }
+};
+
+/// Builds a QLinear from host tensors q [n, k/8] (int32 bits), scales and biases
+/// [n, k/group] (bf16).
+QLinear make_qlinear(
+    const Tensor& q,
+    const Tensor& s,
+    const Tensor& b,
+    int64_t group,
+    const c10::Device& device,
+    bool int4) {
+  QLinear out;
+  out.n = q.size(0);
+  out.k = q.size(1) * 8;
+  out.group = group;
+  const bool packable = int4 && out.k % 128 == 0 &&
+      (group == 32 || group == 64 || group == 128 || group == 256);
+  if (!packable) {
+    out.mode = 0;
+    out.npad = out.n;
+    out.w = dequant(q, s, b, group).to(at::kBFloat16).to(device);
+    return out;
+  }
+  out.npad = (out.n + 15) / 16 * 16;
+  Tensor qp = q.contiguous();
+  Tensor sc = s.to(at::kFloat);
+  // tinygemm dequantizes (q - 8) * scale + zero; MLX q * scale + bias.
+  Tensor zero = b.to(at::kFloat) + 8.0 * sc;
+  if (out.npad != out.n) {
+    const int64_t extra = out.npad - out.n;
+    qp = at::cat({qp, at::zeros({extra, qp.size(1)}, qp.options())}, 0);
+    sc = at::cat({sc, at::zeros({extra, sc.size(1)}, sc.options())}, 0);
+    zero = at::cat({zero, at::zeros({extra, zero.size(1)}, zero.options())}, 0);
+  }
+  out.sz = at::stack({sc.t(), zero.t()}, -1).to(at::kBFloat16).contiguous().to(device);
+  if (device.is_cpu()) {
+    out.mode = 1;
+    out.w = at::_convert_weight_to_int4pack_for_cpu(unpack_nibbles(qp).contiguous(), 2);
+  } else {
+    out.mode = 2;
+    // torch wants byte i = v[2i] << 4 | v[2i+1]; MLX's is v[2i] | v[2i+1] << 4.
+    auto bytes = qp.view(at::kByte);
+    auto swapped = at::bitwise_or(
+        at::bitwise_left_shift(at::bitwise_and(bytes, 15), 4),
+        at::bitwise_right_shift(bytes, 4));
+    const int64_t tiles = device.is_cuda() ? 8 : 2;
+    out.w = at::_convert_weight_to_int4pack(swapped.contiguous().to(device), tiles);
+  }
+  return out;
+}
+
+struct GatedRes {
+  Tensor norm;  // [hc * d] bf16
+  QLinear down;
+  QLinear up;
+  bool combine = true;
+};
+
+struct HostTable {
+  Tensor q;  // [rows, head_dim / 8] int32, borrowed from the checkpoint mapping
+  Tensor s;
+  Tensor b;
+};
+
+struct PleCfg {
+  int64_t layer = 0;
+  int64_t conv_kernel = 0;
+  int64_t state_len = 0;
+  int64_t ngram = 0;
+  int64_t heads_per_ngram = 0;
+  int64_t head_dim = 0;
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> mults;
+  int64_t eos = 0;
+};
+
+struct PleW {
+  PleCfg cfg;
+  std::vector<HostTable> tables;
+  QLinear key;
+  QLinear value;
+  Tensor norm_key;
+  Tensor norm_query;
+  Tensor norm_conv;
+  Tensor conv;  // [C, K] f32
+};
+
+struct Layer {
+  bool full = false;
+  // gated deltanet
+  QLinear qkv, z, b, a, out;
+  Tensor conv;  // [C, K] f32
+  Tensor a_log;
+  Tensor dt_bias;
+  Tensor gdn_norm;
+  // attention
+  QLinear q, k, v, o;
+  Tensor q_norm;
+  Tensor k_norm;
+  // moe
+  Tensor router;  // [E, d] f32
+  std::vector<QLinear> gate, up, down;
+  QLinear sh_gate, sh_up, sh_down, sh_g;
+  GatedRes attn_hc;
+  GatedRes mlp_hc;
+  std::optional<PleW> ple;
+};
+
+} // namespace
+
+struct Model::Impl {
+  // config
+  int64_t d = 0, n_layers = 0, n_heads = 0, n_kv = 0, hd = 0, vocab = 0;
+  int64_t n_experts = 0, top_k = 0, hc = 0, lowrank = 0;
+  int64_t rope_dim = 0, n_k = 0, n_v = 0, dk = 0, dv = 0, conv_k = 0, group = 64;
+  double eps = 1e-6, rope_theta = 1e7;
+  bool gate_silu = false;
+  bool int4 = true;
+  int64_t gdn_chunk = 64;
+  std::vector<bool> full;
+  std::vector<PleCfg> ple_cfg;
+  c10::Device device{at::kCPU};
+
+  std::unordered_map<std::string, Tensor> raw;
+  bool finalized = false;
+
+  Tensor embed_q, embed_s, embed_b;
+  QLinear lm_head;
+  GatedRes mixer;
+  std::vector<Layer> layers;
+  Tensor inv_freq;
+  uint64_t device_bytes = 0;
+  uint64_t host_bytes = 0;
+  int64_t n_int4 = 0, n_dense = 0, unused = 0;
+
+  const Tensor& take_raw(const std::string& name) {
+    auto it = raw.find(name);
+    if (it == raw.end()) {
+      fail("checkpoint has no tensor " + name);
+    }
+    return it->second;
+  }
+
+  bool has(const std::string& name) const {
+    return raw.count(name) != 0;
+  }
+
+  Tensor dev(const std::string& name, at::ScalarType dtype) {
+    auto t = take_raw(name).to(dtype).to(device).contiguous();
+    device_bytes += nbytes(t);
+    return t;
+  }
+
+  QLinear linear(const std::string& prefix) {
+    const auto& q = take_raw(prefix + ".weight");
+    if (!has(prefix + ".scales")) {
+      fail(prefix + ": expected a 4-bit quantized weight");
+    }
+    QLinear l = make_qlinear(
+        q, take_raw(prefix + ".scales"), take_raw(prefix + ".biases"), group, device, int4);
+    count(l);
+    return l;
+  }
+
+  std::vector<QLinear> experts(const std::string& prefix) {
+    const auto& q = take_raw(prefix + ".weight");
+    const auto& s = take_raw(prefix + ".scales");
+    const auto& b = take_raw(prefix + ".biases");
+    std::vector<QLinear> out;
+    out.reserve(q.size(0));
+    for (int64_t e = 0; e < q.size(0); ++e) {
+      out.push_back(make_qlinear(q.select(0, e), s.select(0, e), b.select(0, e), group, device, int4));
+      count(out.back());
+    }
+    return out;
+  }
+
+  void count(const QLinear& l) {
+    device_bytes += l.bytes();
+    (l.mode == 0 ? n_dense : n_int4) += 1;
+  }
+
+  GatedRes gated(const std::string& prefix, bool combine) {
+    GatedRes g;
+    g.norm = dev(prefix + ".hc_norm.weight", at::kBFloat16);
+    g.down = linear(prefix + ".input_mix_weight_down");
+    g.up = linear(prefix + ".input_mix_weight_up");
+    g.combine = combine;
+    const int64_t want = lowrank + (combine ? hc : 0);
+    if (g.down.n != want) {
+      fail(prefix + ".input_mix_weight_down has " + std::to_string(g.down.n) +
+           " rows, expected " + std::to_string(want));
+    }
+    return g;
+  }
+
+  // conv1d weight [C, K, 1] (MLX layout) to [C, K] f32.
+  Tensor conv_weight(const std::string& name) {
+    auto w = take_raw(name);
+    if (w.dim() != 3 || w.size(2) != 1) {
+      fail(name + ": expected a depthwise [C, K, 1] weight");
+    }
+    auto t = w.select(2, 0).to(at::kFloat).to(device).contiguous();
+    device_bytes += nbytes(t);
+    return t;
+  }
+
+  void build() {
+    if (n_heads % n_kv != 0 || n_v % n_k != 0) {
+      fail("head counts do not divide");
+    }
+    embed_q = dev("model.embed_tokens.weight", at::kInt);
+    embed_s = dev("model.embed_tokens.scales", at::kBFloat16);
+    embed_b = dev("model.embed_tokens.biases", at::kBFloat16);
+    lm_head = linear("lm_head");
+    mixer = gated("model.hyper_connection_mixer", false);
+
+    std::vector<double> freqs;
+    const int64_t half = rope_dim / 2;
+    for (int64_t i = 0; i < half; ++i) {
+      freqs.push_back(std::pow(rope_theta, -2.0 * static_cast<double>(i) / rope_dim));
+    }
+    inv_freq = at::tensor(freqs, at::kDouble).to(at::kFloat).to(device);
+
+    layers.resize(n_layers);
+    for (int64_t i = 0; i < n_layers; ++i) {
+      Layer& L = layers[i];
+      const std::string p = "model.layers." + std::to_string(i);
+      L.full = full[i];
+      if (L.full) {
+        const std::string a = p + ".self_attn";
+        L.q = linear(a + ".q_proj");
+        L.k = linear(a + ".k_proj");
+        L.v = linear(a + ".v_proj");
+        L.o = linear(a + ".o_proj");
+        L.q_norm = dev(a + ".q_norm.weight", at::kBFloat16);
+        L.k_norm = dev(a + ".k_norm.weight", at::kBFloat16);
+      } else {
+        const std::string a = p + ".linear_attn";
+        L.qkv = linear(a + ".in_proj_qkv");
+        L.z = linear(a + ".in_proj_z");
+        L.b = linear(a + ".in_proj_b");
+        L.a = linear(a + ".in_proj_a");
+        L.out = linear(a + ".out_proj");
+        L.conv = conv_weight(a + ".conv1d.weight");
+        L.a_log = dev(a + ".A_log", at::kFloat);
+        L.dt_bias = dev(a + ".dt_bias", at::kBFloat16);
+        L.gdn_norm = dev(a + ".norm.weight", at::kBFloat16);
+      }
+      const std::string m = p + ".mlp";
+      L.router = dev(m + ".gate.weight", at::kFloat);
+      L.gate = experts(m + ".switch_mlp.gate_proj");
+      L.up = experts(m + ".switch_mlp.up_proj");
+      L.down = experts(m + ".switch_mlp.down_proj");
+      L.sh_gate = linear(m + ".shared_expert.gate_proj");
+      L.sh_up = linear(m + ".shared_expert.up_proj");
+      L.sh_down = linear(m + ".shared_expert.down_proj");
+      L.sh_g = linear(m + ".shared_expert_gate");
+      L.attn_hc = gated(p + ".attn_hyper_connection", true);
+      L.mlp_hc = gated(p + ".mlp_hyper_connection", true);
+    }
+
+    for (const PleCfg& c : ple_cfg) {
+      Layer& L = layers.at(c.layer);
+      const std::string p = "model.layers." + std::to_string(c.layer) + ".ple";
+      PleW w;
+      w.cfg = c;
+      const int64_t heads = (c.ngram - 1) * c.heads_per_ngram;
+      for (int64_t h = 0; h < heads; ++h) {
+        const std::string t = p + ".ple_embedding.ngram_embedding." + std::to_string(h);
+        HostTable table{take_raw(t + ".weight"), take_raw(t + ".scales"), take_raw(t + ".biases")};
+        if (table.q.size(0) != c.sizes.at(h)) {
+          fail(t + ": " + std::to_string(table.q.size(0)) + " rows, the config gives " +
+               std::to_string(c.sizes.at(h)));
+        }
+        host_bytes += nbytes(table.q) + nbytes(table.s) + nbytes(table.b);
+        w.tables.push_back(table);
+      }
+      w.key = linear(p + ".key_proj");
+      w.value = linear(p + ".value_proj");
+      w.norm_key = dev(p + ".norm_key.weight", at::kBFloat16);
+      w.norm_query = dev(p + ".norm_query.weight", at::kBFloat16);
+      w.norm_conv = dev(p + ".norm_conv.weight", at::kBFloat16);
+      w.conv = conv_weight(p + ".conv1d.weight");
+      L.ple = std::move(w);
+    }
+  }
+};
+
+namespace {
+
+struct LayerState {
+  // attention
+  Tensor k, v;  // [n_kv, cap, hd]
+  int64_t cap = 0;
+  // deltanet
+  Tensor conv;  // [K - 1, C] bf16
+  Tensor rec;   // [n_v, dv, dk] f32
+  // ple
+  Tensor ple_conv;  // [state_len, hc * d] bf16
+  std::vector<int64_t> ple_prev;
+};
+
+} // namespace
+
+struct State::Impl {
+  // The model this state belongs to; it outlives the state (Rust keeps both).
+  const Model::Impl* model = nullptr;
+  std::vector<LayerState> layers;
+  int64_t len = 0;
+  // Set while a forward runs: an error mid-way leaves the caches inconsistent.
+  bool poisoned = false;
+
+  void reset(const Model::Impl& m) {
+    model = &m;
+    layers.assign(m.n_layers, LayerState{});
+    len = 0;
+    poisoned = false;
+    auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
+    auto f32 = at::TensorOptions().dtype(at::kFloat).device(m.device);
+    for (int64_t i = 0; i < m.n_layers; ++i) {
+      const Layer& L = m.layers[i];
+      LayerState& s = layers[i];
+      if (!L.full) {
+        s.conv = at::zeros({m.conv_k - 1, L.conv.size(0)}, bf);
+        s.rec = at::zeros({m.n_v, m.dv, m.dk}, f32);
+      }
+      if (L.ple) {
+        const PleCfg& c = L.ple->cfg;
+        s.ple_conv = at::zeros({c.state_len, m.hc * m.d}, bf);
+        s.ple_prev.assign(c.ngram - 1, c.eos);
+      }
+    }
+  }
+};
+
+Model::Model(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Model::~Model() = default;
+Model::Impl& Model::impl() {
+  return *impl_;
+}
+const Model::Impl& Model::impl() const {
+  return *impl_;
+}
+
+State::State(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+State::~State() = default;
+State::Impl& State::impl() {
+  return *impl_;
+}
+const State::Impl& State::impl() const {
+  return *impl_;
+}
+
+namespace {
+
+using MI = Model::Impl;
+
+// Depthwise causal conv over [L, C] input with weight [C, K]: S rows of output,
+// accumulated in f32.
+Tensor depthwise(const Tensor& in, const Tensor& w, int64_t dilation, int64_t rows) {
+  auto inf = in.to(at::kFloat);
+  Tensor acc;
+  for (int64_t j = 0; j < w.size(1); ++j) {
+    auto term = inf.narrow(0, j * dilation, rows) * w.select(1, j);
+    acc = j == 0 ? term : acc + term;
+  }
+  return acc;
+}
+
+std::pair<Tensor, Tensor> gated_residual(const MI& m, const GatedRes& g, const Tensor& hyper) {
+  const int64_t S = hyper.size(0);
+  auto normed = rms_group(hyper, g.norm, m.d, m.eps);
+  auto down = g.down(normed);
+  auto w = at::silu(down.narrow(-1, 0, m.lowrank) / m.hc);
+  w = at::sigmoid(g.up(w)).view({S, m.hc, m.d});
+  auto mixed = (w * normed.view({S, m.hc, m.d})).mean(1);
+  Tensor inject;
+  if (g.combine) {
+    inject = 2 * at::sigmoid(down.narrow(-1, m.lowrank, m.hc) / m.hc);
+  }
+  return {mixed, inject};
+}
+
+Tensor inject_add(const MI& m, const Tensor& hyper, const Tensor& x, const Tensor& inject) {
+  const int64_t S = hyper.size(0);
+  return hyper + (x.unsqueeze(1) * inject.unsqueeze(2)).reshape({S, m.hc * m.d});
+}
+
+Tensor rope(const MI& m, const Tensor& x, int64_t offset) {
+  // x [H, S, hd]; non-traditional RoPE on the first rope_dim lanes.
+  const int64_t S = x.size(1);
+  const int64_t half = m.rope_dim / 2;
+  auto pos = at::arange(offset, offset + S, at::TensorOptions().dtype(at::kFloat).device(m.device));
+  auto ang = pos.unsqueeze(1) * m.inv_freq.unsqueeze(0);
+  auto c = ang.cos();
+  auto s = ang.sin();
+  auto xr = x.narrow(-1, 0, m.rope_dim).to(at::kFloat);
+  auto x1 = xr.narrow(-1, 0, half);
+  auto x2 = xr.narrow(-1, half, half);
+  auto o = at::cat({x1 * c - x2 * s, x1 * s + x2 * c}, -1).to(x.scalar_type());
+  if (m.rope_dim == m.hd) {
+    return o;
+  }
+  return at::cat({o, x.narrow(-1, m.rope_dim, m.hd - m.rope_dim)}, -1);
+}
+
+void kv_append(const MI& m, LayerState& st, const Tensor& k, const Tensor& v, int64_t len) {
+  const int64_t S = k.size(1);
+  const int64_t need = len + S;
+  if (need > st.cap) {
+    int64_t cap = std::max<int64_t>(need, st.cap * 2);
+    cap = (std::max<int64_t>(cap, 256) + 255) / 256 * 256;
+    auto nk = at::empty({m.n_kv, cap, m.hd}, k.options());
+    auto nv = at::empty({m.n_kv, cap, m.hd}, v.options());
+    if (len > 0) {
+      nk.narrow(1, 0, len).copy_(st.k.narrow(1, 0, len));
+      nv.narrow(1, 0, len).copy_(st.v.narrow(1, 0, len));
+    }
+    st.k = nk;
+    st.v = nv;
+    st.cap = cap;
+  }
+  st.k.narrow(1, len, S).copy_(k);
+  st.v.narrow(1, len, S).copy_(v);
+}
+
+Tensor attention(const MI& m, const Layer& L, LayerState& st, const Tensor& x, int64_t offset) {
+  const int64_t S = x.size(0);
+  const int64_t H = m.n_heads;
+  auto qg = L.q(x).view({S, H, 2 * m.hd});
+  auto q = qg.narrow(-1, 0, m.hd);
+  auto gate = qg.narrow(-1, m.hd, m.hd).reshape({S, H * m.hd});
+  q = rms_w(q, L.q_norm, m.eps).transpose(0, 1);
+  auto k = rms_w(L.k(x).view({S, m.n_kv, m.hd}), L.k_norm, m.eps).transpose(0, 1);
+  auto v = L.v(x).view({S, m.n_kv, m.hd}).transpose(0, 1);
+  q = rope(m, q, offset);
+  k = rope(m, k, offset);
+  kv_append(m, st, k, v, offset);
+
+  const int64_t T = offset + S;
+  auto Q = q.unsqueeze(0);
+  auto K = st.k.narrow(1, 0, T).unsqueeze(0);
+  auto V = st.v.narrow(1, 0, T).unsqueeze(0);
+  std::optional<Tensor> mask;
+  bool causal = false;
+  if (S > 1) {
+    if (offset == 0) {
+      causal = true;
+    } else {
+      auto opts = at::TensorOptions().dtype(at::kLong).device(m.device);
+      auto qi = at::arange(S, opts).unsqueeze(1) + offset;
+      auto kj = at::arange(T, opts).unsqueeze(0);
+      mask = kj <= qi;
+    }
+  }
+  const double scale = 1.0 / std::sqrt(static_cast<double>(m.hd));
+  const bool gqa = m.n_kv != H;
+  Tensor out;
+  if (gqa && m.device.is_mps()) {
+    const int64_t g = H / m.n_kv;
+    out = at::scaled_dot_product_attention(
+        Q, K.repeat_interleave(g, 1), V.repeat_interleave(g, 1), mask, 0.0, causal, scale, false);
+  } else {
+    out = at::scaled_dot_product_attention(Q, K, V, mask, 0.0, causal, scale, gqa);
+  }
+  out = out.squeeze(0).transpose(0, 1).reshape({S, H * m.hd});
+  return L.o(out * at::sigmoid(gate));
+}
+
+/// Extends shorter than this run the token-by-token recurrence.
+constexpr int64_t kMinChunkedTokens = 8;
+
+/// The gated delta rule over S tokens in chunks of C (the WY form of
+/// fla's chunk_gated_delta_rule / transformers' torch_chunk_gated_delta_rule),
+/// all in f32. Same recurrence as the loop in gdn(): per head, with the state
+/// St = s^T [dk, dv], St <- g St (I - b k k^T) + b k v^T and y = St^T q.
+/// Within a chunk the intra-chunk dependencies are one triangular solve;
+/// across chunks the state is carried as in the recurrence, so the sequential
+/// work is S / C steps instead of S.
+///   s     [H, dv, dk]  recurrent state, updated in place
+///   q, k  [S, H, dk];  v [S, H, dv];  beta, lg (log decay) [S, H]
+/// Returns y [S, H, dv].
+Tensor gdn_chunked(
+    Tensor& s,
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& beta,
+    const Tensor& lg,
+    int64_t C) {
+  const int64_t S = q.size(0), H = q.size(1), dk = q.size(2), dv = v.size(2);
+  const int64_t N = (S + C - 1) / C, pad = N * C - S;
+  // [S, H, ...] -> [H, N, C, ...]; padded tokens have k = v = beta = 0 and
+  // log decay 0, so they leave the state untouched.
+  auto chunks = [&](const Tensor& t) {
+    auto x = t.transpose(0, 1);
+    if (pad > 0) {
+      std::vector<int64_t> p(2 * (x.dim() - 1), 0);
+      p.back() = pad;  // the last pair pads dim 1 at its end
+      x = at::constant_pad_nd(x, p, 0);
+    }
+    std::vector<int64_t> shape{H, N, C};
+    for (int64_t d = 2; d < x.dim(); ++d) {
+      shape.push_back(x.size(d));
+    }
+    return x.contiguous().view(shape);
+  };
+  auto qc = chunks(q), kc = chunks(k), vc = chunks(v);
+  auto bc = chunks(beta), gc = chunks(lg);
+  auto G = gc.cumsum(-1);  // [H, N, C] cumulative log decay
+  // decay[i, j] = exp(G_i - G_j) for j <= i, else 0 (tril before exp: no inf).
+  auto decay = (G.unsqueeze(-1) - G.unsqueeze(-2)).tril().exp().tril();
+  auto kb = kc * bc.unsqueeze(-1);
+  auto vb = vc * bc.unsqueeze(-1);
+  auto eye = at::eye(C, q.options());
+  auto a = (at::matmul(kb, kc.transpose(-1, -2)) * decay).tril(-1);
+  auto T = at::linalg_solve_triangular(eye + a, eye.expand_as(a), /*upper=*/false,
+                                       /*left=*/true, /*unitriangular=*/true);
+  auto u = at::matmul(T, vb);                                // [H, N, C, dv]
+  auto w = at::matmul(T, kb * G.exp().unsqueeze(-1));        // [H, N, C, dk]
+  auto qk = (at::matmul(qc, kc.transpose(-1, -2)) * decay);  // lower incl. diagonal
+  auto qg = qc * G.exp().unsqueeze(-1);
+  auto St = s.transpose(-1, -2).contiguous();  // [H, dk, dv]
+  std::vector<Tensor> outs;
+  outs.reserve(N);
+  for (int64_t n = 0; n < N; ++n) {
+    auto vnew = u.select(1, n) - at::matmul(w.select(1, n), St);  // [H, C, dv]
+    outs.push_back(at::matmul(qg.select(1, n), St) + at::matmul(qk.select(1, n), vnew));
+    auto Gn = G.select(1, n);          // [H, C]
+    auto last = Gn.narrow(-1, C - 1, 1);  // [H, 1]
+    auto kd = kc.select(1, n) * (last - Gn).exp().unsqueeze(-1);
+    St = St * last.exp().unsqueeze(-1) + at::matmul(kd.transpose(-1, -2), vnew);
+  }
+  s.copy_(St.transpose(-1, -2));
+  auto y = at::stack(outs, 1).view({H, N * C, dv}).narrow(1, 0, S);
+  return y.transpose(0, 1).contiguous();  // [S, H, dv]
+}
+
+Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x) {
+  const int64_t S = x.size(0);
+  const int64_t key_dim = m.n_k * m.dk;
+  const int64_t value_dim = m.n_v * m.dv;
+  auto mixed = L.qkv(x);
+  auto z = L.z(x).view({S, m.n_v, m.dv});
+  auto b = L.b(x);
+  auto a = L.a(x);
+
+  auto conv_in = at::cat({st.conv, mixed}, 0);
+  st.conv = conv_in.narrow(0, S, m.conv_k - 1).clone();
+  auto co = at::silu(depthwise(conv_in, L.conv, 1, S).to(at::kBFloat16));
+
+  auto q = co.narrow(-1, 0, key_dim).reshape({S, m.n_k, m.dk});
+  auto k = co.narrow(-1, key_dim, key_dim).reshape({S, m.n_k, m.dk});
+  auto v = co.narrow(-1, 2 * key_dim, value_dim).reshape({S, m.n_v, m.dv});
+
+  // normalize_qk: the reference l2norm eps folded into rms_norm's mean.
+  const double inv = 1.0 / std::sqrt(static_cast<double>(m.dk));
+  const double rms_eps = 1e-6 * inv * inv;
+  q = rms(q, rms_eps) * (inv * inv);
+  k = rms(k, rms_eps) * inv;
+
+  auto beta = at::sigmoid(b).to(at::kFloat);
+  // softplus in bf16 (MLX logaddexp on a bf16 array), then f32.
+  auto sp = at::softplus((a + L.dt_bias).to(at::kFloat)).to(at::kBFloat16).to(at::kFloat);
+  auto lg = -at::exp(L.a_log).unsqueeze(0) * sp;  // log decay [S, n_v]
+  auto g = at::exp(lg);
+
+  const int64_t rep = m.n_v / m.n_k;
+  auto qf = q.repeat_interleave(rep, 1).to(at::kFloat);
+  auto kf = k.repeat_interleave(rep, 1).to(at::kFloat);
+  auto vf = v.to(at::kFloat);
+
+  Tensor& s = st.rec;
+  Tensor y;
+  if (m.gdn_chunk > 0 && S >= kMinChunkedTokens) {
+    y = gdn_chunked(s, qf, kf, vf, beta, lg, m.gdn_chunk).to(at::kBFloat16);
+  } else {
+    std::vector<Tensor> ys;
+    ys.reserve(S);
+    for (int64_t t = 0; t < S; ++t) {
+      s.mul_(g[t].view({m.n_v, 1, 1}));
+      auto kt = kf[t];
+      auto kv_mem = at::bmm(s, kt.unsqueeze(-1)).squeeze(-1);
+      auto delta = (vf[t] - kv_mem) * beta[t].unsqueeze(-1);
+      s.add_(delta.unsqueeze(-1) * kt.unsqueeze(1));
+      ys.push_back(at::bmm(s, qf[t].unsqueeze(-1)).squeeze(-1));
+    }
+    y = at::stack(ys, 0).to(at::kBFloat16);  // [S, n_v, dv]
+  }
+
+  auto o = rms_w(y, L.gdn_norm, m.eps);
+  auto act = m.gate_silu ? at::silu(z.to(at::kFloat)) : at::sigmoid(z.to(at::kFloat));
+  o = (o.to(at::kFloat) * act).to(at::kBFloat16);
+  return L.out(o.reshape({S, value_dim}));
+}
+
+Tensor expert(const Layer& L, int64_t e, const Tensor& x) {
+  return L.down[e](at::silu(L.gate[e](x)) * L.up[e](x));
+}
+
+Tensor moe(const MI& m, const Layer& L, const Tensor& x) {
+  const int64_t S = x.size(0);
+  const int64_t k = m.top_k;
+  auto logits = at::matmul(x.to(at::kFloat), L.router.t());
+  auto top = logits.topk(k, -1);
+  auto w = at::softmax(std::get<0>(top), -1);
+  auto idx = std::get<1>(top).to(at::kCPU).contiguous();
+  const int64_t* ip = idx.data_ptr<int64_t>();
+  auto acc = at::zeros({S, m.d}, x.options().dtype(at::kFloat));
+  if (S == 1) {
+    for (int64_t j = 0; j < k; ++j) {
+      acc.add_(expert(L, ip[j], x).to(at::kFloat) * w.narrow(1, j, 1));
+    }
+  } else {
+    std::vector<std::vector<int64_t>> rows(m.n_experts), flat(m.n_experts);
+    for (int64_t s = 0; s < S; ++s) {
+      for (int64_t j = 0; j < k; ++j) {
+        const int64_t e = ip[s * k + j];
+        rows[e].push_back(s);
+        flat[e].push_back(s * k + j);
+      }
+    }
+    auto wf = w.reshape({-1});
+    for (int64_t e = 0; e < m.n_experts; ++e) {
+      if (rows[e].empty()) {
+        continue;
+      }
+      auto r = at::tensor(rows[e], at::kLong).to(m.device);
+      auto f = at::tensor(flat[e], at::kLong).to(m.device);
+      auto y = expert(L, e, x.index_select(0, r)).to(at::kFloat);
+      acc.index_add_(0, r, y * wf.index_select(0, f).unsqueeze(1));
+    }
+  }
+  auto out = acc.to(at::kBFloat16);
+  auto shared = L.sh_down(at::silu(L.sh_gate(x)) * L.sh_up(x));
+  return out + at::sigmoid(L.sh_g(x)) * shared;
+}
+
+Tensor ple_forward(
+    const MI& m,
+    const PleW& p,
+    LayerState& st,
+    const Tensor& hidden,
+    const std::vector<int64_t>& ids) {
+  const PleCfg& c = p.cfg;
+  const int64_t n = c.ngram;
+  const int64_t S = static_cast<int64_t>(ids.size());
+  const int64_t heads = (n - 1) * c.heads_per_ngram;
+
+  std::vector<int64_t> hist = st.ple_prev;
+  hist.insert(hist.end(), ids.begin(), ids.end());
+  // tokens[s][t]: x[t - s] for the new positions; older than an EOS reads EOS.
+  std::vector<std::vector<int64_t>> toks(n, std::vector<int64_t>(S));
+  for (int64_t t = 0; t < S; ++t) {
+    toks[0][t] = hist[n - 1 + t];
+    toks[1][t] = hist[n - 2 + t];
+  }
+  for (int64_t s = 2; s < n; ++s) {
+    for (int64_t t = 0; t < S; ++t) {
+      toks[s][t] = toks[s - 1][t] == c.eos ? c.eos : hist[n - 1 - s + t];
+    }
+  }
+  std::vector<std::vector<int64_t>> rows(heads, std::vector<int64_t>(S));
+  for (int64_t t = 0; t < S; ++t) {
+    int64_t mixed = toks[0][t] * c.mults[0];
+    for (int64_t s = 1; s < n; ++s) {
+      mixed ^= toks[s][t] * c.mults[s];
+      for (int64_t h = 0; h < c.heads_per_ngram; ++h) {
+        const int64_t head = (s - 1) * c.heads_per_ngram + h;
+        rows[head][t] = mixed % c.sizes[head];
+      }
+    }
+  }
+  std::vector<Tensor> parts;
+  parts.reserve(heads);
+  for (int64_t h = 0; h < heads; ++h) {
+    auto r = at::tensor(rows[h], at::kLong);
+    const HostTable& tab = p.tables[h];
+    parts.push_back(dequant(
+                        tab.q.index_select(0, r),
+                        tab.s.index_select(0, r),
+                        tab.b.index_select(0, r),
+                        m.group)
+                        .to(at::kBFloat16));
+  }
+  auto emb = at::cat(parts, -1).to(m.device);
+  st.ple_prev.assign(hist.end() - (n - 1), hist.end());
+
+  auto key = rms_group(p.key(emb), p.norm_key, m.d, m.eps).view({S, m.hc, m.d});
+  auto value = p.value(emb);
+  auto query = rms_group(hidden, p.norm_query, m.d, m.eps).view({S, m.hc, m.d});
+  auto gate = (key * query).sum(-1, true) / std::sqrt(static_cast<double>(m.d));
+  gate = at::sqrt(at::clamp_min(gate.abs(), 1e-6)) * gate.sign();
+  auto gated = (at::sigmoid(gate) * value.unsqueeze(1)).reshape({S, m.hc * m.d});
+
+  auto full = at::cat({st.ple_conv, rms_group(gated, p.norm_conv, m.d, m.eps)}, 0);
+  st.ple_conv = full.narrow(0, full.size(0) - c.state_len, c.state_len).clone();
+  auto conv = depthwise(full, p.conv, n, S).to(at::kBFloat16);
+  return gated + at::silu(conv);
+}
+
+Tensor layer_forward(
+    const MI& m,
+    const Layer& L,
+    LayerState& st,
+    Tensor h,
+    const std::vector<int64_t>& ids,
+    int64_t offset) {
+  if (L.ple) {
+    h = h + ple_forward(m, *L.ple, st, h, ids);
+  }
+  auto [x, inject] = gated_residual(m, L.attn_hc, h);
+  x = L.full ? attention(m, L, st, x, offset) : gdn(m, L, st, x);
+  h = inject_add(m, h, x, inject);
+  auto [y, inject2] = gated_residual(m, L.mlp_hc, h);
+  return inject_add(m, h, moe(m, L, y), inject2);
+}
+
+} // namespace
+
+rust::String torch_version() {
+  return rust::String(TORCH_VERSION);
+}
+
+bool cuda_available() {
+  try {
+    try_load_cuda();
+    return at::hasCUDA();
+  } catch (...) {
+    return false;
+  }
+}
+
+bool mps_available() {
+  try {
+    return at::hasMPS();
+  } catch (...) {
+    return false;
+  }
+}
+
+Status model_new(const ModelConfig& cfg, rust::Str device, std::unique_ptr<Model>& out) {
+  return guarded([&] {
+    if (cfg.bits != 4) {
+      fail("only 4-bit affine checkpoints are supported, got " + std::to_string(cfg.bits) + " bits");
+    }
+    auto impl = std::make_unique<Model::Impl>();
+    impl->device = parse_device(std::string(device));
+    impl->d = cfg.hidden;
+    impl->n_layers = cfg.n_layers;
+    impl->n_heads = cfg.n_heads;
+    impl->n_kv = cfg.n_kv_heads;
+    impl->hd = cfg.head_dim;
+    impl->vocab = cfg.vocab;
+    impl->eps = cfg.eps;
+    impl->n_experts = cfg.n_experts;
+    impl->top_k = cfg.top_k;
+    impl->hc = cfg.hc;
+    impl->lowrank = cfg.lowrank;
+    impl->rope_theta = cfg.rope_theta;
+    impl->rope_dim = cfg.rope_dim;
+    impl->n_k = cfg.lin_key_heads;
+    impl->n_v = cfg.lin_value_heads;
+    impl->dk = cfg.lin_key_dim;
+    impl->dv = cfg.lin_value_dim;
+    impl->conv_k = cfg.lin_conv_kernel;
+    impl->gate_silu = cfg.gate_silu;
+    impl->group = cfg.group_size;
+    impl->int4 = cfg.int4;
+    impl->gdn_chunk = cfg.gdn_chunk;
+    if (cfg.full_attention.size() != cfg.n_layers) {
+      fail("full_attention has " + std::to_string(cfg.full_attention.size()) + " entries for " +
+           std::to_string(cfg.n_layers) + " layers");
+    }
+    impl->full.assign(cfg.full_attention.begin(), cfg.full_attention.end());
+    for (const PleSite& site : cfg.ple) {
+      PleCfg c;
+      c.layer = site.layer;
+      c.conv_kernel = site.conv_kernel;
+      c.state_len = site.state_len;
+      c.ngram = site.ngram_size;
+      c.heads_per_ngram = site.heads_per_ngram;
+      c.head_dim = site.head_dim;
+      c.sizes.assign(site.vocab_sizes.begin(), site.vocab_sizes.end());
+      c.mults.assign(site.multipliers.begin(), site.multipliers.end());
+      c.eos = site.eos;
+      if (c.ngram < 2 || static_cast<int64_t>(c.mults.size()) != c.ngram ||
+          static_cast<int64_t>(c.sizes.size()) != (c.ngram - 1) * c.heads_per_ngram) {
+        fail("inconsistent n-gram config on layer " + std::to_string(c.layer));
+      }
+      impl->ple_cfg.push_back(std::move(c));
+    }
+    out = std::make_unique<Model>(std::move(impl));
+  });
+}
+
+Status model_add_tensor(
+    Model& model,
+    rust::Str name,
+    rust::Str dtype,
+    rust::Slice<const int64_t> shape,
+    rust::Slice<const uint8_t> data) {
+  return guarded([&] {
+    auto& m = model.impl();
+    if (m.finalized) {
+      fail("model already finalized");
+    }
+    const auto type = parse_dtype(std::string(dtype));
+    std::vector<int64_t> dims(shape.begin(), shape.end());
+    int64_t numel = 1;
+    for (int64_t d : dims) {
+      numel *= d;
+    }
+    const auto expect = static_cast<size_t>(numel) * c10::elementSize(type);
+    if (expect != data.size()) {
+      fail(std::string(name) + ": " + std::to_string(data.size()) + " bytes for " +
+           std::to_string(expect) + " expected");
+    }
+    auto t = at::from_blob(
+        const_cast<uint8_t*>(data.data()), dims, at::TensorOptions().dtype(type).device(at::kCPU));
+    m.raw[std::string(name)] = t;
+  });
+}
+
+void model_set_gdn_chunk(Model& model, uint32_t chunk) {
+  model.impl().gdn_chunk = chunk;
+}
+
+Status model_finalize(Model& model) {
+  return guarded([&] {
+    auto& m = model.impl();
+    if (m.finalized) {
+      fail("model already finalized");
+    }
+    m.build();
+    // The PLE tables stay borrowed through HostTable; everything else was
+    // copied to the device.
+    m.unused = static_cast<int64_t>(m.raw.size());
+    m.raw.clear();
+    m.finalized = true;
+  });
+}
+
+rust::String model_device(const Model& model) {
+  return rust::String(model.impl().device.str());
+}
+
+uint64_t model_device_bytes(const Model& model) {
+  return model.impl().device_bytes;
+}
+
+rust::String model_summary(const Model& model) {
+  const auto& m = model.impl();
+  std::ostringstream s;
+  s << "device=" << m.device.str() << " torch=" << TORCH_VERSION << " layers=" << m.n_layers
+    << " int4_linears=" << m.n_int4 << " dense_linears=" << m.n_dense
+    << " device_mb=" << (m.device_bytes >> 20) << " host_ple_mb=" << (m.host_bytes >> 20)
+    << " checkpoint_tensors=" << m.unused;
+  return rust::String(s.str());
+}
+
+Status state_new(const Model& model, std::unique_ptr<State>& out) {
+  return guarded([&] {
+    const auto& m = model.impl();
+    if (!m.finalized) {
+      fail("model not finalized");
+    }
+    auto impl = std::make_unique<State::Impl>();
+    impl->reset(m);
+    out = std::make_unique<State>(std::move(impl));
+  });
+}
+
+void state_reset(State& state) {
+  auto& s = state.impl();
+  c10::InferenceMode guard;
+  s.reset(*s.model);
+}
+
+uint64_t state_len(const State& state) {
+  return static_cast<uint64_t>(state.impl().len);
+}
+
+Status forward(
+    const Model& model,
+    State& state,
+    rust::Slice<const uint32_t> tokens,
+    bool want_logits,
+    rust::Vec<float>& logits,
+    uint32_t& argmax) {
+  return guarded([&] {
+    const auto& m = model.impl();
+    auto& st = state.impl();
+    if (!m.finalized) {
+      fail("model not finalized");
+    }
+    if (tokens.empty()) {
+      fail("forward needs at least one token");
+    }
+    if (st.model != &m) {
+      fail("state belongs to another model");
+    }
+    if (st.poisoned) {
+      fail("state was left inconsistent by an earlier error; reset it");
+    }
+    const int64_t S = static_cast<int64_t>(tokens.size());
+    std::vector<int64_t> ids;
+    ids.reserve(S);
+    for (uint32_t t : tokens) {
+      if (static_cast<int64_t>(t) >= m.vocab) {
+        fail("token " + std::to_string(t) + " is outside the vocabulary");
+      }
+      ids.push_back(t);
+    }
+    st.poisoned = true;
+    const int64_t offset = st.len;
+    auto ids_t = at::tensor(ids, at::kLong).to(m.device);
+    auto h = dequant(
+                 m.embed_q.index_select(0, ids_t),
+                 m.embed_s.index_select(0, ids_t),
+                 m.embed_b.index_select(0, ids_t),
+                 m.group)
+                 .to(at::kBFloat16);
+    h = h.repeat({1, m.hc});
+    for (int64_t i = 0; i < m.n_layers; ++i) {
+      h = layer_forward(m, m.layers[i], st.layers[i], h, ids, offset);
+    }
+    auto x = gated_residual(m, m.mixer, h.narrow(0, S - 1, 1)).first;
+    auto lg = m.lm_head(x).to(at::kFloat).reshape({-1});
+    argmax = static_cast<uint32_t>(lg.argmax().item<int64_t>());
+    if (want_logits) {
+      auto host = lg.to(at::kCPU).contiguous();
+      const float* p = host.data_ptr<float>();
+      logits.clear();
+      logits.reserve(host.numel());
+      for (int64_t i = 0; i < host.numel(); ++i) {
+        logits.push_back(p[i]);
+      }
+    }
+    st.len = offset + S;
+    st.poisoned = false;
+  });
+}
+
+Status selftest_int4(rust::Str device) {
+  std::string message;
+  auto status = guarded([&] {
+    const auto dev = parse_device(std::string(device));
+    const int64_t n = 200, k = 512, group = 64;
+    auto gen = at::make_generator<at::CPUGeneratorImpl>(1234);
+    auto q = at::randint(
+        std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max(), {n, k / 8}, gen, at::TensorOptions().dtype(at::kInt));
+    auto s = (at::rand({n, k / group}, gen) * 0.02 + 0.001).to(at::kBFloat16);
+    auto b = (at::randn({n, k / group}, gen) * 0.05).to(at::kBFloat16);
+    auto x = at::randn({5, k}, gen).to(at::kBFloat16);
+    auto packed = make_qlinear(q, s, b, group, dev, true);
+    if (packed.mode == 0) {
+      fail("int4 pack not used for an eligible shape");
+    }
+    auto dense = make_qlinear(q, s, b, group, dev, false);
+    auto ref = at::matmul(x.to(at::kFloat), dequant(q, s, b, group).t());
+    auto y4 = packed(x.to(dev)).to(at::kCPU).to(at::kFloat);
+    auto yd = dense(x.to(dev)).to(at::kCPU).to(at::kFloat);
+    const double scale = ref.abs().max().item<double>();
+    const double e4 = (y4 - ref).abs().max().item<double>() / scale;
+    const double ed = (yd - ref).abs().max().item<double>() / scale;
+    std::ostringstream o;
+    o << "int4_rel=" << e4 << " dense_rel=" << ed;
+    message = o.str();
+    if (!(e4 < 2e-2) || !(ed < 2e-2)) {
+      throw std::runtime_error("int4 selftest out of tolerance: " + message);
+    }
+  });
+  if (status.code == kOk) {
+    status.message = rust::String(message);
+  }
+  return status;
+}
+
+} // namespace tachyon_torch
