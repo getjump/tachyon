@@ -110,22 +110,8 @@ It is optional and does not carry the engine: it uses the `tachyon-cli` it
 finds, or downloads and checks the engine of its own version (Preferences,
 Engine). Build and usage: `rust/tachyon-desktop/README.md`.
 
-## Install script
-
-`curl -fsSL https://tachyon.getjump.me/install.sh | sh` installs the engine
-of the latest release for macOS or Linux: it checks the archive against the
-release's `SHA256SUMS`, unpacks it into `~/.local/share/tachyon/VERSION`,
-points `current` at it, links `tachyon-cli` and `tachyon-worker` into
-`~/.local/bin` and removes older versions. `sh -s -- --desktop` also puts
-`Tachyon.app` into `/Applications` (or `~/Applications`). Files fetched this
-way carry no quarantine flag, so macOS runs them without a Gatekeeper prompt.
-
-| variable | default | what |
-|---|---|---|
-| `TACHYON_VERSION` | latest release | version to install, e.g. `0.1.0` |
-| `TACHYON_PREFIX` | `~/.local/share/tachyon` | where versions are unpacked |
-| `TACHYON_BIN_DIR` | `~/.local/bin` | where the binaries are linked |
-| `TACHYON_DOWNLOAD_BASE` | GitHub release downloads | a mirror with `vVERSION/FILE` paths; needs `TACHYON_VERSION` |
+Prebuilt engine and app, and the install script's options
+(`--cli`, `--desktop`, `TACHYON_*` variables): [Install](INSTALL.md).
 
 ## On demand
 

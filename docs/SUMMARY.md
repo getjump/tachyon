@@ -4,6 +4,7 @@
 
 # Using tachyon
 
+- [Install](INSTALL.md)
 - [Running](RUN.md)
 - [Configuration](CONFIG.md)
 - [HTTP API](API.md)

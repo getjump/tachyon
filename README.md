@@ -75,28 +75,31 @@ one process, token-hash parity, no swap.
 
 ## Install
 
-macOS and Linux, into `~/.local` (add `--desktop` on macOS for the app):
+Two parts; take either or both. The engine (CLI) is the server everything
+talks to. The desktop app is a tray app that manages models and the server;
+on first start it downloads the engine itself if there is none.
+
+Engine, macOS and Linux:
 
 ```bash
 curl -fsSL https://tachyon.getjump.me/install.sh | sh
-```
-
-Homebrew:
-
-```bash
+# or
 brew install getjump/tap/tachyon
 ```
 
-Each [release](https://github.com/getjump/tachyon/releases) carries archives
-for Apple Silicon (MLX and CPU backends, MLX bundled in `lib/`) and for Linux,
-Windows and Intel Macs (CPU backend), the desktop app for macOS, Windows and
-Linux, with `SHA256SUMS`, minisign signatures and build provenance
-(`gh attestation verify <archive> --repo getjump/tachyon`). Unpack an archive
-and run `bin/tachyon-cli serve`. The desktop app is optional: it installs the
-engine of its own version when none is found and updates itself. The macOS
-builds are not notarized: the install script and Homebrew run them as they
-are, a downloaded .dmg needs Open Anyway in System Settings, Privacy &
-Security. To build from source instead:
+Desktop app, Apple Silicon Mac or x86_64 Linux:
+
+```bash
+curl -fsSL https://tachyon.getjump.me/install.sh | sh -s -- --desktop
+```
+
+Windows, and every file by hand: the
+[latest release](https://github.com/getjump/tachyon/releases/latest) carries
+the engine archives (MLX on Apple Silicon, the CPU backend elsewhere), the
+desktop installers (`.dmg`, `.msi`, `-setup.exe`, `.deb`, `.rpm`,
+`.AppImage`), `SHA256SUMS`, minisign signatures and build provenance.
+[docs/INSTALL.md](docs/INSTALL.md) has the table per platform and the install
+script's options. To build from source instead:
 
 ## Build and run
 

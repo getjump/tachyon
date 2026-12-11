@@ -15,6 +15,8 @@ change between releases.
 
 ## Start here
 
+- [Install](INSTALL.md): the engine (CLI), the desktop app, or both, per
+  platform.
 - [Running](RUN.md): get the model, build or download a release, serve, point a
   client at it.
 - [Configuration](CONFIG.md): every flag and environment variable.
