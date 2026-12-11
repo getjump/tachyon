@@ -123,10 +123,12 @@ impl DeviceSampler {
     ) -> Result<(), Error> {
         self.params.presence_penalty = presence;
         self.params.frequency_penalty = frequency;
-        if self.params.history && self.penalized() && self.counts.is_none() {
-            if let Some(width) = self.width {
-                self.counts = Some(self.host_counts(width, in_flight)?);
-            }
+        if self.params.history
+            && self.penalized()
+            && self.counts.is_none()
+            && let Some(width) = self.width
+        {
+            self.counts = Some(self.host_counts(width, in_flight)?);
         }
         Ok(())
     }

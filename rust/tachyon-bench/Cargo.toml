@@ -17,3 +17,9 @@ tachyon-serve = { workspace = true, features = ["mlx"] }
 tachyon-mlx.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Bench programs: index loops walk several arrays in step, and result tables
+# are tuples.
+[lints.clippy]
+needless_range_loop = "allow"
+type_complexity = "allow"

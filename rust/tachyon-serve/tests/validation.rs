@@ -126,14 +126,13 @@ async fn max_completion_tokens_wins_over_max_tokens() {
             continue;
         }
         let chunk: serde_json::Value = serde_json::from_str(data).unwrap();
-        if let Some(choices) = chunk["choices"].as_array() {
-            if choices
+        if let Some(choices) = chunk["choices"].as_array()
+            && choices
                 .first()
                 .and_then(|c| c["delta"]["content"].as_str())
                 .is_some_and(|c| !c.is_empty())
-            {
-                content_chunks += 1;
-            }
+        {
+            content_chunks += 1;
         }
     }
     assert_eq!(content_chunks, 2);

@@ -41,14 +41,14 @@ impl AlignedBuf {
                     0,
                 )
             };
-            if raw != libc::MAP_FAILED {
-                if let Some(ptr) = NonNull::new(raw.cast::<u8>()) {
-                    return Self {
-                        ptr,
-                        len,
-                        mapped: true,
-                    };
-                }
+            if raw != libc::MAP_FAILED
+                && let Some(ptr) = NonNull::new(raw.cast::<u8>())
+            {
+                return Self {
+                    ptr,
+                    len,
+                    mapped: true,
+                };
             }
         }
         let layout = Layout::from_size_align(len, ALIGN).expect("aligned layout");

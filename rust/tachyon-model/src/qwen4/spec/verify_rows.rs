@@ -423,7 +423,7 @@ impl RowKernels {
 /// `qmv_fast` for one row when the input is a multiple of 512 and the output
 /// of 8.
 pub(crate) fn rows_qmv_supported(l: &QuantLinear) -> bool {
-    qmv_rows_supported(l) && l.weight.shape()[0] % 8 == 0
+    qmv_rows_supported(l) && l.weight.shape()[0].is_multiple_of(8)
 }
 
 /// `l.forward(x)` for `x` `[1, rows, in]`, each row with the one-row bits.
@@ -536,8 +536,8 @@ impl Model {
                     && e.mode == "affine"
                     && e.scales.dtype() == "bfloat16"
                     && e.biases.as_ref().is_some_and(|b| b.dtype() == "bfloat16")
-                    && k % 512 == 0
-                    && n % 8 == 0;
+                    && k.is_multiple_of(512)
+                    && n.is_multiple_of(8);
                 if let (true, Some(b)) = (ok, e.biases.as_ref()) {
                     return rk.qmv_arrays(&e.weight, &e.scales, b, mixed);
                 }

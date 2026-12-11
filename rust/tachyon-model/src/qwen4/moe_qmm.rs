@@ -617,7 +617,7 @@ mod tests {
             let mut picked: Vec<u32> = Vec::with_capacity(top_k);
             while picked.len() < top_k {
                 let r = next(seed) as usize;
-                let id = if skew && r % 4 != 0 {
+                let id = if skew && !r.is_multiple_of(4) {
                     (r / 4) % 6
                 } else {
                     r % e

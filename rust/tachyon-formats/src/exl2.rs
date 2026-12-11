@@ -49,23 +49,23 @@ impl Exl2Config {
     }
 
     pub(crate) fn from_raw(raw: &RawQuantConfig) -> Result<Self, FormatError> {
-        if let Some(method) = &raw.quant_method {
-            if method != "exl2" {
-                return Err(FormatError::ConfigMismatch {
-                    field: "quant_method",
-                    expected: "exl2".to_owned(),
-                    found: method.clone(),
-                });
-            }
+        if let Some(method) = &raw.quant_method
+            && method != "exl2"
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "quant_method",
+                expected: "exl2".to_owned(),
+                found: method.clone(),
+            });
         }
-        if let Some(bits) = raw.bits {
-            if !(2.0..=8.0).contains(&bits) {
-                return Err(FormatError::ConfigMismatch {
-                    field: "bits",
-                    expected: "2.0..=8.0".to_owned(),
-                    found: bits.to_string(),
-                });
-            }
+        if let Some(bits) = raw.bits
+            && !(2.0..=8.0).contains(&bits)
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "bits",
+                expected: "2.0..=8.0".to_owned(),
+                found: bits.to_string(),
+            });
         }
         let group_size = raw.group_size_u32()?.unwrap_or(32);
         check_group(group_size)?;

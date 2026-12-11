@@ -479,10 +479,10 @@ fn stack_of(kinds: &[Kind]) -> Model {
             };
             let mut layer = dup_layer(&seed.layers[from], i == 1);
             layer.index = i;
-            if std::env::var_os("TQ_NO_INDEXER").is_some() {
-                if let Mixer::Full(a) = &mut layer.mixer {
-                    a.indexer = None;
-                }
+            if std::env::var_os("TQ_NO_INDEXER").is_some()
+                && let Mixer::Full(a) = &mut layer.mixer
+            {
+                a.indexer = None;
             }
             layer
         })
@@ -625,7 +625,7 @@ fn verify_rows_latency() {
     );
     let (loop1, dev1, devmed1) = (low(&loops[0]), low(&devs[0]), median(devs[0].clone()));
     for (c, &k) in counts.iter().enumerate() {
-        let (b, wm, w, dm, d) = (
+        let (b, _wm, w, dm, d) = (
             low(&builds[c]),
             median(walls[c].clone()),
             low(&walls[c]),

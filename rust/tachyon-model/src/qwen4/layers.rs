@@ -126,10 +126,10 @@ impl GatedDeltaNet {
     fn qkv_z(&self, x: &MlxArray) -> R<(MlxArray, MlxArray)> {
         // The rows-ablation probe measures the GPU projections: any probe bit
         // turns the ANE split off.
-        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX)) {
-            if let Some(pair) = ane.qkv_z(x)? {
-                return Ok(pair);
-            }
+        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX))
+            && let Some(pair) = ane.qkv_z(x)?
+        {
+            return Ok(pair);
         }
         Ok((
             ab::proj(&self.in_proj_qkv, x, ab::DENSE_QKV)?,
@@ -138,10 +138,10 @@ impl GatedDeltaNet {
     }
 
     fn out_proj_forward(&self, flat: &MlxArray) -> R<MlxArray> {
-        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX)) {
-            if let Some(y) = ane.single(true, flat)? {
-                return Ok(y);
-            }
+        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX))
+            && let Some(y) = ane.single(true, flat)?
+        {
+            return Ok(y);
         }
         ab::proj(&self.out_proj, flat, ab::DENSE_OUT)
     }
@@ -468,7 +468,7 @@ pub(crate) fn gated_delta_ops(
     for t in 0..s {
         let qt = reshape(&step_slice(&qf, t, b, n_v, dk)?, &[b, n_v, 1, dk])?;
         let kt = reshape(&step_slice(&kf, t, b, n_v, dk)?, &[b, n_v, 1, dk])?;
-        let vt = step_slice(&v, t, b, n_v, dv)?;
+        let vt = step_slice(v, t, b, n_v, dv)?;
         let gt = g.slice(
             &[0, t as i32, 0],
             &[b as i32, t as i32 + 1, n_v as i32],
@@ -697,10 +697,10 @@ impl Attention {
         let gated = out.multiply(&gate.sigmoid()?)?;
         // The rows-ablation probe measures the GPU projections: any probe bit
         // turns the ANE split off.
-        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX)) {
-            if let Some(y) = ane.single(true, &gated)? {
-                return Ok(y);
-            }
+        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX))
+            && let Some(y) = ane.single(true, &gated)?
+        {
+            return Ok(y);
         }
         ab::proj(&self.o_proj, &gated, ab::DENSE_ATTN)
     }
@@ -758,10 +758,8 @@ impl SwitchLinear {
     /// `mx.gather_qmm(x, w, scales, biases, rhs_indices=idx, transpose=True)`,
     /// with `x` shaped `[B, S, 1, 1, D]` like the reference's `expand_dims(-2, -3)`.
     pub fn forward(&self, x: &MlxArray, idx: &MlxArray, sorted_indices: bool) -> R<MlxArray> {
-        if sorted_indices {
-            if let Some(rows) = super::moe_qmm::prepare(idx, self.experts())? {
-                return self.forward_sorted(x, idx, &rows);
-            }
+        if sorted_indices && let Some(rows) = super::moe_qmm::prepare(idx, self.experts())? {
+            return self.forward_sorted(x, idx, &rows);
         }
         self.forward_mlx(x, idx, sorted_indices)
     }
@@ -1370,7 +1368,7 @@ impl NGramEmbedding {
         };
         let biases = cols.next();
         let emb = weight.dequantize(&scales, biases.as_ref(), *group_size, *bits, mode)?;
-        Ok(reshape(&emb, &[b, s, self.cfg.heads * self.cfg.head_dim])?)
+        reshape(&emb, &[b, s, self.cfg.heads * self.cfg.head_dim])
     }
 }
 

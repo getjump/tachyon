@@ -397,13 +397,13 @@ fn serve() {
     // DecodeGraph + Introspect` in its own crate and is wired here as
     // `EngineBackend::spawn(|| Ok(GraphEngine::new(TorchGraph::load(..)?, tok)), ..)`;
     // sampling, structured output, tools and MCP above the graph are shared.
-    if let Some(path) = &ablation {
-        if !path.is_file() {
-            fail(format!(
-                "ablation sidecar absent at {} (pass --ablation)",
-                path.display()
-            ));
-        }
+    if let Some(path) = &ablation
+        && !path.is_file()
+    {
+        fail(format!(
+            "ablation sidecar absent at {} (pass --ablation)",
+            path.display()
+        ));
     }
     if ablation_default.is_some() && ablation.is_none() {
         fail("--ablation-default needs --ablation FILE");

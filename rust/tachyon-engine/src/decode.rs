@@ -653,17 +653,15 @@ impl ModelGraph {
             false
         };
         // A draft model or MTP head is more dense weight under the same budget.
-        if drafter {
-            if let Some(plan) = graph.model.refit_budget()? {
-                if std::env::var_os("TACHYON_PREFIX_SLOTS").is_none() {
-                    graph.prefix_slots = plan.prefix_slots;
-                }
-                graph.prefill_chunk = prefill_chunk_for(
-                    std::env::var("TACHYON_PREFILL_CHUNK").ok().as_deref(),
-                    Some(plan.prefill_chunk),
-                );
-                graph.prefix_every = prefix_every_for(graph.prefill_chunk);
+        if drafter && let Some(plan) = graph.model.refit_budget()? {
+            if std::env::var_os("TACHYON_PREFIX_SLOTS").is_none() {
+                graph.prefix_slots = plan.prefix_slots;
             }
+            graph.prefill_chunk = prefill_chunk_for(
+                std::env::var("TACHYON_PREFILL_CHUNK").ok().as_deref(),
+                Some(plan.prefill_chunk),
+            );
+            graph.prefix_every = prefix_every_for(graph.prefill_chunk);
         }
         Ok(graph)
     }
@@ -1847,10 +1845,8 @@ impl ModelGraph {
                 let _ = self.persist_one(head, ident, now);
             }
         }
-        if now {
-            if let Some(disk) = self.prefix_disk.as_ref() {
-                disk.flush();
-            }
+        if now && let Some(disk) = self.prefix_disk.as_ref() {
+            disk.flush();
         }
         out
     }
@@ -2338,12 +2334,10 @@ mod tests {
         legacy: bool,
     }
 
-    /// What one replayed request found: the tokens it reused, the verdict, and
-    /// the lengths in the store afterwards.
+    /// What one replayed request found: the tokens it reused and the verdict.
     struct Seen {
         hit: usize,
         report: PrefixReport,
-        after: Vec<usize>,
     }
 
     impl Sim {
@@ -2440,11 +2434,7 @@ mod tests {
                     }
                 }
             }
-            Seen {
-                hit,
-                report,
-                after: self.store.iter().map(|s| s.tokens.len()).collect(),
-            }
+            Seen { hit, report }
         }
     }
 
@@ -3012,7 +3002,7 @@ fn spec_profile(t: [std::time::Instant; 3]) {
             s[i] += (t[i + 1] - t[i]).as_secs_f64() * 1e3;
         }
         s[5] += 1.0;
-        if s[5] as u64 % 32 == 0 {
+        if (s[5] as u64).is_multiple_of(32) {
             let n = s[5];
             eprintln!(
                 "SPEC_PROFILE n={n} read={:.2} launch={:.2} between={:.2} mtp1_total={:.1} mtp2_total={:.1}",

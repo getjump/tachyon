@@ -139,6 +139,9 @@ pub trait Engine: 'static {
     }
 }
 
+// One message per request, moved through a channel once: boxing the request
+// would add an allocation without saving anything.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Generate {
         request: EngineRequest,

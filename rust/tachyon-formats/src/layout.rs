@@ -129,7 +129,9 @@ pub(crate) fn read_i32s<'a>(
         });
     }
     Ok(bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect())
 }
@@ -172,7 +174,7 @@ pub(crate) fn check_group_divisible(
     in_features: u64,
     group: u32,
 ) -> Result<(), FormatError> {
-    if in_features == 0 || in_features % u64::from(group) != 0 {
+    if in_features == 0 || !in_features.is_multiple_of(u64::from(group)) {
         return Err(FormatError::GroupNotDivisible {
             module: module.to_owned(),
             in_features,

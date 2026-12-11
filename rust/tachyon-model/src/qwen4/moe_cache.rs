@@ -691,12 +691,12 @@ impl LayerSlots {
     }
 
     fn drop_slot(&mut self, slot: usize) {
-        if let Some(e) = self.expert_of.get_mut(slot) {
-            if *e != NONE {
-                self.slot_of[*e as usize] = NONE;
-                *e = NONE;
-                self.table = None;
-            }
+        if let Some(e) = self.expert_of.get_mut(slot)
+            && *e != NONE
+        {
+            self.slot_of[*e as usize] = NONE;
+            *e = NONE;
+            self.table = None;
         }
     }
 
@@ -854,7 +854,7 @@ pub fn replay(trace: &[u8], experts: usize, quota: usize, policy: Policy) -> R<R
             layers.push(s);
         }
         rows.iter_mut().for_each(|r| *r = 0);
-        for id in ids.chunks_exact(2) {
+        for id in ids.as_chunks::<2>().0 {
             let e = u16::from_le_bytes([id[0], id[1]]) as usize;
             if e < experts {
                 rows[e] += 1;
@@ -2342,10 +2342,10 @@ fn union_gather(
     rows: Option<&super::moe_qmm::SortedGather>,
     sorted: bool,
 ) -> R<MlxArray> {
-    if let Some(rows) = rows {
-        if let Some(y) = super::moe_qmm::forward(&q.into(), x, rows)? {
-            return Ok(y);
-        }
+    if let Some(rows) = rows
+        && let Some(y) = super::moe_qmm::forward(&q.into(), x, rows)?
+    {
+        return Ok(y);
     }
     tachyon_mlx::gather_qmm(
         x,
@@ -3006,7 +3006,7 @@ pub(crate) mod tests {
             let mut trace = TRACE_MAGIC.to_vec();
             for t in 0..40 {
                 let ids: Vec<i32> = if t % 4 == 3 {
-                    vec![2 + (t / 4 % 4) as i32]
+                    vec![2 + (t / 4 % 4)]
                 } else {
                     vec![0, 1]
                 };
@@ -3070,7 +3070,7 @@ pub(crate) mod tests {
         };
         for t in 0..30 {
             for l in 0..4 {
-                let ids = [0, 1, 2 + (t % 3) as i32];
+                let ids = [0, 1, 2 + (t % 3)];
                 let idx = crate::qwen4::weights::i32_array(&[3], &ids).expect("idx");
                 c.prepare(l, &idx, None).expect("prepare");
             }

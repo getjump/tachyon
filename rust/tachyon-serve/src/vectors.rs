@@ -147,17 +147,21 @@ pub(crate) fn parse_npy(bytes: &[u8]) -> Result<Vec<f32>, String> {
     }
     let data = &bytes[end..];
     let values: Vec<f32> = if header.contains("'<f4'") {
-        if data.len() % 4 != 0 {
+        if !data.len().is_multiple_of(4) {
             return Err("data length is not a multiple of 4".into());
         }
-        data.chunks_exact(4)
+        data.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     } else if header.contains("'<f2'") {
-        if data.len() % 2 != 0 {
+        if !data.len().is_multiple_of(2) {
             return Err("data length is not a multiple of 2".into());
         }
-        data.chunks_exact(2)
+        data.as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect()
     } else {

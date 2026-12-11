@@ -746,7 +746,7 @@ pub(crate) mod tests {
         assert_eq!(grown_cap(513, 300), 768);
         for len in [65_537usize, 131_073] {
             let cap = grown_cap(len, 0);
-            assert!(cap >= len && cap % KV_STEP == 0);
+            assert!(cap >= len && cap.is_multiple_of(KV_STEP));
             assert!(
                 cap - len <= KV_GROW_MAX + KV_STEP,
                 "slack {} at {len}",

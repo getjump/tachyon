@@ -168,7 +168,7 @@ impl AppState {
     }
 
     pub fn created_at(&self) -> u64 {
-        self.config.created_at.unwrap_or_else(|| now_secs())
+        self.config.created_at.unwrap_or_else(now_secs)
     }
 
     /// Local models take precedence; an unknown id is served by the first

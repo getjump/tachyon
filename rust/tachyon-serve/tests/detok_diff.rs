@@ -19,8 +19,12 @@ use tachyon_serve::{
     Introspect, Message, Role, Thinking,
 };
 
+// The special tokens in vocabulary order; the tests name only the think tags.
+#[allow(dead_code)]
 const EOT: u32 = 256;
+#[allow(dead_code)]
 const IM_START: u32 = 257;
+#[allow(dead_code)]
 const IM_END: u32 = 258;
 const THINK_OPEN: u32 = 259;
 const THINK_CLOSE: u32 = 260;

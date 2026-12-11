@@ -190,7 +190,7 @@ fn main() {
             if let Some((stats, _, _)) = graph.prefix_disk_stats() {
                 println!("store {stats:?}");
             }
-            let mut ok = graph.prefix_hit() > 0 && graph.prefix_hit() % 256 == 0;
+            let mut ok = graph.prefix_hit() > 0 && graph.prefix_hit().is_multiple_of(256);
             if let Some(w) = want {
                 ok &= w == hash;
                 println!(

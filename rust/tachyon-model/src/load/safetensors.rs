@@ -224,12 +224,12 @@ fn json_err(path: &Path, e: serde_json::Error) -> LoadError {
 /// header length.
 fn reject_pickle(path: &Path) -> Result<(), LoadError> {
     const PICKLE_EXTS: [&str; 6] = ["bin", "pt", "pth", "ckpt", "pickle", "pkl"];
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if PICKLE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
-            return Err(LoadError::Pickle {
-                path: path.to_path_buf(),
-            });
-        }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && PICKLE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return Err(LoadError::Pickle {
+            path: path.to_path_buf(),
+        });
     }
     let mut f = File::open(path).map_err(|e| io_err(path, e))?;
     let mut magic = [0u8; 2];
@@ -257,7 +257,7 @@ pub fn read_shard(path: &Path) -> Result<Shard, LoadError> {
 
     // `file_len - 8` cannot underflow: checked above.
     let data_len = file_len - 8;
-    if header_len < 2 || header_len > MAX_HEADER_BYTES || header_len > data_len {
+    if !(2..=MAX_HEADER_BYTES).contains(&header_len) || header_len > data_len {
         return Err(format_err(
             path,
             format!("header length {header_len} (file {file_len}) is not plausible"),
@@ -431,12 +431,12 @@ pub fn load_dir(dir: impl AsRef<Path>) -> Result<Store, LoadError> {
         Some(m) => (m.total_size, m.total_parameters),
         None => (None, None),
     };
-    if let Some(declared) = total_size {
-        if declared != total {
-            return Err(LoadError::Index(format!(
-                "metadata total_size {declared} != shard data bytes {total}"
-            )));
-        }
+    if let Some(declared) = total_size
+        && declared != total
+    {
+        return Err(LoadError::Index(format!(
+            "metadata total_size {declared} != shard data bytes {total}"
+        )));
     }
 
     Ok(Store {

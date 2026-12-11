@@ -103,11 +103,11 @@ fn main() -> io::Result<()> {
         eprintln!("usage: disk_probe [options] FILE...");
         std::process::exit(2);
     }
-    if let Some(size) = make {
-        if !paths[0].exists() {
-            eprintln!("writing {} ({} MB) ...", paths[0].display(), size >> 20);
-            make_file(&paths[0], size)?;
-        }
+    if let Some(size) = make
+        && !paths[0].exists()
+    {
+        eprintln!("writing {} ({} MB) ...", paths[0].display(), size >> 20);
+        make_file(&paths[0], size)?;
     }
     let files = paths
         .iter()

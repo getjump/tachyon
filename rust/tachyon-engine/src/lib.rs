@@ -1,5 +1,16 @@
 //! Decode loop, prefill, prefix store, speculative rounds, nice mode.
 
+// Decode and sampling code: wide signatures mirror the kernels, index loops walk
+// several arrays in step, `!(a < b)` keeps NaN on the intended side, and the
+// drafter enum is held once per session.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::type_complexity,
+    clippy::large_enum_variant
+)]
+
 #[cfg(feature = "mlx")]
 pub mod decode;
 #[cfg(feature = "mlx")]

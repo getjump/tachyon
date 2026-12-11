@@ -106,14 +106,14 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
     }
 
     let mut messages = Vec::new();
-    if let Some(instructions) = req.instructions.take() {
-        if !instructions.trim().is_empty() {
-            messages.push(Message {
-                role: Role::System,
-                content: instructions,
-                ..Message::default()
-            });
-        }
+    if let Some(instructions) = req.instructions.take()
+        && !instructions.trim().is_empty()
+    {
+        messages.push(Message {
+            role: Role::System,
+            content: instructions,
+            ..Message::default()
+        });
     }
 
     let input = req.input.take().ok_or_else(|| {
@@ -247,10 +247,10 @@ async fn inner(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = peek_model(&body, state.config.max_body_bytes)? {
-        if let Some(upstream) = state.upstream_for(&model) {
-            return proxy::forward(upstream, &uri, &headers, body).await;
-        }
+    if let Some(model) = peek_model(&body, state.config.max_body_bytes)?
+        && let Some(upstream) = state.upstream_for(&model)
+    {
+        return proxy::forward(upstream, &uri, &headers, body).await;
     }
     let raw: ResponsesRequest = parse_body(&body, state.config.max_body_bytes)?;
     let validated = validate(raw, &state)?;

@@ -287,10 +287,10 @@ impl RoundPolicy {
     /// The cut of `proposals` by the draft's confidence in each.
     pub fn cut(&mut self, proposals: &mut Vec<u32>, confidence: &[f32]) {
         let mut cut = proposals.len();
-        if let Some(min) = self.cfg.conf {
-            if let Some(j) = confidence.iter().position(|&p| p < min) {
-                cut = cut.min(j.max(1));
-            }
+        if let Some(min) = self.cfg.conf
+            && let Some(j) = confidence.iter().position(|&p| p < min)
+        {
+            cut = cut.min(j.max(1));
         }
         if let Some(min) = self.cfg.conf_cum {
             let mut cum = 1.0f32;

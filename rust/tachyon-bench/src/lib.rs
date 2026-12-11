@@ -380,6 +380,39 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
     sorted[index]
 }
 
+/// Process memory `(resident, footprint)` in bytes; `(0, 0)` when unknown.
+///
+/// macOS: `ri_resident_size` and `ri_phys_footprint` from `proc_pid_rusage`
+/// (footprint is what Activity Monitor shows). Linux: `VmRSS` for both, from
+/// `/proc/self/status`; device memory is not included on either.
+pub fn footprint() -> (u64, u64) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        }
+        let mut buf = [0u64; 64];
+        let rc = unsafe { proc_pid_rusage(std::process::id() as i32, 2, buf.as_mut_ptr()) };
+        if rc != 0 {
+            return (0, 0);
+        }
+        (buf[2 + 6], buf[2 + 7])
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<u64>().ok())
+            })
+            .map_or(0, |kb| kb * 1024);
+        (rss, rss)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,38 +535,5 @@ mod tests {
         assert_eq!(percentile(&[1.0, 2.0, 3.0, 4.0, 5.0], 100.0), 5.0);
         // Ties-to-even: index round(0.5) == 0, matching Python's round().
         assert_eq!(percentile(&[1.0, 2.0], 50.0), 1.0);
-    }
-}
-
-/// Process memory `(resident, footprint)` in bytes; `(0, 0)` when unknown.
-///
-/// macOS: `ri_resident_size` and `ri_phys_footprint` from `proc_pid_rusage`
-/// (footprint is what Activity Monitor shows). Linux: `VmRSS` for both, from
-/// `/proc/self/status`; device memory is not included on either.
-pub fn footprint() -> (u64, u64) {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
-        }
-        let mut buf = [0u64; 64];
-        let rc = unsafe { proc_pid_rusage(std::process::id() as i32, 2, buf.as_mut_ptr()) };
-        if rc != 0 {
-            return (0, 0);
-        }
-        (buf[2 + 6], buf[2 + 7])
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let rss = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("VmRSS:"))
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|kb| kb.parse::<u64>().ok())
-            })
-            .map_or(0, |kb| kb * 1024);
-        (rss, rss)
     }
 }

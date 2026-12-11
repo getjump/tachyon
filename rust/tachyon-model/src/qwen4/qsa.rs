@@ -231,10 +231,8 @@ impl Indexer {
         if fused && s == 1 && all_visible && decode_select_supports(n_blocks, k) {
             let use_fused = fused_scores_enabled();
             let score = |q: &MlxArray| -> R<MlxArray> {
-                if use_fused {
-                    if let Some(s) = fused_scores(q, block_keys, b, n_blocks, d, denom)? {
-                        return Ok(s);
-                    }
+                if use_fused && let Some(s) = fused_scores(q, block_keys, b, n_blocks, d, denom)? {
+                    return Ok(s);
                 }
                 block_scores(q, block_keys, None, b, 0, n_blocks, d, denom)
             };
@@ -519,14 +517,14 @@ thread_local! {
 fn with_select_kernel<T>(per_thread: usize, f: impl FnOnce(&FusedKernel) -> R<T>) -> R<T> {
     SELECT_KERNELS.with(|cell| {
         let mut map = cell.borrow_mut();
-        if !map.contains_key(&per_thread) {
+        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(per_thread) {
             let kernel = tachyon_mlx::fused_kernel(
                 SELECT_LIBRARY,
                 SELECT_SOURCE,
                 &format!("tachyon_qsa_decode_select_{per_thread}"),
                 MathMode::Safe,
             )?;
-            map.insert(per_thread, kernel);
+            e.insert(kernel);
         }
         f(map.get(&per_thread).expect("kernel inserted"))
     })
@@ -837,7 +835,7 @@ pub(crate) fn gather_rows(
             shape: shape.clone(),
             dtype,
         };
-        Ok(slot.as_ref().expect("kernel compiled").apply(
+        slot.as_ref().expect("kernel compiled").apply(
             &[keys, values, tok],
             &[out(0), out(1)],
             [GATHER_LANES as i32, picks as i32, (b * heads) as i32],
@@ -849,7 +847,7 @@ pub(crate) fn gather_rows(
             ],
             None,
             false,
-        )?)
+        )
     })?;
     let mut out = out.into_iter();
     match (out.next(), out.next()) {
@@ -1003,16 +1001,18 @@ pub fn default_variant() -> Option<Variant> {
 
 /// `_simdgroups(dim)`.
 fn simdgroups(dim: usize) -> Option<usize> {
-    [8usize, 4, 2].into_iter().find(|wn| dim % (32 * wn) == 0)
+    [8usize, 4, 2]
+        .into_iter()
+        .find(|wn| dim.is_multiple_of(32 * wn))
 }
 
 /// `_group(heads, kv_heads)` for `k` `[kv_heads, N, d]`.
 fn group(heads: usize, kv_heads: usize) -> Option<usize> {
-    if kv_heads == 0 || heads % kv_heads != 0 {
+    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
         return None;
     }
     let group = (heads / kv_heads).min(16);
-    (heads > 0 && heads % (kv_heads * group) == 0).then_some(group)
+    (heads > 0 && heads.is_multiple_of(kv_heads * group)).then_some(group)
 }
 
 /// `supports(heads, dim, *dtypes, kv_heads=kv_heads)` (no rope part).

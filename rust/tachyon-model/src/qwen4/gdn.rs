@@ -177,9 +177,9 @@ impl GdnKernel {
         let dtype = dtype_of_name(&q.dtype())?;
         if let Some(packed) = &self.packed
             && dk == 128
-            && dv % PACKED_ROWS == 0
+            && dv.is_multiple_of(PACKED_ROWS)
             && hk > 0
-            && hv % hk == 0
+            && hv.is_multiple_of(hk)
             && g.dtype() == "float32"
             && state.dtype() == "float32"
         {

@@ -231,7 +231,7 @@ impl DflashConfig {
         };
         let taps = d.conv_kernel_size.unwrap_or(0);
         let group = d.conv_group_size.unwrap_or(16);
-        if taps == 0 || raw.hidden_size % group != 0 {
+        if taps == 0 || !raw.hidden_size.is_multiple_of(group) {
             return refuse("the grouped convolution needs taps and a group dividing hidden");
         }
         if d.block_size < 2 {

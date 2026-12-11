@@ -85,7 +85,7 @@ impl LayerAblation {
 
     fn apply(&self, x: &MlxArray, lambda: f32) -> R<MlxArray> {
         if lambda == 0.0 {
-            return Ok(x.try_clone()?);
+            return x.try_clone();
         }
         let (direction, dot) = if self.direction.dtype() == x.dtype() {
             (self.direction.try_clone()?, self.dot.try_clone()?)
@@ -448,7 +448,9 @@ fn f32_tensor(st: &SafeTensors<'_>, name: &str, len: Option<usize>) -> R<Vec<f32
     }
     Ok(tensor
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect())
 }

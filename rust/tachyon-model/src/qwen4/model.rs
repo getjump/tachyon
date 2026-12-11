@@ -207,16 +207,16 @@ impl Model {
         if let Some(request) = budget {
             model.fit_budget(request)?;
         }
-        if let Some(cache) = &model.moe_cache {
-            if std::env::var("TACHYON_MOE_WARM").is_ok_and(|v| v == "1") {
-                let t = std::time::Instant::now();
-                let warmed = cache.borrow_mut().warm()?;
-                eprintln!(
-                    "tachyon: expert cache warmed {warmed} of {} layers in {:.1} s",
-                    model.layers.len(),
-                    t.elapsed().as_secs_f64()
-                );
-            }
+        if let Some(cache) = &model.moe_cache
+            && std::env::var("TACHYON_MOE_WARM").is_ok_and(|v| v == "1")
+        {
+            let t = std::time::Instant::now();
+            let warmed = cache.borrow_mut().warm()?;
+            eprintln!(
+                "tachyon: expert cache warmed {warmed} of {} layers in {:.1} s",
+                model.layers.len(),
+                t.elapsed().as_secs_f64()
+            );
         }
         Ok(model)
     }
@@ -658,7 +658,7 @@ impl Model {
         if ids.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
-        if b == 0 || ids.len() % b != 0 {
+        if b == 0 || !ids.len().is_multiple_of(b) {
             return Err(Error::InvalidConfig(format!(
                 "batch of {b} rows cannot take {} ids",
                 ids.len()
@@ -854,14 +854,13 @@ impl Model {
                     let certain = c.certain(j);
                     (certain, certain || c.speculate(j))
                 };
-                if !spec {
-                    if let Some((step, ids)) = verify_specs(cache, &mut queue, None, experts)? {
-                        state = step.input.clone();
-                        j = rewind(experts, cache, step, &ids)?;
-                        counted = Some(j);
-                        reruns += 1;
-                        continue;
-                    }
+                if !spec && let Some((step, ids)) = verify_specs(cache, &mut queue, None, experts)?
+                {
+                    state = step.input.clone();
+                    j = rewind(experts, cache, step, &ids)?;
+                    counted = Some(j);
+                    reruns += 1;
+                    continue;
                 }
                 let saved = if spec {
                     Some((state.clone(), cache.layers[j].mark()?))

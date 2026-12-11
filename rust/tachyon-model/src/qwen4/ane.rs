@@ -160,11 +160,11 @@ fn load_lib(path: &Path) -> R<Lib> {
     };
     unsafe {
         Ok(Lib {
-            open: std::mem::transmute(sym("ane_open")?),
-            run_into: std::mem::transmute(sym("ane_run_into")?),
-            num_blocks: std::mem::transmute(sym("ane_num_blocks")?),
-            block_rows: std::mem::transmute(sym("ane_block_rows")?),
-            close: std::mem::transmute(sym("ane_close")?),
+            open: std::mem::transmute::<*mut c_void, OpenFn>(sym("ane_open")?),
+            run_into: std::mem::transmute::<*mut c_void, RunIntoFn>(sym("ane_run_into")?),
+            num_blocks: std::mem::transmute::<*mut c_void, NumBlocksFn>(sym("ane_num_blocks")?),
+            block_rows: std::mem::transmute::<*mut c_void, BlockRowsFn>(sym("ane_block_rows")?),
+            close: std::mem::transmute::<*mut c_void, CloseFn>(sym("ane_close")?),
         })
     }
 }

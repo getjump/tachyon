@@ -50,14 +50,14 @@ impl GptqConfig {
     }
 
     pub(crate) fn from_raw(raw: &RawQuantConfig) -> Result<Self, FormatError> {
-        if let Some(method) = &raw.quant_method {
-            if method != "gptq" {
-                return Err(FormatError::ConfigMismatch {
-                    field: "quant_method",
-                    expected: "gptq".to_owned(),
-                    found: method.clone(),
-                });
-            }
+        if let Some(method) = &raw.quant_method
+            && method != "gptq"
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "quant_method",
+                expected: "gptq".to_owned(),
+                found: method.clone(),
+            });
         }
         let bits = raw.integer_bits("bits")?.unwrap_or(4);
         check_bits(bits)?;

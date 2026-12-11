@@ -534,10 +534,10 @@ async fn inner(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = peek_model(&body, state.config.max_body_bytes)? {
-        if let Some(upstream) = state.upstream_for(&model) {
-            return proxy::forward(upstream, &uri, &headers, body).await;
-        }
+    if let Some(model) = peek_model(&body, state.config.max_body_bytes)?
+        && let Some(upstream) = state.upstream_for(&model)
+    {
+        return proxy::forward(upstream, &uri, &headers, body).await;
     }
     let raw: MessagesRequest = parse_body(&body, state.config.max_body_bytes)?;
     let validated = validate(raw, &state)?;

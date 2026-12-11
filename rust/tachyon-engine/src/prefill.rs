@@ -584,7 +584,7 @@ impl ChunkPlan {
             return true;
         }
         let start = self.splits_below(p).last().copied().unwrap_or(0);
-        (p - start) % self.chunk == 0
+        (p - start).is_multiple_of(self.chunk)
     }
 
     /// The chunk that starts at the boundary `at`; `None` from `head` on.

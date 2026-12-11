@@ -709,10 +709,10 @@ async fn inner(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = peek_model(&body, state.config.max_body_bytes)? {
-        if let Some(upstream) = state.upstream_for(&model) {
-            return proxy::forward(upstream, &uri, &headers, body).await;
-        }
+    if let Some(model) = peek_model(&body, state.config.max_body_bytes)?
+        && let Some(upstream) = state.upstream_for(&model)
+    {
+        return proxy::forward(upstream, &uri, &headers, body).await;
     }
     if let Ok(path) = std::env::var("TACHYON_DUMP_REQUEST") {
         let _ = std::fs::write(path, &body);
@@ -1664,6 +1664,7 @@ mod split_tests {
         chunk: usize,
         prompts: &[Vec<TMessage>],
     ) -> Vec<(usize, usize, usize)> {
+        #[allow(clippy::type_complexity)]
         let mut stored: Vec<(Vec<u32>, Vec<usize>, Vec<std::ops::Range<usize>>)> = Vec::new();
         let mut out = Vec::new();
         for msgs in prompts {

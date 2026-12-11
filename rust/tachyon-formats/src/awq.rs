@@ -48,14 +48,14 @@ impl AwqConfig {
     }
 
     pub(crate) fn from_raw(raw: &RawQuantConfig) -> Result<Self, FormatError> {
-        if let Some(method) = &raw.quant_method {
-            if method != "awq" {
-                return Err(FormatError::ConfigMismatch {
-                    field: "quant_method",
-                    expected: "awq".to_owned(),
-                    found: method.clone(),
-                });
-            }
+        if let Some(method) = &raw.quant_method
+            && method != "awq"
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "quant_method",
+                expected: "awq".to_owned(),
+                found: method.clone(),
+            });
         }
         let bits = raw.integer_bits("bits")?.unwrap_or(4);
         check_bits(bits)?;

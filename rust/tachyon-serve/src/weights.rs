@@ -65,27 +65,37 @@ fn decode(dtype: DType, bytes: &[u8], out: &mut Vec<f32>) {
     match dtype {
         DType::F32 => out.extend(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
         ),
         DType::F16 => out.extend(
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))),
         ),
         DType::BF16 => out.extend(
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))),
         ),
         DType::I32 => out.extend(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32),
         ),
         DType::U32 => out.extend(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32),
         ),
     }

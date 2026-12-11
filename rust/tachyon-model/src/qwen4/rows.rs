@@ -260,7 +260,7 @@ impl Model {
                 "rollback keeps {keep} of {k} verified positions"
             )));
         }
-        let held = cache.len.checked_sub(verified.offset).unwrap_or(0);
+        let held = cache.len.saturating_sub(verified.offset);
         if cache.len < verified.offset || held < keep || held > k {
             return Err(Error::InvalidConfig(format!(
                 "rollback to {keep} needs a cache of this verification, it holds {held} of {k}"

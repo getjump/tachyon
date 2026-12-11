@@ -151,7 +151,7 @@ fn main() {
         }
         bad += d0 + d1;
         pairs += 1;
-        if pairs % 3 == 0 {
+        if pairs.is_multiple_of(3) {
             cache.rollback(v.partial.remove(0));
             rejected += 1;
             at += 1;

@@ -238,7 +238,7 @@ fn all_miss_then_all_hit_counters() {
     let mut rng = Rng(99);
     let mut idx = random_rows(&mut rng, 5000);
     idx.extend([-3, TOTAL as i32 + 1]);
-    idx.extend_from_slice(&idx[..100].to_vec());
+    idx.extend_from_within(..100);
     let uniq = unique(&idx);
     let in_range = idx
         .iter()
@@ -303,7 +303,7 @@ fn concurrent_gathers_agree_with_the_files() {
                     for it in 0..60 {
                         // Overlapping hot rows plus fresh ones.
                         let mut idx = random_rows(&mut rng, 400);
-                        idx.extend((0..100).map(|i| ((i * 37 + it) % 500) as i32));
+                        idx.extend((0..100).map(|i| (i * 37 + it) % 500));
                         fx.check(rows, &idx, &format!("thread {t} iter {it} ({mb} MB)"));
                     }
                 });

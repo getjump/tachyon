@@ -326,6 +326,7 @@ pub(crate) struct Model<D: Device> {
     lm_head: Option<Lin<D::Weight>>,
     mixer: Option<GatedRes<D>>,
     layers: Vec<Layer<D>>,
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) span: Range<usize>,
     inv_freq: D::Buf,
     /// Linear layers on the device, experts counted one by one.

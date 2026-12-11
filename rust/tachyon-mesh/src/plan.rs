@@ -286,9 +286,8 @@ pub fn split_balanced(
         .filter(|&h| prefix(h) as f64 <= target + 0.5)
         .max()
         .unwrap_or(lo);
-    let mut spans = vec![0..h];
-    spans.extend(split_rest(sizes, h, workers)?);
-    Ok(spans)
+    let rest = split_rest(sizes, h, workers)?;
+    Ok(std::iter::once(0..h).chain(rest).collect())
 }
 
 /// The layers `h..` split over `workers` in proportion to their offers,
