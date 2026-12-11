@@ -1,14 +1,16 @@
-<h1><img src="docs/assets/banner.png" alt="tachyon: latency-first LLM inference for Apple Silicon" width="100%"></h1>
+<h1><img src="docs/assets/banner.png" alt="tachyon: latency-first LLM inference" width="100%"></h1>
 
 [![ci](https://github.com/getjump/tachyon/actions/workflows/ci.yml/badge.svg)](https://github.com/getjump/tachyon/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/getjump/tachyon?include_prereleases&sort=semver)](https://github.com/getjump/tachyon/releases)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-A latency-first LLM inference engine and server for Apple Silicon. The host is
-Rust; the math runs in MLX (C++/Metal) through a thin `cxx` bridge. No Python
-at runtime. A portable backend in plain Rust serves the same model on any OS
-and CPU, slower; it is the reference that accelerator backends (CUDA, ROCm,
-Vulkan, ...) are built and checked against (`docs/BACKENDS.md`).
+A latency-first LLM inference engine and server in Rust, with no Python at
+runtime. On Apple Silicon the math runs in MLX (C++/Metal) through a thin
+`cxx` bridge: the fast path, and where the numbers below come from. On Linux,
+Windows, Intel Macs and Android a portable backend in plain Rust serves the
+same model on the CPU, slower; it is also the reference that accelerator
+backends (CUDA, ROCm, Vulkan, ...) are built and checked against
+(`docs/BACKENDS.md`).
 
 Status: research-grade. One model family is supported end to end,
 Qwen4-35B-A3B (hybrid gated-delta attention + MoE, 4-bit MLX checkpoint), and
@@ -61,10 +63,10 @@ one process, token-hash parity, no swap.
 
 ## Requirements
 
-- macOS on Apple Silicon. 48 GB of unified memory for the 35B model (it is
-  ~32 GB resident).
+- For the MLX backend: macOS on Apple Silicon, with 48 GB of unified memory
+  for the 35B model (it is ~32 GB resident).
 - Rust (edition 2024) and Python 3 for the MLX library.
-- Elsewhere (Linux, Windows, Intel Macs): Rust only, and the portable
+- Elsewhere (Linux, Windows, Intel Macs, Android): Rust only, and the portable
   backend. It reads the weights through the page cache, so ~32 GB of free RAM
   keeps them resident; with less it runs, reading from disk.
 - The 4-bit MLX checkpoint `mlx-community/Qwen4-35B-A3B-4bit` (affine, group

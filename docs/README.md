@@ -1,8 +1,9 @@
 # tachyon documentation
 
-tachyon is a latency-first LLM inference engine and server for Apple Silicon.
-The host is Rust; the math runs in MLX (C++/Metal). A portable backend in
-plain Rust serves the same model on any OS and CPU, slower.
+tachyon is a latency-first LLM inference engine and server in Rust. On Apple
+Silicon the math runs in MLX (C++/Metal), the fast path; on Linux, Windows,
+Intel Macs and Android a portable backend in plain Rust serves the same model
+on the CPU, slower.
 
 It serves OpenAI and Anthropic compatible APIs on `127.0.0.1:9000`, reuses
 prompt prefixes across requests, decodes speculatively with exact greedy
