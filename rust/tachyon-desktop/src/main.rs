@@ -154,6 +154,7 @@ fn main() {
             app::share_discover,
             app::worker_start,
             app::worker_stop,
+            app::worker_forget,
             app::mesh_discover,
             app::update_check,
             app::history_get,

@@ -295,6 +295,11 @@ function workerCard(s) {
   if (w.phase === "starting") chip = `<span class="chip">Starting</span>`;
   else if (w.phase === "stopping") chip = `<span class="chip">Stopping</span>`;
   else if (w.phase === "failed") chip = `<span class="chip err">Failed</span>`;
+  else if (w.phase === "ready" && st.receiving) {
+    const rx = st.receiving;
+    const pctDone = rx.total_gb > 0 ? Math.floor((100 * rx.done_gb) / rx.total_gb) : 0;
+    chip = `<span class="chip warn">Receiving layers ${span_of(rx.span)}, ${pctDone}%</span>`;
+  }
   else if (w.phase === "ready" && st.loading) chip = `<span class="chip warn">Loading layers ${span_of(st.loading)}</span>`;
   else if (w.phase === "ready" && st.head) chip = `<span class="chip accent">Serving a head</span>`;
   else if (w.phase === "ready") chip = `<span class="chip ok">Listening</span>`;
@@ -312,12 +317,17 @@ function workerCard(s) {
         ${fact("Layers held", esc(layers))}
         ${fact("Head", esc(st.head || "none"))}
         ${st.offer_gb ? fact("Offers", `${st.offer_gb.toFixed(1)} GB`) : ""}
+        ${st.receiving ? fact("Received", `${st.receiving.done_gb.toFixed(1)} of ${st.receiving.total_gb.toFixed(1)} GB`) : w.cache_bytes ? fact("Received layers", gb(w.cache_bytes)) : ""}
         ${w.uptime_s != null ? fact("Up", dur(w.uptime_s)) : ""}
       </div>
-      <div class="small muted">${w.announced ? "Announced on the network: heads list it with Find in Settings, Mesh." : st.listening ? "Heads on this network reach it at the address above with the same mesh token." : "Starting the worker..."}${st.model ? ` Checkpoint <span class="mono">${esc(st.model)}</span>.` : ""}</div>
+      <div class="small muted">${w.announced ? "Announced on the network: heads list it with Find in Settings, Mesh." : st.listening ? "Heads on this network reach it at the address above with the same mesh token." : "Starting the worker..."}${st.model ? ` Checkpoint <span class="mono">${esc(st.model)}</span>; a head with another one sends its layers.` : " No checkpoint here: a head sends the layers it assigns, and they are kept for the next time."}</div>
       ${st.refused ? `<div class="small" style="color:var(--signal-warn)">Turned away ${esc(st.refused)}</div>` : ""}`;
   } else {
-    body = `<div class="small muted">Lends this computer to a head on another one: it holds a span of the model's layers and runs them for every token. Needs a copy of the head's checkpoint and its mesh token; heads find it with Find in Settings, Mesh.</div>
+    const cache = w.cache_bytes
+      ? `<div class="row small"><span class="muted">Layers received from heads: <span class="mono">${gb(w.cache_bytes)}</span></span><span class="spacer"></span><button class="btn ghost danger" data-act="worker-forget">Forget</button></div>`
+      : "";
+    body = `<div class="small muted">Lends this computer to a head on another one: it holds a span of the model's layers and runs them for every token. Needs the head's mesh token; without a copy of the head's checkpoint here the head sends the layers it assigns, and they are kept for the next time. Heads find it with Find in Settings, Mesh.</div>
+      ${cache}
       ${blocked.map((i) => `<div class="small" style="color:var(--signal-err)">${esc(i.message)}</div>`).join("")}
       ${blocked.length ? `<div class="row"><button class="btn ghost" data-act="settings">Open Settings, Mesh</button></div>` : ""}
       ${w.phase === "failed" && w.detail ? `<div class="small" style="color:var(--signal-err)">${esc(w.detail)}</div>` : ""}
@@ -518,6 +528,11 @@ serverPage.el.addEventListener("click", async (e) => {
     case "settings": return go("settings");
     case "worker-start": await run(() => invoke("worker_start"), "Sharing this computer as a mesh worker."); return tick();
     case "worker-stop": await run(() => invoke("worker_stop")); return tick();
+    case "worker-forget": {
+      const ok = await ask({ title: "Forget received layers?", body: `Deletes the layers heads sent this computer (${gb(S.snap?.worker?.cache_bytes || 0)}). A head sends them again the next time it needs them.`, ok: "Forget", danger: true });
+      if (ok) await run(() => invoke("worker_forget"), "Received layers deleted.");
+      return tick();
+    }
     case "worker-copy": return copy(S.snap.worker.addr || "");
     case "bench": return runBench();
     case "smoke":

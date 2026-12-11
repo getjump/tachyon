@@ -17,10 +17,20 @@ pub const READY_LINE: &str = "mesh worker: listening on";
 
 pub const WORKER_NAME: &str = if cfg!(windows) { "tachyon-worker.exe" } else { "tachyon-worker" };
 
+/// Layers a head is sending this worker.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Receiving {
+    pub span: (u32, u32),
+    pub done_gb: f64,
+    pub total_gb: f64,
+}
+
 /// What the worker process said about itself so far.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct WorkerStatus {
-    /// Checkpoint folder name, set when it starts.
+    /// Checkpoint folder name: the profile's when it starts, then the one
+    /// the worker reports (it falls back to its default checkpoint when the
+    /// profile's is not here); empty without one.
     pub model: String,
     /// `mlx` or `cpu`, set when it starts.
     pub backend: String,
@@ -28,12 +38,15 @@ pub struct WorkerStatus {
     pub listening: Option<String>,
     pub n_layers: Option<u32>,
     pub offer_gb: Option<f64>,
+    /// Most the cache of received layers holds.
+    pub cache_gb: Option<f64>,
     /// The head it serves right now.
     pub head: Option<String>,
     /// Layers held here; they stay loaded between heads.
     pub layers: Option<(u32, u32)>,
     /// Layers being loaded for a head.
     pub loading: Option<(u32, u32)>,
+    pub receiving: Option<Receiving>,
     /// The last connection it turned away, with the reason.
     pub refused: Option<String>,
     pub error: Option<String>,
@@ -54,12 +67,24 @@ impl WorkerStatus {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("mesh worker: ") {
             self.mesh_line(rest);
-        } else if let Some(rest) = line.strip_prefix("tachyon worker: checkpoint ").or_else(|| line.strip_prefix("tachyon-worker: checkpoint ")) {
+        } else if let Some(rest) = line
+            .strip_prefix("tachyon worker: ")
+            .or_else(|| line.strip_prefix("tachyon-worker: "))
+            .filter(|r| r.starts_with("checkpoint ") || r.starts_with("no checkpoint"))
+        {
+            let gb = |g: &str| g.split(' ').next().and_then(|g| g.parse().ok());
+            self.model = rest
+                .strip_prefix("checkpoint ")
+                .and_then(|r| r.split(", ").next()?.rsplit_once(" ("))
+                .and_then(|(dir, _)| Path::new(dir).file_name()?.to_str().map(str::to_string))
+                .unwrap_or_default();
             for part in rest.split(", ") {
                 if let Some(n) = part.strip_suffix(" layers").and_then(|n| n.trim().parse().ok()) {
                     self.n_layers = Some(n);
-                } else if let Some(g) = part.strip_prefix("offering ").and_then(|g| g.split(' ').next()).and_then(|g| g.parse().ok()) {
+                } else if let Some(g) = part.strip_prefix("offering ").and_then(gb) {
                     self.offer_gb = Some(g);
+                } else if let Some((_, g)) = part.strip_prefix("cache ").and_then(|c| c.rsplit_once(" up to ")) {
+                    self.cache_gb = gb(g);
                 }
             }
         } else if let Some(rest) = line.strip_prefix("tachyon serve: ").or_else(|| line.strip_prefix("tachyon-worker: ")) {
@@ -70,8 +95,25 @@ impl WorkerStatus {
     fn mesh_line(&mut self, rest: &str) {
         if let Some(addr) = rest.strip_prefix("listening on ") {
             self.listening = Some(addr.to_string());
+        } else if let Some(r) = rest.strip_prefix("receiving layers ") {
+            let total_gb = r.rsplit_once(": ").and_then(|(_, g)| g.strip_suffix(" GB")?.parse().ok());
+            self.receiving = r.split(' ').next().and_then(span).map(|span| Receiving {
+                span,
+                done_gb: 0.0,
+                total_gb: total_gb.unwrap_or(0.0),
+            });
+            self.layers = None;
+            self.error = None;
+        } else if rest.starts_with("received layers ") {
+            self.receiving = None;
+        } else if let Some((done, total)) = rest.strip_prefix("received ").and_then(|r| r.strip_suffix(" GB")?.split_once(" of ")) {
+            if let (Some(rx), Ok(done), Ok(total)) = (self.receiving.as_mut(), done.parse(), total.parse()) {
+                rx.done_gb = done;
+                rx.total_gb = total;
+            }
         } else if let Some(r) = rest.strip_prefix("loading layers ") {
             self.loading = r.split(' ').next().and_then(span);
+            self.receiving = None;
             self.layers = None;
             self.error = None;
         } else if let Some(r) = rest.strip_prefix("layers ").filter(|r| r.contains(" loaded in ")) {
@@ -86,6 +128,7 @@ impl WorkerStatus {
             self.refused = Some(r.to_string());
         } else if rest.starts_with("load failed") || rest.starts_with("load panicked") {
             self.loading = None;
+            self.receiving = None;
             self.error = Some(rest.to_string());
         } else if let Some((peer, _)) = rest.split_once(" left after ") {
             if self.head.as_deref() == Some(peer) {
@@ -217,6 +260,9 @@ mod tests {
 
     #[test]
     fn status_follows_a_head_through_load_serve_and_leave() {
+        let mut s = WorkerStatus::new(String::new(), "mlx");
+        s.observe("tachyon worker: checkpoint /cache/qwen4-35b-4bit (a1b2), 40 layers, offering 36.0 GB");
+        assert_eq!(s.model, "qwen4-35b-4bit", "the checkpoint the worker found, not the profile's");
         let s = feed(&[
             "tachyon worker: checkpoint /m/qwen4-35b (a1b2), 40 layers, offering 36.0 GB",
             "mesh worker: listening on 0.0.0.0:9101",
@@ -254,6 +300,32 @@ mod tests {
 
         let s = feed(&["tachyon-worker: checkpoint /m (ff), 40 layers, kernels cpu, offering 6.0 GB, on 0.0.0.0:9101"]);
         assert_eq!((s.n_layers, s.offer_gb, s.error.as_deref()), (Some(40), Some(6.0), None));
+    }
+
+    #[test]
+    fn status_follows_layers_a_head_sends() {
+        let mut s = feed(&[
+            "tachyon worker: no checkpoint, cache /d/mesh-cache up to 24.0 GB, offering 24.0 GB",
+            "mesh worker: listening on 0.0.0.0:9101",
+            "mesh worker: receiving layers 20..40 from 192.168.1.4:50122: 16.1 GB",
+        ]);
+        assert_eq!((s.n_layers, s.offer_gb, s.cache_gb, s.error.as_deref()), (None, Some(24.0), Some(24.0), None));
+        assert_eq!(s.model, "", "the worker has no checkpoint, whatever the profile names");
+        assert_eq!(s.receiving, Some(Receiving { span: (20, 40), done_gb: 0.0, total_gb: 16.1 }));
+        s.observe("mesh worker: received 4.9 of 16.1 GB");
+        assert_eq!(s.receiving.as_ref().map(|r| r.done_gb), Some(4.9));
+        s.observe("mesh worker: received layers 20..40 from 192.168.1.4:50122 in 160.2 s");
+        s.observe("mesh worker: loading layers 20..40 for 192.168.1.4:50122");
+        assert_eq!((s.receiving.as_ref(), s.loading), (None, Some((20, 40))));
+
+        let s = feed(&[
+            "tachyon-worker: checkpoint /m (ff), 40 layers, cache /c up to 8.0 GB, kernels cpu, offering 6.0 GB, on 0.0.0.0:9101",
+            "mesh worker: receiving layers 0..4 from h:1: 2.0 GB",
+            "mesh worker: load failed: head: part layer.3: gone",
+        ]);
+        assert_eq!((s.n_layers, s.cache_gb), (Some(40), Some(8.0)));
+        assert_eq!(s.model, "m");
+        assert_eq!((s.receiving.as_ref(), s.error.as_deref()), (None, Some("load failed: head: part layer.3: gone")));
     }
 
     #[test]

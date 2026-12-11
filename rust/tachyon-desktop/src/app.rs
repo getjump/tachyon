@@ -420,7 +420,11 @@ pub struct WorkerView {
     status: mesh::WorkerStatus,
     /// What a head lists in `--mesh` for this computer.
     addr: Option<String>,
-    checkpoint: String,
+    /// This computer's copy of the model; without one the head sends the
+    /// layers it assigns.
+    checkpoint: Option<String>,
+    /// Bytes of layers received from heads and kept.
+    cache_bytes: u64,
     command: String,
     /// What keeps the worker from starting; empty when it can.
     issues: Vec<settings::Issue>,
@@ -444,13 +448,29 @@ fn worker_binary(state: &App, cfg: &Config) -> Res<(PathBuf, bool)> {
     })
 }
 
+/// Where the worker keeps the layers heads send it.
+fn mesh_cache(state: &App) -> PathBuf {
+    state.data_dir.join("mesh-cache")
+}
+
+/// The checkpoint the worker loads its own layers from, if this computer
+/// has one.
+fn worker_checkpoint(state: &App, cfg: &Config, p: &Profile) -> Option<PathBuf> {
+    Some(state.checkpoint(cfg, p)).filter(|c| c.join("model.safetensors.index.json").is_file())
+}
+
+fn worker_launch(state: &App, cfg: &Config, p: &Profile, portable: bool) -> settings::Launch {
+    let ckpt = worker_checkpoint(state, cfg, p).map(|c| c.display().to_string());
+    settings::compose_worker(p, ckpt.as_deref(), &mesh_cache(state).display().to_string(), portable)
+}
+
 fn worker_view(state: &App, cfg: &Config) -> WorkerView {
     let p = cfg.profile();
     let v = state.worker.view();
-    let ckpt = state.checkpoint(cfg, &p);
+    let ckpt = worker_checkpoint(state, cfg, &p);
     let binary = worker_binary(state, cfg);
     let portable = binary.as_ref().is_ok_and(|(_, portable)| *portable);
-    let launch = settings::compose_worker(&p, &ckpt.display().to_string(), portable);
+    let launch = worker_launch(state, cfg, &p, portable);
     let shown = match &binary {
         Ok((b, _)) => b.display().to_string(),
         Err(_) => if sys::ENGINE_SUPPORTED { sys::CLI_NAME } else { mesh::WORKER_NAME }.to_string(),
@@ -459,13 +479,6 @@ fn worker_view(state: &App, cfg: &Config) -> WorkerView {
     if let Err(e) = binary {
         issues.push(settings::Issue { key: "binary".into(), error: true, message: e });
     }
-    if !ckpt.join("model.safetensors.index.json").is_file() {
-        issues.push(settings::Issue {
-            key: "--model".into(),
-            error: true,
-            message: format!("no checkpoint at {}; a worker needs a copy of the head's", ckpt.display()),
-        });
-    }
     let status = state.worker_status.lock().unwrap().clone();
     let listen = status.listening.clone().unwrap_or_else(|| settings::worker_listen(&p));
     let announced = state.worker_advert.lock().unwrap().as_ref().is_some_and(|(_, a)| a.is_some());
@@ -473,7 +486,8 @@ fn worker_view(state: &App, cfg: &Config) -> WorkerView {
         phase: v.phase,
         detail: v.detail,
         addr: mesh::reach_addr(&listen, share::lan_ip()),
-        checkpoint: ckpt.display().to_string(),
+        checkpoint: ckpt.map(|c| c.display().to_string()),
+        cache_bytes: catalog::dir_size(&mesh_cache(state)),
         command: settings::preview(&shown, &launch, true),
         issues,
         announced,
@@ -505,21 +519,16 @@ pub fn start_worker(state: &App) -> Res<()> {
     {
         return Err(format!("This tachyon-cli has no mlx backend (it has {}), so it has no worker command.", have.join(", ")));
     }
-    let ckpt = state.checkpoint(&cfg, &p);
-    if !ckpt.join("model.safetensors.index.json").is_file() {
-        return Err(format!(
-            "No checkpoint at {}. A worker needs its own copy of the head's checkpoint: download it on the Models page or pick its folder.",
-            ckpt.display()
-        ));
-    }
     let listen = settings::worker_listen(&p);
     if !server::port_free(&listen) {
         return Err(format!("{listen} is in use. Stop what listens there or change Address as a worker in Settings, Mesh."));
     }
-    let model = ckpt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let model = worker_checkpoint(state, &cfg, &p)
+        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
     *state.worker_status.lock().unwrap() = mesh::WorkerStatus::new(model, if portable { "cpu" } else { "mlx" });
     let status = state.worker_status.clone();
-    let launch = settings::compose_worker(&p, &ckpt.display().to_string(), portable);
+    let launch = worker_launch(state, &cfg, &p, portable);
     state.worker.start(Spawn {
         binary,
         args: launch.args,
@@ -567,6 +576,20 @@ pub async fn worker_start(state: State<'_, App>) -> Res<()> {
 pub async fn worker_stop(state: State<'_, App>) -> Res<()> {
     state.worker.stop();
     Ok(())
+}
+
+/// Deletes the layers heads sent this computer. A running worker may be
+/// reading them, so it has to stop first.
+#[tauri::command]
+pub async fn worker_forget(state: State<'_, App>) -> Res<()> {
+    if matches!(state.worker.phase(), Phase::Starting | Phase::Ready | Phase::Stopping) {
+        return Err("Stop sharing as a worker first: it may be reading the received layers.".into());
+    }
+    let dir = mesh_cache(&state);
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", dir.display())),
+        _ => Ok(()),
+    }
 }
 
 /// Mesh workers announced on the network, this computer's own left out.

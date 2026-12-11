@@ -160,7 +160,7 @@ pub static SCHEMA: &[Setting] = &[
       "Metal queue priority of the server's GPU work (1 is the default); off leaves it."))),
 
     on(MLX, s("--mesh", "Mesh", "Workers", Ty::List, "",
-      "Other computers that hold part of the model, HOST:PORT, comma separated, in pipeline order; Find lists the ones shared as a worker from Tachyon's Server page. Or start each with `tachyon-cli worker --listen 0.0.0.0:9101` on a Mac or `tachyon-worker --listen 0.0.0.0:9101 --model DIR` on any CPU, with the same token and a copy of the checkpoint. Empty: the whole model runs here.")),
+      "Other computers that hold part of the model, HOST:PORT, comma separated, in pipeline order; Find lists the ones shared as a worker from Tachyon's Server page. Or start each with `tachyon-cli worker --listen 0.0.0.0:9101 --cache DIR` on a Mac or `tachyon-worker --listen 0.0.0.0:9101 --cache DIR` on any CPU, with the same token: this computer sends each worker the layers it assigns, and the worker keeps them. Empty: the whole model runs here.")),
     on(MLX, s("--mesh-balance", "Mesh", "Speed or memory", Ty::Slider { min: 0.0, max: 1.0, step: 0.05, low: "Speed", high: "Save memory" }, "0",
       "Speed keeps as many layers here as fit, and the workers stay idle while the whole model fits; save memory keeps as few here as the workers can take. Each computer the layers pass through adds a network round trip to every token.")),
     worker(on(MLX, s("TACHYON_MESH_TOKEN", "Mesh", "Mesh token", Ty::Secret, "",
@@ -169,6 +169,8 @@ pub static SCHEMA: &[Setting] = &[
       "Where this computer listens when the Server page shares it as a mesh worker. Heads connect here with the mesh token above, and their Find lists it while it is shared.")),
     worker(adv(s("--mem-gb", "Mesh", "Memory offered as a worker, GB", Ty::Float { min: 1.0 }, "",
       "Memory this computer gives a head's layers when it is shared as a worker; default: three quarters of RAM."))),
+    worker(adv(s("--cache-gb", "Mesh", "Disk for received layers, GB", Ty::Float { min: 1.0 }, "",
+      "Disk space for the layers heads send this computer when it is shared as a worker without their checkpoint; the layers of the head used longest ago go first. Default: the memory offered as a worker."))),
     on(MLX, adv(s("--mesh-mem-gb", "Mesh", "Memory offered here, GB", Ty::Float { min: 1.0 }, "",
       "Memory this computer gives its share of the layers; default: three quarters of RAM."))),
     on(MLX, adv(s("--mesh-split", "Mesh", "Fixed split", Ty::Text, "",
@@ -424,7 +426,7 @@ pub fn mesh_workers(p: &Profile) -> Vec<&str> {
 
 const MESH_KEYS: &[&str] = &["--mesh-balance", "--mesh-mem-gb", "--mesh-split", "TACHYON_MESH_TOKEN"];
 /// Settings of this computer as a mesh worker; `serve` never gets them.
-const WORKER_KEYS: &[&str] = &["--listen", "--mem-gb"];
+const WORKER_KEYS: &[&str] = &["--listen", "--mem-gb", "--cache-gb"];
 const MIN_MESH_TOKEN: usize = 16;
 
 fn validate_mesh(p: &Profile, out: &mut Vec<Issue>) {
@@ -472,15 +474,23 @@ pub fn validate_worker(p: &Profile) -> Vec<Issue> {
 
 /// `tachyon-cli worker` arguments and environment that share this computer
 /// as a mesh worker; `portable` makes them `tachyon-worker`'s, which has no
-/// subcommand. The token goes to the environment only.
-pub fn compose_worker(p: &Profile, checkpoint: &str, portable: bool) -> Launch {
+/// subcommand. `checkpoint` is this computer's copy, if it has one; the
+/// layers of a head with another checkpoint go to `cache`. The token goes to
+/// the environment only.
+pub fn compose_worker(p: &Profile, checkpoint: Option<&str>, cache: &str, portable: bool) -> Launch {
     let mut args: Vec<String> = Vec::new();
     if !portable {
         args.push("worker".into());
     }
-    args.extend(["--listen".into(), worker_listen(p), "--model".into(), checkpoint.into()]);
-    if let Some(g) = value(p, "--mem-gb") {
-        args.extend(["--mem-gb".into(), g.into()]);
+    args.extend(["--listen".into(), worker_listen(p)]);
+    if let Some(c) = checkpoint {
+        args.extend(["--model".into(), c.into()]);
+    }
+    args.extend(["--cache".into(), cache.into()]);
+    for key in ["--cache-gb", "--mem-gb"] {
+        if let Some(g) = value(p, key) {
+            args.extend([key.into(), g.into()]);
+        }
     }
     let env = value(p, "TACHYON_MESH_TOKEN")
         .map(|t| vec![("TACHYON_MESH_TOKEN".to_string(), t.to_string())])
@@ -748,18 +758,24 @@ mod tests {
             ("--reasoning", "field"),
             ("TACHYON_PREFIX", "0"),
         ]);
-        let l = compose_worker(&p, "/m/qwen", false);
-        assert_eq!(l.args, ["worker", "--listen", "0.0.0.0:9200", "--model", "/m/qwen", "--mem-gb", "24"]);
+        let l = compose_worker(&p, Some("/m/qwen"), "/d/mesh-cache", false);
+        assert_eq!(
+            l.args,
+            ["worker", "--listen", "0.0.0.0:9200", "--model", "/m/qwen", "--cache", "/d/mesh-cache", "--mem-gb", "24"]
+        );
         assert_eq!(l.env, [("TACHYON_MESH_TOKEN".to_string(), token.to_string())]);
         let shown = preview("/bin/tachyon-cli", &l, true);
         assert!(!shown.contains(token.as_str()), "{shown}");
         assert!(shown.contains("TACHYON_MESH_TOKEN='***'"));
 
-        let portable = compose_worker(&profile(&[("TACHYON_MESH_TOKEN", token)]), "/m/qwen", true);
-        assert_eq!(portable.args, ["--listen", DEFAULT_WORKER_LISTEN, "--model", "/m/qwen"]);
+        let bare = profile(&[("TACHYON_MESH_TOKEN", token), ("--cache-gb", "50")]);
+        let portable = compose_worker(&bare, None, "/d/c", true);
+        assert_eq!(portable.args, ["--listen", DEFAULT_WORKER_LISTEN, "--cache", "/d/c", "--cache-gb", "50"]);
 
         let serve = compose(&p, Some("/m/qwen"));
         assert!(!serve.args.iter().any(|a| a == "--listen" || a == "--mem-gb" || a == "0.0.0.0:9200"), "{:?}", serve.args);
+        let serve = compose(&bare, Some("/m/qwen"));
+        assert!(!serve.args.iter().any(|a| a == "--cache-gb"), "{:?}", serve.args);
         assert!(serve.env.iter().all(|(k, _)| k != "--mem-gb" && k != "--listen"));
     }
 

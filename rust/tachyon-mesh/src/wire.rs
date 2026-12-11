@@ -8,7 +8,7 @@
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"TMSH";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// Largest frame either side accepts (a long prefill chunk of activations
 /// is tens of MB; full-vocabulary logits are ~1 MB).
 /// The span a head asks for to measure the link: no layers, no checkpoint
@@ -100,6 +100,9 @@ pub struct WorkerInfo {
     pub span: Option<(u32, u32)>,
     /// Bytes it offers for weights and state.
     pub mem_bytes: u64,
+    /// It keeps layers a head sends ([`crate::deliver`]), so it needs no
+    /// copy of the head's checkpoint.
+    pub cache: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +146,20 @@ pub enum Msg {
     /// A round trip carrying `pad` both ways: the link probe and keepalive.
     Ping(u64, Vec<u8>),
     Pong(u64, Vec<u8>),
+    /// worker -> head, after `Auth`: the size of each named part of the
+    /// head's checkpoint ([`crate::deliver`]) the worker lacks.
+    SizeOf(Vec<String>),
+    /// head -> worker: the sizes asked for, in order.
+    Sizes(Vec<u64>),
+    /// worker -> head: send this part from byte `from` on.
+    Fetch {
+        part: String,
+        from: u64,
+    },
+    /// head -> worker: the next bytes of the part being fetched.
+    Chunk(Vec<u8>),
+    /// head -> worker, after a part's last chunk: SHA-256 of the whole part.
+    Sum(Vec<u8>),
 }
 
 impl Msg {
@@ -162,6 +179,11 @@ impl Msg {
             Msg::Error(_) => "error",
             Msg::Ping(..) => "ping",
             Msg::Pong(..) => "pong",
+            Msg::SizeOf(_) => "size request",
+            Msg::Sizes(_) => "sizes",
+            Msg::Fetch { .. } => "fetch",
+            Msg::Chunk(_) => "chunk",
+            Msg::Sum(_) => "checksum",
         }
     }
 }
@@ -190,6 +212,11 @@ const T_PING: u8 = 10;
 const T_PONG: u8 = 11;
 const T_RESTORE: u8 = 12;
 const T_INFO: u8 = 13;
+const T_SIZEOF: u8 = 14;
+const T_SIZES: u8 = 15;
+const T_FETCH: u8 = 16;
+const T_CHUNK: u8 = 17;
+const T_SUM: u8 = 18;
 
 const O_ACT: u8 = 0;
 const O_DONE: u8 = 1;
@@ -365,6 +392,7 @@ impl Msg {
                     None => e.u8(0),
                 }
                 e.u64(info.mem_bytes);
+                e.u8(u8::from(info.cache));
             }
             Msg::Auth { fingerprint, span } => {
                 e.u8(T_AUTH);
@@ -430,6 +458,33 @@ impl Msg {
                 e.u64(*v);
                 e.bytes(pad);
             }
+            Msg::SizeOf(parts) => {
+                e.u8(T_SIZEOF);
+                e.u32(parts.len() as u32);
+                for p in parts {
+                    e.str(p);
+                }
+            }
+            Msg::Sizes(sizes) => {
+                e.u8(T_SIZES);
+                e.u32(sizes.len() as u32);
+                for &n in sizes {
+                    e.u64(n);
+                }
+            }
+            Msg::Fetch { part, from } => {
+                e.u8(T_FETCH);
+                e.str(part);
+                e.u64(*from);
+            }
+            Msg::Chunk(bytes) => {
+                e.u8(T_CHUNK);
+                e.bytes(bytes);
+            }
+            Msg::Sum(sum) => {
+                e.u8(T_SUM);
+                e.bytes(sum);
+            }
         }
         let len = (e.0.len() - 4) as u32;
         e.0[..4].copy_from_slice(&len.to_le_bytes());
@@ -470,6 +525,7 @@ impl Msg {
                     _ => Some(d.span()?),
                 },
                 mem_bytes: d.u64()?,
+                cache: d.u8()? != 0,
             }),
             T_AUTH => Msg::Auth {
                 fingerprint: d.str()?,
@@ -533,6 +589,26 @@ impl Msg {
             T_ERROR => Msg::Error(d.str()?),
             T_PING => Msg::Ping(d.u64()?, d.bytes()?),
             T_PONG => Msg::Pong(d.u64()?, d.bytes()?),
+            T_SIZEOF => {
+                let n = d.u32()? as usize;
+                if n > d.buf.len() / 8 {
+                    return Err(invalid(format!("{n} part names exceed the frame")));
+                }
+                Msg::SizeOf((0..n).map(|_| d.str()).collect::<io::Result<_>>()?)
+            }
+            T_SIZES => {
+                let n = d.u32()? as usize;
+                if n > d.buf.len() / 8 {
+                    return Err(invalid(format!("{n} sizes exceed the frame")));
+                }
+                Msg::Sizes((0..n).map(|_| d.u64()).collect::<io::Result<_>>()?)
+            }
+            T_FETCH => Msg::Fetch {
+                part: d.str()?,
+                from: d.u64()?,
+            },
+            T_CHUNK => Msg::Chunk(d.bytes()?),
+            T_SUM => Msg::Sum(d.bytes()?),
             t => return Err(invalid(format!("unknown frame tag {t}"))),
         };
         d.end()?;
@@ -609,6 +685,7 @@ mod tests {
             n_layers: 40,
             span: Some((20, 40)),
             mem_bytes: 1 << 34,
+            cache: true,
         }));
         round(Msg::Auth {
             fingerprint: "abc".into(),
@@ -644,6 +721,14 @@ mod tests {
         round(Msg::Error("boom".into()));
         round(Msg::Ping(5, vec![]));
         round(Msg::Pong(5, vec![7; 300]));
+        round(Msg::SizeOf(vec!["config".into(), "layer.20".into()]));
+        round(Msg::Sizes(vec![1234, 1 << 33]));
+        round(Msg::Fetch {
+            part: "layer.20".into(),
+            from: 77,
+        });
+        round(Msg::Chunk(vec![3; 1000]));
+        round(Msg::Sum(vec![9; 32]));
     }
 
     #[test]
@@ -673,5 +758,9 @@ mod tests {
         let mut short = Msg::Ping(1, vec![1, 2]).encode();
         short.truncate(short.len() - 1);
         assert!(read_msg(&mut &short[..]).is_err());
+
+        let mut many = Msg::SizeOf(vec![]).encode();
+        many[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_msg(&mut &many[..]).is_err());
     }
 }
