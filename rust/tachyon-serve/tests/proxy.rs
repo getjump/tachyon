@@ -314,6 +314,67 @@ async fn metrics_render_backend_trait_values() {
     assert_eq!(sent.body, include_str!("fixtures/metrics.txt"));
 }
 
+fn gauge_value(body: &str, name: &str) -> Option<f64> {
+    body.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .map(|v| v.parse().unwrap())
+}
+
+/// A backend without its own latency numbers: `/metrics` reports the means
+/// the server measured, and has none before the first generation ends.
+#[tokio::test]
+async fn measured_latency_is_absent_until_a_generation_finishes() {
+    let delay = std::time::Duration::from_millis(40);
+    let backend = MockBackend::new()
+        .with_metrics(Metrics::default())
+        .with_delay(delay)
+        .with_script(tachyon_serve::Script::new(["Paris"]));
+    let app = common::app_with(backend);
+
+    let before = common::get(&app, "/metrics").await.body;
+    assert_eq!(gauge_value(&before, "tachyon_ttft_ms"), None, "{before}");
+    assert_eq!(gauge_value(&before, "tachyon_itl_ms"), None, "{before}");
+
+    let sent = common::post(
+        &app,
+        "/v1/chat/completions",
+        r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"Capital of France?"}],"max_tokens":4}"#,
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::OK);
+    assert_eq!(sent.json()["usage"]["completion_tokens"], 1);
+
+    let after = common::get(&app, "/metrics").await.body;
+    let ttft = gauge_value(&after, "tachyon_ttft_ms").expect("ttft after a generation");
+    assert!(ttft >= delay.as_secs_f64() * 1e3, "ttft {ttft} ms");
+    // One output token has no gap between tokens.
+    assert_eq!(gauge_value(&after, "tachyon_itl_ms"), None, "{after}");
+    assert!(
+        after.contains("tachyon_client_ttft_ms{client=\"default\"}"),
+        "{after}"
+    );
+}
+
+#[tokio::test]
+async fn measured_inter_token_latency_appears_with_two_tokens() {
+    let delay = std::time::Duration::from_millis(20);
+    let backend = MockBackend::new()
+        .with_metrics(Metrics::default())
+        .with_delay(delay)
+        .with_script(tachyon_serve::Script::new(["Pa", "ris"]));
+    let app = common::app_with(backend);
+    let sent = common::post(
+        &app,
+        "/v1/chat/completions",
+        r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"Capital of France?"}],"stream":true}"#,
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::OK);
+    let after = common::get(&app, "/metrics").await.body;
+    let itl = gauge_value(&after, "tachyon_itl_ms").expect("itl after two tokens");
+    assert!(itl >= delay.as_secs_f64() * 1e3 * 0.5, "itl {itl} ms");
+}
+
 #[tokio::test]
 async fn wire_reasoning_fields_map_to_canonical_thinking() {
     let backend = MockBackend::new();

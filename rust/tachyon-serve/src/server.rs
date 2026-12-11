@@ -467,18 +467,25 @@ async fn metrics(State(state): State<AppState>) -> Response {
 
 fn metrics_text(metrics: &Metrics) -> String {
     let mut out = String::with_capacity(640);
-    gauge(
-        &mut out,
-        "tachyon_ttft_ms",
-        "Mean time to first token, milliseconds.",
-        metrics.ttft_ms,
-    );
-    gauge(
-        &mut out,
-        "tachyon_itl_ms",
-        "Mean inter-token latency, milliseconds.",
-        metrics.itl_ms,
-    );
+    // No latency is ever zero: zero means nothing was measured yet (no
+    // generation finished, or only one-token ones for the gap between
+    // tokens), so the series is left out rather than reported as 0 ms.
+    if metrics.ttft_ms > 0.0 {
+        gauge(
+            &mut out,
+            "tachyon_ttft_ms",
+            "Mean time to first token, milliseconds.",
+            metrics.ttft_ms,
+        );
+    }
+    if metrics.itl_ms > 0.0 {
+        gauge(
+            &mut out,
+            "tachyon_itl_ms",
+            "Mean inter-token latency, milliseconds.",
+            metrics.itl_ms,
+        );
+    }
     gauge(
         &mut out,
         "tachyon_queue_depth",

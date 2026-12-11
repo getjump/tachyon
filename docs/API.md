@@ -86,7 +86,8 @@ authenticates clients sets it. `GET /metrics` then carries, per client:
 The prefix hit rate of a client is cached over prompt tokens. For a backend
 without its own instrumentation, `tachyon_ttft_ms`, `tachyon_itl_ms` and
 `tachyon_prefix_hit_ratio` are the means over the last 64 generations as the
-server measured them.
+server measured them. `tachyon_ttft_ms` is absent until a generation finishes
+and `tachyon_itl_ms` until one produces two tokens, instead of reading 0.
 
 ## Ollama
 
