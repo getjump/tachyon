@@ -165,13 +165,39 @@ impl Inner {
         self.store.join(format!("{}.part", MODEL.file))
     }
 
-    /// The complete model file, downloaded or pushed.
+    fn importing(&self) -> PathBuf {
+        self.store.join(format!("{}.import", MODEL.file))
+    }
+
+    /// The complete model file, downloaded or pushed. A pushed file is only
+    /// a candidate: [`Inner::adopt`] checks it before anything reads it.
     fn model(&self) -> Option<PathBuf> {
         let mut places = vec![self.target()];
         if let Some(p) = &self.pushed {
             places.push(p.join(MODEL.file));
         }
         places.into_iter().find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == MODEL.bytes))
+    }
+
+    /// The model file to load, always in the app's private storage: a file
+    /// pushed into the external folder is copied in while its SHA-256 is
+    /// checked, so nothing else can change it between the check and the load.
+    #[cfg(feature = "ondevice")]
+    fn adopt(&self, send: &dyn Fn(Event)) -> Res<PathBuf> {
+        let target = self.target();
+        if std::fs::metadata(&target).is_ok_and(|m| m.len() == MODEL.bytes) {
+            return Ok(target);
+        }
+        let src = self
+            .pushed
+            .as_ref()
+            .map(|p| p.join(MODEL.file))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == MODEL.bytes))
+            .ok_or("Download the model first.")?;
+        send(Event::Status { text: "Checking the copied model file...".into() });
+        std::fs::create_dir_all(&self.store).map_err(|e| format!("cannot create {}: {e}", self.store.display()))?;
+        import(&src, &self.importing(), &target, MODEL.sha256)?;
+        Ok(target)
     }
 
     fn backend(&self) -> String {
@@ -255,6 +281,46 @@ pub async fn phone_local_backend(local: State<'_, Local>, backend: String) -> Re
     #[cfg(feature = "ondevice")]
     local.unload();
     Ok(())
+}
+
+/// Copies `src` to `tmp` while hashing it, then renames `tmp` to `dst` and
+/// removes `src` if the hash is `sha256`; a file that does not match is
+/// removed.
+#[cfg(any(feature = "ondevice", test))]
+fn import(src: &std::path::Path, tmp: &std::path::Path, dst: &std::path::Path, sha256: &str) -> Res<()> {
+    use std::io::{Read, Write};
+    let copy = || -> std::io::Result<String> {
+        let mut from = std::fs::File::open(src)?;
+        let mut to = std::fs::File::create(tmp)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            to.write_all(&buf[..n])?;
+        }
+        to.sync_all()?;
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    };
+    match copy() {
+        Ok(sum) if sum == sha256 => {
+            std::fs::rename(tmp, dst).map_err(|e| format!("cannot keep the model: {e}"))?;
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(tmp);
+            let _ = std::fs::remove_file(src);
+            Err("The copied model file is not the expected one, so the app removed it. Copy it again or download the model.".into())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(format!("cannot copy the model: {e}"))
+        }
+    }
 }
 
 async fn sha256_of(path: PathBuf) -> Res<String> {
@@ -367,7 +433,7 @@ pub async fn phone_local_delete(local: State<'_, Local>) -> Res<()> {
     }
     #[cfg(feature = "ondevice")]
     local.unload();
-    let mut files = vec![local.target(), local.partial()];
+    let mut files = vec![local.target(), local.partial(), local.importing()];
     if let Some(p) = &local.pushed {
         files.push(p.join(MODEL.file));
     }
@@ -529,10 +595,10 @@ pub async fn phone_local_chat(local: State<'_, Local>, req: LocalChat, on_event:
         send(Event::Error { message: p });
         return Ok(());
     }
-    let Some(path) = local.model() else {
+    if local.model().is_none() {
         send(Event::Error { message: "Download the model first.".into() });
         return Ok(());
-    };
+    }
     let stop = Arc::new(AtomicI32::new(0));
     {
         let mut r = local.running.lock().unwrap();
@@ -548,14 +614,17 @@ pub async fn phone_local_chat(local: State<'_, Local>, req: LocalChat, on_event:
     let out = {
         let local = local.inner().clone();
         let send = send.clone();
-        tauri::async_runtime::spawn_blocking(move || answer(&local, path, backend, req, stop, &send))
+        tauri::async_runtime::spawn_blocking(move || {
+            let path = local.adopt(&send)?;
+            answer(&local, path, backend, req, stop, &send)
+        })
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r)
     };
     #[cfg(not(feature = "ondevice"))]
     let out: Res<Run> = {
-        let _ = (path, backend, req, stop);
+        let _ = (backend, req, stop);
         Err("This build of the app has no on-device runtime.".into())
     };
     *local.running.lock().unwrap() = None;
@@ -592,6 +661,22 @@ mod tests {
         std::fs::File::create(pushed.join(MODEL.file)).unwrap().set_len(MODEL.bytes).unwrap();
         assert_eq!(local.model(), Some(pushed.join(MODEL.file)));
         assert_eq!(local.backend(), "auto");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pushed_file_is_kept_only_when_its_hash_matches() {
+        let dir = std::env::temp_dir().join(format!("tachyon-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, tmp, dst) = (dir.join("src"), dir.join("tmp"), dir.join("dst"));
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        std::fs::write(&src, b"abc").unwrap();
+        assert!(import(&src, &tmp, &dst, &abc.replace('b', "c")).is_err());
+        assert!(!src.exists() && !tmp.exists() && !dst.exists());
+        std::fs::write(&src, b"abc").unwrap();
+        import(&src, &tmp, &dst, abc).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"abc");
+        assert!(!src.exists() && !tmp.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

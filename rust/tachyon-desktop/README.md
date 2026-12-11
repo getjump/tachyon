@@ -57,7 +57,7 @@ Android builds with the `ondevice` feature also show a **Run on this phone** car
 
 **Limits.** The model needs a 64-bit ARM CPU with dot product instructions (Snapdragon 855 and newer, and alike); on others the card says so and the app stays a client. Context is 8192 tokens; a longer chat asks to start a new one. Reasoning effort turns on the model's thinking.
 
-To skip the download, copy the file into the app's external folder; the app takes a complete file found there:
+To skip the download, copy the file into the app's external folder. Before the first answer the app checks its SHA-256 while it moves it into private storage, so a wrong or changed file is never loaded:
 
 ```sh
 adb push Qwen3.5-2B-Q4_0.gguf /sdcard/Android/data/dev.tachyon.mobile/files/Download/
