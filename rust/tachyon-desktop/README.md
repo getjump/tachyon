@@ -45,6 +45,8 @@ A phone is a client of a tachyon server that runs on a Mac in the same network. 
 
 **What the share listener answers without a token:** `GET` and `HEAD` of `/`, `/mobile.css`, `/mobile.js`, `/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico`, which are fixed files built into the app (`src/web.rs`). Every other request needs the token, and the token is checked on every request (the proxy closes the connection after one answer). `docs/API.md` has the list.
 
+**Trust.** The token is a bearer secret and travels in plain `http` on the local network, like for any other client of the share address, so share only on a network you trust. Another device on that network can announce `_tachyon._tcp` too: pair with the QR code (it carries the address and the token together), or compare the address in the list with the one the Mac shows before you paste the token, and make a new token if a phone or a network is in doubt. Connections that have not shown a token are limited in total and per address, and are cut after 10 seconds.
+
 ### Build the Android app
 
 Needs the Android SDK (a platform and build tools for the `compileSdk` in `gen/android/app/build.gradle.kts`), an NDK (r27 or newer), JDK 17 or newer, and the Rust targets and Tauri CLI:

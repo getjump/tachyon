@@ -9,7 +9,9 @@
 //! so other Tachyon apps find it.
 
 use serde::Serialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -20,6 +22,47 @@ const MAX_HEAD: usize = 64 * 1024;
 const HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 /// Connections that have not yet shown a token, at most; more are dropped.
 const MAX_PENDING: usize = 128;
+/// The same, from one address, so that one machine cannot take every slot.
+const MAX_PENDING_PER_PEER: usize = 16;
+
+type Peers = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+/// A place among the connections that have not yet shown a token; freed on drop.
+struct Pending {
+    _slot: OwnedSemaphorePermit,
+    peer: IpAddr,
+    peers: Peers,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = peers.get_mut(&self.peer) {
+            *n -= 1;
+            if *n == 0 {
+                peers.remove(&self.peer);
+            }
+        }
+    }
+}
+
+fn admit(slots: &Arc<Semaphore>, peers: &Peers, peer: IpAddr) -> Option<Pending> {
+    let mut count = peers.lock().unwrap_or_else(|e| e.into_inner());
+    if count.get(&peer).copied().unwrap_or(0) >= MAX_PENDING_PER_PEER {
+        return None;
+    }
+    let slot = slots.clone().try_acquire_owned().ok()?;
+    *count.entry(peer).or_insert(0) += 1;
+    Some(Pending { _slot: slot, peer, peers: peers.clone() })
+}
+
+async fn answer(client: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    let sent = async {
+        client.write_all(bytes).await?;
+        client.shutdown().await
+    };
+    tokio::time::timeout(HEAD_DEADLINE, sent).await.unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
+}
 
 /// Compares in time that does not depend on where the inputs differ.
 fn same(a: &str, b: &str) -> bool {
@@ -86,12 +129,12 @@ async fn read_head(client: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result
     }
 }
 
-async fn handle(mut client: TcpStream, token: Arc<String>, backend: Arc<String>, pending: OwnedSemaphorePermit) -> std::io::Result<()> {
+async fn handle(mut client: TcpStream, token: Arc<String>, backend: Arc<String>, pending: Pending) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let end = match tokio::time::timeout(HEAD_DEADLINE, read_head(&mut client, &mut buf)).await {
         Err(_) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-            return client.write_all(&reply("431 Request Header Fields Too Large", "request head too large")).await;
+            return answer(&mut client, &reply("431 Request Header Fields Too Large", "request head too large")).await;
         }
         Ok(Err(e)) => return Err(e),
         Ok(Ok(None)) => return Ok(()),
@@ -99,13 +142,10 @@ async fn handle(mut client: TcpStream, token: Arc<String>, backend: Arc<String>,
     };
     let head = String::from_utf8_lossy(&buf[..end]);
     if let Some(page) = crate::web::respond(&head) {
-        client.write_all(&page).await?;
-        return client.shutdown().await;
+        return answer(&mut client, &page).await;
     }
     if !authorized(&head, &token) {
-        return client
-            .write_all(&reply("401 Unauthorized", "This tachyon server is shared with a token. Send it as a bearer token."))
-            .await;
+        return answer(&mut client, &reply("401 Unauthorized", "This tachyon server is shared with a token. Send it as a bearer token.")).await;
     }
     drop(pending);
     let mut server = match TcpStream::connect(backend.as_str()).await {
@@ -179,9 +219,10 @@ pub fn start(key: String, port: u16, token: String, backend: String, model: &str
     let (token, backend) = (Arc::new(token), Arc::new(backend));
     let task = tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else { return };
-        let pending = Arc::new(Semaphore::new(MAX_PENDING));
-        while let Ok((sock, _)) = listener.accept().await {
-            let Ok(permit) = pending.clone().try_acquire_owned() else { continue };
+        let slots = Arc::new(Semaphore::new(MAX_PENDING));
+        let peers: Peers = Arc::default();
+        while let Ok((sock, from)) = listener.accept().await {
+            let Some(permit) = admit(&slots, &peers, from.ip()) else { continue };
             let _ = sock.set_nodelay(true);
             tokio::spawn(handle(sock, token.clone(), backend.clone(), permit));
         }
@@ -342,6 +383,21 @@ mod tests {
         assert!(!piggyback.contains("secret"));
         assert_eq!(piggyback.matches("HTTP/1.1").count(), 1);
         run.stop();
+    }
+
+    #[test]
+    fn one_peer_cannot_take_every_waiting_place() {
+        let slots = Arc::new(Semaphore::new(MAX_PENDING));
+        let peers: Peers = Arc::default();
+        let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let held: Vec<_> = (0..MAX_PENDING_PER_PEER).map(|_| admit(&slots, &peers, a).unwrap()).collect();
+        assert!(admit(&slots, &peers, a).is_none());
+        let other = admit(&slots, &peers, b);
+        assert!(other.is_some());
+        drop(held);
+        assert!(admit(&slots, &peers, a).is_some());
+        drop(other);
+        assert!(peers.lock().unwrap().get(&b).is_none());
     }
 
     #[test]
