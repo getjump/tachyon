@@ -68,8 +68,22 @@ fn main() {
     let mut itl_p50 = Vec::with_capacity(reps);
     let mut hashes = Vec::with_capacity(reps);
     graph.model().reset_moe_cache_stats();
-    for _ in 0..reps {
+    for rep in 0..reps {
         let run = generate(&mut graph, &prompt, tokens);
+        if let Some(s) = &run.decode_cache {
+            println!(
+                "METRIC rep{rep} decode_tok_s={:.3} decode_hit_rate={:.4} sync={} spec={} certain={} spec_misses={} spec_wasted={} union={} mb_read={:.1}",
+                run.decode_tps,
+                s.hit_rate(),
+                s.sync_steps,
+                s.spec_steps,
+                s.certain_steps,
+                s.spec_misses,
+                s.spec_wasted,
+                s.union_steps,
+                s.bytes_read as f64 / 1e6
+            );
+        }
         decode_tps.push(run.decode_tps);
         prefill_ms.push(run.prefill_ms);
         prefill_tps.push(run.prefill_tps);
@@ -120,6 +134,8 @@ struct Run {
     ttft_ms: f64,
     itl_p50_ms: f64,
     hash: u64,
+    /// Expert-cache counters over the decode steps only.
+    decode_cache: Option<tachyon_model::qwen4::CacheStats>,
 }
 
 fn prefill_once(graph: &mut ModelGraph, prompt: &[u32]) -> f64 {
@@ -135,6 +151,7 @@ fn generate(graph: &mut ModelGraph, prompt: &[u32], n: usize) -> Run {
     out.push(graph.prefill_token(prompt).expect("prefill"));
     let prefill = t0.elapsed();
     timer.mark();
+    let cache_start = graph.model().moe_cache_stats();
     let t_decode = Instant::now();
     for i in 1..n {
         let token = *out.last().unwrap();
@@ -147,6 +164,9 @@ fn generate(graph: &mut ModelGraph, prompt: &[u32], n: usize) -> Run {
         timer.mark();
     }
     let decode = t_decode.elapsed();
+    let decode_cache = cache_start
+        .zip(graph.model().moe_cache_stats())
+        .map(|(a, b)| b.since(&a));
     let ttft = timer.ttft();
     let result = timer.finish("qwen4", out.clone(), 0.0);
     Run {
@@ -160,5 +180,6 @@ fn generate(graph: &mut ModelGraph, prompt: &[u32], n: usize) -> Run {
         ttft_ms: ttft.as_secs_f64() * 1e3,
         itl_p50_ms: result.itl_ms_p50,
         hash: result.token_hash,
+        decode_cache,
     }
 }

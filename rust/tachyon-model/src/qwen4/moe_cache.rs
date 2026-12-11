@@ -3091,6 +3091,7 @@ pub(crate) mod tests {
                 assert!(cache.borrow().used_bytes() <= budget);
             }
         }
+        let _ = std::fs::remove_file(&layout.paths[0]);
     }
 
     /// Two layers: layer 0's prepare predicts layer 1 with layer 1's router,
