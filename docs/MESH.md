@@ -123,7 +123,9 @@ index of what it has and loads its stage from there as from a checkpoint.
 - The cache holds at most `--cache-gb` (default: the memory the worker
   offers). To fit a span it drops the checkpoints of other heads, the one used
   longest ago first, then this checkpoint's layers outside the span; a span
-  that still does not fit fails its load with the shortfall.
+  that still does not fit fails its load with the shortfall. It counts and
+  drops only its own folders (a fingerprint name with its `.used` marker), so
+  anything else in `DIR` stays.
 - The head sends a worker only the parts of the span it assigned, one worker
   at a time, after its own layers are loaded. Both sides print progress at
   every tenth: `mesh: worker ADDR has X of Y GB` on the head, `mesh worker:

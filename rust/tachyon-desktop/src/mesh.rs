@@ -112,7 +112,11 @@ impl WorkerStatus {
                 rx.total_gb = total;
             }
         } else if let Some(r) = rest.strip_prefix("loading layers ") {
-            self.loading = r.split(' ').next().and_then(span);
+            let mut words = r.split(' ');
+            self.loading = words.next().and_then(span);
+            if let (Some("of"), Some(n)) = (words.next(), words.next().and_then(|n| n.parse().ok())) {
+                self.n_layers = Some(n);
+            }
             self.receiving = None;
             self.layers = None;
             self.error = None;
@@ -272,8 +276,8 @@ mod tests {
         assert_eq!((s.head.as_deref(), s.layers), (None, None));
 
         let mut s = s;
-        s.observe("mesh worker: loading layers 20..40 for 192.168.1.4:50122");
-        assert_eq!((s.loading, s.layers), (Some((20, 40)), None));
+        s.observe("mesh worker: loading layers 20..40 of 40 for 192.168.1.4:50122");
+        assert_eq!((s.loading, s.layers, s.n_layers), (Some((20, 40)), None, Some(40)));
         s.observe("mesh worker: serving layers 20..40 to 192.168.1.4:50122");
         assert_eq!((s.loading, s.layers), (None, Some((20, 40))));
         assert_eq!(s.head.as_deref(), Some("192.168.1.4:50122"));
@@ -315,8 +319,15 @@ mod tests {
         s.observe("mesh worker: received 4.9 of 16.1 GB");
         assert_eq!(s.receiving.as_ref().map(|r| r.done_gb), Some(4.9));
         s.observe("mesh worker: received layers 20..40 from 192.168.1.4:50122 in 160.2 s");
-        s.observe("mesh worker: loading layers 20..40 for 192.168.1.4:50122");
+        s.observe("mesh worker: loading layers 20..40 of 48 for 192.168.1.4:50122");
         assert_eq!((s.receiving.as_ref(), s.loading), (None, Some((20, 40))));
+        assert_eq!(s.n_layers, Some(48), "the count of the head's model, which this worker had none of");
+
+        let mut s = feed(&["tachyon worker: checkpoint /m/qwen4-35b (a1b2), 40 layers, cache /c up to 8.0 GB, offering 36.0 GB"]);
+        s.observe("mesh worker: loading layers 2..4 of 4 for h:1");
+        assert_eq!(s.n_layers, Some(4), "a head's other model, not the one this worker has");
+        s.observe("mesh worker: loading layers 0..20 for h:2");
+        assert_eq!(s.n_layers, Some(4), "an older worker's line leaves the count");
 
         let s = feed(&[
             "tachyon-worker: checkpoint /m (ff), 40 layers, cache /c up to 8.0 GB, kernels cpu, offering 6.0 GB, on 0.0.0.0:9101",

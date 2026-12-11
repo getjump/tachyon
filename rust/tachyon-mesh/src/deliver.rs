@@ -474,15 +474,16 @@ impl Cache {
 
     /// Have every part `span` needs from the head's checkpoint
     /// `fingerprint`, fetching the missing ones over `link`; return the
-    /// folder to load the stage from. The config comes first, so that a
-    /// span past the model's layers is refused before anything else.
+    /// folder to load the stage from and the model's layer count. The
+    /// config comes first, so that a span past the model's layers is refused
+    /// before anything else.
     pub fn fill(
         &self,
         link: &mut Link,
         fingerprint: &str,
         span: &Range<usize>,
         peer: &str,
-    ) -> io::Result<PathBuf> {
+    ) -> io::Result<(PathBuf, usize)> {
         check_fingerprint(fingerprint)?;
         let dir = self.root.join(fingerprint);
         fs::create_dir_all(&dir)?;
@@ -518,7 +519,7 @@ impl Cache {
             .map(Part::file)
             .collect();
         write_index(&dir, &files)?;
-        Ok(dir)
+        Ok((dir, n_layers))
     }
 
     /// Fetch `missing` into `dir`, after making room for them; `report`
@@ -537,7 +538,10 @@ impl Cache {
             Msg::Error(e) => return Err(io::Error::other(format!("head: {e}"))),
             other => return Err(invalid(format!("head answered {}", other.name()))),
         };
-        let total: u64 = sizes.iter().sum();
+        let total = sizes
+            .iter()
+            .try_fold(0u64, |a, &s| a.checked_add(s))
+            .ok_or_else(|| invalid("the head's part sizes overflow".to_string()))?;
         let partial: u64 = missing
             .iter()
             .zip(&sizes)
@@ -581,6 +585,26 @@ impl Cache {
         Ok(())
     }
 
+    /// The checkpoints this cache holds: folders named by a fingerprint that
+    /// carry the [`USED`] marker. Anything else under the root is not the
+    /// cache's, so it is neither counted against the cap nor dropped.
+    fn entries(&self) -> Vec<PathBuf> {
+        fs::read_dir(&self.root)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| check_fingerprint(n).is_ok())
+                            && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+                            && p.join(USED).is_file()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Drop cached checkpoints of other heads, least recently used first,
     /// then this checkpoint's parts outside `keep`, until `need` more bytes
     /// fit under the cap.
@@ -591,19 +615,20 @@ impl Cache {
         need: u64,
         span: &Range<usize>,
     ) -> io::Result<()> {
-        let mut used = tree_bytes(&self.root);
-        if used + need <= self.cap {
+        let fits = |used: u64| used.checked_add(need).is_some_and(|t| t <= self.cap);
+        let entries = self.entries();
+        let mut used: u64 = entries.iter().map(|p| tree_bytes(p)).sum();
+        if fits(used) {
             return Ok(());
         }
-        let mut others: Vec<(SystemTime, PathBuf)> = fs::read_dir(&self.root)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some(fingerprint))
+        let mut others: Vec<(SystemTime, PathBuf)> = entries
+            .into_iter()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some(fingerprint))
             .map(|p| (used_at(&p), p))
             .collect();
         others.sort();
         for (_, dir) in others {
-            if used + need <= self.cap {
+            if fits(used) {
                 break;
             }
             used = used.saturating_sub(tree_bytes(&dir));
@@ -627,18 +652,18 @@ impl Cache {
             .collect();
         spare.sort();
         for (_, file) in spare {
-            if used + need <= self.cap {
+            if fits(used) {
                 break;
             }
             used = used.saturating_sub(tree_bytes(&file));
             fs::remove_file(&file)?;
         }
-        if used + need > self.cap {
+        if !fits(used) {
             return Err(io::Error::other(format!(
                 "layers {}..{} need {:.1} GB more than the cache limit of {:.1} GB allows",
                 span.start,
                 span.end,
-                gb(used + need - self.cap),
+                gb(used.saturating_add(need).saturating_sub(self.cap)),
                 gb(self.cap)
             )));
         }
@@ -673,7 +698,7 @@ fn fetch(
         match link.recv()? {
             Msg::Chunk(bytes) => {
                 let n = bytes.len() as u64;
-                if at + n > size {
+                if at.checked_add(n).is_none_or(|end| end > size) {
                     return Err(invalid(format!(
                         "the head sent part {name} past its {size} bytes"
                     )));
@@ -914,19 +939,25 @@ mod tests {
         let put = |fp: &str, file: &str, n: usize| {
             fs::create_dir_all(root.join(fp)).unwrap();
             fs::write(root.join(fp).join(file), vec![0u8; n]).unwrap();
+            fs::write(root.join(fp).join(USED), b"").unwrap();
         };
+        fs::create_dir_all(root.join("photos")).unwrap();
+        fs::write(root.join("photos/a.jpg"), vec![0u8; 500]).unwrap();
+        fs::create_dir_all(root.join("dddddddd")).unwrap();
+        fs::write(root.join("dddddddd/layer-0000.safetensors"), vec![0u8; 500]).unwrap();
         put("aaaaaaaa", "layer-0000.safetensors", 100);
         std::thread::sleep(std::time::Duration::from_millis(20));
         put("bbbbbbbb", "layer-0000.safetensors", 100);
         put("cccccccc", "layer-0001.safetensors", 50);
         put("cccccccc", "layer-0009.safetensors", 50);
         let cache = Cache::new(root.clone(), 350).unwrap();
-        let keep: BTreeSet<String> = ["layer-0001.safetensors".to_string()].into();
+        let keep: BTreeSet<String> =
+            ["layer-0001.safetensors".to_string(), USED.to_string()].into();
 
         cache.make_room("cccccccc", &keep, 50, &(1..2)).unwrap();
         assert!(
             root.join("aaaaaaaa").exists(),
-            "350 bytes fit without dropping"
+            "350 bytes fit without dropping, and what is not the cache's is not counted"
         );
 
         cache.make_room("cccccccc", &keep, 120, &(1..2)).unwrap();
@@ -948,6 +979,14 @@ mod tests {
             .make_room("cccccccc", &keep, 310, &(1..2))
             .unwrap_err();
         assert!(e.to_string().contains("cache limit"), "{e}");
+        let e = cache
+            .make_room("cccccccc", &keep, u64::MAX, &(1..2))
+            .unwrap_err();
+        assert!(e.to_string().contains("cache limit"), "{e}");
+        assert!(
+            root.join("photos/a.jpg").exists() && root.join("dddddddd").exists(),
+            "a folder without the cache's marker is never dropped"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

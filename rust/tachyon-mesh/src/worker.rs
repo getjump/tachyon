@@ -311,12 +311,16 @@ fn serve_head<S, F>(
             info.span = None;
         }
         let mut from: Option<PathBuf> = None;
+        let mut total = cfg.info.n_layers as usize;
         if let (false, Some(cache)) = (own, &cfg.cache) {
             if link.set_timeout(None).is_err() {
                 return;
             }
             match cache.fill(&mut link, &fingerprint, &want, &peer) {
-                Ok(dir) => from = Some(dir),
+                Ok((dir, n)) => {
+                    from = Some(dir);
+                    total = n;
+                }
                 Err(e) => {
                     eprintln!("mesh worker: load failed: {e}");
                     let _ = link.send(&Msg::Error(format!("load failed: {e}")));
@@ -325,7 +329,7 @@ fn serve_head<S, F>(
             }
         }
         eprintln!(
-            "mesh worker: loading layers {}..{} for {peer}",
+            "mesh worker: loading layers {}..{} of {total} for {peer}",
             want.start, want.end
         );
         match catch_unwind(AssertUnwindSafe(|| load(from.as_deref(), want.clone()))) {
