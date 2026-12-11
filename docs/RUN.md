@@ -29,7 +29,13 @@ cargo build --release -p tachyon-cli
 
 `probe` prints the backends in the binary, the MLX version, the device and a
 small quantized-matmul timing; if it fails, the MLX install is the problem,
-not the model.
+not the model. `tachyon-cli --version` prints the version; quote it in bug
+reports.
+
+Prebuilt archives are attached to each GitHub release: `aarch64-apple-darwin`
+includes MLX and its Metal library next to the binary (`lib/`), the others
+carry the portable `cpu` backend only. Unpack and run `bin/tachyon-cli` from
+the archive; `SHA256SUMS` lists the checksums.
 
 Without Apple Silicon (Linux, Windows, Intel Macs) build without MLX; no
 Python is needed:
@@ -112,7 +118,12 @@ PI_CODING_AGENT_DIR="$PWD/harness/omp" omp --model tachyon/qwen4-35b
 `tachyon-cli serve` with a chosen profile and opens coding agents pointed at
 it. It does not link MLX and runs on macOS, Windows and Linux; away from an
 Apple Silicon Mac it runs the Mock profile or connects to a remote server.
-Build and usage: `rust/tachyon-desktop/README.md`.
+It is optional and does not carry the engine: it uses the `tachyon-cli` it
+finds, or downloads and checks the engine of its own version (Preferences,
+Engine). Build and usage: `rust/tachyon-desktop/README.md`.
+
+Prebuilt engine and app, and the install script's options
+(`--cli`, `--desktop`, `TACHYON_*` variables): [Install](INSTALL.md).
 
 ## Several machines
 

@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn announces_its_own_host_name() {
-        assert_eq!(mdns_host("Pavels-MacBook-Pro"), "tachyon-pavels-macbook-pro.local.");
+        assert_eq!(mdns_host("Studio-MacBook-Pro"), "tachyon-studio-macbook-pro.local.");
         assert_eq!(mdns_host("My Mac (2)"), "tachyon-my-mac--2.local.");
         assert_ne!(mdns_host("box"), "box.local.");
     }

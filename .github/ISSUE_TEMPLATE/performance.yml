@@ -1,0 +1,48 @@
+name: Performance regression
+description: Decode, prefill or memory got worse between two versions.
+labels: ["performance", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A speed or memory number is only comparable when both arms ran under the
+        same conditions. CONTRIBUTING.md ("Performance claims") lists the rules;
+        a report that follows them can be acted on quickly.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions compared
+      description: The good and the bad version or commit.
+      placeholder: good v0.1.0, bad v0.2.0
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The exact benchmark command and environment variables.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Measurements
+      description: Median and spread over at least 5 repetitions for each arm, and the context length.
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      placeholder: M4 Pro, 48 GB, macOS 26.1, MLX 0.32.5
+    validations:
+      required: true
+  - type: checkboxes
+    id: method
+    attributes:
+      label: Method
+      options:
+        - label: Both arms ran in one process or back to back, interleaved (A B A B).
+        - label: Both arms produced the same token hash.
+        - label: No swap was used during the runs.

@@ -70,8 +70,9 @@ fn main() {
         "mesh-ping" => mesh::ping(),
         "mcp" => mcp_bridge(),
         "help" | "--help" | "-h" => usage(),
+        "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
-            eprintln!("usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp|knobs] (got {other})");
+            eprintln!("usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})");
             std::process::exit(2);
         }
     }
@@ -163,6 +164,7 @@ fn usage() {
          \x20      tachyon-cli mesh-ping HOST:PORT [--bytes N] [--count N]\n\
          \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
          \x20      tachyon-cli knobs [--json | --check]\n\
+         \x20      tachyon-cli version\n\
          \x20      tachyon-cli ablate train --harmless FILE --harmful FILE [--model DIR]\n\
          \x20      [--val NAME=HARMLESS,HARMFUL]... [--tokenizer FILE] [--out FILE]\n\
          \x20      [--think on|off] [--winsorize Q] [--no-orthogonalize]\n\

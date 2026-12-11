@@ -1,0 +1,35 @@
+name: Feature request
+description: A new capability, model family, backend or API surface.
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - server and API
+        - engine and decoding
+        - model support
+        - backend (CUDA, ROCm, Vulkan, ...)
+        - desktop app
+        - docs
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What you would like to happen. For a backend, docs/BACKENDS.md lists what its PR has to show.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds or other designs you considered.

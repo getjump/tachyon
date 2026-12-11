@@ -17,7 +17,8 @@
 //! `v_proj` into that layer's draft KV (5 layers x 2 heads x 128 x (K + V) x
 //! bf16 = 5120 bytes a position).
 //!
-//! Block forward (SGLang `DFlashDraftModel` / `DFlashGroupedConv`): pre-norm
+//! Block forward (the published DFlash draft architecture, laid out like the
+//! draft checkpoints SGLang loads): pre-norm
 //! layers whose attention and MLP sublayers are each wrapped in a dynamic
 //! grouped depthwise convolution over the block rows (taps over the previous
 //! rows of the block, per-row coefficients = `base_kernel` + a projection of
@@ -1052,7 +1053,7 @@ fn argmax_f32(row: &[f32]) -> usize {
 
 /// Candidate index per slot of the greedy walk over `scores`
 /// `[slots][k (previous pick)][k]` (slot 0's rows are all the anchor's):
-/// `sglang/srt/models/dflash.py` `CandidateSelector.sample_path`, greedy rows.
+/// the greedy path selection SGLang documents for DFlash candidates.
 pub fn walk_path(scores: &[f32], slots: usize, k: usize) -> Vec<usize> {
     let mut picks = Vec::with_capacity(slots);
     let mut prev = 0usize;

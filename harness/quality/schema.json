@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tachyon.local/harness/quality/schema.json",
   "title": "tachyon-quality/1 report",
-  "description": "R18 quality report emitted by harness/quality/run.py. KLD is in nats/token against the fp16-KV reference; RULER and task scores are fractions in 0..1; drop_points are percentage points.",
+  "description": "Quality report emitted by harness/quality/run.py. KLD is in nats/token against the fp16-KV reference; RULER and task scores are fractions in 0..1; drop_points are percentage points.",
   "type": "object",
   "additionalProperties": false,
   "required": [
