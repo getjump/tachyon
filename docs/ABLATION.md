@@ -6,7 +6,8 @@ separates the model's activations on prompts it refuses from prompts it
 answers, and projecting it out, which suppresses refusals without
 fine-tuning. The method is difference of means (Arditi et al., 2024,
 "Refusal in Language Models Is Mediated by a Single Direction"); the per-layer
-parameterization follows Heretic (`NOTICE`).
+weight kernel and the interpolated global direction follow the parameterization
+Heretic describes (`NOTICE`).
 
 Nothing here is on by default. This repository ships no ablation sidecar and
 no prompt sets: you train the sidecar yourself from prompt files you choose.
