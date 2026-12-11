@@ -196,6 +196,7 @@ select { padding-right: var(--space-6); }
 .setting .name { font-weight: 500; }
 .setting .key { font: var(--text-small); font-family: var(--font-mono); color: var(--ink-faint); margin-left: var(--space-2); }
 .setting .help { font: var(--text-small); color: var(--ink-muted); margin-top: 2px; }
+.setting.ignored .name, .setting.ignored .help { color: var(--ink-faint); }
 .setting .issue { font: var(--text-small); color: var(--signal-err); margin-top: 2px; }
 .setting .issue.warn { color: var(--signal-warn); }
 .setting .issue.info { color: var(--ink-muted); }

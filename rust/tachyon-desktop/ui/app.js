@@ -856,7 +856,21 @@ const settingsPage = {
       }
     }
   },
+  // The backend the draft runs on; a backend this app does not know reads
+  // every setting, as in settings.rs.
+  backend() {
+    return S.draft["--backend"] || S.schema.find((x) => x.key === "--backend")?.default || "";
+  },
+  applies(s, backend) {
+    const known = S.schema.find((x) => x.key === "--backend")?.options || [];
+    return !known.includes(backend) || s.backends.includes(backend);
+  },
   render() {
+    const backend = this.backend();
+    const set = (s) => (S.draft[s.key] ?? "") !== "";
+    // A row the backend does not read shows only while it holds a value, so
+    // the value can be seen and cleared; validation says it is ignored.
+    const hidden = S.schema.filter((s) => !this.applies(s, backend) && !set(s)).length;
     const groups = [];
     for (const s of S.schema) {
       let g = groups.find((x) => x.name === s.group);
@@ -871,11 +885,12 @@ const settingsPage = {
         <button class="btn" data-act="new">New profile</button>
         <button class="btn ghost danger" data-act="delete">Delete</button>
       </div>
+      ${hidden ? `<div class="small muted">Showing what the ${esc(backend)} backend reads; ${hidden === 1 ? "1 setting of another backend is" : `${hidden} settings of other backends are`} hidden.</div>` : ""}
       ${groups.map((g) => {
-        const items = g.items.filter((s) => this.advanced || !s.advanced || (S.draft[s.key] ?? "") !== "");
+        const items = g.items.filter((s) => set(s) || (this.applies(s, backend) && (this.advanced || !s.advanced)));
         if (!items.length) return "";
         return `<div class="card group"><div class="group-head"><h3>${esc(g.name)}</h3></div>
-          ${items.map((s) => `<div class="setting" data-row="${s.key}">
+          ${items.map((s) => `<div class="setting${this.applies(s, backend) ? "" : " ignored"}" data-row="${s.key}">
             <div><span class="name">${esc(s.label)}</span><span class="key">${esc(s.key)}</span>
               <div class="help">${esc(s.help)}</div><div class="issue" hidden></div></div>
             <div class="control">${this.control(s)}</div></div>`).join("")}
@@ -897,6 +912,8 @@ const settingsPage = {
     if (s.type !== "switch" && v === s.default) v = "";
     if (v === "") delete S.draft[s.key];
     else S.draft[s.key] = v;
+    // Another backend reads other settings: show its rows.
+    if (s.key === "--backend") this.render();
     clearTimeout(this.checkTimer);
     this.checkTimer = setTimeout(async () => {
       try { this.decorate(await invoke("profile_check", { values: S.draft })); } catch {}
