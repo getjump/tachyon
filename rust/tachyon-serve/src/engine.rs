@@ -2222,13 +2222,19 @@ mod tests {
     fn local_timestamp_is_iso_with_milliseconds_and_offset() {
         let t = local_timestamp();
         let b = t.as_bytes();
-        assert_eq!(b.len(), 29, "{t}");
+        assert!(b.len() >= 24, "{t}");
         assert_eq!(
             (b[4], b[7], b[10], b[13], b[16], b[19]),
             (b'-', b'-', b'T', b':', b':', b'.')
         );
-        assert!(b[23] == b'+' || b[23] == b'-');
-        assert_eq!(b[26], b':');
+        if cfg!(unix) {
+            assert_eq!(b.len(), 29, "{t}");
+            assert!(b[23] == b'+' || b[23] == b'-');
+            assert_eq!(b[26], b':');
+        } else {
+            // Without localtime_r the time is UTC with a Z suffix.
+            assert_eq!((b.len(), b[23]), (24, b'Z'), "{t}");
+        }
     }
 
     #[test]
