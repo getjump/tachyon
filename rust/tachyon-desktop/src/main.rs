@@ -11,6 +11,8 @@ mod chat;
 mod config;
 mod connect;
 mod control;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod desktop_entry;
 mod front;
 mod gate;
 mod hf;
@@ -80,6 +82,12 @@ fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help") {
         std::process::exit(control::client(&argv));
+    }
+    // Before GTK starts: the window's app id, and an entry for it to name.
+    #[cfg(target_os = "linux")]
+    {
+        desktop_entry::set_app_id();
+        desktop_entry::ensure_here();
     }
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     let app = tauri::Builder::default()

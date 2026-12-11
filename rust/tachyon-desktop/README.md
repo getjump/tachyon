@@ -62,6 +62,8 @@ cargo tauri build
 
 Linux needs `webkit2gtk-4.1` and `libayatana-appindicator3` (Debian/Ubuntu: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev`).
 
+On Linux the window's app id (Wayland) and `WM_CLASS` class (X11) are `Tachyon`, the name of the `Tachyon.desktop` entry the `.deb`, `.rpm` and AppImage install, so the desktop shows the app's icon and name. A copy run without a package, such as a downloaded binary or `cargo run`, writes that entry and its icons into `~/.local/share` (`$XDG_DATA_HOME`) at start and keeps its `Exec` pointing at the binary; the entry carries `X-Tachyon-Managed=true` and is removed once a package provides `Tachyon.desktop`. An entry there without that line is left alone.
+
 ## Preferences
 
 Preferences are in `config.json` (see below); a key that is missing takes its default.
