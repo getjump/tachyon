@@ -20,6 +20,7 @@
 
 #if defined(TACHYON_TORCH_CUDA_GRAPH)
 #include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -611,6 +612,13 @@ struct State::Impl {
     head = LayerState{};
     head_len = -1;
     layers.assign(m.n_layers, LayerState{});
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+    // The private pools of the graphs just dropped are only given back to the
+    // driver here: without it every new sequence's captures pile up.
+    if (m.device.is_cuda()) {
+      c10::cuda::CUDACachingAllocator::emptyCache();
+    }
+#endif
     len = 0;
     poisoned = false;
     auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
