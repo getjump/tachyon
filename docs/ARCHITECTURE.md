@@ -67,8 +67,7 @@ token.
 | `tachyon-core` | shared types: dtypes, configs, quant specs, errors |
 | `tachyon-mlx` | MLX bridge (cxx), direct Metal kernels, device probe |
 | `tachyon-model` | Qwen4 loader, graph, tokenizer, chat template, sampler |
-| `tachyon-kernels` | custom kernels and dispatch buckets |
-| `tachyon-engine` | decode loop, commit policy, prefix store, speculation; also model-free paged-cache, admission and memory-plan layers, tested on their own but not yet used by the decode loop |
+| `tachyon-engine` | decode loop, prefill chunks, prefix store, speculative rounds, nice mode |
 | `tachyon-serve` | HTTP/SSE server, adapters, output parser, MCP |
 | `tachyon-cli` | `probe`, `serve`, `worker`, `mesh-ping`, `mcp`, ablation sidecar tools |
 | `tachyon-mesh` | layer split across machines: wire protocol, authenticated links, worker, pipeline graph, memory planner |

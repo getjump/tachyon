@@ -3,7 +3,6 @@ members = [
   "tachyon-core",
   "tachyon-mlx",
   "tachyon-model",
-  "tachyon-kernels",
   "tachyon-engine",
   "tachyon-bench",
   "tachyon-serve",
@@ -26,7 +25,6 @@ license = "Apache-2.0"
 tachyon-core = { path = "tachyon-core" }
 tachyon-mlx = { path = "tachyon-mlx" }
 tachyon-model = { path = "tachyon-model", default-features = false }
-tachyon-kernels = { path = "tachyon-kernels" }
 tachyon-engine = { path = "tachyon-engine", default-features = false }
 tachyon-bench = { path = "tachyon-bench" }
 tachyon-serve = { path = "tachyon-serve", default-features = false }

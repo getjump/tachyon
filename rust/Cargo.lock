@@ -1991,7 +1991,6 @@ dependencies = [
  "libc",
  "serde_json",
  "tachyon-core",
- "tachyon-kernels",
  "tachyon-mlx",
  "tachyon-model",
 ]
@@ -2005,15 +2004,6 @@ name = "tachyon-io"
 version = "0.0.1"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "tachyon-kernels"
-version = "0.0.1"
-dependencies = [
- "cc",
- "tachyon-core",
- "tachyon-mlx",
 ]
 
 [[package]]

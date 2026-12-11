@@ -22,13 +22,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
 
     // Prefix snapshots on disk are keyed by the sources that decide their
-    // bits (see `prefix_store`): the model, the kernels and the MLX bridge.
+    // bits (see `prefix_store`): the model and the MLX bridge with its kernels.
     let mut files = Vec::new();
-    for dir in [
-        "tachyon-model/src",
-        "tachyon-kernels/src",
-        "tachyon-mlx/src",
-    ] {
+    for dir in ["tachyon-model/src", "tachyon-mlx/src"] {
         let dir = repo.join("rust").join(dir);
         println!("cargo:rerun-if-changed={}", dir.display());
         collect(&dir, &mut files);

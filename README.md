@@ -125,8 +125,7 @@ rust/
   tachyon-core/      shared types: dtypes, configs, quant specs
   tachyon-mlx/       MLX bridge (cxx), direct Metal kernels, probe
   tachyon-model/     Qwen4 loader, graph, tokenizer, sampler
-  tachyon-kernels/   custom Metal kernels and dispatch buckets
-  tachyon-engine/    decode loop, commit policy, prefix store, speculation
+  tachyon-engine/    decode loop, prefill, prefix store, speculation
   tachyon-serve/     HTTP/SSE server, API adapters, MCP
   tachyon-cli/       probe, serve, worker, mcp bridge, ablation sidecar tools
   tachyon-mesh/      layer split across machines: protocol, worker, pipeline
