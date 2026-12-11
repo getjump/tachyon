@@ -53,6 +53,7 @@ list `torch`, and `--backend torch` exits with a message naming the cause:
 python3 -m venv /opt/torch && /opt/torch/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
 cd rust
 export TACHYON_TORCH_PYTHON=/opt/torch/bin/python
+export CUDA_HOME=/usr/local/cuda   # toolkit for the opt-in CUDA-graph decode (TACHYON_TORCH_GRAPH=1)
 cargo build --release -p tachyon-cli --no-default-features --features torch,portable
 TACHYON_TORCH_DEVICE=cuda ./target/release/tachyon-cli serve --backend torch
 ```

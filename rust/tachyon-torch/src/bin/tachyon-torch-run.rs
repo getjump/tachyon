@@ -12,7 +12,11 @@
 //! default 32), `TACHYON_PROMPT_IDS` (comma-separated ids instead of the
 //! synthetic prompt), `TACHYON_TORCH_GDN_CHUNK` (chunked GatedDeltaNet prefill,
 //! default 64, 0 = recurrent), `TACHYON_NO_LOCK=1` (skip the machine-wide
-//! model lock, for boxes where nothing else loads the model). Prints one JSON
+//! model lock, for boxes where nothing else loads the model),
+//! `TACHYON_LOGITS_OUT` (a path: instead of benchmarking, prefill the first
+//! prompt, decode the ids in `TACHYON_FORCE_TOKENS` (comma-separated) and write
+//! every step's f32 logits there, to compare two builds step by step on the
+//! same inputs). Prints one JSON
 //! object per prompt on stdout; progress goes to stderr. Exit code 2: the
 //! model lock is held.
 
@@ -105,6 +109,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let summary = model.summary();
     eprintln!("loaded in {load_s:.1} s: {summary}");
     let mut graph = TorchGraph::new(model)?;
+
+    if let Ok(path) = std::env::var("TACHYON_LOGITS_OUT") {
+        use std::io::Write;
+        let forced: Vec<u32> = std::env::var("TACHYON_FORCE_TOKENS")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.trim().parse::<u32>())
+            .collect::<Result<_, _>>()?;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut write = |logits: &[f32]| -> std::io::Result<()> {
+            for v in logits {
+                out.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        };
+        write(&graph.prefill(&prompts[0])?)?;
+        for &token in &forced {
+            write(&graph.decode(token)?)?;
+        }
+        return Ok(());
+    }
 
     for prompt in &prompts {
         let t1 = Instant::now();

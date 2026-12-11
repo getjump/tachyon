@@ -18,6 +18,13 @@
 #include <dlfcn.h>
 #endif
 
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
+
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -269,6 +276,14 @@ struct PleW {
   Tensor conv;  // [C, K] f32
 };
 
+/// The routed experts of one projection stacked along dim 0 ([E, ...]): the
+/// per-expert QLinear weights are views into it, and a decode step gathers
+/// the chosen experts on the device instead of reading their ids back.
+struct ExpertStack {
+  Tensor w;
+  Tensor sz;
+};
+
 struct Layer {
   bool full = false;
   // gated deltanet
@@ -284,6 +299,7 @@ struct Layer {
   // moe
   Tensor router;  // [E, d] f32
   std::vector<QLinear> gate, up, down;
+  ExpertStack gate_st, up_st, down_st;
   QLinear sh_gate, sh_up, sh_down, sh_g;
   GatedRes attn_hc;
   GatedRes mlp_hc;
@@ -301,6 +317,7 @@ struct Model::Impl {
   bool gate_silu = false;
   bool int4 = true;
   int64_t gdn_chunk = 64;
+  bool graph_ok = false;
   std::vector<bool> full;
   std::vector<PleCfg> ple_cfg;
   c10::Device device{at::kCPU};
@@ -346,7 +363,7 @@ struct Model::Impl {
     return l;
   }
 
-  std::vector<QLinear> experts(const std::string& prefix) {
+  std::vector<QLinear> experts(const std::string& prefix, ExpertStack& stack) {
     const auto& q = take_raw(prefix + ".weight");
     const auto& s = take_raw(prefix + ".scales");
     const auto& b = take_raw(prefix + ".biases");
@@ -355,6 +372,21 @@ struct Model::Impl {
     for (int64_t e = 0; e < q.size(0); ++e) {
       out.push_back(make_qlinear(q.select(0, e), s.select(0, e), b.select(0, e), group, device, int4));
       count(out.back());
+    }
+    if (out.front().mode == 2) {
+      std::vector<Tensor> ws, szs;
+      for (const auto& l : out) {
+        ws.push_back(l.w);
+        szs.push_back(l.sz);
+      }
+      stack.w = at::stack(ws, 0);
+      stack.sz = at::stack(szs, 0);
+      ws.clear();
+      szs.clear();
+      for (size_t e = 0; e < out.size(); ++e) {
+        out[e].w = stack.w.select(0, static_cast<int64_t>(e));
+        out[e].sz = stack.sz.select(0, static_cast<int64_t>(e));
+      }
     }
     return out;
   }
@@ -433,9 +465,9 @@ struct Model::Impl {
       }
       const std::string m = p + ".mlp";
       L.router = dev(m + ".gate.weight", at::kFloat);
-      L.gate = experts(m + ".switch_mlp.gate_proj");
-      L.up = experts(m + ".switch_mlp.up_proj");
-      L.down = experts(m + ".switch_mlp.down_proj");
+      L.gate = experts(m + ".switch_mlp.gate_proj", L.gate_st);
+      L.up = experts(m + ".switch_mlp.up_proj", L.up_st);
+      L.down = experts(m + ".switch_mlp.down_proj", L.down_st);
       L.sh_gate = linear(m + ".shared_expert.gate_proj");
       L.sh_up = linear(m + ".shared_expert.up_proj");
       L.sh_down = linear(m + ".shared_expert.down_proj");
@@ -485,18 +517,38 @@ struct LayerState {
   std::vector<int64_t> ple_prev;
 };
 
+/// One captured single-token decode step. Every tensor the step reads or
+/// writes outside the model has a fixed address, so replaying the graph is
+/// the same step with the new token and position copied into `ctl` (and the
+/// PLE rows into `ple`).
+struct GraphRun {
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+  std::unique_ptr<at::cuda::CUDAGraph> graph;
+#endif
+  bool warmed = false;
+  bool captured = false;
+  int64_t cap = 0;
+  std::vector<const void*> kv_ptrs;
+  Tensor ctl;     // [2] long: token, position
+  Tensor ple;     // flat bf16, one row per PLE site
+  Tensor logits;  // [vocab] f32
+  Tensor argmax;  // 0-dim long
+};
+
 } // namespace
 
 struct State::Impl {
   // The model this state belongs to; it outlives the state (Rust keeps both).
   const Model::Impl* model = nullptr;
   std::vector<LayerState> layers;
+  std::unique_ptr<GraphRun> graph;
   int64_t len = 0;
   // Set while a forward runs: an error mid-way leaves the caches inconsistent.
   bool poisoned = false;
 
   void reset(const Model::Impl& m) {
     model = &m;
+    graph.reset();
     layers.assign(m.n_layers, LayerState{});
     len = 0;
     poisoned = false;
@@ -571,11 +623,9 @@ Tensor inject_add(const MI& m, const Tensor& hyper, const Tensor& x, const Tenso
   return hyper + (x.unsqueeze(1) * inject.unsqueeze(2)).reshape({S, m.hc * m.d});
 }
 
-Tensor rope(const MI& m, const Tensor& x, int64_t offset) {
-  // x [H, S, hd]; non-traditional RoPE on the first rope_dim lanes.
-  const int64_t S = x.size(1);
+Tensor rope_apply(const MI& m, const Tensor& x, const Tensor& pos) {
+  // x [H, S, hd], pos [S] f32; non-traditional RoPE on the first rope_dim lanes.
   const int64_t half = m.rope_dim / 2;
-  auto pos = at::arange(offset, offset + S, at::TensorOptions().dtype(at::kFloat).device(m.device));
   auto ang = pos.unsqueeze(1) * m.inv_freq.unsqueeze(0);
   auto c = ang.cos();
   auto s = ang.sin();
@@ -589,14 +639,22 @@ Tensor rope(const MI& m, const Tensor& x, int64_t offset) {
   return at::cat({o, x.narrow(-1, m.rope_dim, m.hd - m.rope_dim)}, -1);
 }
 
-void kv_append(const MI& m, LayerState& st, const Tensor& k, const Tensor& v, int64_t len) {
-  const int64_t S = k.size(1);
+Tensor rope(const MI& m, const Tensor& x, int64_t offset) {
+  const int64_t S = x.size(1);
+  auto pos = at::arange(offset, offset + S, at::TensorOptions().dtype(at::kFloat).device(m.device));
+  return rope_apply(m, x, pos);
+}
+
+void kv_reserve(
+    const MI& m, LayerState& st, int64_t len, int64_t S, const c10::TensorOptions& opts) {
   const int64_t need = len + S;
   if (need > st.cap) {
     int64_t cap = std::max<int64_t>(need, st.cap * 2);
     cap = (std::max<int64_t>(cap, 256) + 255) / 256 * 256;
-    auto nk = at::empty({m.n_kv, cap, m.hd}, k.options());
-    auto nv = at::empty({m.n_kv, cap, m.hd}, v.options());
+    // Zeroed: the graph decode attends over the whole cache under a mask, and
+    // masked-out rows must not be NaN garbage.
+    auto nk = at::zeros({m.n_kv, cap, m.hd}, opts);
+    auto nv = at::zeros({m.n_kv, cap, m.hd}, opts);
     if (len > 0) {
       nk.narrow(1, 0, len).copy_(st.k.narrow(1, 0, len));
       nv.narrow(1, 0, len).copy_(st.v.narrow(1, 0, len));
@@ -605,6 +663,11 @@ void kv_append(const MI& m, LayerState& st, const Tensor& k, const Tensor& v, in
     st.v = nv;
     st.cap = cap;
   }
+}
+
+void kv_append(const MI& m, LayerState& st, const Tensor& k, const Tensor& v, int64_t len) {
+  const int64_t S = k.size(1);
+  kv_reserve(m, st, len, S, k.options());
   st.k.narrow(1, len, S).copy_(k);
   st.v.narrow(1, len, S).copy_(v);
 }
@@ -731,7 +794,7 @@ Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x) {
   auto a = L.a(x);
 
   auto conv_in = at::cat({st.conv, mixed}, 0);
-  st.conv = conv_in.narrow(0, S, m.conv_k - 1).clone();
+  st.conv.copy_(conv_in.narrow(0, S, m.conv_k - 1));
   auto co = at::silu(depthwise(conv_in, L.conv, 1, S).to(at::kBFloat16));
 
   auto q = co.narrow(-1, 0, key_dim).reshape({S, m.n_k, m.dk});
@@ -779,41 +842,96 @@ Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x) {
   return L.out(o.reshape({S, value_dim}));
 }
 
+// The chosen experts' projections as one linear over their concatenated rows:
+// y = x @ [W_e0; W_e1; ...]^T, [rows(x), n_experts * n]. The int4 pack tiles
+// eight output rows, so stacking experts along the pack's first dim stacks
+// their outputs. Needs unpadded experts (n == npad).
+Tensor gathered_linear(
+    const ExpertStack& st, const QLinear& proto, const Tensor& id, const Tensor& x) {
+  QLinear q;
+  const int64_t e = id.size(0);
+  q.n = proto.n * e;
+  q.npad = proto.npad * e;
+  q.k = proto.k;
+  q.group = proto.group;
+  q.mode = proto.mode;
+  q.w = st.w.index_select(0, id).flatten(0, 1);
+  auto z = st.sz.index_select(0, id);
+  q.sz = z.permute({1, 0, 2, 3}).reshape({z.size(1), -1, 2});
+  return q(x);
+}
+
 Tensor expert(const Layer& L, int64_t e, const Tensor& x) {
   return L.down[e](at::silu(L.gate[e](x)) * L.up[e](x));
 }
 
-Tensor moe(const MI& m, const Layer& L, const Tensor& x) {
+/// `TACHYON_TORCH_MOE_GATHER=1` makes the eager decode pick the experts on the
+/// device instead of reading their ids back to the host. The graph decode
+/// always does.
+bool moe_gather_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("TACHYON_TORCH_MOE_GATHER");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  return on;
+}
+
+Tensor moe(const MI& m, const Layer& L, const Tensor& x, bool force_gather = false) {
   const int64_t S = x.size(0);
   const int64_t k = m.top_k;
   auto logits = at::matmul(x.to(at::kFloat), L.router.t());
   auto top = logits.topk(k, -1);
   auto w = at::softmax(std::get<0>(top), -1);
-  auto idx = std::get<1>(top).to(at::kCPU).contiguous();
-  const int64_t* ip = idx.data_ptr<int64_t>();
   auto acc = at::zeros({S, m.d}, x.options().dtype(at::kFloat));
+  if (S == 1 && L.gate_st.w.defined() && (force_gather || moe_gather_enabled())) {
+    auto id = std::get<1>(top).reshape({-1});
+    const int64_t d_out = L.down.front().n;
+    auto g = gathered_linear(L.gate_st, L.gate.front(), id, x);
+    auto u = gathered_linear(L.up_st, L.up.front(), id, x);
+    auto a = (at::silu(g.view({k, -1})) * u.view({k, -1}));
+    auto all = gathered_linear(L.down_st, L.down.front(), id, a).view({k, k, d_out});
+    auto mine = all.diagonal(0, 0, 1).transpose(0, 1);
+    acc = (mine.to(at::kFloat) * w.view({k, 1})).sum(0, true);
+    auto out = acc.to(at::kBFloat16);
+    auto shared = L.sh_down(at::silu(L.sh_gate(x)) * L.sh_up(x));
+    return out + at::sigmoid(L.sh_g(x)) * shared;
+  }
   if (S == 1) {
+    auto idx = std::get<1>(top).to(at::kCPU).contiguous();
+    const int64_t* ip = idx.data_ptr<int64_t>();
     for (int64_t j = 0; j < k; ++j) {
       acc.add_(expert(L, ip[j], x).to(at::kFloat) * w.narrow(1, j, 1));
     }
   } else {
-    std::vector<std::vector<int64_t>> rows(m.n_experts), flat(m.n_experts);
-    for (int64_t s = 0; s < S; ++s) {
-      for (int64_t j = 0; j < k; ++j) {
-        const int64_t e = ip[s * k + j];
-        rows[e].push_back(s);
-        flat[e].push_back(s * k + j);
-      }
-    }
-    auto wf = w.reshape({-1});
+    // Sort the (token, expert) pairs by expert on the device; only the
+    // per-expert counts come back to the host (one sync per layer).
+    auto flat_e = std::get<1>(top).reshape({-1});
+    auto order = at::argsort(flat_e, true);
+    auto counts = at::zeros({m.n_experts}, flat_e.options())
+                      .scatter_add_(0, flat_e, at::ones_like(flat_e))
+                      .to(at::kCPU)
+                      .contiguous();
+    const int64_t* cp = counts.data_ptr<int64_t>();
+    auto xs = x.index_select(0, at::floor_divide(order, k));
+    auto ws = w.reshape({-1}).index_select(0, order);
+    std::vector<Tensor> ys;
+    int64_t at_ = 0;
     for (int64_t e = 0; e < m.n_experts; ++e) {
-      if (rows[e].empty()) {
+      if (cp[e] == 0) {
         continue;
       }
-      auto r = at::tensor(rows[e], at::kLong).to(m.device);
-      auto f = at::tensor(flat[e], at::kLong).to(m.device);
-      auto y = expert(L, e, x.index_select(0, r)).to(at::kFloat);
-      acc.index_add_(0, r, y * wf.index_select(0, f).unsqueeze(1));
+      ys.push_back(expert(L, e, xs.narrow(0, at_, cp[e])));
+      at_ += cp[e];
+    }
+    auto y = at::cat(ys, 0).to(at::kFloat) * ws.unsqueeze(1);
+    // Back to (token, ascending expert) order and sum the k terms one after
+    // the other: a fixed accumulation order, so the result is reproducible.
+    auto pair = at::arange(S * k, flat_e.options());
+    auto by_token = at::argsort(flat_e + at::floor_divide(pair, k) * m.n_experts);
+    auto per_token = y.index_select(0, at::argsort(order).index_select(0, by_token)).view({S, k, -1});
+    acc = per_token.select(1, 0).clone();
+    for (int64_t j = 1; j < k; ++j) {
+      acc.add_(per_token.select(1, j));
     }
   }
   auto out = acc.to(at::kBFloat16);
@@ -821,12 +939,14 @@ Tensor moe(const MI& m, const Layer& L, const Tensor& x) {
   return out + at::sigmoid(L.sh_g(x)) * shared;
 }
 
-Tensor ple_forward(
-    const MI& m,
-    const PleW& p,
-    LayerState& st,
-    const Tensor& hidden,
-    const std::vector<int64_t>& ids) {
+int64_t ple_row_width(const PleW& p) {
+  return (p.cfg.ngram - 1) * p.cfg.heads_per_ngram * p.cfg.head_dim;
+}
+
+// The host half of a PLE site: the n-gram table rows of the new tokens,
+// dequantized, [S, ple_row_width] bf16 on the CPU. Advances the token history.
+Tensor ple_host_rows(
+    const MI& m, const PleW& p, LayerState& st, const std::vector<int64_t>& ids) {
   const PleCfg& c = p.cfg;
   const int64_t n = c.ngram;
   const int64_t S = static_cast<int64_t>(ids.size());
@@ -868,8 +988,17 @@ Tensor ple_forward(
                         m.group)
                         .to(at::kBFloat16));
   }
-  auto emb = at::cat(parts, -1).to(m.device);
+  auto emb = at::cat(parts, -1);
   st.ple_prev.assign(hist.end() - (n - 1), hist.end());
+  return emb;
+}
+
+// The device half: `emb` [S, ple_row_width] on the device.
+Tensor ple_device(
+    const MI& m, const PleW& p, LayerState& st, const Tensor& hidden, const Tensor& emb) {
+  const PleCfg& c = p.cfg;
+  const int64_t n = c.ngram;
+  const int64_t S = emb.size(0);
 
   auto key = rms_group(p.key(emb), p.norm_key, m.d, m.eps).view({S, m.hc, m.d});
   auto value = p.value(emb);
@@ -879,9 +1008,82 @@ Tensor ple_forward(
   auto gated = (at::sigmoid(gate) * value.unsqueeze(1)).reshape({S, m.hc * m.d});
 
   auto full = at::cat({st.ple_conv, rms_group(gated, p.norm_conv, m.d, m.eps)}, 0);
-  st.ple_conv = full.narrow(0, full.size(0) - c.state_len, c.state_len).clone();
+  st.ple_conv.copy_(full.narrow(0, full.size(0) - c.state_len, c.state_len));
   auto conv = depthwise(full, p.conv, n, S).to(at::kBFloat16);
   return gated + at::silu(conv);
+}
+
+Tensor ple_forward(
+    const MI& m,
+    const PleW& p,
+    LayerState& st,
+    const Tensor& hidden,
+    const std::vector<int64_t>& ids) {
+  return ple_device(m, p, st, hidden, ple_host_rows(m, p, st, ids).to(m.device));
+}
+
+// Single-token attention with a position that lives on the device: the new
+// K/V row is written at `pos` and the whole preallocated cache is attended
+// under `mask` ([1, 1, 1, cap] bool), so no shape depends on the position.
+Tensor attention_pos(
+    const MI& m,
+    const Layer& L,
+    LayerState& st,
+    const Tensor& x,
+    const Tensor& pos,
+    const Tensor& pos_f,
+    const Tensor& mask) {
+  const int64_t H = m.n_heads;
+  auto qg = L.q(x).view({1, H, 2 * m.hd});
+  auto q = qg.narrow(-1, 0, m.hd);
+  auto gate = qg.narrow(-1, m.hd, m.hd).reshape({1, H * m.hd});
+  q = rms_w(q, L.q_norm, m.eps).transpose(0, 1);
+  auto k = rms_w(L.k(x).view({1, m.n_kv, m.hd}), L.k_norm, m.eps).transpose(0, 1);
+  auto v = L.v(x).view({1, m.n_kv, m.hd}).transpose(0, 1);
+  q = rope_apply(m, q, pos_f);
+  k = rope_apply(m, k, pos_f);
+  st.k.index_copy_(1, pos, k.contiguous());
+  st.v.index_copy_(1, pos, v.contiguous());
+  const double scale = 1.0 / std::sqrt(static_cast<double>(m.hd));
+  auto out = at::scaled_dot_product_attention(
+      q.unsqueeze(0), st.k.unsqueeze(0), st.v.unsqueeze(0), mask, 0.0, false, scale, m.n_kv != H);
+  out = out.squeeze(0).transpose(0, 1).reshape({1, H * m.hd});
+  return L.o(out * at::sigmoid(gate));
+}
+
+// The whole one-token forward as device ops only: token and position come
+// from g.ctl, the PLE rows from g.ple; the result lands in g.logits/g.argmax.
+void graph_body(const MI& m, State::Impl& st, GraphRun& g) {
+  auto ids_t = g.ctl.narrow(0, 0, 1);
+  auto pos = g.ctl.narrow(0, 1, 1);
+  auto pos_f = pos.to(at::kFloat);
+  auto mask = (at::arange(g.cap, pos.options()) <= pos).view({1, 1, 1, g.cap});
+  auto h = dequant(
+               m.embed_q.index_select(0, ids_t),
+               m.embed_s.index_select(0, ids_t),
+               m.embed_b.index_select(0, ids_t),
+               m.group)
+               .to(at::kBFloat16)
+               .repeat({1, m.hc});
+  int64_t ple_at = 0;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    LayerState& ls = st.layers[i];
+    if (L.ple) {
+      const int64_t w = ple_row_width(*L.ple);
+      h = h + ple_device(m, *L.ple, ls, h, g.ple.narrow(0, ple_at, w).view({1, w}));
+      ple_at += w;
+    }
+    auto [x, inject] = gated_residual(m, L.attn_hc, h);
+    x = L.full ? attention_pos(m, L, ls, x, pos, pos_f, mask) : gdn(m, L, ls, x);
+    h = inject_add(m, h, x, inject);
+    auto [y, inject2] = gated_residual(m, L.mlp_hc, h);
+    h = inject_add(m, h, moe(m, L, y, true), inject2);
+  }
+  auto x = gated_residual(m, m.mixer, h).first;
+  auto lg = m.lm_head(x).to(at::kFloat).reshape({-1});
+  g.logits.copy_(lg);
+  g.argmax.copy_(lg.argmax());
 }
 
 Tensor layer_forward(
@@ -1018,6 +1220,25 @@ Status model_finalize(Model& model) {
       fail("model already finalized");
     }
     m.build();
+    m.graph_ok = false;
+    const char* graph_env = std::getenv("TACHYON_TORCH_GRAPH");
+    if (graph_env != nullptr && std::string(graph_env) == "1" && m.device.is_cuda()) {
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+      bool ok = true;
+      for (const Layer& L : m.layers) {
+        ok = ok && L.gate_st.w.defined() && L.up_st.w.defined() && L.down_st.w.defined() &&
+            L.gate.front().npad == L.gate.front().n && L.up.front().npad == L.up.front().n &&
+            L.down.front().npad == L.down.front().n;
+      }
+      if (!ok) {
+        fail("TACHYON_TORCH_GRAPH=1 needs int4 experts on the device (TACHYON_TORCH_INT4=1)");
+      }
+      m.graph_ok = true;
+#else
+      fail("TACHYON_TORCH_GRAPH=1: this build has no CUDA graph support (point CUDA_HOME at "
+           "the CUDA toolkit and rebuild)");
+#endif
+    }
     // The PLE tables stay borrowed through HostTable; everything else was
     // copied to the device.
     m.unused = static_cast<int64_t>(m.raw.size());
@@ -1066,6 +1287,96 @@ uint64_t state_len(const State& state) {
   return static_cast<uint64_t>(state.impl().len);
 }
 
+// One decode token through the captured graph: the first token of a state runs
+// the same ops eagerly (which also initialises the libraries), later ones
+// replay; a grown KV cache is captured again.
+void forward_graph(const MI& m, State::Impl& st, uint32_t token, bool want_logits, rust::Vec<float>& logits, uint32_t& argmax) {
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+  if (!st.graph) {
+    auto g = std::make_unique<GraphRun>();
+    int64_t ple_total = 0;
+    for (const Layer& L : m.layers) {
+      if (L.ple) {
+        ple_total += ple_row_width(*L.ple);
+      }
+    }
+    g->ctl = at::zeros({2}, at::TensorOptions().dtype(at::kLong).device(m.device));
+    g->ple = at::zeros({ple_total}, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
+    g->logits = at::zeros({m.vocab}, at::TensorOptions().dtype(at::kFloat).device(m.device));
+    g->argmax = at::zeros({}, at::TensorOptions().dtype(at::kLong).device(m.device));
+    st.graph = std::move(g);
+  }
+  GraphRun& g = *st.graph;
+  const int64_t offset = st.len;
+  int64_t cap = 0;
+  std::vector<const void*> ptrs;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    if (m.layers[i].full) {
+      LayerState& ls = st.layers[i];
+      kv_reserve(m, ls, offset, 1, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
+      cap = ls.cap;
+      ptrs.push_back(ls.k.data_ptr());
+      ptrs.push_back(ls.v.data_ptr());
+    }
+  }
+
+  std::vector<int64_t> ids{static_cast<int64_t>(token)};
+  auto host = at::empty({g.ple.numel()}, at::TensorOptions().dtype(at::kBFloat16));
+  int64_t at_ = 0;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    if (L.ple) {
+      auto rows = ple_host_rows(m, *L.ple, st.layers[i], ids);
+      const int64_t w = ple_row_width(*L.ple);
+      host.narrow(0, at_, w).copy_(rows.reshape({-1}));
+      at_ += w;
+    }
+  }
+  g.ple.copy_(host);
+  g.ctl.copy_(at::tensor(std::vector<int64_t>{static_cast<int64_t>(token), offset}, at::kLong));
+
+  if (!g.warmed) {
+    g.cap = cap;
+    graph_body(m, st, g);
+    g.warmed = true;
+  } else {
+    if (!g.captured || g.cap != cap || g.kv_ptrs != ptrs) {
+      c10::cuda::device_synchronize();
+      g.graph = std::make_unique<at::cuda::CUDAGraph>();
+      g.cap = cap;
+      g.kv_ptrs = ptrs;
+      auto side = c10::cuda::getStreamFromPool();
+      {
+        c10::cuda::CUDAStreamGuard guard(side);
+        g.graph->capture_begin();
+        graph_body(m, st, g);
+        g.graph->capture_end();
+      }
+      g.captured = true;
+    }
+    g.graph->replay();
+  }
+  argmax = static_cast<uint32_t>(g.argmax.item<int64_t>());
+  if (want_logits) {
+    auto cpu = g.logits.to(at::kCPU).contiguous();
+    const float* p = cpu.data_ptr<float>();
+    logits.clear();
+    logits.reserve(cpu.numel());
+    for (int64_t i = 0; i < cpu.numel(); ++i) {
+      logits.push_back(p[i]);
+    }
+  }
+#else
+  (void)m;
+  (void)st;
+  (void)token;
+  (void)want_logits;
+  (void)logits;
+  (void)argmax;
+  fail("this build has no CUDA graph support");
+#endif
+}
+
 Status forward(
     const Model& model,
     State& state,
@@ -1098,6 +1409,12 @@ Status forward(
       ids.push_back(t);
     }
     st.poisoned = true;
+    if (S == 1 && m.graph_ok) {
+      forward_graph(m, st, tokens[0], want_logits, logits, argmax);
+      st.len += 1;
+      st.poisoned = false;
+      return;
+    }
     const int64_t offset = st.len;
     auto ids_t = at::tensor(ids, at::kLong).to(m.device);
     auto h = dequant(

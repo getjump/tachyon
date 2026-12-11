@@ -48,6 +48,7 @@ fn main() {
     let lib = torch.root.join("lib");
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
 
+    let mut cuda_runtime = None;
     let mut build = cxx_build::bridge("src/ffi.rs");
     build
         .file("src/torch_bridge.cc")
@@ -69,6 +70,11 @@ fn main() {
     }
     if torch.cuda {
         build.define("TACHYON_TORCH_CUDA", Some("1"));
+        if let Some(root) = cuda_root().filter(|_| linux && !torch.hip) {
+            build.include(root.join("include"));
+            build.define("TACHYON_TORCH_CUDA_GRAPH", Some("1"));
+            cuda_runtime = Some(root.join("lib64"));
+        }
     }
     let (c10_gpu, torch_gpu) = if torch.hip {
         ("c10_hip", "torch_hip")
@@ -99,6 +105,11 @@ fn main() {
             }
         }
     }
+    if let Some(dir) = cuda_runtime {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=dylib=cudart");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+    }
     if linux {
         println!("cargo:rustc-link-lib=dylib=dl");
     }
@@ -106,6 +117,22 @@ fn main() {
     // read the directory as DEP_TACHYON_TORCH_LIBDIR and add their own rpath.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
     println!("cargo::metadata=libdir={}", lib.display());
+}
+
+/// The CUDA toolkit (`include/cuda_runtime_api.h`, `lib64/libcudart`) that
+/// ATen's CUDA graph API needs: `CUDA_HOME`/`CUDA_PATH`, else `/usr/local/cuda`.
+/// Without it the bridge builds without graph support.
+fn cuda_root() -> Option<PathBuf> {
+    for var in ["CUDA_HOME", "CUDA_PATH"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let roots = ["CUDA_HOME", "CUDA_PATH"]
+        .iter()
+        .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
+        .chain(std::iter::once(PathBuf::from("/usr/local/cuda")));
+    roots
+        .into_iter()
+        .find(|r| r.join("include/cuda_runtime_api.h").exists() && r.join("lib64").exists())
 }
 
 /// The MLX rpath for this package's tests and binaries: `tachyon-mlx` records
