@@ -4,8 +4,9 @@
 //! Handshakes and link probes run on their own threads, so a peer that never
 //! finishes its handshake cannot hold the worker.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,10 +19,15 @@ use crate::link::Link;
 use crate::stage::{Stage, run_step};
 use crate::wire::{Msg, PROBE_SPAN, WorkerInfo};
 
-/// From accept to a verified head, whatever the peer sends meanwhile.
-const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
+/// From accept to a verified head, whatever the peer sends meanwhile. It
+/// covers the head connecting to its other workers (10 s at most) before it
+/// sends the assignment that completes the handshake.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
 /// Handshakes in flight; connections past this are closed at once.
 const MAX_HANDSHAKES: usize = 16;
+/// Handshakes in flight from one address, so that one host cannot take
+/// every slot from the head.
+const MAX_HANDSHAKES_PER_ADDR: usize = 4;
 /// How long a new head waits for the previous one's session to wind down
 /// before it is told the worker is busy.
 const BUSY_GRACE: Duration = Duration::from_secs(3);
@@ -48,6 +54,49 @@ struct Shared {
     info: Mutex<WorkerInfo>,
     busy: AtomicBool,
     in_flight: AtomicUsize,
+    per_addr: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// A handshake slot, given back on drop.
+struct Slot {
+    shared: Arc<Shared>,
+    addr: Option<IpAddr>,
+}
+
+impl Slot {
+    fn take(shared: &Arc<Shared>, addr: Option<IpAddr>) -> Option<Self> {
+        let mut per = shared.per_addr.lock().ok()?;
+        if let Some(a) = addr
+            && per.get(&a).copied().unwrap_or(0) >= MAX_HANDSHAKES_PER_ADDR
+        {
+            return None;
+        }
+        if shared.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_HANDSHAKES {
+            shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        if let Some(a) = addr {
+            *per.entry(a).or_insert(0) += 1;
+        }
+        Some(Self {
+            shared: Arc::clone(shared),
+            addr,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if let (Some(a), Ok(mut per)) = (self.addr, self.shared.per_addr.lock())
+            && let Some(n) = per.get_mut(&a)
+        {
+            *n -= 1;
+            if *n == 0 {
+                per.remove(&a);
+            }
+        }
+    }
 }
 
 /// Serve heads on `listener` until it fails. `load` builds the stage for a
@@ -77,6 +126,7 @@ where
         info: Mutex::new(info),
         busy: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
+        per_addr: Mutex::new(HashMap::new()),
     });
     eprintln!("mesh worker: listening on {}", listener.local_addr()?);
     let (tx, rx) = mpsc::channel::<Accepted>();
@@ -102,18 +152,17 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, tx: mpsc::Sender<Acce
                 continue;
             }
         };
-        if shared.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_HANDSHAKES {
-            shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let addr = stream.peer_addr().ok().map(|a| a.ip());
+        let Some(slot) = Slot::take(&shared, addr) else {
             let _ = stream.shutdown(Shutdown::Both);
             continue;
-        }
+        };
         let worker = Arc::clone(&shared);
         let tx = tx.clone();
         let spawned = std::thread::Builder::new()
             .name("mesh-handshake".into())
-            .spawn(move || handshake(stream, &worker, &tx));
+            .spawn(move || handshake(stream, &worker, slot, &tx));
         if spawned.is_err() {
-            shared.in_flight.fetch_sub(1, Ordering::SeqCst);
             eprintln!("mesh worker: no thread for a handshake");
         }
     }
@@ -134,7 +183,7 @@ fn watchdog(stream: &TcpStream, deadline: Duration) -> Option<mpsc::Sender<()>> 
     Some(done)
 }
 
-fn handshake(stream: TcpStream, shared: &Shared, tx: &mpsc::Sender<Accepted>) {
+fn handshake(stream: TcpStream, shared: &Shared, slot: Slot, tx: &mpsc::Sender<Accepted>) {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -146,7 +195,7 @@ fn handshake(stream: TcpStream, shared: &Shared, tx: &mpsc::Sender<Accepted>) {
         Err(_) => Err(io::Error::other("worker state poisoned")),
     };
     drop(done);
-    shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+    drop(slot);
     let (mut link, fingerprint, span) = match accepted {
         Ok(x) => x,
         Err(e) => {
@@ -336,5 +385,51 @@ fn session<S: Stage>(link: &mut Link, st: &mut S) {
             eprintln!("mesh worker: {}: {e}", link.peer);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            token: Vec::new(),
+            info: Mutex::new(WorkerInfo {
+                backend: String::new(),
+                host: String::new(),
+                fingerprint: String::new(),
+                n_layers: 0,
+                span: None,
+                mem_bytes: 0,
+            }),
+            busy: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            per_addr: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[test]
+    fn one_address_cannot_take_every_handshake_slot() {
+        let s = shared();
+        let a: IpAddr = "10.0.0.2".parse().unwrap();
+        let b: IpAddr = "10.0.0.3".parse().unwrap();
+        let held: Vec<Slot> = (0..MAX_HANDSHAKES_PER_ADDR)
+            .map(|_| Slot::take(&s, Some(a)).unwrap())
+            .collect();
+        assert!(Slot::take(&s, Some(a)).is_none());
+        let other = Slot::take(&s, Some(b)).expect("another address still gets a slot");
+        drop(held);
+        drop(other);
+        assert_eq!(s.in_flight.load(Ordering::SeqCst), 0);
+        assert!(s.per_addr.lock().unwrap().is_empty());
+        let all: Vec<Slot> = (0..MAX_HANDSHAKES)
+            .map(|i| Slot::take(&s, Some(IpAddr::from([10, 1, 0, i as u8]))).unwrap())
+            .collect();
+        assert!(
+            Slot::take(&s, Some(b)).is_none(),
+            "the global cap still holds"
+        );
+        drop(all);
     }
 }

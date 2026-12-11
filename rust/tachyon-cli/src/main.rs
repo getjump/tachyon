@@ -103,6 +103,7 @@ fn usage() {
          \x20                       [--mcp] [--mcp-token TOKEN] [--mcp-control] [--mcp-host HOST]...\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
+         \x20                       [--mesh-balance 0..1]\n\
          \x20      tachyon-cli worker [--listen HOST:PORT] [--model DIR] [--layers A..B] [--mem-gb N]\n\
          \x20      tachyon-cli mesh-ping HOST:PORT [--bytes N] [--count N]\n\
          \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
@@ -179,6 +180,7 @@ fn serve() {
         peers: Vec::new(),
         split: None,
         mem_gb: None,
+        balance: None,
     };
     let mut reasoning = ReasoningOutput::default();
     let mut nice = false;
@@ -241,6 +243,11 @@ fn serve() {
             "--mesh-mem-gb" => {
                 let raw = next_arg(&mut args, "--mesh-mem-gb");
                 mesh_args.mem_gb = Some(mesh::HeadArgs::parse_mem(&raw));
+            }
+            #[cfg(feature = "mesh")]
+            "--mesh-balance" => {
+                let raw = next_arg(&mut args, "--mesh-balance");
+                mesh_args.balance = Some(mesh::HeadArgs::parse_balance(&raw));
             }
             "--help" | "-h" => {
                 usage();

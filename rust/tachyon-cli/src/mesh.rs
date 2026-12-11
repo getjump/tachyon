@@ -223,11 +223,26 @@ pub struct HeadArgs {
     pub peers: Vec<String>,
     pub split: Option<String>,
     pub mem_gb: Option<f64>,
+    /// `--mesh-balance`: 0 keeps the most layers here (speed), 1 the fewest
+    /// (economy of this machine's memory).
+    pub balance: Option<f64>,
 }
 
 impl HeadArgs {
     pub fn parse_mem(raw: &str) -> f64 {
         parse_gb(raw, "--mesh-mem-gb")
+    }
+
+    pub fn parse_balance(raw: &str) -> f64 {
+        raw.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or_else(|| {
+                fail(format!(
+                    "--mesh-balance takes a number from 0 (speed) to 1 (economy), got {raw:?}"
+                ))
+            })
     }
 }
 
@@ -239,6 +254,9 @@ pub fn spawn(
     model_id: &str,
     args: HeadArgs,
 ) -> EngineBackend {
+    if args.split.is_some() && args.balance.is_some() {
+        fail("--mesh-balance plans the split itself; pass it or --mesh-split, not both");
+    }
     let tokenizer = tokenizer.unwrap_or_else(|| dir.join("tokenizer.json"));
     checkpoint(dir);
     if !tokenizer.is_file() {
@@ -284,6 +302,7 @@ pub fn head(dir: &Path, args: &HeadArgs) -> Result<PipelineGraph, tachyon_core::
         split,
         token,
         head_mem: mem_offer(args.mem_gb),
+        balance: args.balance,
         connect_timeout: Duration::from_secs(10),
         chunk,
     };

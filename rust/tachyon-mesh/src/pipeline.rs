@@ -75,6 +75,10 @@ pub struct MeshConfig {
     pub token: Vec<u8>,
     /// Bytes the head offers for its own stage.
     pub head_mem: u64,
+    /// Without an explicit split: `Some(b)` plans with
+    /// [`plan::split_balanced`] (0 speed, 1 economy), `None` splits in
+    /// proportion to every device's offer.
+    pub balance: Option<f64>,
     pub connect_timeout: Duration,
     /// Prefill chunk in tokens.
     pub chunk: usize,
@@ -162,7 +166,13 @@ where
             }
             spans
         }
-        None => auto_split(sizes, cfg.head_mem, &pending)?,
+        None => match cfg.balance {
+            Some(b) => {
+                let budgets: Vec<u64> = pending.iter().map(|(_, p)| p.info.mem_bytes).collect();
+                plan::split_balanced(sizes, cfg.head_mem, &budgets, b)?
+            }
+            None => auto_split(sizes, cfg.head_mem, &pending)?,
+        },
     };
     let plan: Vec<(Range<usize>, u64)> = spans
         .iter()
@@ -171,6 +181,10 @@ where
     eprintln!("mesh: plan {}", describe(&plan, &cfg.peers));
     let mut remotes = Vec::with_capacity(pending.len());
     for ((addr, p), span) in pending.into_iter().zip(&spans[1..]) {
+        if span.is_empty() {
+            eprintln!("mesh: worker {addr} holds no layers and stays out of the pipeline");
+            continue;
+        }
         let info = p.info.clone();
         let link = p
             .assign(&fingerprint, (span.start as u32, span.end as u32))
@@ -276,7 +290,11 @@ fn describe(plan: &[(Range<usize>, u64)], peers: &[String]) -> String {
             } else {
                 peers[i - 1].as_str()
             };
-            format!("{who} {}..{} ({:.1} GB)", span.start, span.end, gb(*bytes))
+            if span.is_empty() {
+                format!("{who} idle")
+            } else {
+                format!("{who} {}..{} ({:.1} GB)", span.start, span.end, gb(*bytes))
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")

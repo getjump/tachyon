@@ -25,6 +25,7 @@ notice.
 | `--mesh HOST:PORT,...` | off | split the model's layers between this machine and these workers, in pipeline order (`mlx` only; `docs/MESH.md`) |
 | `--mesh-split A..B,...` | split by memory | explicit spans, the first one this machine's: `0..20,20..40` |
 | `--mesh-mem-gb N` | three quarters of RAM | memory this machine offers to the split by memory |
+| `--mesh-balance B` | off: split in proportion to memory | plan by preference from 0 (speed: keep the most layers here, run alone when the model fits) to 1 (economy: keep the fewest); not with `--mesh-split` |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.

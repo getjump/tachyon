@@ -173,6 +173,7 @@ fn mesh(
         split: Some(tachyon_mesh::plan::parse_split(split, LAYERS)?),
         token: token.to_vec(),
         head_mem: 1000,
+        balance: None,
         connect_timeout: Duration::from_secs(5),
         chunk,
     };
@@ -207,6 +208,38 @@ fn split_pipeline_matches_one_stage() {
     let stats = split.stats_json();
     assert_eq!(stats["stages"].as_array().unwrap().len(), 3);
     assert!(stats["stages"][2]["decode"]["steps"].as_u64().unwrap() >= 11);
+}
+
+fn balanced(peers: Vec<String>, balance: f64) -> Result<PipelineGraph, Error> {
+    let cfg = MeshConfig {
+        peers,
+        split: None,
+        token: b"t".to_vec(),
+        head_mem: 1000,
+        balance: Some(balance),
+        connect_timeout: Duration::from_secs(5),
+        chunk: 3,
+    };
+    connect(&ckpt(), cfg, |span| Ok(Toy::new(span)))
+}
+
+#[test]
+fn balance_runs_alone_at_speed_and_hands_layers_off_at_economy() {
+    let prompt = [3u32, 14, 15, 9, 26, 5, 35];
+    let reference = generate(&mut one_machine(3), &prompt, 8);
+
+    let (l, a) = listen();
+    spawn_worker(l, b"t");
+    let mut fast = balanced(vec![a], 0.0).unwrap();
+    assert_eq!(generate(&mut fast, &prompt, 8), reference);
+    assert_eq!(fast.stats_json()["stages"].as_array().unwrap().len(), 1);
+
+    let (l, a) = listen();
+    spawn_worker(l, b"t");
+    let mut lean = balanced(vec![a], 1.0).unwrap();
+    assert_eq!(generate(&mut lean, &prompt, 8), reference);
+    let stats = lean.stats_json();
+    assert_eq!(stats["stages"].as_array().unwrap().len(), 2);
 }
 
 #[test]

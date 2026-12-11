@@ -46,6 +46,13 @@ each machine offers (`--mesh-mem-gb` on the head, `--mem-gb` on a worker,
 three quarters of physical memory by default) and refuses to split a model
 that fits on the head alone.
 
+`--mesh-balance B` plans by preference instead, from 0 (speed) to 1 (economy
+of the head's memory). At 0 the head keeps as many leading layers as its
+offer holds, and a model that fits runs on the head alone: workers that get
+no layer stay out of the pipeline. At 1 it keeps as few as leave the rest
+within the workers' offers. In between its share moves linearly. The workers
+split what the head leaves in proportion to their offers.
+
 ## Run
 
 Every machine needs its own copy of the same checkpoint; the head refuses a
@@ -192,6 +199,9 @@ network: keep the screen on while it serves.
   inside the encrypted session.
 - One recorded handshake lets an attacker test token guesses offline, so the
   token must be long and random (`openssl rand -hex 16`), not a word.
+- A worker holds at most 16 handshakes at a time, 4 from one address, each
+  closed after 15 s, so one host cannot keep the head out by opening
+  connections that never finish.
 - Encryption runs on the AES instructions of ARMv8 and x86-64 CPUs (ring's
   AES-GCM). Sealing and opening 16 MiB, a 1024-token prefill chunk's
   boundary, takes 5 ms on an Apple Silicon Mac and 15 ms on a Snapdragon 855

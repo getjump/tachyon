@@ -246,6 +246,77 @@ pub fn split_by_memory(sizes: &LayerSizes, budgets: &[u64]) -> Result<Vec<Range<
     Ok(spans)
 }
 
+/// Spans for a head and its workers from a speed/economy `balance` in
+/// `0..=1`. At 0 (speed) the head keeps as many leading layers as its budget
+/// holds; at 1 (economy) as few as leave the rest within the workers'
+/// budgets; in between, its layer bytes move linearly from one to the other.
+/// The workers split what the head leaves in proportion to their offers. A
+/// worker can get an empty span: it then holds nothing and stays out of the
+/// pipeline, so at speed a model that fits the head runs on the head alone.
+pub fn split_balanced(
+    sizes: &LayerSizes,
+    head: u64,
+    workers: &[u64],
+    balance: f64,
+) -> Result<Vec<Range<usize>>, Error> {
+    let n = sizes.layers.len();
+    let balance = if balance.is_finite() {
+        balance.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let prefix = |h: usize| sizes.layers[..h].iter().sum::<u64>();
+    let fits =
+        |h: usize| sizes.stage_bytes(&(0..h)) <= head && split_rest(sizes, h, workers).is_ok();
+    let feasible: Vec<usize> = (1..=n).filter(|&h| fits(h)).collect();
+    let (Some(&lo), Some(&hi)) = (feasible.first(), feasible.last()) else {
+        return Err(Error::InvalidConfig(format!(
+            "the model needs {:.1} GB; this head offers {:.1} GB and the workers {:.1} GB, \
+             with {:.1} GB loaded by every stage",
+            gb(sizes.total()),
+            gb(head),
+            gb(workers.iter().sum()),
+            gb(sizes.other)
+        )));
+    };
+    let target = prefix(hi) as f64 - balance * (prefix(hi) - prefix(lo)) as f64;
+    let h = feasible
+        .iter()
+        .copied()
+        .filter(|&h| prefix(h) as f64 <= target + 0.5)
+        .max()
+        .unwrap_or(lo);
+    let mut spans = vec![0..h];
+    spans.extend(split_rest(sizes, h, workers)?);
+    Ok(spans)
+}
+
+/// The layers `h..` split over `workers` in proportion to their offers,
+/// empty spans for the workers left without a layer.
+fn split_rest(sizes: &LayerSizes, h: usize, workers: &[u64]) -> Result<Vec<Range<usize>>, Error> {
+    let n = sizes.layers.len();
+    let m = n - h;
+    if m == 0 {
+        return Ok(vec![n..n; workers.len()]);
+    }
+    let used = workers.len().min(m);
+    if used == 0 {
+        return Err(Error::InvalidConfig(
+            "no worker for the remaining layers".into(),
+        ));
+    }
+    let rest = LayerSizes {
+        layers: sizes.layers[h..].to_vec(),
+        other: sizes.other,
+    };
+    let mut spans: Vec<Range<usize>> = split_by_memory(&rest, &workers[..used])?
+        .into_iter()
+        .map(|r| r.start + h..r.end + h)
+        .collect();
+    spans.resize(workers.len(), n..n);
+    Ok(spans)
+}
+
 pub fn gb(bytes: u64) -> f64 {
     bytes as f64 / 1e9
 }
@@ -272,6 +343,37 @@ mod tests {
         assert!(parse_split("0..20", 40).is_err());
         assert!(parse_split("0..20,20..20,20..40", 40).is_err());
         assert!(parse_split("0-20", 40).is_err());
+    }
+
+    #[test]
+    fn balance_moves_layers_from_the_head_to_the_workers() {
+        let s = sizes(40, 10, 5);
+        assert_eq!(
+            split_balanced(&s, 1000, &[205], 0.0).unwrap(),
+            vec![0..40, 40..40],
+            "at speed a model that fits stays on the head"
+        );
+        assert_eq!(
+            split_balanced(&s, 1000, &[205], 1.0).unwrap(),
+            vec![0..20, 20..40],
+            "at economy the worker takes all it offers"
+        );
+        assert_eq!(split_balanced(&s, 1000, &[205], 0.5).unwrap()[0], 0..30);
+        assert_eq!(
+            split_balanced(&s, 205, &[1000], 0.0).unwrap(),
+            vec![0..20, 20..40],
+            "at speed the head still keeps only what fits"
+        );
+        assert_eq!(split_balanced(&s, 205, &[1000], 1.0).unwrap()[0], 0..1);
+        assert_eq!(
+            split_balanced(&s, 1000, &[105, 105], 1.0).unwrap(),
+            vec![0..20, 20..30, 30..40]
+        );
+        assert!(split_balanced(&s, 100, &[100], 0.0).is_err());
+        assert_eq!(
+            split_balanced(&s, 1000, &[205], f64::NAN).unwrap()[0],
+            0..40
+        );
     }
 
     #[test]
