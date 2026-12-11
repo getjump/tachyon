@@ -16,7 +16,9 @@ HTTP client
 ```
 
 Adapters only translate wire formats; everything below the `Backend` trait is
-protocol-neutral. Model output goes through one streaming parser that splits
+protocol-neutral. The diagram shows the MLX backend; the portable backend
+(`tachyon-portable`) and the mesh head (`tachyon-mesh`) run behind the same
+engine thread, and `--backend mock` implements the trait without a model. Model output goes through one streaming parser that splits
 the reasoning block from the answer and turns Qwen tool-call markup into
 protocol tool calls.
 
@@ -76,3 +78,5 @@ token.
 | `tachyon-formats` | GGUF parser and reference dequantizers |
 | `tachyon-torch` | libtorch backend (experimental) |
 | `tachyon-io` | file and SSD read helpers |
+| `tachyon-portable` | pure-Rust backend for any OS and CPU (`cpu`, `neon-i8`), with a kernel seam for accelerators (`docs/BACKENDS.md`) |
+| `tachyon-desktop` | Tauri tray app, a workspace of its own: downloads models, starts and stops `serve`, wires agents (macOS is the tested platform) |

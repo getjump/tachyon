@@ -2,6 +2,8 @@
 name = "tachyon-desktop"
 version = "0.0.1"
 edition = "2024"
+# Floor set by the locked dependencies (the webview crates).
+rust-version = "1.92"
 license = "Apache-2.0"
 description = "Tray app for tachyon: model downloads, server settings, agent wiring"
 

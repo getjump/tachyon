@@ -19,6 +19,9 @@ resolver = "2"
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
+# Floor: the NEON dot-product intrinsics of the portable backend (1.98).
+# Clippy's incompatible_msrv lint checks std APIs against it.
+rust-version = "1.98"
 license = "Apache-2.0"
 
 [workspace.dependencies]

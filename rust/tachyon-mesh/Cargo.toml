@@ -2,6 +2,7 @@
 name = "tachyon-mesh"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Pipeline-parallel inference across processes and machines: wire protocol, stages, workers"
 

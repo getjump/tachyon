@@ -2,6 +2,7 @@
 name = "tachyon-portable"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Portable Qwen4 backend: pure Rust, any OS and CPU, with a kernel seam for accelerators"
 
