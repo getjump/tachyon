@@ -289,8 +289,14 @@ pub async fn phone_local_backend(local: State<'_, Local>, backend: String) -> Re
 #[cfg(any(feature = "ondevice", test))]
 fn import(src: &std::path::Path, tmp: &std::path::Path, dst: &std::path::Path, sha256: &str) -> Res<()> {
     use std::io::{Read, Write};
-    let copy = || -> std::io::Result<String> {
-        let mut from = std::fs::File::open(src)?;
+    let mut from = std::fs::File::open(src).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => format!(
+            "The app cannot read the copied model file. Make it readable with: adb shell chmod 644 {}",
+            src.display()
+        ),
+        _ => format!("cannot open the copied model: {e}"),
+    })?;
+    let mut copy = || -> std::io::Result<String> {
         let mut to = std::fs::File::create(tmp)?;
         let mut h = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];

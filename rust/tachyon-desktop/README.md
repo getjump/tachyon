@@ -51,7 +51,7 @@ A phone is a client of a tachyon server that runs on a Mac in the same network; 
 
 Android builds with the `ondevice` feature also show a **Run on this phone** card on the connect screen. It downloads Qwen3.5 2B (Q4_0 GGUF, 1.2 GB) from Hugging Face into the app's private storage and checks its SHA-256; a download pauses and resumes. **Start** opens the chat on the phone, without a Mac and, once the model is there, without a network; the menu switches between the phone and a Mac. The runtime is `rust/tachyon-ggml` (llama.cpp): the tachyon engine and its models do not run on a phone.
 
-**Compute.** *Fastest* (the default) answers on the CPU and, when the phone has an OpenCL GPU (Adreno), loads a second copy on the GPU in the background that reads prompts of 96 tokens or more and hands the state back; the GPU reads prompts about four times faster, the CPU generates faster. *CPU* and *GPU* run everything on one of them. The first GPU load compiles kernels (about 45 s) and keeps them in the app's cache folder; later loads take seconds. Fastest holds two copies of the model, about 3 GB of RAM in all.
+**Compute.** *Fastest* (the default) answers on the CPU and, when the phone has an OpenCL GPU (Adreno), loads a second copy on the GPU in the background that reads prompts of 96 tokens or more and hands the state back; the GPU reads prompts about four times faster, the CPU generates faster. *CPU* and *GPU* run everything on one of them. The first GPU load compiles kernels (about 45 s) and keeps them in the app's cache folder; later loads take seconds. Fastest holds two copies of the model: on the test phone Android counted about 2.7 GB for the app, besides the GPU's copy, and moved part of it to swap between messages, which costs the next answer a few hundred milliseconds.
 
 **Status.** In on-device mode the status tab shows answer and prompt speed (and where the prompt was read), time to first token, how much of the prompt came from the cache, context use, and load time. Each chat turn reuses the cache of the previous one, so only the new message is read.
 
@@ -61,7 +61,10 @@ To skip the download, copy the file into the app's external folder. Before the f
 
 ```sh
 adb push Qwen3.5-2B-Q4_0.gguf /sdcard/Android/data/dev.tachyon.mobile/files/Download/
+adb shell chmod 644 /sdcard/Android/data/dev.tachyon.mobile/files/Download/Qwen3.5-2B-Q4_0.gguf
 ```
+
+The file `adb` writes belongs to the shell user, so without `chmod` the app cannot read it. Checking and moving the file takes about 12 s on a recent phone.
 
 ### Build the Android app
 
