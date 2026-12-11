@@ -38,6 +38,10 @@ on-disk formats can change without notice.
   kernel interface that GPU backends fill in one operation at a time
   (`docs/BACKENDS.md`). `--backend neon-i8` runs its 4-bit linears on int8
   dot products on aarch64 CPUs (phones, Apple silicon), about twice as fast.
+- **Split across machines.** `serve --mesh` spreads the layers over several
+  Macs (`tachyon-cli worker`, the same tokens as one machine) and CPU workers
+  on Linux, Windows or Android phones (`tachyon-worker`), so a model larger
+  than one machine runs; links are encrypted (`docs/MESH.md`).
 - **Experimental.** A libtorch backend crate (library only, not wired into
   the CLI) and a GPU + ANE prefill split (`TACHYON_ANE_PREFILL`).
 
@@ -124,7 +128,8 @@ rust/
   tachyon-kernels/   custom Metal kernels and dispatch buckets
   tachyon-engine/    decode loop, commit policy, prefix store, speculation
   tachyon-serve/     HTTP/SSE server, API adapters, MCP
-  tachyon-cli/       probe, serve, mcp bridge, ablation sidecar tools
+  tachyon-cli/       probe, serve, worker, mcp bridge, ablation sidecar tools
+  tachyon-mesh/      layer split across machines: protocol, worker, pipeline
   tachyon-bench/     interleaved benchmark harness and probes
   tachyon-testkit/   unit, property, differential and chaos tests
   tachyon-formats/   GGUF parser and reference decoders
@@ -151,6 +156,7 @@ docs/                user and contributor docs, ADRs
 | `docs/ABLATION.md` | directional ablation sidecar: training and serving |
 | `docs/BACKENDS.md` | backends, build matrix, adding an accelerator |
 | `docs/ZAYA.md` | ZAYA1.5-8B: architecture as implemented, decode path, parity |
+| `docs/MESH.md` | splitting a model across machines |
 | `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
 | `docs/adr/` | architecture decisions |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |

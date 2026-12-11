@@ -22,12 +22,34 @@ notice.
 | `--ablation FILE` | `$TACHYON_ABLATION` | directional ablation sidecar applied at runtime (`mlx` only) |
 | `--ablation-default on\|off` | `on` | whether the plain model id uses the sidecar |
 | `--nice` | `$TACHYON_NICE`, else off | back off when the rest of the machine needs memory, GPU or disk (see [Nice mode](#nice-mode)) |
+| `--mesh HOST:PORT,...` | off | split the model's layers between this machine and these workers, in pipeline order (`mlx` only; `docs/MESH.md`) |
+| `--mesh-split A..B,...` | split by memory | explicit spans, the first one this machine's: `0..20,20..40` |
+| `--mesh-mem-gb N` | three quarters of RAM | memory this machine offers to the split by memory |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
 
 `tachyon-cli mcp [--url URL] [--token TOKEN]` bridges MCP over stdio to a
 running server's `/mcp`; it never loads a model.
+
+## Mesh
+
+`tachyon-cli worker` holds a span of layers for a `serve --mesh` head on MLX,
+`tachyon-worker` (crate `tachyon-portable`, feature `mesh`) on any CPU;
+`tachyon-cli mesh-ping HOST:PORT` measures the link to a running worker
+without loading anything (`docs/MESH.md`).
+
+| flag or variable | default | meaning |
+|---|---|---|
+| `worker --listen HOST:PORT` | `127.0.0.1:9101` | worker listen address |
+| `worker --model DIR` | as `serve` | checkpoint; must match the head's |
+| `worker --layers A..B` | assigned by the head | load this span at start and accept only it |
+| `worker --mem-gb N` | three quarters of RAM | memory offered to the head's split |
+| `tachyon-worker --kernels NAME` | `cpu` | portable kernel set of a CPU worker (`neon-i8` on aarch64 CPUs with dot products, about three times faster); it takes `--listen`, `--model`, `--layers` and `--mem-gb` like `worker` |
+| `mesh-ping --bytes N` | `24576` | bytes carried each way per round trip |
+| `mesh-ping --count N` | `200` | round trips measured |
+| `TACHYON_MESH_TOKEN` | none: required | shared secret of a head and its workers (the Noise pre-shared key that authenticates and encrypts their links), at least 16 random characters; the head, every worker and `mesh-ping` refuse to start without it, loopback included |
+| `TACHYON_MESH_TRACE` | `0` | `1` prints per-step stage and link timings on the head |
 
 ## Model and device
 
@@ -170,4 +192,5 @@ measured slower than plain decoding.
 |---|---|---|
 | `TACHYON_RUN_QWEN4` | unset | `1` runs the tests that load the 32 GB checkpoint |
 | `TACHYON_RUN_ZAYA` | unset | `1` runs the tests that load the ZAYA checkpoint |
+| `TACHYON_MESH_CUT`, `TACHYON_MESH_STEPS` | `20`, `48` | layer where the mesh split test cuts the model, and decode steps it compares |
 | `MLX_ROOT` | `.venv/.../site-packages/mlx` | MLX install the build links against (builds with the `mlx` feature) |

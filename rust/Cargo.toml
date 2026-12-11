@@ -13,6 +13,7 @@ members = [
   "tachyon-torch",
   "tachyon-io",
   "tachyon-portable",
+  "tachyon-mesh",
 ]
 resolver = "2"
 
@@ -30,4 +31,5 @@ tachyon-engine = { path = "tachyon-engine", default-features = false }
 tachyon-bench = { path = "tachyon-bench" }
 tachyon-serve = { path = "tachyon-serve", default-features = false }
 tachyon-io = { path = "tachyon-io" }
+tachyon-mesh = { path = "tachyon-mesh", default-features = false }
 tachyon-portable = { path = "tachyon-portable" }

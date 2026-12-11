@@ -35,6 +35,8 @@ pub mod mcp;
 pub mod meter;
 pub mod ollama;
 pub mod output;
+#[cfg(feature = "mesh")]
+mod mesh;
 #[cfg(feature = "portable")]
 mod portable;
 mod proxy;

@@ -9,8 +9,16 @@ description = "Portable Qwen4 backend: pure Rust, any OS and CPU, with a kernel 
 tachyon-core.workspace = true
 tachyon-engine.workspace = true
 tachyon-model.workspace = true
+tachyon-mesh = { workspace = true, optional = true }
 memmap2 = "0.9"
 rayon = "1"
+
+[features]
+mesh = ["dep:tachyon-mesh"]
+
+[[bin]]
+name = "tachyon-worker"
+required-features = ["mesh"]
 
 [dev-dependencies]
 serde_json = "1"

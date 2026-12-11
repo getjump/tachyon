@@ -102,6 +102,13 @@ it. It does not link MLX and runs on macOS, Windows and Linux; away from an
 Apple Silicon Mac it runs the Mock profile or connects to a remote server.
 Build and usage: `rust/tachyon-desktop/README.md`.
 
+## Several machines
+
+`serve --mesh` splits the model's layers between this machine and
+`tachyon-cli worker` processes on others, so a model larger than one machine's
+memory runs; it does not make one machine's model faster. Setup, link check
+and limits: `docs/MESH.md`.
+
 ## On demand
 
 `harness/ondemand/` runs tachyon as a macOS LaunchAgent: a small proxy listens

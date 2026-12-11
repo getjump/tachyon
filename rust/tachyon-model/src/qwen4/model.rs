@@ -11,6 +11,7 @@
 //! computing dense attention (`TACHYON_DENSE_LONG` lifts that).
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -57,7 +58,38 @@ impl Model {
     /// `TACHYON_MEM_BUDGET` applies only when the cache is on.
     pub fn load_dir_with_moe_cache(dir: impl AsRef<Path>, enabled: bool) -> Result<Self, Error> {
         let budget = if enabled { BudgetRequest::from_env()? } else { None };
-        Self::load_dir_impl(dir.as_ref(), enabled, budget, env_ablation().as_deref())
+        Self::load_dir_impl(dir.as_ref(), enabled, budget, env_ablation().as_deref(), None)
+    }
+
+    /// Load only the decoder layers `span` (global indices) plus the
+    /// embedding, the final mixer and the LM head: one stage of a model split
+    /// across processes. The expert cache, `TACHYON_MEM_BUDGET`, the ANE
+    /// prefill and the ablation sidecar are whole-model features and are
+    /// refused for a partial span.
+    pub fn load_dir_span(dir: impl AsRef<Path>, span: Range<usize>) -> Result<Self, Error> {
+        let dir = dir.as_ref();
+        let cfg = Qwen4Config::from_dir(dir)?;
+        if span.start >= span.end || span.end > cfg.n_layers {
+            return Err(Error::InvalidConfig(format!(
+                "layer span {}..{} is not inside 0..{}",
+                span.start, span.end, cfg.n_layers
+            )));
+        }
+        if span != (0..cfg.n_layers) {
+            let refused = [
+                ("TACHYON_MOE_CACHE", ExpertCache::enabled_from_env()),
+                ("TACHYON_MEM_BUDGET", BudgetRequest::from_env()?.is_some()),
+                ("TACHYON_ANE_PREFILL", super::ane::flag_from_env()),
+                ("TACHYON_ABLATION", env_ablation().is_some()),
+            ];
+            if let Some((name, _)) = refused.iter().find(|(_, on)| *on) {
+                return Err(Error::InvalidConfig(format!(
+                    "{name} needs the whole model; unset it to load layers {}..{}",
+                    span.start, span.end
+                )));
+            }
+        }
+        Self::load_dir_impl(dir, false, None, None, Some(span))
     }
 
     /// [`Self::load_dir`] with an explicit abliteration sidecar; `None` also
@@ -74,7 +106,7 @@ impl Model {
     fn load_dir_env_cache(dir: &Path, ablation: Option<&Path>) -> Result<Self, Error> {
         let budget = BudgetRequest::from_env()?;
         let cached = ExpertCache::enabled_from_env() || budget.is_some();
-        Self::load_dir_impl(dir, cached, budget, ablation)
+        Self::load_dir_impl(dir, cached, budget, ablation, None)
     }
 
     fn load_dir_impl(
@@ -82,8 +114,10 @@ impl Model {
         moe_cache: bool,
         budget: Option<BudgetRequest>,
         ablation: Option<&Path>,
+        span: Option<Range<usize>>,
     ) -> Result<Self, Error> {
         let cfg = Qwen4Config::from_dir(dir)?;
+        let span = span.unwrap_or(0..cfg.n_layers);
         let store = load_dir(dir).map_err(|e| Error::Io(format!("checkpoint: {e}")))?;
         let map = sanitize(&store, &SanitizeOptions::default())
             .map_err(|e| Error::Io(format!("sanitize: {e}")))?;
@@ -97,8 +131,8 @@ impl Model {
         let l = Loader::new(&store, &map).with_moe_cache(moe_cache.clone());
 
         let embed = l.embedding("model.embed_tokens", &cfg.quant)?;
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for index in 0..cfg.n_layers {
+        let mut layers = Vec::with_capacity(span.len());
+        for index in span {
             layers.push(DecoderLayer::load(&l, index, &cfg)?);
         }
         if let Some(cache) = &moe_cache {
@@ -444,9 +478,19 @@ impl Model {
         Ok(logits)
     }
 
-    /// An empty decode cache sized for this model.
+    /// An empty decode cache sized for this model's layers.
     pub fn new_cache(&self) -> Cache {
-        Cache::new(&self.cfg)
+        Cache::new_span(&self.cfg, self.span())
+    }
+
+    /// The global indices of the decoder layers this model holds: `0..n`
+    /// for a whole model, a sub-range for a stage loaded with
+    /// [`Self::load_dir_span`].
+    pub fn span(&self) -> Range<usize> {
+        match (self.layers.first(), self.layers.last()) {
+            (Some(first), Some(last)) => first.index..last.index + 1,
+            _ => 0..0,
+        }
     }
 
     /// Whether the cached paths run QSA past the key budget: every

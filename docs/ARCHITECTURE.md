@@ -70,7 +70,8 @@ token.
 | `tachyon-kernels` | custom kernels and dispatch buckets |
 | `tachyon-engine` | decode loop, commit policy, prefix store, speculation; also model-free paged-cache, admission and memory-plan layers, tested on their own but not yet used by the decode loop |
 | `tachyon-serve` | HTTP/SSE server, adapters, output parser, MCP |
-| `tachyon-cli` | `probe`, `serve`, `mcp`, ablation sidecar tools |
+| `tachyon-cli` | `probe`, `serve`, `worker`, `mesh-ping`, `mcp`, ablation sidecar tools |
+| `tachyon-mesh` | layer split across machines: wire protocol, authenticated links, worker, pipeline graph, memory planner |
 | `tachyon-bench` | benchmark harness and probes |
 | `tachyon-testkit` | unit, property, differential and chaos tests |
 | `tachyon-formats` | GGUF parser and reference dequantizers |

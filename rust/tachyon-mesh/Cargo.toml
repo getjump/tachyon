@@ -1,0 +1,20 @@
+[package]
+name = "tachyon-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pipeline-parallel inference across processes and machines: wire protocol, stages, workers"
+
+[dependencies]
+tachyon-core.workspace = true
+tachyon-engine.workspace = true
+tachyon-model.workspace = true
+tachyon-mlx = { workspace = true, optional = true }
+sha2 = "0.11"
+snow = { version = "0.9.6", features = ["ring-accelerated"] }
+socket2 = "0.6"
+serde_json = "1"
+
+[features]
+default = []
+mlx = ["dep:tachyon-mlx", "tachyon-model/mlx", "tachyon-engine/mlx"]

@@ -451,8 +451,14 @@ pub struct Cache {
 impl Cache {
     /// An empty cache for `cfg`, matching `Model.make_cache`.
     pub fn new(cfg: &Qwen4Config) -> Self {
+        Self::new_span(cfg, 0..cfg.n_layers)
+    }
+
+    /// An empty cache for the decoder layers `span` (global indices) of a
+    /// model loaded as one pipeline stage.
+    pub fn new_span(cfg: &Qwen4Config, span: std::ops::Range<usize>) -> Self {
         Self {
-            layers: (0..cfg.n_layers).map(|i| LayerCache::new(cfg, i)).collect(),
+            layers: span.map(|i| LayerCache::new(cfg, i)).collect(),
             len: 0,
         }
     }

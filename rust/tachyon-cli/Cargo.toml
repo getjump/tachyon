@@ -10,7 +10,9 @@ build = "build.rs"
 tachyon-engine.workspace = true
 tachyon-mlx = { workspace = true, optional = true }
 tachyon-portable = { workspace = true, optional = true }
+tachyon-mesh = { workspace = true, optional = true }
 tachyon-model.workspace = true
+tachyon-core.workspace = true
 tachyon-serve.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }
 serde_json = "1"
@@ -19,6 +21,7 @@ serde_json = "1"
 libc = "0.2"
 
 [features]
-default = ["mlx", "portable"]
+default = ["mlx", "portable", "mesh"]
 mlx = ["dep:tachyon-mlx", "tachyon-model/mlx", "tachyon-serve/mlx"]
 portable = ["dep:tachyon-portable", "tachyon-serve/portable"]
+mesh = ["mlx", "dep:tachyon-mesh", "tachyon-mesh/mlx", "tachyon-serve/mesh"]

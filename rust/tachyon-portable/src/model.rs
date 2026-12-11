@@ -8,6 +8,8 @@
 //! gathers its rows there and uploads them. Everything else lives on the
 //! device, and a step reads back only the logits.
 
+use std::ops::Range;
+
 use tachyon_core::Error;
 use tachyon_core::config::LayerType;
 use tachyon_model::qwen4::config::{OutputGate, PleConfig, Qwen4Config};
@@ -89,22 +91,26 @@ struct Layer<D: Device> {
     ple: Option<Ple<D>>,
 }
 
+#[derive(Clone)]
 enum MixerState<B> {
     Attn { k: B, v: B },
     DeltaNet { conv: B, rec: B },
 }
 
+#[derive(Clone)]
 struct PleState<B> {
     conv: B,
     prev: Vec<u32>,
 }
 
+#[derive(Clone)]
 struct LayerState<B> {
     mixer: MixerState<B>,
     ple: Option<PleState<B>>,
 }
 
 /// One sequence's KV cache and recurrent states, on the device.
+#[derive(Clone)]
 pub(crate) struct State<B> {
     layers: Vec<LayerState<B>>,
     pub(crate) len: usize,
@@ -309,13 +315,16 @@ fn parts<B, const N: usize>(v: Vec<B>) -> Result<[B; N], Error> {
     })
 }
 
+/// The layers `span` of a checkpoint, with the embedding when the span starts
+/// at 0 and the output head when it ends at the last layer.
 pub(crate) struct Model<D: Device> {
     pub(crate) cfg: Qwen4Config,
     /// Host table: a step reads one row per token.
-    embed: Linear,
-    lm_head: Lin<D::Weight>,
-    mixer: GatedRes<D>,
+    embed: Option<Linear>,
+    lm_head: Option<Lin<D::Weight>>,
+    mixer: Option<GatedRes<D>>,
     layers: Vec<Layer<D>>,
+    pub(crate) span: Range<usize>,
     inv_freq: D::Buf,
     /// Linear layers on the device, experts counted one by one.
     pub(crate) linears: usize,
@@ -323,7 +332,24 @@ pub(crate) struct Model<D: Device> {
 
 impl<D: Device> Model<D> {
     pub(crate) fn load(ck: &Checkpoint, cfg: Qwen4Config, dev: &mut D) -> Result<Self, Error> {
+        let n = cfg.n_layers;
+        Self::load_span(ck, cfg, dev, 0..n)
+    }
+
+    pub(crate) fn load_span(
+        ck: &Checkpoint,
+        cfg: Qwen4Config,
+        dev: &mut D,
+        span: Range<usize>,
+    ) -> Result<Self, Error> {
         let c = &cfg;
+        if span.start >= span.end || span.end > c.n_layers {
+            return Err(Error::InvalidConfig(format!(
+                "layers {}..{} are not inside 0..{}",
+                span.start, span.end, c.n_layers
+            )));
+        }
+        let (first, last) = (span.start == 0, span.end == c.n_layers);
         if c.quant.mode != "affine" {
             return Err(Error::InvalidConfig(format!(
                 "the portable backend reads affine-quantized checkpoints, got {:?}",
@@ -344,21 +370,30 @@ impl<D: Device> Model<D> {
             group: c.quant.group_size,
             next_id: 0,
         };
-        let embed = ld.host("model.embed_tokens")?;
-        let lm_head = if ck.has("lm_head.weight") {
-            ld.linear("lm_head")?
-        } else if c.tie_word_embeddings {
-            ld.prepare(embed.clone())?
+        let own_head = ck.has("lm_head.weight");
+        let embed = if first || (last && !own_head) {
+            Some(ld.host("model.embed_tokens")?)
         } else {
-            return Err(Error::InvalidConfig("checkpoint has no lm_head".into()));
+            None
         };
-        let mixer = ld.gated("model.hyper_connection_mixer", false, c)?;
+        let lm_head = match (&embed, last) {
+            (_, false) => None,
+            _ if own_head => Some(ld.linear("lm_head")?),
+            (Some(e), true) if c.tie_word_embeddings => Some(ld.prepare(e.clone())?),
+            _ => return Err(Error::InvalidConfig("checkpoint has no lm_head".into())),
+        };
+        let embed = if first { embed } else { None };
+        let mixer = if last {
+            Some(ld.gated("model.hyper_connection_mixer", false, c)?)
+        } else {
+            None
+        };
 
         let lin = &c.linear;
         let conv_dim =
             2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim;
-        let mut layers = Vec::with_capacity(c.n_layers);
-        for i in 0..c.n_layers {
+        let mut layers = Vec::with_capacity(span.len());
+        for i in span.clone() {
             let p = format!("model.layers.{i}");
             let mixer = match c.layer_types[i] {
                 LayerType::FullAttention => {
@@ -417,6 +452,7 @@ impl<D: Device> Model<D> {
             lm_head,
             mixer,
             layers,
+            span,
             inv_freq,
             linears,
         })
@@ -461,31 +497,64 @@ impl<D: Device> Model<D> {
         ids: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, Error> {
-        let c = &self.cfg;
-        let (d, hc, rows) = (c.hidden, c.hc, ids.len());
-        let width = hc * d;
-        let mut streams = vec![0f32; rows * width];
-        let mut row = vec![0f32; d];
-        for (s, &t) in ids.iter().enumerate() {
-            dequant_row(&self.embed, t as usize, &mut row);
-            for j in 0..hc {
-                streams[s * width + j * d..s * width + (j + 1) * d].copy_from_slice(&row);
-            }
-        }
-        let mut h = dev.upload(&streams)?;
-        let offset = st.len;
-        for (layer, ls) in self.layers.iter().zip(st.layers.iter_mut()) {
-            self.layer(dev, layer, ls, &mut h, ids, offset)?;
-        }
-        st.len += rows;
+        let mut h = dev.upload(&self.embed_rows(ids)?)?;
+        self.run_layers(dev, st, &mut h, ids)?;
         if !want_logits {
             dev.sync()?;
             return Ok(None);
         }
-        let last = dev.slice(&h, (rows - 1) * width, width)?;
-        let (x, _) = self.gated_residual(dev, &self.mixer, &last, 1)?;
-        let logits = dev.linear(&self.lm_head.w, &x, 1)?;
-        Ok(Some(dev.download(&logits)?))
+        let width = self.cfg.hc * self.cfg.hidden;
+        let last = dev.slice(&h, (ids.len() - 1) * width, width)?;
+        Ok(Some(self.head(dev, &last)?))
+    }
+
+    /// The embedding of `ids` tiled over the hyper streams: `[rows, hc * d]`.
+    pub(crate) fn embed_rows(&self, ids: &[u32]) -> Result<Vec<f32>, Error> {
+        let Some(embed) = &self.embed else {
+            return Err(Error::InvalidConfig(
+                "this span does not start at layer 0".into(),
+            ));
+        };
+        let (d, hc) = (self.cfg.hidden, self.cfg.hc);
+        let width = hc * d;
+        let mut streams = vec![0f32; ids.len() * width];
+        let mut row = vec![0f32; d];
+        for (s, &t) in ids.iter().enumerate() {
+            dequant_row(embed, t as usize, &mut row);
+            for j in 0..hc {
+                streams[s * width + j * d..s * width + (j + 1) * d].copy_from_slice(&row);
+            }
+        }
+        Ok(streams)
+    }
+
+    /// Runs this span's layers on the hyper streams `h` of `ids`, after the
+    /// state's tokens, and advances the state.
+    pub(crate) fn run_layers(
+        &self,
+        dev: &D,
+        st: &mut State<D::Buf>,
+        h: &mut D::Buf,
+        ids: &[u32],
+    ) -> Result<(), Error> {
+        let offset = st.len;
+        for (layer, ls) in self.layers.iter().zip(st.layers.iter_mut()) {
+            self.layer(dev, layer, ls, h, ids, offset)?;
+        }
+        st.len += ids.len();
+        Ok(())
+    }
+
+    /// Next-token logits from one row of hyper streams `[hc * d]`.
+    pub(crate) fn head(&self, dev: &D, hyper: &D::Buf) -> Result<Vec<f32>, Error> {
+        let (Some(mixer), Some(lm_head)) = (&self.mixer, &self.lm_head) else {
+            return Err(Error::InvalidConfig(
+                "this span does not end at the last layer".into(),
+            ));
+        };
+        let (x, _) = self.gated_residual(dev, mixer, hyper, 1)?;
+        let logits = dev.linear(&lm_head.w, &x, 1)?;
+        dev.download(&logits)
     }
 
     fn layer(

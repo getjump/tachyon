@@ -49,6 +49,8 @@ never beside another process that holds the model:
 cd rust
 TACHYON_RUN_QWEN4=1 cargo test -p tachyon-model -- --test-threads=1
 TACHYON_RUN_QWEN4=1 cargo test -p tachyon-engine --lib -- --ignored --test-threads=1
+TACHYON_RUN_QWEN4=1 cargo test --release -p tachyon-mesh --features mlx --test qwen4_split
+cargo test -p tachyon-portable --features mesh
 ```
 
 Fuzz targets live in `rust/tachyon-testkit/fuzz` (seed corpora checked in)

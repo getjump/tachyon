@@ -50,6 +50,8 @@ pub mod rows_ablate;
 #[cfg(feature = "mlx")]
 pub mod spec;
 #[cfg(feature = "mlx")]
+pub mod stage;
+#[cfg(feature = "mlx")]
 pub mod weights;
 #[cfg(feature = "mlx")]
 pub mod wy_probe;
@@ -86,5 +88,7 @@ pub use moe::{GateUpFusion, MoeConfig, RouterPolicy, RouterPrecision, SortPolicy
 pub use moe_cache::CacheStats;
 #[cfg(feature = "mlx")]
 pub use rows::RowsVerified;
+#[cfg(feature = "mlx")]
+pub use stage::{StageIo, StagePart};
 #[cfg(feature = "mlx")]
 pub use spec::{Mtp, MtpCache, Verified, VerifyPath, argmax_rows};

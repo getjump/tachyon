@@ -13,6 +13,12 @@ one machine:
   switches and steering vectors of the running model. Give it only to clients
   you trust as much as yourself.
 - Steering tools read vector files only from `TACHYON_MCP_DATA_DIR`.
+- `tachyon-cli worker` listens on `127.0.0.1:9101` by default. Head and workers
+  open every connection with a Noise handshake keyed by `TACHYON_MESH_TOKEN`
+  (the token is never sent) and encrypt and authenticate all traffic after it
+  with AES-256-GCM; the head, every worker and `mesh-ping` refuse to start
+  without a token, loopback included. Use a long random token: a recorded handshake allows offline guessing
+  (`docs/MESH.md`).
 
 Report vulnerabilities privately through the repository's security advisory
 form rather than in a public issue.

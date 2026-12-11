@@ -15,6 +15,9 @@ use tachyon_model::tokenizer::Tokenizer;
 use tachyon_serve::EngineBackend;
 use tachyon_serve::{AppState, McpConfig, MockBackend, ReasoningOutput, ServerConfig};
 
+#[cfg(feature = "mesh")]
+mod mesh;
+
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
 const DEFAULT_ADDR: &str = "127.0.0.1:9000";
 const DEFAULT_ABLATION: &str = "ablation.safetensors";
@@ -52,10 +55,14 @@ fn main() {
         "serve" => serve(),
         #[cfg(feature = "mlx")]
         "ablate" => ablate(),
+        #[cfg(feature = "mesh")]
+        "worker" => mesh::worker(model_dir()),
+        #[cfg(feature = "mesh")]
+        "mesh-ping" => mesh::ping(),
         "mcp" => mcp_bridge(),
         "help" | "--help" | "-h" => usage(),
         other => {
-            eprintln!("usage: tachyon-cli [probe|serve|ablate|mcp] (got {other})");
+            eprintln!("usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp] (got {other})");
             std::process::exit(2);
         }
     }
@@ -95,6 +102,9 @@ fn usage() {
          \x20                       [--backend BACKEND] [--reasoning inline|field|hidden]\n\
          \x20                       [--mcp] [--mcp-token TOKEN] [--mcp-control] [--mcp-host HOST]...\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
+         \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
+         \x20      tachyon-cli worker [--listen HOST:PORT] [--model DIR] [--layers A..B] [--mem-gb N]\n\
+         \x20      tachyon-cli mesh-ping HOST:PORT [--bytes N] [--count N]\n\
          \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
          \x20      tachyon-cli ablate train --harmless FILE --harmful FILE [--model DIR]\n\
          \x20      [--val NAME=HARMLESS,HARMFUL]... [--tokenizer FILE] [--out FILE]\n\
@@ -108,7 +118,8 @@ fn usage() {
          \x20        --out {DEFAULT_ABLATION}\n\
          env: TACHYON_QWEN4_DIR (model dir), TACHYON_BACKEND (default for --backend),\n\
          \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge),\n\
-         \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation)\n\
+         \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
+         \x20    TACHYON_MESH_TOKEN (shared secret of a mesh head and its workers)\n\
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
@@ -116,6 +127,11 @@ fn usage() {
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
          bridges MCP stdio to that endpoint; it never loads a model.\n\
+         \n\
+         serve --mesh splits the model's layers between this machine (the first span) and\n\
+         the workers listed, in order (`tachyon-cli worker --help` covers the worker side).\n\
+         Without --mesh-split the layers are split by the memory each machine offers\n\
+         (--mesh-mem-gb here, --mem-gb on a worker), and a model that fits here is not split.\n\
          \n\
          ablate train measures the per-layer refusal direction (harmful minus harmless\n\
          mean residual) and writes a safetensors sidecar; serve --ablation applies it on\n\
@@ -158,6 +174,12 @@ fn serve() {
     let mut ablation_default: Option<bool> = None;
     let mut backend_kind =
         std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| backends()[0].to_string());
+    #[cfg(feature = "mesh")]
+    let mut mesh_args = mesh::HeadArgs {
+        peers: Vec::new(),
+        split: None,
+        mem_gb: None,
+    };
     let mut reasoning = ReasoningOutput::default();
     let mut nice = false;
     let mut mcp = McpConfig {
@@ -205,6 +227,21 @@ fn serve() {
             }
             "--mcp-host" => mcp.allowed_hosts.push(next_arg(&mut args, "--mcp-host")),
             "--nice" => nice = true,
+            #[cfg(feature = "mesh")]
+            "--mesh" => mesh_args.peers.extend(
+                next_arg(&mut args, "--mesh")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(String::from),
+            ),
+            #[cfg(feature = "mesh")]
+            "--mesh-split" => mesh_args.split = Some(next_arg(&mut args, "--mesh-split")),
+            #[cfg(feature = "mesh")]
+            "--mesh-mem-gb" => {
+                let raw = next_arg(&mut args, "--mesh-mem-gb");
+                mesh_args.mem_gb = Some(mesh::HeadArgs::parse_mem(&raw));
+            }
             "--help" | "-h" => {
                 usage();
                 return;
@@ -251,6 +288,13 @@ fn serve() {
         Ok(None) => {}
         Err(e) => fail(format!("nice mode: {e}")),
     }
+    #[cfg(feature = "mesh")]
+    let mesh_on = !mesh_args.peers.is_empty();
+    #[cfg(not(feature = "mesh"))]
+    let mesh_on = false;
+    if mesh_on && backend_kind != "mlx" {
+        fail("--mesh runs on --backend mlx");
+    }
     let state = match backend_kind.as_str() {
         "mock" => {
             eprintln!("tachyon serve: mock backend (echo), model {model_id}");
@@ -261,6 +305,15 @@ fn serve() {
             "the torch backend is not built into this binary (tachyon-torch provides \
              TorchGraph); use --backend mlx",
         ),
+        #[cfg(feature = "mesh")]
+        "mlx" if mesh_on => {
+            if ablation.is_some() {
+                fail("--ablation needs the whole model on one machine; drop --mesh");
+            }
+            let backend = mesh::spawn(&model_dir, tokenizer, &model_id, mesh_args);
+            mcp.model_dir = Some(model_dir.clone());
+            AppState::new(backend).with_config(config(mcp))
+        }
         #[cfg(feature = "mlx")]
         "mlx" => {
             let tokenizer = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
@@ -380,7 +433,7 @@ fn serve() {
         .build()
         .expect("tokio runtime");
     #[cfg(feature = "mlx")]
-    let persist = backend_kind == "mlx";
+    let persist = backend_kind == "mlx" && !mesh_on;
     #[cfg(feature = "mlx")]
     let backend = std::sync::Arc::clone(&state.backend);
     let result = runtime.block_on(async move {
