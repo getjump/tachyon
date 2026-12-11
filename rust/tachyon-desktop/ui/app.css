@@ -201,6 +201,9 @@ select { padding-right: var(--space-6); }
 .setting .issue.info { color: var(--ink-muted); }
 .setting .control { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 .setting .control > input, .setting .control > select, .setting .control > textarea { width: 100%; }
+.setting .control > input.slider { flex: 1; width: auto; min-width: 0; accent-color: var(--accent); }
+.setting .control > input[type=password] { flex: 1; width: auto; min-width: 0; }
+.setting .control > .btn { flex: none; }
 .setting.changed .name::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; }
 .save-bar {
   position: sticky; bottom: calc(-1 * var(--space-6)); margin: var(--space-4) calc(-1 * var(--space-6)) calc(-1 * var(--space-6));

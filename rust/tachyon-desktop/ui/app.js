@@ -847,6 +847,14 @@ const settingsPage = {
       }
       case "choice":
         return `<select id="${id}" data-key="${s.key}">${s.options.map((o) => `<option value="${o}" ${(v || s.default) === o ? "selected" : ""}>${o}${o === s.default ? " (default)" : ""}</option>`).join("")}</select>`;
+      case "slider": {
+        const cur = v || s.default;
+        return `<span class="small muted">${esc(s.low)}</span><input type="range" class="slider" id="${id}" data-key="${s.key}" min="${s.min}" max="${s.max}" step="${s.step}" value="${esc(cur)}"><span class="small muted">${esc(s.high)}</span>`;
+      }
+      case "secret":
+        return `<input type="password" id="${id}" data-key="${s.key}" value="${esc(v)}" placeholder="not set" spellcheck="false" autocomplete="off">
+          <button class="btn ghost" data-act="secret-new" data-for="${s.key}" title="Generate a random token">New</button>
+          <button class="btn ghost" data-act="secret-copy" data-for="${s.key}" title="Copy">${ICON.copy}</button>`;
       case "json":
         return `<textarea id="${id}" data-key="${s.key}" rows="2" spellcheck="false" placeholder="not set">${esc(v)}</textarea>`;
       default: {
@@ -939,6 +947,18 @@ settingsPage.el.addEventListener("click", async (e) => {
       break;
     }
     case "revert": S.draft = { ...S.saved }; settingsPage.render(); break;
+    case "secret-new": {
+      const input = $(`[data-key="${b.dataset.for}"]`, settingsPage.el);
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      input.value = Array.from(bytes, (x) => x.toString(16).padStart(2, "0")).join("");
+      settingsPage.read(input);
+      break;
+    }
+    case "secret-copy": {
+      const v = $(`[data-key="${b.dataset.for}"]`, settingsPage.el).value;
+      if (v) await copy(v);
+      break;
+    }
     case "new": {
       const name = await ask({ title: "New profile", body: "Starts as a copy of the current profile.", input: { placeholder: "Name" }, ok: "Create" });
       if (name) { await run(() => invoke("profile_create", { name })); settingsPage.show(); }

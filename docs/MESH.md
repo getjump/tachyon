@@ -53,6 +53,9 @@ no layer stay out of the pipeline. At 1 it keeps as few as leave the rest
 within the workers' offers. In between its share moves linearly. The workers
 split what the head leaves in proportion to their offers.
 
+The desktop app has these settings under Settings, Mesh: the workers, a
+token generator, and the balance as a slider from speed to save memory.
+
 ## Run
 
 Every machine needs its own copy of the same checkpoint; the head refuses a

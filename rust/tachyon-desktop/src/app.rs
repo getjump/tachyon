@@ -350,7 +350,7 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         if let Some(d) = settings::value(&p, "TACHYON_DFLASH") {
             need += safetensors_bytes(&config::expand_home(d));
         }
-        if settings::value(&p, "TACHYON_MEM_BUDGET").is_none() {
+        if settings::value(&p, "TACHYON_MEM_BUDGET").is_none() && settings::mesh_workers(&p).is_empty() {
             let sysv = state.probe.lock().unwrap().view(None);
             let margin = 2_000_000_000u64;
             if need + margin > sysv.mem_total {

@@ -9,6 +9,9 @@ pub enum Ty {
     Choice { options: &'static [&'static str] },
     Int { min: i64, max: i64 },
     Float { min: f64 },
+    /// A number between `min` and `max`, shown as a slider from `low` to
+    /// `high`.
+    Slider { min: f64, max: f64, step: f64, low: &'static str, high: &'static str },
     Text,
     Secret,
     Path { dir: bool },
@@ -115,6 +118,17 @@ pub static SCHEMA: &[Setting] = &[
       "Seconds of critical memory before the server exits to free its memory; off never exits.")),
     adv(s("TACHYON_NICE_GPU_PRIORITY", "Nice mode", "GPU queue priority", Ty::Text, "2",
       "Metal queue priority of the server's GPU work (1 is the default); off leaves it.")),
+
+    s("--mesh", "Mesh", "Workers", Ty::List, "",
+      "Other computers that hold part of the model, HOST:PORT, comma separated. Start each with `tachyon-cli worker --listen 0.0.0.0:9101` on a Mac or `tachyon-worker --listen 0.0.0.0:9101 --model DIR` on any CPU, with the same token and a copy of the checkpoint. Empty: the whole model runs here."),
+    s("--mesh-balance", "Mesh", "Speed or memory", Ty::Slider { min: 0.0, max: 1.0, step: 0.05, low: "Speed", high: "Save memory" }, "0",
+      "Speed keeps as many layers here as fit, and the workers stay idle while the whole model fits; save memory keeps as few here as the workers can take. Each computer the layers pass through adds a network round trip to every token."),
+    s("TACHYON_MESH_TOKEN", "Mesh", "Mesh token", Ty::Secret, "",
+      "Shared secret of at least 16 characters, the same here and on every worker; it encrypts and authenticates the links. Generate one, then copy it to the workers."),
+    adv(s("--mesh-mem-gb", "Mesh", "Memory offered here, GB", Ty::Float { min: 1.0 }, "",
+      "Memory this computer gives its share of the layers; default: three quarters of RAM.")),
+    adv(s("--mesh-split", "Mesh", "Fixed split", Ty::Text, "",
+      "Layer spans for this computer and then each worker, e.g. 0..20,20..40; replaces the slider.")),
 
     adv(s("RAYON_NUM_THREADS", "CPU backend", "Threads", Ty::Int { min: 1, max: 1024 }, "",
       "Worker threads of the cpu backend; default: all cores.")),
@@ -248,6 +262,10 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
                 Ok(n) if n.is_finite() && n >= min => {}
                 _ => out.push(issue(key, true, format!("must be a number >= {min}"))),
             },
+            Ty::Slider { min, max, .. } => match v.parse::<f64>() {
+                Ok(n) if (min..=max).contains(&n) => {}
+                _ => out.push(issue(key, true, format!("must be a number from {min} to {max}"))),
+            },
             Ty::Json => match serde_json::from_str::<serde_json::Value>(v) {
                 Ok(serde_json::Value::Object(_)) => {}
                 Ok(_) => out.push(issue(key, true, "must be a JSON object")),
@@ -289,7 +307,48 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
     if value(p, "--ablation-default").is_some() && value(p, "--ablation").is_none() {
         out.push(issue("--ablation-default", true, "needs an ablation sidecar"));
     }
+    validate_mesh(p, &mut out);
     out
+}
+
+/// Worker addresses of the mesh; empty when the model runs here alone.
+pub fn mesh_workers(p: &Profile) -> Vec<&str> {
+    value(p, "--mesh")
+        .map(|v| v.split([',', ' ']).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+const MESH_KEYS: &[&str] = &["--mesh-balance", "--mesh-mem-gb", "--mesh-split", "TACHYON_MESH_TOKEN"];
+const MIN_MESH_TOKEN: usize = 16;
+
+fn validate_mesh(p: &Profile, out: &mut Vec<Issue>) {
+    let workers = mesh_workers(p);
+    if workers.is_empty() {
+        return;
+    }
+    for w in &workers {
+        let port = w.rsplit_once(':').map(|(h, port)| (h, port.parse::<u16>()));
+        if !matches!(port, Some((h, Ok(n))) if !h.is_empty() && n > 0) {
+            out.push(issue("--mesh", true, format!("{w} is not HOST:PORT")));
+            break;
+        }
+    }
+    if value(p, "TACHYON_MESH_TOKEN").is_none_or(|t| t.len() < MIN_MESH_TOKEN) {
+        out.push(issue(
+            "TACHYON_MESH_TOKEN",
+            true,
+            format!("the mesh needs a token of at least {MIN_MESH_TOKEN} characters, the same on every worker"),
+        ));
+    }
+    if backend(p) != "mlx" {
+        out.push(issue("--backend", true, "the mesh runs on the mlx backend"));
+    }
+    if value(p, "--ablation").is_some() {
+        out.push(issue("--ablation", true, "needs the whole model on one computer; clear the mesh workers"));
+    }
+    if value(p, "--mesh-split").is_some() && value(p, "--mesh-balance").is_some() {
+        out.push(issue("--mesh-balance", false, "ignored: the fixed split decides"));
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -316,9 +375,14 @@ pub fn compose(p: &Profile, checkpoint: Option<&str>) -> Launch {
             args.push(crate::config::expand_home(&m).display().to_string());
         }
     }
+    let mesh = !mesh_workers(p).is_empty();
+    let split = value(p, "--mesh-split").is_some();
     for (key, raw) in &p.values {
         let v = raw.trim();
         if v.is_empty() || matches!(key.as_str(), "--addr" | "--model-id" | "--model") {
+            continue;
+        }
+        if MESH_KEYS.contains(&key.as_str()) && (!mesh || (split && key == "--mesh-balance")) {
             continue;
         }
         let setting = find(key);
@@ -356,6 +420,10 @@ pub fn compose(p: &Profile, checkpoint: Option<&str>) -> Launch {
             env.push((key.clone(), v));
         }
     }
+    if mesh && !split && value(p, "--mesh-balance").is_none() {
+        args.push("--mesh-balance".into());
+        args.push(find("--mesh-balance").map_or("0", |x| x.default).into());
+    }
     Launch { args, env }
 }
 
@@ -382,7 +450,8 @@ pub fn shell_quote(s: &str) -> String {
 pub fn preview(binary: &str, launch: &Launch, mask_secrets: bool) -> String {
     let mut parts = Vec::new();
     for (k, v) in &launch.env {
-        let secret = ["--mcp-token"].iter().any(|f| secret_env(f) == Some(k.as_str()));
+        let secret = ["--mcp-token"].iter().any(|f| secret_env(f) == Some(k.as_str()))
+            || find(k).is_some_and(|x| x.ty == Ty::Secret);
         if secret && mask_secrets {
             parts.push(format!("{k}='***'"));
         } else {
@@ -491,6 +560,33 @@ mod tests {
         let shown = preview("/bin/tachyon-cli", &l, true);
         assert!(!shown.contains("s3cret"));
         assert!(shown.contains("TACHYON_MCP_TOKEN='***'"));
+    }
+
+    #[test]
+    fn mesh_needs_workers_and_a_token_and_always_gets_a_balance() {
+        let alone = compose(&profile(&[("--mesh-balance", "0.5"), ("TACHYON_MESH_TOKEN", "t")]), Some("/m"));
+        assert!(!alone.args.iter().any(|a| a.starts_with("--mesh")));
+        assert!(alone.env.is_empty(), "no mesh, no token in the environment");
+
+        let token = &"t".repeat(20);
+        let p = profile(&[("--mesh", "a:9101, b:9101"), ("TACHYON_MESH_TOKEN", token)]);
+        assert!(validate(&p).iter().all(|i| !i.error), "{:?}", validate(&p));
+        let l = compose(&p, Some("/m"));
+        let tail = l.args.iter().skip_while(|a| !a.starts_with("--mesh")).cloned().collect::<Vec<_>>();
+        assert_eq!(tail, ["--mesh", "a:9101", "--mesh", "b:9101", "--mesh-balance", "0"]);
+        assert!(l.env.contains(&("TACHYON_MESH_TOKEN".to_string(), token.to_string())));
+        assert!(!preview("/bin/tachyon-cli", &l, true).contains(token));
+
+        let split = profile(&[("--mesh", "a:9101"), ("--mesh-split", "0..20,20..40"), ("--mesh-balance", "1"), ("TACHYON_MESH_TOKEN", token)]);
+        let l = compose(&split, Some("/m"));
+        assert!(!l.args.iter().any(|a| a == "--mesh-balance"));
+        assert!(validate(&split).iter().any(|i| i.key == "--mesh-balance" && !i.error));
+
+        let bad = profile(&[("--mesh", "a"), ("--mesh-balance", "2"), ("TACHYON_MESH_TOKEN", "short")]);
+        let keys: Vec<_> = validate(&bad).into_iter().filter(|i| i.error).map(|i| i.key).collect();
+        for k in ["--mesh", "--mesh-balance", "TACHYON_MESH_TOKEN"] {
+            assert!(keys.iter().any(|x| x == k), "{k} not flagged: {keys:?}");
+        }
     }
 
     #[test]
