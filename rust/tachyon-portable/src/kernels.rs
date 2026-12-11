@@ -161,6 +161,7 @@ impl Kernels for Cpu {
 
 /// Kernel sets compiled into this build.
 pub fn available() -> Vec<&'static str> {
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut sets = vec!["cpu"];
     #[cfg(target_arch = "aarch64")]
     if crate::neon::supported() {
