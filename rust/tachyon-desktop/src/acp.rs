@@ -2,7 +2,9 @@
 //! editor, a gateway that serves a phone. An entry is a program, its
 //! arguments and the variables to add to its environment, the shape ACP hosts
 //! start agents from. `tachyon-desktop agents --json` prints the list, and
-//! Tern's entries come from the same functions, so the two never drift.
+//! Tern's entries come from the same functions, so the two never drift. For
+//! hosts that start a program but cannot set its environment, each entry also
+//! names a launcher script that does it ([`write_launchers`]).
 
 use crate::agents::Target;
 use serde_json::{Map, Value, json};
@@ -79,6 +81,51 @@ pub fn document(t: &Target, omp_dir: &Path, found: &Found) -> Value {
     })
 }
 
+/// A POSIX shell script that starts `entry` with its environment and passes
+/// on the arguments the host adds.
+pub fn launcher_script(entry: &Value) -> String {
+    use crate::settings::shell_quote;
+    let mut s = String::from("#!/bin/sh\n# Written by `tachyon-desktop agents`; rewritten on every run.\n");
+    for (k, v) in entry["env"].as_object().into_iter().flatten() {
+        s.push_str(&format!("export {k}={}\n", shell_quote(v.as_str().unwrap_or(""))));
+    }
+    let mut cmd = vec![shell_quote(entry["command"].as_str().unwrap_or(""))];
+    cmd.extend(entry["args"].as_array().into_iter().flatten().map(|a| shell_quote(a.as_str().unwrap_or(""))));
+    s.push_str(&format!("exec {} \"$@\"\n", cmd.join(" ")));
+    s
+}
+
+/// Writes a launcher for each agent in `doc` to `dir`, readable and runnable
+/// only by its owner (the environment can hold an API key), sets the agent's
+/// `launcher` field, and removes the launchers of agents no longer listed.
+#[cfg(unix)]
+pub fn write_launchers(dir: &Path, doc: &mut Value) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let mut listed = Vec::new();
+    for a in doc["agents"].as_array_mut().into_iter().flatten() {
+        let Some(id) = a["id"].as_str().map(String::from) else { continue };
+        let path = dir.join(&id);
+        crate::config::write_private(&path, launcher_script(a).as_bytes())?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        a["launcher"] = path.display().to_string().into();
+        listed.push(id);
+    }
+    for id in [OMP_ID, CLAUDE_ID] {
+        if !listed.iter().any(|l| l == id) {
+            let _ = std::fs::remove_file(dir.join(id));
+        }
+    }
+    Ok(())
+}
+
+/// No launchers on Windows: hosts there use `command`, `args` and `env`.
+#[cfg(not(unix))]
+pub fn write_launchers(_dir: &Path, _doc: &mut Value) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +180,31 @@ mod tests {
         assert_eq!(c["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9000");
         assert_eq!(c["env"]["ANTHROPIC_MODEL"], "qwen4-35b");
         assert_eq!(c["env"]["ANTHROPIC_API_KEY"], "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launchers_set_the_environment_pass_arguments_and_go_away_when_unlisted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tachyon-acp-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let entry = json!({
+            "id": OMP_ID, "name": "probe", "protocol": "acp", "command": "/bin/sh",
+            "args": ["-c", "printf '%s|%s|%s' \"$PI_PROBE\" \"$EMPTY_PROBE\" \"$1\"", "sh"],
+            "env": { "PI_PROBE": "a b'c $HOME", "EMPTY_PROBE": "" },
+        });
+        let mut doc = json!({ "agents": [entry] });
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(CLAUDE_ID), "stale").unwrap();
+        write_launchers(&dir, &mut doc).unwrap();
+
+        let launcher = doc["agents"][0]["launcher"].as_str().unwrap().to_string();
+        assert_eq!(Path::new(&launcher), dir.join(OMP_ID));
+        assert_eq!(std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(!dir.join(CLAUDE_ID).exists());
+        let out = std::process::Command::new(&launcher).arg("extra").env("EMPTY_PROBE", "from host").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b'c $HOME||extra");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

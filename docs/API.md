@@ -149,7 +149,8 @@ to start. The app must be running.
       "protocol": "acp",
       "command": "/usr/local/bin/omp",
       "args": ["--mode", "acp", "--model", "tachyon/qwen4-35b"],
-      "env": { "PI_CODING_AGENT_DIR": "<app data>/agents/omp" }
+      "env": { "PI_CODING_AGENT_DIR": "<app data>/agents/omp" },
+      "launcher": "<app data>/agents/acp/tachyon-omp"
     }
   ],
   "missing": ["Claude Code: no ACP adapter. ..."]
@@ -165,6 +166,7 @@ to start. The app must be running.
 | `agents[].protocol` | `acp`: the program speaks ACP over stdio |
 | `agents[].command`, `args` | the program to start and its arguments |
 | `agents[].env` | variables to add to the environment, all strings |
+| `agents[].launcher` | macOS and Linux: a script that sets `env` and starts `command` with `args`, then the arguments the host adds; for hosts that cannot set variables per agent |
 | `missing` | a note, for people, on each agent that cannot run here |
 
 - omp runs in ACP mode with a profile the app writes to its data folder when
@@ -173,7 +175,10 @@ to start. The app must be running.
   (`npm i -g @agentclientprotocol/claude-agent-acp`), else the copy Tern
   installs, started with `node`.
 - `env` holds the API key the server expects: `local` for this computer, a
-  share or client token for a remote server. Keep the output private.
+  share or client token for a remote server. Keep the output private. The
+  launchers hold it too, so they are readable and runnable only by their
+  owner; the command rewrites them on every run and removes the launchers of
+  agents it no longer lists.
 - For a server the app did not start, the command refuses unless given
   `--trust-foreign`, as opening an agent asks first.
 - Without `--json` the command prints each agent as a shell command line.

@@ -277,6 +277,9 @@ fn human(cmd: &str, args: &[String], v: &Value) -> String {
                     unset: vec![],
                 };
                 out.push_str(&format!("{}\n  {}\n", a["name"].as_str().unwrap_or(""), crate::agents::command_line(&launch)));
+                if let Some(l) = a["launcher"].as_str() {
+                    out.push_str(&format!("  launcher: {l}\n"));
+                }
             }
             for m in v["missing"].as_array().into_iter().flatten() {
                 out.push_str(&format!("not available: {}\n", m.as_str().unwrap_or("")));
@@ -389,9 +392,9 @@ mod tests {
     #[test]
     fn prints_agents_as_command_lines() {
         let v = json!({ "version": 1, "agents": [{ "id": "tachyon-omp", "name": "omp (tachyon)", "protocol": "acp", "command": "/bin/omp",
-            "args": ["--mode", "acp", "--model", "tachyon/m"], "env": { "PI_CODING_AGENT_DIR": "/data/my omp" } }],
+            "args": ["--mode", "acp", "--model", "tachyon/m"], "env": { "PI_CODING_AGENT_DIR": "/data/my omp" }, "launcher": "/data/acp/tachyon-omp" }],
             "missing": ["node is not on PATH."] });
         let out = human("agents", &[], &v);
-        assert_eq!(out, "omp (tachyon)\n  PI_CODING_AGENT_DIR='/data/my omp' /bin/omp --mode acp --model tachyon/m\nnot available: node is not on PATH.\n");
+        assert_eq!(out, "omp (tachyon)\n  PI_CODING_AGENT_DIR='/data/my omp' /bin/omp --mode acp --model tachyon/m\n  launcher: /data/acp/tachyon-omp\nnot available: node is not on PATH.\n");
     }
 }

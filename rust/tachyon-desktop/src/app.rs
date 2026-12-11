@@ -1107,7 +1107,8 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
 }
 
 /// `tachyon-desktop agents`: the ACP agents that run on this server, for any
-/// ACP host. Writes the omp profile the omp entry points to. Like a launch, it
+/// ACP host. Writes the omp profile the omp entry points to and a launcher
+/// script per agent for hosts that cannot set its environment. Like a launch, it
 /// asks before it points agents at a server this app did not start.
 pub fn agent_descriptors(state: &App, trust_foreign: bool) -> Result<serde_json::Value, String> {
     let cfg = state.store.get();
@@ -1129,7 +1130,9 @@ pub fn agent_descriptors(state: &App, trust_foreign: bool) -> Result<serde_json:
     if found.omp.is_some() {
         agents::omp_profile(&omp_dir, &t).map_err(|e| format!("cannot write the omp profile: {e}"))?;
     }
-    Ok(acp::document(&t, &omp_dir, &found))
+    let mut doc = acp::document(&t, &omp_dir, &found);
+    acp::write_launchers(&state.data_dir.join("agents/acp"), &mut doc).map_err(|e| format!("cannot write the agent launchers: {e}"))?;
+    Ok(doc)
 }
 
 #[derive(Serialize)]
