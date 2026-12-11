@@ -67,14 +67,18 @@ const TMP_PREFIX: &str = ".tmp-";
 const IO_BUF: usize = 8 << 20;
 const MAX_TOKENS: u64 = 1 << 26;
 
-/// Knobs that change the bits of a prefill; their values are part of the
-/// identity. Everything else (ports, logging, prefix sizing, memory limits)
-/// leaves the numbers alone.
+/// Knobs that change the bits of a prefill (kernel choice, reduction order,
+/// device); their values are part of the identity. Every variable the model
+/// and MLX crates read is either here or in `NOT_NUMERICS_ENV` of the tests,
+/// which fail on an unclassified one.
 const NUMERICS_ENV: &[&str] = &[
     "TACHYON_QSA",
     "TACHYON_DENSE_LONG",
     "TACHYON_FUSED",
     "TACHYON_PLE_HOST",
+    "TACHYON_VERIFY_EXACT",
+    "TACHYON_ROWS_PAD",
+    "TACHYON_DEVICE",
     "TACHYON_PREFILL_CHUNK",
     "TACHYON_PREFIX_DISK_SALT",
 ];

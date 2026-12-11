@@ -785,3 +785,111 @@ fn an_evicted_snapshot_is_unmapped_when_its_arrays_go() {
     drop(disk);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Variables the model and MLX crates read that leave the bits of a prefilled
+/// state alone: speed, memory and cache knobs (the expert cache is bit-exact),
+/// paths, logs, timing probes and test gates, decode-time drafting, and
+/// switches the identity covers another way (the ablation sidecar by content,
+/// the ANE knobs when the ANE prefill is on, the chunk the budget picks).
+/// ZAYA has no snapshot keyed by this identity.
+const NOT_NUMERICS_ENV: &[&str] = &[
+    "TACHYON_ABLATION",
+    "TACHYON_ANE_DIR",
+    "TACHYON_ANE_PREFILL",
+    "TACHYON_ANE_RATIO",
+    "TACHYON_ANE_S",
+    "TACHYON_CACHE_LIMIT_MB",
+    "TACHYON_DET_LAYERS",
+    "TACHYON_DET_VERBOSE",
+    "TACHYON_MAX_CONTEXT",
+    "TACHYON_MEM_BUDGET",
+    "TACHYON_MLOCK_WEIGHTS",
+    "TACHYON_MOE_HALF_LIFE",
+    "TACHYON_MOE_LOOKAHEAD",
+    "TACHYON_MOE_LOOKAHEAD_K",
+    "TACHYON_MOE_POLICY",
+    "TACHYON_MOE_PREFETCH_MB",
+    "TACHYON_MOE_SIDE",
+    "TACHYON_MOE_SORTED",
+    "TACHYON_MOE_SPECULATE",
+    "TACHYON_MOE_SPEC_LAG",
+    "TACHYON_MOE_SPEC_MISS",
+    "TACHYON_MOE_TRACE",
+    "TACHYON_MOE_WARM",
+    "TACHYON_PLE_CACHE_MB",
+    "TACHYON_PLE_READERS",
+    "TACHYON_PREFIX_SLOTS",
+    "TACHYON_PROFILE_BUILD_LOG",
+    "TACHYON_QSA_DUMP",
+    "TACHYON_QWEN4_DIR",
+    "TACHYON_ROUTE_COUNTS",
+    "TACHYON_RUN_QWEN4",
+    "TACHYON_RUN_ZAYA",
+    "TACHYON_SORTED_DISTS",
+    "TACHYON_SORTED_ONLY",
+    "TACHYON_SORTED_S",
+    "TACHYON_TOKENIZER",
+    "TACHYON_WEIGHTS_ALIGNED",
+    "TACHYON_WEIGHTS_MMAP",
+    "TACHYON_WIRED_MB",
+    "TACHYON_ZAYA_BITS",
+    "TACHYON_ZAYA_DIR",
+    "TACHYON_ZAYA_EXPERT_BITS",
+    "TACHYON_ZAYA_GROUP",
+    "TACHYON_ZAYA_HEAD_BITS",
+];
+
+/// Every `"TACHYON_..."` string literal in the Rust, C++ and Objective-C
+/// sources under `dir` (the MLX bridge reads some in C++).
+fn env_literals(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            env_literals(&path, out);
+        } else if path.extension().is_some_and(|e| {
+            ["rs", "cc", "cpp", "h", "hpp", "m", "mm"].contains(&e.to_str().unwrap_or(""))
+        }) {
+            let text = fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("\"TACHYON_") {
+                let name: String = text[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                    .collect();
+                if text[at + 1 + name.len()..].starts_with('"') {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_model_variable_is_classified_for_the_prefix_identity() {
+    let rust = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut read = std::collections::BTreeSet::new();
+    env_literals(&rust.join("tachyon-model/src"), &mut read);
+    env_literals(&rust.join("tachyon-mlx/src"), &mut read);
+    read.remove("TACHYON_NUMERICS_SRC");
+    let unclassified: Vec<_> = read
+        .iter()
+        .filter(|v| !NUMERICS_ENV.contains(&v.as_str()) && !NOT_NUMERICS_ENV.contains(&v.as_str()))
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "add each to NUMERICS_ENV (prefix_store.rs) if it can change the bits of a prefill, \
+         else to NOT_NUMERICS_ENV: {unclassified:?}"
+    );
+    let both: Vec<_> = NUMERICS_ENV
+        .iter()
+        .filter(|v| NOT_NUMERICS_ENV.contains(v))
+        .collect();
+    assert!(both.is_empty(), "classified both ways: {both:?}");
+    let stale: Vec<_> = NOT_NUMERICS_ENV
+        .iter()
+        .filter(|v| !read.contains(**v))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "no longer read by the model or MLX crates: {stale:?}"
+    );
+}
