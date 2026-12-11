@@ -535,6 +535,32 @@ struct GraphRun {
   Tensor argmax;  // 0-dim long
 };
 
+/// One captured verify step over K consecutive tokens (speculative decoding):
+/// the pending token plus K - 1 drafts go through the model in one pass, the
+/// longest prefix of drafts the model agrees with is accepted, and the
+/// recurrent state is rolled back to just after the last accepted token, all
+/// on the device. The host reads `out` once.
+struct SpecRun {
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+  std::unique_ptr<at::cuda::CUDAGraph> graph;
+#endif
+  int64_t k = 0;
+  bool warmed = false;
+  bool captured = false;
+  int64_t cap = 0;
+  std::vector<const void*> kv_ptrs;
+  Tensor toks;  // [K] long: the pending token, then the drafts
+  Tensor pos;   // [1] long: the position of the pending token
+  Tensor ple;   // flat bf16, K rows per PLE site
+  Tensor out;   // [1 + K] long: accepted drafts, then each row's greedy token
+};
+
+/// What a deltanet layer needs to rewind to the state after any of the K rows.
+struct GdnTrace {
+  Tensor rec;   // [K, n_v, dv, dk] f32: the recurrent state after each row
+  Tensor conv;  // [conv_k - 1 + K, C] bf16: the conv input rows
+};
+
 } // namespace
 
 struct State::Impl {
@@ -542,6 +568,7 @@ struct State::Impl {
   const Model::Impl* model = nullptr;
   std::vector<LayerState> layers;
   std::unique_ptr<GraphRun> graph;
+  std::unordered_map<int64_t, std::unique_ptr<SpecRun>> spec;
   int64_t len = 0;
   // Set while a forward runs: an error mid-way leaves the caches inconsistent.
   bool poisoned = false;
@@ -549,6 +576,7 @@ struct State::Impl {
   void reset(const Model::Impl& m) {
     model = &m;
     graph.reset();
+    spec.clear();
     layers.assign(m.n_layers, LayerState{});
     len = 0;
     poisoned = false;
@@ -784,7 +812,7 @@ Tensor gdn_chunked(
   return y.transpose(0, 1).contiguous();  // [S, H, dv]
 }
 
-Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x) {
+Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x, GdnTrace* tr = nullptr) {
   const int64_t S = x.size(0);
   const int64_t key_dim = m.n_k * m.dk;
   const int64_t value_dim = m.n_v * m.dv;
@@ -794,6 +822,9 @@ Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x) {
   auto a = L.a(x);
 
   auto conv_in = at::cat({st.conv, mixed}, 0);
+  if (tr != nullptr) {
+    tr->conv = conv_in;
+  }
   st.conv.copy_(conv_in.narrow(0, S, m.conv_k - 1));
   auto co = at::silu(depthwise(conv_in, L.conv, 1, S).to(at::kBFloat16));
 
@@ -820,6 +851,12 @@ Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x) {
 
   Tensor& s = st.rec;
   Tensor y;
+  if (tr != nullptr && m.gdn_chunk > 0 && S >= kMinChunkedTokens) {
+    fail("a traced deltanet pass runs the token recurrence (fewer than 8 rows)");
+  }
+  if (tr != nullptr) {
+    tr->rec = at::empty({S, m.n_v, m.dv, m.dk}, s.options());
+  }
   if (m.gdn_chunk > 0 && S >= kMinChunkedTokens) {
     y = gdn_chunked(s, qf, kf, vf, beta, lg, m.gdn_chunk).to(at::kBFloat16);
   } else {
@@ -831,6 +868,9 @@ Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x) {
       auto kv_mem = at::bmm(s, kt.unsqueeze(-1)).squeeze(-1);
       auto delta = (vf[t] - kv_mem) * beta[t].unsqueeze(-1);
       s.add_(delta.unsqueeze(-1) * kt.unsqueeze(1));
+      if (tr != nullptr) {
+        tr->rec.select(0, t).copy_(s);
+      }
       ys.push_back(at::bmm(s, qf[t].unsqueeze(-1)).squeeze(-1));
     }
     y = at::stack(ys, 0).to(at::kBFloat16);  // [S, n_v, dv]
@@ -946,7 +986,11 @@ int64_t ple_row_width(const PleW& p) {
 // The host half of a PLE site: the n-gram table rows of the new tokens,
 // dequantized, [S, ple_row_width] bf16 on the CPU. Advances the token history.
 Tensor ple_host_rows(
-    const MI& m, const PleW& p, LayerState& st, const std::vector<int64_t>& ids) {
+    const MI& m,
+    const PleW& p,
+    LayerState& st,
+    const std::vector<int64_t>& ids,
+    bool commit = true) {
   const PleCfg& c = p.cfg;
   const int64_t n = c.ngram;
   const int64_t S = static_cast<int64_t>(ids.size());
@@ -989,13 +1033,28 @@ Tensor ple_host_rows(
                         .to(at::kBFloat16));
   }
   auto emb = at::cat(parts, -1);
-  st.ple_prev.assign(hist.end() - (n - 1), hist.end());
+  if (commit) {
+    st.ple_prev.assign(hist.end() - (n - 1), hist.end());
+  }
   return emb;
+}
+
+// Moves a site's token history past `ids` (what ple_host_rows does with commit).
+void ple_advance(const PleW& p, LayerState& st, const std::vector<int64_t>& ids) {
+  const int64_t n = p.cfg.ngram;
+  std::vector<int64_t> hist = st.ple_prev;
+  hist.insert(hist.end(), ids.begin(), ids.end());
+  st.ple_prev.assign(hist.end() - (n - 1), hist.end());
 }
 
 // The device half: `emb` [S, ple_row_width] on the device.
 Tensor ple_device(
-    const MI& m, const PleW& p, LayerState& st, const Tensor& hidden, const Tensor& emb) {
+    const MI& m,
+    const PleW& p,
+    LayerState& st,
+    const Tensor& hidden,
+    const Tensor& emb,
+    Tensor* full_out = nullptr) {
   const PleCfg& c = p.cfg;
   const int64_t n = c.ngram;
   const int64_t S = emb.size(0);
@@ -1008,6 +1067,9 @@ Tensor ple_device(
   auto gated = (at::sigmoid(gate) * value.unsqueeze(1)).reshape({S, m.hc * m.d});
 
   auto full = at::cat({st.ple_conv, rms_group(gated, p.norm_conv, m.d, m.eps)}, 0);
+  if (full_out != nullptr) {
+    *full_out = full;
+  }
   st.ple_conv.copy_(full.narrow(0, full.size(0) - c.state_len, c.state_len));
   auto conv = depthwise(full, p.conv, n, S).to(at::kBFloat16);
   return gated + at::silu(conv);
@@ -1089,6 +1151,133 @@ void graph_body(const MI& m, State::Impl& st, GraphRun& g) {
   auto lg = m.lm_head(x).to(at::kFloat).reshape({-1});
   g.logits.copy_(lg);
   g.argmax.copy_(lg.argmax());
+}
+
+
+// K consecutive tokens at the device positions `posv` ([K] long): the K/V rows
+// are written at those positions and each query row attends to the whole
+// preallocated cache under its own causal bias ([K, cap] f32, 0 or -inf).
+Tensor attention_rows(
+    const MI& m,
+    const Layer& L,
+    LayerState& st,
+    const Tensor& x,
+    const Tensor& posv,
+    const Tensor& pos_f,
+    const Tensor& bias) {
+  const int64_t K = x.size(0);
+  const int64_t H = m.n_heads;
+  const int64_t g = H / m.n_kv;
+  const int64_t cap = bias.size(1);
+  auto qg = L.q(x).view({K, H, 2 * m.hd});
+  auto q = qg.narrow(-1, 0, m.hd);
+  auto gate = qg.narrow(-1, m.hd, m.hd).reshape({K, H * m.hd});
+  q = rms_w(q, L.q_norm, m.eps).transpose(0, 1);
+  auto k = rms_w(L.k(x).view({K, m.n_kv, m.hd}), L.k_norm, m.eps).transpose(0, 1);
+  auto v = L.v(x).view({K, m.n_kv, m.hd}).transpose(0, 1);
+  q = rope_apply(m, q, pos_f);
+  k = rope_apply(m, k, pos_f);
+  st.k.index_copy_(1, posv, k.contiguous());
+  st.v.index_copy_(1, posv, v.contiguous());
+  const double scale = 1.0 / std::sqrt(static_cast<double>(m.hd));
+  auto qh = q.reshape({m.n_kv, g * K, m.hd});
+  auto scores = at::bmm(qh, st.k.narrow(1, 0, cap).transpose(1, 2)).to(at::kFloat) * scale;
+  scores = scores.view({m.n_kv, g, K, cap}) + bias;
+  auto probs = at::softmax(scores.view({m.n_kv, g * K, cap}), -1).to(at::kBFloat16);
+  auto out = at::bmm(probs, st.v.narrow(1, 0, cap)).view({H, K, m.hd}).transpose(0, 1);
+  return L.o(out.reshape({K, H * m.hd}) * at::sigmoid(gate));
+}
+
+// The routed experts of K rows with their chosen experts gathered on the
+// device. One linear covers all K * top_k experts and each row keeps its own
+// block of the output (the diagonal), so the weights are read once for the
+// pass; without stacked experts each row runs on its own.
+Tensor moe_rows(const MI& m, const Layer& L, const Tensor& x) {
+  const int64_t K = x.size(0);
+  if (!L.gate_st.w.defined() || !(m.graph_ok || moe_gather_enabled())) {
+    std::vector<Tensor> rows;
+    rows.reserve(K);
+    for (int64_t r = 0; r < K; ++r) {
+      rows.push_back(moe(m, L, x.narrow(0, r, 1)));
+    }
+    return at::cat(rows, 0);
+  }
+  const int64_t k = m.top_k;
+  auto logits = at::matmul(x.to(at::kFloat), L.router.t());
+  auto top = logits.topk(k, -1);
+  auto w = at::softmax(std::get<0>(top), -1);
+  auto id = std::get<1>(top).reshape({-1});
+  const int64_t d_out = L.down.front().n;
+  auto own = [&](const Tensor& all, int64_t per_row) {
+    return all.view({K, K, per_row}).diagonal(0, 0, 1).transpose(0, 1).reshape({K * k, -1});
+  };
+  auto g = gathered_linear(L.gate_st, L.gate.front(), id, x);
+  auto u = gathered_linear(L.up_st, L.up.front(), id, x);
+  auto a = at::silu(own(g, g.size(1) / K)) * own(u, u.size(1) / K);
+  auto all = gathered_linear(L.down_st, L.down.front(), id, a).view({K * k, K * k, d_out});
+  auto mine = all.diagonal(0, 0, 1).transpose(0, 1).reshape({K, k, d_out});
+  auto acc = (mine.to(at::kFloat) * w.view({K, k, 1})).sum(1);
+  auto out = acc.to(at::kBFloat16);
+  auto shared = L.sh_down(at::silu(L.sh_gate(x)) * L.sh_up(x));
+  return out + at::sigmoid(L.sh_g(x)) * shared;
+}
+
+// The verify pass as device ops only: K tokens from g.toks starting at g.pos,
+// the PLE rows from g.ple; the accepted draft count and each row's greedy
+// token land in g.out, and every recurrent state is left as it is after the
+// last accepted row.
+void verify_body(const MI& m, State::Impl& st, SpecRun& g) {
+  const int64_t K = g.k;
+  auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+  auto posv = g.pos + at::arange(K, lopts);
+  auto pos_f = posv.to(at::kFloat);
+  auto bias = at::zeros({K, g.cap}, at::TensorOptions().dtype(at::kFloat).device(m.device))
+                  .masked_fill_(at::arange(g.cap, lopts).unsqueeze(0) > posv.unsqueeze(1), -INFINITY);
+  auto h = dequant(
+               m.embed_q.index_select(0, g.toks),
+               m.embed_s.index_select(0, g.toks),
+               m.embed_b.index_select(0, g.toks),
+               m.group)
+               .to(at::kBFloat16)
+               .repeat({1, m.hc});
+  std::vector<GdnTrace> gdn_trace(m.n_layers);
+  std::vector<Tensor> ple_full(m.n_layers);
+  int64_t ple_at = 0;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    LayerState& ls = st.layers[i];
+    if (L.ple) {
+      const int64_t w = ple_row_width(*L.ple);
+      h = h + ple_device(m, *L.ple, ls, h, g.ple.narrow(0, ple_at, K * w).view({K, w}), &ple_full[i]);
+      ple_at += K * w;
+    }
+    auto [x, inject] = gated_residual(m, L.attn_hc, h);
+    x = L.full ? attention_rows(m, L, ls, x, posv, pos_f, bias) : gdn(m, L, ls, x, &gdn_trace[i]);
+    h = inject_add(m, h, x, inject);
+    auto [y, inject2] = gated_residual(m, L.mlp_hc, h);
+    h = inject_add(m, h, moe_rows(m, L, y), inject2);
+  }
+  auto x = gated_residual(m, m.mixer, h).first;
+  auto ys = m.lm_head(x).to(at::kFloat).argmax(-1);
+  auto accepted = at::zeros({1}, lopts);
+  if (K > 1) {
+    accepted = (g.toks.narrow(0, 1, K - 1) == ys.narrow(0, 0, K - 1)).to(at::kLong).cumprod(0).sum().view({1});
+  }
+  // Rewind to the state after row `accepted`.
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    LayerState& ls = st.layers[i];
+    if (!L.full) {
+      ls.rec.copy_(gdn_trace[i].rec.index_select(0, accepted).select(0, 0));
+      auto rows = accepted + 1 + at::arange(m.conv_k - 1, lopts);
+      ls.conv.copy_(gdn_trace[i].conv.index_select(0, rows));
+    }
+    if (L.ple) {
+      auto rows = accepted + 1 + at::arange(L.ple->cfg.state_len, lopts);
+      ls.ple_conv.copy_(ple_full[i].index_select(0, rows));
+    }
+  }
+  g.out.copy_(at::cat({accepted, ys}, 0));
 }
 
 Tensor layer_forward(
@@ -1380,6 +1569,140 @@ void forward_graph(const MI& m, State::Impl& st, uint32_t token, bool want_logit
   (void)argmax;
   fail("this build has no CUDA graph support");
 #endif
+}
+
+// Runs the pending token `ids[0]` and the drafts `ids[1..]` through one verify
+// pass and leaves the state after the last accepted token (see SpecRun).
+// Captured and replayed as one CUDA graph per K where the device allows.
+void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, SpecOut& out) {
+  const int64_t K = static_cast<int64_t>(ids.size());
+  auto& slot = st.spec[K];
+  if (!slot) {
+    auto g = std::make_unique<SpecRun>();
+    int64_t ple_total = 0;
+    for (const Layer& L : m.layers) {
+      if (L.ple) {
+        ple_total += K * ple_row_width(*L.ple);
+      }
+    }
+    auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+    g->k = K;
+    g->toks = at::zeros({K}, lopts);
+    g->pos = at::zeros({1}, lopts);
+    g->ple = at::zeros({ple_total}, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
+    g->out = at::zeros({1 + K}, lopts);
+    slot = std::move(g);
+  }
+  SpecRun& g = *slot;
+  const int64_t offset = st.len;
+  int64_t cap = 0;
+  std::vector<const void*> ptrs;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    if (m.layers[i].full) {
+      LayerState& ls = st.layers[i];
+      kv_reserve(m, ls, offset, K, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
+      cap = ls.cap;
+      ptrs.push_back(ls.k.data_ptr());
+      ptrs.push_back(ls.v.data_ptr());
+    }
+  }
+  auto host = at::empty({g.ple.numel()}, at::TensorOptions().dtype(at::kBFloat16));
+  int64_t at_ = 0;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    if (L.ple) {
+      auto rows = ple_host_rows(m, *L.ple, st.layers[i], ids, false);
+      const int64_t n = K * ple_row_width(*L.ple);
+      host.narrow(0, at_, n).copy_(rows.reshape({-1}));
+      at_ += n;
+    }
+  }
+  g.ple.copy_(host);
+  g.toks.copy_(at::tensor(ids, at::kLong));
+  g.pos.copy_(at::tensor(std::vector<int64_t>{offset}, at::kLong));
+
+  bool replay = false;
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+  replay = m.graph_ok && m.device.is_cuda();
+  if (replay && g.warmed) {
+    if (!g.captured || g.cap != cap || g.kv_ptrs != ptrs) {
+      c10::cuda::device_synchronize();
+      g.graph = std::make_unique<at::cuda::CUDAGraph>();
+      g.cap = cap;
+      g.kv_ptrs = ptrs;
+      auto side = c10::cuda::getStreamFromPool();
+      {
+        c10::cuda::CUDAStreamGuard guard(side);
+        g.graph->capture_begin();
+        verify_body(m, st, g);
+        g.graph->capture_end();
+      }
+      g.captured = true;
+    }
+    g.graph->replay();
+  }
+#endif
+  if (!replay || !g.warmed) {
+    g.cap = cap;
+    verify_body(m, st, g);
+    g.warmed = true;
+  }
+
+  auto host_out = g.out.to(at::kCPU).contiguous();
+  const int64_t* o = host_out.data_ptr<int64_t>();
+  const int64_t accepted = o[0];
+  out.accepted = static_cast<uint32_t>(accepted);
+  out.tokens.clear();
+  for (int64_t j = 0; j <= accepted; ++j) {
+    out.tokens.push_back(static_cast<uint32_t>(o[1 + j]));
+  }
+  st.len += accepted + 1;
+  const std::vector<int64_t> used(ids.begin(), ids.begin() + accepted + 1);
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    if (m.layers[i].ple) {
+      ple_advance(*m.layers[i].ple, st.layers[i], used);
+    }
+  }
+}
+
+Status spec_verify(
+    const Model& model,
+    State& state,
+    uint32_t cur,
+    rust::Slice<const uint32_t> drafts,
+    SpecOut& out) {
+  return guarded([&] {
+    const auto& m = model.impl();
+    auto& st = state.impl();
+    if (!m.finalized) {
+      fail("model not finalized");
+    }
+    if (st.model != &m) {
+      fail("state belongs to another model");
+    }
+    if (st.poisoned) {
+      fail("state was left inconsistent by an earlier error; reset it");
+    }
+    if (st.len == 0) {
+      fail("verify before prefill");
+    }
+    const int64_t K = 1 + static_cast<int64_t>(drafts.size());
+    if (K < 2 || K >= kMinChunkedTokens) {
+      fail("a verify pass takes 1 to " + std::to_string(kMinChunkedTokens - 2) + " drafts");
+    }
+    std::vector<int64_t> ids{static_cast<int64_t>(cur)};
+    for (uint32_t d : drafts) {
+      ids.push_back(static_cast<int64_t>(d));
+    }
+    for (int64_t t : ids) {
+      if (t >= m.vocab) {
+        fail("token " + std::to_string(t) + " is outside the vocabulary");
+      }
+    }
+    st.poisoned = true;
+    verify_step(m, st, ids, out);
+    st.poisoned = false;
+  });
 }
 
 Status forward(

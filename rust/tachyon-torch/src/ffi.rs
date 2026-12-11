@@ -24,6 +24,13 @@ pub(crate) mod bridge {
         eos: u32,
     }
 
+    /// The result of one verify pass: how many drafts the model agreed with,
+    /// and the tokens it committed (the accepted drafts, then its own next one).
+    struct SpecOut {
+        accepted: u32,
+        tokens: Vec<u32>,
+    }
+
     /// The text config the forward pass needs, flattened.
     struct ModelConfig {
         hidden: usize,
@@ -106,6 +113,17 @@ pub(crate) mod bridge {
             want_logits: bool,
             logits: &mut Vec<f32>,
             argmax: &mut u32,
+        ) -> Status;
+
+        /// Runs the pending token `cur` and `drafts` through one pass, accepts
+        /// the longest prefix of drafts the model agrees with and leaves the
+        /// state after it; `out.tokens` has `out.accepted + 1` entries.
+        fn spec_verify(
+            model: &Model,
+            state: Pin<&mut State>,
+            cur: u32,
+            drafts: &[u32],
+            out: &mut SpecOut,
         ) -> Status;
 
         /// Int4 pack vs explicit dequantize on `device`; the message holds the

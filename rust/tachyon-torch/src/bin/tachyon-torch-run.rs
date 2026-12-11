@@ -16,7 +16,12 @@
 //! `TACHYON_LOGITS_OUT` (a path: instead of benchmarking, prefill the first
 //! prompt, decode the ids in `TACHYON_FORCE_TOKENS` (comma-separated) and write
 //! every step's f32 logits there, to compare two builds step by step on the
-//! same inputs). Prints one JSON
+//! same inputs), `TACHYON_SPEC_DRAFTS` (n >= 1: after the plain decode, run the
+//! same prompt through verify passes of n drafts each, and report their speed
+//! and whether the stream equals the plain one) with `TACHYON_SPEC_DRAFT`
+//! choosing the drafts: `wrong` (never accepted: the cost of a pass),
+//! `oracle` (the plain stream: the best case) or `ngram` (prompt lookup;
+//! default). Prints one JSON
 //! object per prompt on stdout; progress goes to stderr. Exit code 2: the
 //! model lock is held.
 
@@ -46,6 +51,28 @@ fn synthetic_prompt(len: usize) -> Vec<u32> {
         ids.push(1000 + ((x >> 33) % 150_000) as u32);
     }
     ids
+}
+
+/// Prompt lookup: the tokens that followed the latest earlier occurrence of the
+/// history's last 3, 2 or 1 tokens, padded with the last token.
+fn ngram_drafts(history: &[u32], k: usize) -> Vec<u32> {
+    for n in [3usize, 2, 1] {
+        if history.len() <= n {
+            continue;
+        }
+        let tail = &history[history.len() - n..];
+        let end = history.len() - 1;
+        if let Some(at) = (0..end.saturating_sub(n - 1))
+            .rev()
+            .find(|&i| &history[i..i + n] == tail)
+        {
+            let mut out: Vec<u32> = history[at + n..].iter().copied().take(k).collect();
+            let pad = *history.last().unwrap();
+            out.resize(k, pad);
+            return out;
+        }
+    }
+    vec![*history.last().unwrap(); k]
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -166,6 +193,65 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut sorted = step_ms.clone();
         sorted.sort_by(f64::total_cmp);
 
+        let spec = match std::env::var("TACHYON_SPEC_DRAFTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&k| k > 0)
+        {
+            None => serde_json::Value::Null,
+            Some(k) => {
+                let kind = std::env::var("TACHYON_SPEC_DRAFT").unwrap_or_else(|_| "ngram".into());
+                let first = graph.prefill_token(prompt)?;
+                let mut out = vec![first];
+                let mut history: Vec<u32> = prompt.clone();
+                history.push(first);
+                let mut rounds_ms = Vec::new();
+                let mut accepted = 0usize;
+                let t = Instant::now();
+                while out.len() < tokens + 1 {
+                    let cur = *out.last().unwrap();
+                    let drafts = match kind.as_str() {
+                        "wrong" => vec![1u32; k],
+                        "oracle" => {
+                            let at = out.len();
+                            let mut d: Vec<u32> =
+                                generated.iter().copied().skip(at).take(k).collect();
+                            d.resize(k, cur);
+                            d
+                        }
+                        _ => ngram_drafts(&history, k),
+                    };
+                    let ts = Instant::now();
+                    let committed = graph.verify(cur, &drafts)?;
+                    rounds_ms.push(ts.elapsed().as_secs_f64() * 1e3);
+                    accepted += committed.len() - 1;
+                    history.extend(&committed);
+                    out.extend(committed);
+                }
+                let secs = t.elapsed().as_secs_f64();
+                out.truncate(tokens + 1);
+                let same = out
+                    .iter()
+                    .zip(&generated)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let steady: Vec<f64> = rounds_ms.iter().skip(2).copied().collect();
+                let mut sorted = rounds_ms.clone();
+                sorted.sort_by(f64::total_cmp);
+                serde_json::json!({
+                    "drafts": k,
+                    "draft": kind,
+                    "tok_s": (out.len() - 1) as f64 / secs,
+                    "rounds": rounds_ms.len(),
+                    "round_ms_p50": percentile(&sorted, 0.5),
+                    "round_ms_steady": steady.iter().sum::<f64>() / steady.len().max(1) as f64,
+                    "accepted_per_round": accepted as f64 / rounds_ms.len().max(1) as f64,
+                    "same_prefix_as_plain": same,
+                    "tokens": out.len(),
+                })
+            }
+        };
+
         let report = serde_json::json!({
             "backend": "torch",
             "device": graph.model().device_name(),
@@ -182,6 +268,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "decode_p50_ms": percentile(&sorted, 0.5),
             "decode_p90_ms": percentile(&sorted, 0.9),
             "generated": generated,
+            "spec": spec,
             "summary": summary,
         });
         println!("{report}");

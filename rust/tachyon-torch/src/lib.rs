@@ -472,6 +472,37 @@ impl TorchGraph {
         Ok(self.extend(tokens, false)?.1)
     }
 
+    /// One speculative step: the pending token `cur` and the `drafts` after
+    /// it run in a single pass. Returns the tokens committed, the drafts the
+    /// model agreed with followed by its own next token (never empty); the
+    /// state is left after the last token that was fed, so the last returned
+    /// token is the next pending one.
+    pub fn verify(&mut self, cur: u32, drafts: &[u32]) -> Result<Vec<u32>, Error> {
+        if self.is_empty() {
+            return Err(Error::InvalidConfig("verify before prefill".into()));
+        }
+        #[cfg(tachyon_torch)]
+        {
+            let mut out = bridge::SpecOut {
+                accepted: 0,
+                tokens: Vec::new(),
+            };
+            check(bridge::spec_verify(
+                &self.model.model,
+                self.state.pin_mut(),
+                cur,
+                drafts,
+                &mut out,
+            ))?;
+            Ok(out.tokens)
+        }
+        #[cfg(not(tachyon_torch))]
+        {
+            let _ = (cur, drafts);
+            Err(not_linked())
+        }
+    }
+
     /// Consumes one token, returns the next-token logits.
     pub fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
         if self.is_empty() {
