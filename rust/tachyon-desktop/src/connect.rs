@@ -50,9 +50,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tachyon-tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)
-        .and_then(|_| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::config::replace_owner_only(path, &tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {

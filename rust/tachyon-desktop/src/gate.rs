@@ -1,0 +1,410 @@
+//! The proxy in front of the server, for the network share and for the
+//! on-demand front door.
+//!
+//! A connection's request head is read and the client named: by the token it
+//! carries (`Authorization: Bearer` or `x-api-key`) when that matches a named
+//! client, else, where no token is required, by the `x-tachyon-client` it
+//! sent or the product in its `User-Agent`. The head is passed on with
+//! `x-tachyon-client` set to that name and `connection: close`, so every
+//! request comes on a connection of its own and carries its client's name to
+//! the server's per-client metrics; the rest, streaming included, is copied
+//! both ways as is.
+//!
+//! The server address comes from an [`Upstream`], which may start the server
+//! first. Requests that only look (health, readiness, model lists) never
+//! start it: while it is stopped they get an answer from here.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const MAX_HEAD: usize = 64 * 1024;
+/// Request bodies kept per client for pinning, at most.
+pub const MAX_KEPT: usize = 8 * 1024 * 1024;
+
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Where requests go.
+pub trait Upstream: Send + Sync + 'static {
+    /// `host:port` of the server. `wake`: start it first when it is stopped.
+    fn backend(&self, wake: bool) -> BoxFuture<Result<String, String>>;
+    /// The served model id, for the answers given while it is stopped.
+    fn model(&self) -> String;
+    /// A request that needs the model starts the server: looking requests
+    /// then get an answer from here while it is stopped.
+    fn on_demand(&self) -> bool {
+        false
+    }
+    /// A request of `client` that needs the model went through; `body` is
+    /// the whole JSON body of a generation request when it was small enough
+    /// to keep.
+    fn used(&self, client: &str, path: &str, body: Option<Vec<u8>>);
+}
+
+/// Who may come in.
+#[derive(Clone, Debug, Default)]
+pub struct Access {
+    /// Named clients and their tokens.
+    pub clients: Vec<(String, String)>,
+    /// Requests without a known token are let through (loopback).
+    pub open: bool,
+}
+
+/// Compares in time that does not depend on where the inputs differ.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+/// The token a request head carries, if any.
+pub fn token(head: &str) -> Option<&str> {
+    if let Some(v) = header(head, "authorization")
+        && v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+    {
+        return Some(v[7..].trim()).filter(|t| !t.is_empty());
+    }
+    header(head, "x-api-key").filter(|t| !t.is_empty())
+}
+
+/// The name of the client a request comes from, or `None` when it may not
+/// come in.
+pub fn client(head: &str, access: &Access) -> Option<String> {
+    if let Some(t) = token(head) {
+        // Every token is compared, so the time does not tell which matched.
+        let mut hit = None;
+        for (name, known) in &access.clients {
+            if same(t, known) && hit.is_none() {
+                hit = Some(name.clone());
+            }
+        }
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    if !access.open {
+        return None;
+    }
+    let named = header(head, "x-tachyon-client").map(str::to_string);
+    let agent = header(head, "user-agent").and_then(|ua| {
+        let product = ua.split([' ', '/']).next()?.trim();
+        (!product.is_empty()).then(|| product.to_string())
+    });
+    Some(named.or(agent).unwrap_or_else(|| "local".into()))
+}
+
+/// Requests that only look at the server; they never start it.
+pub fn looks_only(method: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    method.eq_ignore_ascii_case("HEAD")
+        || (method.eq_ignore_ascii_case("GET")
+            && (matches!(
+                path,
+                "/" | "/health" | "/ready" | "/metrics" | "/nice" | "/v1/models" | "/api/tags" | "/api/version" | "/api/ps"
+            ) || path.starts_with("/v1/models/")))
+}
+
+/// Paths whose bodies are generation requests worth keeping for a pin.
+pub fn generation_path(path: &str) -> bool {
+    matches!(
+        path.split('?').next().unwrap_or(path),
+        "/v1/chat/completions" | "/v1/messages" | "/v1/responses" | "/api/chat"
+    )
+}
+
+/// The head with the client's name set and the connection closed after the
+/// reply; hop-by-hop and spoofed headers are dropped.
+pub fn rewrite(head: &str, client: &str) -> String {
+    let mut lines = head.split("\r\n");
+    let mut out = String::with_capacity(head.len() + 64);
+    out.push_str(lines.next().unwrap_or(""));
+    for line in lines {
+        let name = line.split(':').next().unwrap_or("").trim();
+        if ["connection", "keep-alive", "proxy-connection", "x-tachyon-client"]
+            .iter()
+            .any(|h| name.eq_ignore_ascii_case(h))
+        {
+            continue;
+        }
+        out.push_str("\r\n");
+        out.push_str(line);
+    }
+    let name: String = client.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(64).collect();
+    out.push_str(&format!("\r\nx-tachyon-client: {name}\r\nconnection: close\r\n\r\n"));
+    out
+}
+
+fn reply(status: &str, body: &serde_json::Value) -> Vec<u8> {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn error(status: &str, kind: &str, message: &str) -> Vec<u8> {
+    reply(status, &serde_json::json!({ "error": { "message": message, "type": kind } }))
+}
+
+/// What a looking request gets while the server is stopped.
+pub fn stopped_reply(path: &str, model: &str, why: &str) -> Vec<u8> {
+    let path = path.split('?').next().unwrap_or(path);
+    let model_entry = serde_json::json!({ "id": model, "object": "model", "created": 0, "owned_by": "tachyon" });
+    match path {
+        "/health" => reply("200 OK", &serde_json::json!({ "status": "ok" })),
+        "/v1/models" => reply("200 OK", &serde_json::json!({ "object": "list", "data": [model_entry] })),
+        p if p.strip_prefix("/v1/models/") == Some(model) => reply("200 OK", &model_entry),
+        "/api/tags" => reply(
+            "200 OK",
+            &serde_json::json!({ "models": [{ "name": model, "model": model, "size": 0, "digest": "", "details": {} }] }),
+        ),
+        "/api/ps" => reply("200 OK", &serde_json::json!({ "models": [] })),
+        "/api/version" => reply("200 OK", &serde_json::json!({ "version": "0.12.0" })),
+        _ => reply("503 Service Unavailable", &serde_json::json!({ "status": "not_ready", "reason": why })),
+    }
+}
+
+fn content_length(head: &str) -> Option<usize> {
+    header(head, "content-length")?.parse().ok()
+}
+
+/// Serves one connection.
+pub async fn handle(mut conn: TcpStream, access: Arc<RwLock<Access>>, up: Arc<dyn Upstream>) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let end = loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(20), conn.read_buf(&mut buf))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if n == 0 {
+            return Ok(());
+        }
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if buf.len() > MAX_HEAD {
+            return conn.write_all(&error("431 Request Header Fields Too Large", "invalid_request_error", "request head too large")).await;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let mut rest = buf.split_off(end + 4);
+    let access = access.read().unwrap().clone();
+    let Some(name) = client(&head, &access) else {
+        return conn
+            .write_all(&error("401 Unauthorized", "authentication_error", "This tachyon server is shared with a token. Send it as a bearer token."))
+            .await;
+    };
+    let mut parts = head.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/").to_string());
+    let looking = looks_only(method, &path);
+    let addr = match up.backend(!looking).await {
+        Ok(a) => a,
+        Err(why) if looking && up.on_demand() => return conn.write_all(&stopped_reply(&path, &up.model(), &why)).await,
+        Err(why) => return conn.write_all(&error("503 Service Unavailable", "server_error", &why)).await,
+    };
+    // A generation body small enough to keep is read whole first, so a pin
+    // can replay it. A client that waits for `100 Continue` is left alone.
+    let mut kept = None;
+    let waits = header(&head, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+    if generation_path(&path)
+        && !waits
+        && let Some(len) = content_length(&head).filter(|n| *n <= MAX_KEPT)
+    {
+        let read = async {
+            while rest.len() < len {
+                if conn.read_buf(&mut rest).await? == 0 {
+                    break;
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), read)
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if rest.len() >= len {
+            kept = Some(rest[..len].to_vec());
+        }
+    }
+    let mut server = match TcpStream::connect(addr.as_str()).await {
+        Ok(s) => s,
+        Err(_) => return conn.write_all(&error("502 Bad Gateway", "server_error", "The tachyon server is not running.")).await,
+    };
+    let _ = server.set_nodelay(true);
+    let mut first = rewrite(&head, &name).into_bytes();
+    first.extend_from_slice(&rest);
+    server.write_all(&first).await?;
+    if !looking {
+        up.used(&name, &path, kept);
+    }
+    tokio::io::copy_bidirectional(&mut conn, &mut server).await.map(|_| ())
+}
+
+/// A listener that serves every connection with [`handle`].
+pub struct Listener {
+    task: tauri::async_runtime::JoinHandle<()>,
+    pub access: Arc<RwLock<Access>>,
+}
+
+impl Listener {
+    pub fn bind(addr: &str, access: Access, up: Arc<dyn Upstream>) -> Result<Self, String> {
+        let std_listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let access = Arc::new(RwLock::new(access));
+        let shared = access.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else { return };
+            while let Ok((sock, _)) = listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                tokio::spawn(handle(sock, shared.clone(), up.clone()));
+            }
+        });
+        Ok(Self { task, access })
+    }
+
+    pub fn stop(self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn head(h: &str) -> String {
+        format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\n{h}")
+    }
+
+    #[test]
+    fn names_clients_by_token_then_header_then_agent() {
+        let shared = Access { clients: vec![("laptop".into(), "s3cret".into())], open: false };
+        assert_eq!(client(&head("Authorization: Bearer s3cret"), &shared).as_deref(), Some("laptop"));
+        assert_eq!(client(&head("x-api-key: s3cret"), &shared).as_deref(), Some("laptop"));
+        assert_eq!(client(&head("authorization: bearer s3cre"), &shared), None);
+        assert_eq!(client(&head("user-agent: omp/1.2"), &shared), None);
+        let local = Access { open: true, ..shared };
+        assert_eq!(client(&head("user-agent: opencode/0.9 (darwin)"), &local).as_deref(), Some("opencode"));
+        assert_eq!(client(&head("x-tachyon-client: ci\r\nuser-agent: curl/8"), &local).as_deref(), Some("ci"));
+        assert_eq!(client(&head("Authorization: Bearer other"), &local).as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn rewrites_the_head_for_one_request_per_connection() {
+        let h = head("Connection: keep-alive\r\nX-Tachyon-Client: spoof\r\ncontent-length: 2");
+        let out = rewrite(&h, "laptop");
+        assert!(out.starts_with("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n"));
+        assert!(out.ends_with("x-tachyon-client: laptop\r\nconnection: close\r\n\r\n"));
+        assert!(!out.contains("spoof") && !out.contains("keep-alive"));
+    }
+
+    #[test]
+    fn only_generation_requests_wake_the_server() {
+        assert!(looks_only("GET", "/v1/models"));
+        assert!(looks_only("GET", "/api/tags"));
+        assert!(looks_only("GET", "/health?x=1"));
+        assert!(!looks_only("POST", "/v1/chat/completions"));
+        assert!(!looks_only("POST", "/api/show"));
+        assert!(String::from_utf8(stopped_reply("/ready", "m", "stopped")).unwrap().starts_with("HTTP/1.1 503"));
+        assert!(String::from_utf8(stopped_reply("/v1/models", "m", "")).unwrap().contains("\"id\":\"m\""));
+    }
+
+    struct Fixed {
+        addr: Option<String>,
+        on_demand: bool,
+        seen: Mutex<Vec<(String, Option<Vec<u8>>)>>,
+    }
+
+    impl Upstream for Fixed {
+        fn backend(&self, _wake: bool) -> BoxFuture<Result<String, String>> {
+            let a = self.addr.clone().ok_or_else(|| "stopped".to_string());
+            Box::pin(async move { a })
+        }
+        fn model(&self) -> String {
+            "m".into()
+        }
+        fn on_demand(&self) -> bool {
+            self.on_demand
+        }
+        fn used(&self, client: &str, _path: &str, body: Option<Vec<u8>>) {
+            self.seen.lock().unwrap().push((client.into(), body));
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_with_the_client_name_and_keeps_the_body() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap().to_string();
+        let got = Arc::new(Mutex::new(String::new()));
+        let got2 = got.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut s in upstream.incoming().flatten() {
+                // Reads until the two-byte body is in, however it arrives.
+                let mut all = Vec::new();
+                let mut b = [0u8; 4096];
+                s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                while !all.ends_with(b"{}") {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => all.extend_from_slice(&b[..n]),
+                    }
+                }
+                *got2.lock().unwrap() = String::from_utf8_lossy(&all).into_owned();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+            }
+        });
+        let up = Arc::new(Fixed { addr: Some(up_addr), on_demand: false, seen: Mutex::new(Vec::new()) });
+        let access = Access { clients: vec![("laptop".into(), "tok".into())], open: false };
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let l = Listener::bind(&format!("127.0.0.1:{port}"), access, up.clone()).unwrap();
+        let ask = |h: &'static str| async move {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n{h}\r\n{{}}").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(ask("").await.starts_with("HTTP/1.1 401"));
+        assert!(ask("authorization: Bearer tok\r\n").await.ends_with("ok"));
+        assert!(got.lock().unwrap().contains("x-tachyon-client: laptop\r\nconnection: close\r\n\r\n{}"));
+        assert_eq!(up.seen.lock().unwrap()[0], ("laptop".to_string(), Some(b"{}".to_vec())));
+        l.stop();
+    }
+
+    async fn ask_port(port: u16, req: &str) -> String {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    fn free() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn a_stopped_server_answers_looks_only_when_on_demand() {
+        for on_demand in [true, false] {
+            let up = Arc::new(Fixed { addr: None, on_demand, seen: Mutex::new(Vec::new()) });
+            let port = free();
+            let l = Listener::bind(&format!("127.0.0.1:{port}"), Access { open: true, ..Default::default() }, up.clone()).unwrap();
+            let models = ask_port(port, "GET /v1/models HTTP/1.1\r\nhost: x\r\n\r\n").await;
+            let chat = ask_port(port, "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}").await;
+            assert_eq!(models.starts_with("HTTP/1.1 200"), on_demand, "{models}");
+            assert!(chat.starts_with("HTTP/1.1 503") && chat.contains("stopped"), "{chat}");
+            assert!(up.seen.lock().unwrap().is_empty());
+            l.stop();
+        }
+    }
+}

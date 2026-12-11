@@ -756,6 +756,91 @@ async fn inner(
     .into_response())
 }
 
+/// Output of one chat generation, for adapters that speak another wire
+/// format over this pipeline ([`crate::ollama`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Out {
+    Content(String),
+    Reasoning(String),
+    /// A complete tool call: the function name and its JSON arguments.
+    Tool { name: String, arguments: String },
+    Finish(FinishReason, Usage),
+}
+
+pub(crate) type OutStream = futures_util::stream::BoxStream<'static, Result<Out, ApiError>>;
+
+/// Validates `raw` as a chat request, starts one choice and yields its
+/// output: content and reasoning as they arrive, tool calls once complete,
+/// then the finish. Returns the model id with the stream.
+pub(crate) fn single_choice(
+    state: &AppState,
+    raw: ChatCompletionRequest,
+    prefix_use: PrefixUse,
+    placement: ReasoningOutput,
+) -> Result<(String, OutStream), ApiError> {
+    let mut validated = validate_chat(raw, state)?;
+    validated.request.prefix_use = prefix_use;
+    let id = state.ids.next("chatcmpl-");
+    let mut choice = ChoiceState::new(0, validated.parse_tools.clone(), call_seed(&id), placement);
+    if !validated.request.prefill.is_empty() {
+        let events = choice.parser.push(&validated.request.prefill);
+        choice.pending_events.extend(events);
+    }
+    let model = validated.request.model.clone();
+    let merged = futures_util::stream::select_all(start_choices(state, &validated.request, 1)?).boxed();
+    struct Run {
+        choice: ChoiceState,
+        merged: Merged,
+        queue: VecDeque<Out>,
+        calls: Vec<(String, String)>,
+        ended: bool,
+    }
+    let run = Run { choice, merged, queue: VecDeque::new(), calls: Vec::new(), ended: false };
+    let stream = futures_util::stream::unfold(run, |mut run| async move {
+        loop {
+            if let Some(out) = run.queue.pop_front() {
+                return Some((Ok(out), run));
+            }
+            if run.ended {
+                return None;
+            }
+            let delta = match run.merged.next().await {
+                Some((_, Ok(delta))) => delta,
+                Some((_, Err(e))) => {
+                    run.ended = true;
+                    return Some((Err(ApiError::from_backend(&e)), run));
+                }
+                None => {
+                    run.ended = true;
+                    let err = ApiError::server_error("engine stream ended without a terminal event");
+                    return Some((Err(err), run));
+                }
+            };
+            for piece in run.choice.on_delta(delta) {
+                match piece {
+                    Piece::Content(t) => run.queue.push_back(Out::Content(t)),
+                    Piece::Reasoning(t) => run.queue.push_back(Out::Reasoning(t)),
+                    Piece::ToolStart { name, .. } => run.calls.push((name, String::new())),
+                    Piece::ToolArgs { index, delta } => {
+                        if let Some(call) = run.calls.get_mut(index) {
+                            call.1.push_str(&delta);
+                        }
+                    }
+                    Piece::Logprobs(_) => {}
+                    Piece::Finish(reason, usage) => {
+                        for (name, arguments) in run.calls.drain(..) {
+                            run.queue.push_back(Out::Tool { name, arguments });
+                        }
+                        run.queue.push_back(Out::Finish(reason, usage));
+                        run.ended = true;
+                    }
+                }
+            }
+        }
+    });
+    Ok((model, stream.boxed()))
+}
+
 pub(crate) type Merged = futures_util::stream::BoxStream<'static, (u32, Result<Delta, BackendError>)>;
 
 /// Start `n` generations of `request` (seeds offset per choice) sharing one

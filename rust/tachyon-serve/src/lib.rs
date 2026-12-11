@@ -8,7 +8,10 @@
 //! - `GET /v1/models`, `GET /v1/models/{id}` — local + upstream model ids
 //! - `POST /v1/embeddings` — upstream only (no local embedding head)
 //! - `/mcp` — MCP streamable HTTP (engine introspection), when enabled
-//! - `GET /metrics` — Prometheus counters from the backend trait
+//! - `GET /metrics` — Prometheus gauges from the backend trait, measured
+//!   TTFT/ITL/prefix hits for uninstrumented backends, per-client totals
+//! - `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`,
+//!   `/api/version` — the Ollama API subset chat clients use
 //! - `GET /health` — process liveness
 //! - `GET /ready` — engine/model readiness
 //!
@@ -29,6 +32,8 @@ pub mod ids;
 pub mod introspect;
 pub mod loop_guard;
 pub mod mcp;
+pub mod meter;
+pub mod ollama;
 pub mod output;
 #[cfg(feature = "portable")]
 mod portable;

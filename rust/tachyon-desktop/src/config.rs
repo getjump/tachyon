@@ -31,6 +31,12 @@ pub struct Config {
     pub share: bool,
     pub share_port: u16,
     pub share_token: String,
+    /// Named clients and their tokens, for the network share and the
+    /// per-client usage.
+    pub clients: Vec<ClientToken>,
+    /// This app listens on the server's address and starts the server on
+    /// the first request that needs the model.
+    pub on_demand: bool,
     /// Bearer token for a remote server shared by another Tachyon app.
     pub remote_token: String,
     pub update_check: bool,
@@ -42,6 +48,15 @@ pub struct Config {
 #[serde(default)]
 pub struct Profile {
     pub values: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientToken {
+    pub name: String,
+    pub token: String,
+    /// Unix seconds.
+    #[serde(default)]
+    pub created: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,6 +99,8 @@ impl Default for Config {
             share: false,
             share_port: 9001,
             share_token: String::new(),
+            clients: Vec::new(),
+            on_demand: false,
             remote_token: String::new(),
             update_check: true,
             connected: BTreeMap::new(),
@@ -248,6 +265,25 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Replaces `path` with `bytes` through `tmp` and a rename, owner-only: a
+/// new file gets mode 0600 and an existing one keeps only its owner bits.
+/// For agent configs, which can hold an API key. The mode is set before
+/// anything is written.
+pub fn replace_owner_only(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map(|m| m.permissions().mode() & 0o700).unwrap_or(0o600);
+        f.set_permissions(std::fs::Permissions::from_mode(mode | 0o600))?;
+    }
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +304,28 @@ mod tests {
         assert_ne!(again.get().active_profile, "gone");
         assert!(again.get().profiles.contains_key(&again.get().active_profile));
         assert_eq!(again.get().hf_endpoint(), "https://mirror.example");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tachyon-desktop-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let new = dir.join("new.json");
+        replace_owner_only(&new, &dir.join("new.tmp"), b"{}").unwrap();
+        assert_eq!(mode(&new), 0o600);
+        let shared = dir.join("shared.toml");
+        std::fs::write(&shared, "a = 1\n").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let tmp = dir.join("shared.tmp");
+        std::fs::write(&tmp, "stale").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o666)).unwrap();
+        replace_owner_only(&shared, &tmp, b"key = \"x\"\n").unwrap();
+        assert_eq!(mode(&shared), 0o600);
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "key = \"x\"\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

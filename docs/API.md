@@ -1,7 +1,7 @@
 # HTTP API
 
-`tachyon-cli serve` speaks the OpenAI and Anthropic wire formats on one
-listener (default `http://127.0.0.1:9000`).
+`tachyon-cli serve` speaks the OpenAI, Anthropic and Ollama wire formats on
+one listener (default `http://127.0.0.1:9000`).
 
 ## Endpoints
 
@@ -12,7 +12,9 @@ listener (default `http://127.0.0.1:9000`).
 | `POST /v1/responses` | OpenAI Responses, streaming as named SSE events |
 | `POST /v1/messages` | Anthropic Messages, streaming as `event:` + `data:` SSE |
 | `GET /v1/models`, `GET /v1/models/{id}` | model list and detail |
-| `GET /health`, `GET /ready`, `GET /metrics` | liveness, model readiness, metrics (`tachyon_nice_*` series in nice mode) |
+| `POST /api/chat`, `POST /api/generate` | Ollama chat and generate, streaming as newline-delimited JSON (see [Ollama](#ollama)) |
+| `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version` | Ollama model list, model info, loaded models, version |
+| `GET /health`, `GET /ready`, `GET /metrics` | liveness, model readiness, metrics (`tachyon_nice_*` series in nice mode, `tachyon_client_*` per client) |
 | `GET /nice` | nice mode state: level, reasons, signals, time per level, pauses, sheds; `{"enabled": false}` without nice mode |
 | `/mcp` | MCP over streamable HTTP, only with `--mcp` |
 
@@ -49,6 +51,50 @@ follows `--ablation-default`.
 
 The engine runs one generation at a time on its owner thread; concurrent
 requests wait for it.
+
+## Clients and metrics
+
+A request may name its client in the `x-tachyon-client` header (printable
+ASCII, at most 64 bytes); requests without it count as `default`, and past 64
+distinct names further ones count as `other`. A front proxy that
+authenticates clients sets it. `GET /metrics` then carries, per client:
+
+| series | kind |
+|---|---|
+| `tachyon_client_requests_total{client}` | generations finished |
+| `tachyon_client_failed_total{client}` | generations that failed or were cut off by the client |
+| `tachyon_client_prompt_tokens_total{client}` | prompt tokens |
+| `tachyon_client_cached_tokens_total{client}` | prompt tokens served from the prefix cache |
+| `tachyon_client_output_tokens_total{client}` | generated tokens |
+| `tachyon_client_ttft_ms{client}` | mean time to first token, ms |
+
+The prefix hit rate of a client is cached over prompt tokens. For a backend
+without its own instrumentation, `tachyon_ttft_ms`, `tachyon_itl_ms` and
+`tachyon_prefix_hit_ratio` are the means over the last 64 generations as the
+server measured them.
+
+## Ollama
+
+Clients that speak only the Ollama API (`OLLAMA_HOST=http://127.0.0.1:9000`)
+work against the same model:
+
+- `/api/chat` takes `messages` (with `tool_calls` and `thinking`), `tools`,
+  `format` (`"json"` or a JSON Schema), `think` (boolean or a level),
+  `stream` (default true) and `options`: `temperature`, `top_p`, `top_k`,
+  `min_p`, `seed`, `num_predict` (`-1`/`-2` keep the server default),
+  `stop`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`. Other
+  options are ignored. Reasoning comes back in `message.thinking`, tool calls
+  whole in `message.tool_calls` with object arguments.
+- `/api/generate` takes `prompt` and `system` with the same options and
+  answers in `response` and `thinking`. `raw`, `suffix` and `images` are
+  refused; use `/v1/completions` for raw prompts.
+- A model name with the `:latest` tag matches the id without it.
+- The model is loaded for the life of the server: `keep_alive` is ignored,
+  a request without messages (or with an empty prompt) answers
+  `done_reason: "load"` at once, and `/api/ps` lists the model while the
+  engine is ready. Sizes and digests are reported as 0 and empty.
+- Final objects carry `prompt_eval_count`, `eval_count` and the durations in
+  nanoseconds; `load_duration` is 0.
 
 ## MCP
 

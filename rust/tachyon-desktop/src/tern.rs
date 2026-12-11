@@ -143,9 +143,7 @@ pub fn apply(tern: &Path, want: &[Value]) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
     let tmp = tern.join(".settings.json.tachyon-tmp");
-    std::fs::write(&tmp, text)
-        .and_then(|_| std::fs::rename(&tmp, &path))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::config::replace_owner_only(&path, &tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]

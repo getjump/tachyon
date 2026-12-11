@@ -26,6 +26,7 @@ tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 mdns-sd = "0.22.1"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

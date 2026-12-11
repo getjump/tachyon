@@ -33,7 +33,13 @@ pub struct View {
     pub load_s: Option<f64>,
     pub owned: bool,
     pub metrics: BTreeMap<String, f64>,
+    /// Why nice mode backs off right now, while it does.
+    pub nice_reasons: String,
 }
+
+/// Exit code of a server in nice mode that gave its memory back under
+/// critical memory pressure.
+pub const NICE_EXIT: i32 = 75;
 
 struct Inner {
     phase: Phase,
@@ -46,6 +52,10 @@ struct Inner {
     model_id: String,
     lock_held: bool,
     metrics: BTreeMap<String, f64>,
+    nice_reasons: String,
+    clients: BTreeMap<String, ClientStats>,
+    /// Set when the server left in nice mode; taken by the poll loop.
+    nice_exit: bool,
     generation: u64,
 }
 
@@ -91,6 +101,9 @@ impl Server {
                 model_id: String::new(),
                 lock_held: false,
                 metrics: BTreeMap::new(),
+                nice_reasons: String::new(),
+                clients: BTreeMap::new(),
+                nice_exit: false,
                 generation: 0,
             }),
             logs: Mutex::new(Logs::default()),
@@ -112,6 +125,7 @@ impl Server {
             },
             owned: i.child.is_some(),
             metrics: i.metrics.clone(),
+            nice_reasons: i.nice_reasons.clone(),
         }
     }
 
@@ -267,15 +281,20 @@ impl Server {
                 release_lock();
                 i.lock_held = false;
             }
+            let nice = !stopping && status.code() == Some(NICE_EXIT);
             if stopping || status.success() {
                 i.phase = Phase::Stopped;
                 i.detail.clear();
+            } else if nice {
+                i.phase = Phase::Stopped;
+                i.nice_exit = true;
+                i.detail = "gave its memory back under critical memory pressure (nice mode)".into();
             } else {
                 i.phase = Phase::Failed;
                 i.detail = format!("server exited ({status}); see the log");
             }
             drop(i);
-            self.log(format!("server exited: {status}"), !stopping && !status.success());
+            self.log(format!("server exited: {status}"), !stopping && !status.success() && !nice);
             return;
         }
     }
@@ -359,6 +378,28 @@ impl Server {
         }
     }
 
+    pub fn set_clients(&self, c: BTreeMap<String, ClientStats>) {
+        self.inner.lock().unwrap().clients = c;
+    }
+
+    pub fn clients(&self) -> BTreeMap<String, ClientStats> {
+        self.inner.lock().unwrap().clients.clone()
+    }
+
+    /// A line of this app's own in the server log.
+    pub fn log_line(&self, text: String) {
+        self.log(format!("[app] {text}"), false);
+    }
+
+    pub fn set_nice_reasons(&self, reasons: String) {
+        self.inner.lock().unwrap().nice_reasons = reasons;
+    }
+
+    /// Whether the server exited in nice mode since the last call.
+    pub fn take_nice_exit(&self) -> bool {
+        std::mem::take(&mut self.inner.lock().unwrap().nice_exit)
+    }
+
     pub fn set_metrics(&self, m: BTreeMap<String, f64>) {
         self.inner.lock().unwrap().metrics = m;
     }
@@ -390,10 +431,46 @@ pub fn lock_present() -> bool {
     false
 }
 
-/// Parses the gauges of a Prometheus text page.
+/// The server's counters for one client since it started
+/// (`tachyon_client_*` series).
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct ClientStats {
+    pub requests: f64,
+    pub failed: f64,
+    pub prompt_tokens: f64,
+    pub cached_tokens: f64,
+    pub output_tokens: f64,
+    pub ttft_ms: f64,
+}
+
+/// The per-client series of a Prometheus text page, by client name.
+pub fn parse_clients(text: &str) -> BTreeMap<String, ClientStats> {
+    let mut out: BTreeMap<String, ClientStats> = BTreeMap::new();
+    for l in text.lines().filter(|l| l.starts_with("tachyon_client_")) {
+        let Some((series, value)) = l.rsplit_once(' ') else { continue };
+        let Ok(v) = value.trim().parse::<f64>() else { continue };
+        let Some((name, labels)) = series.split_once('{') else { continue };
+        let Some(client) = labels.strip_prefix("client=\"").and_then(|r| r.strip_suffix("\"}")) else { continue };
+        let client = client.replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\");
+        let s = out.entry(client).or_default();
+        match name {
+            "tachyon_client_requests_total" => s.requests = v,
+            "tachyon_client_failed_total" => s.failed = v,
+            "tachyon_client_prompt_tokens_total" => s.prompt_tokens = v,
+            "tachyon_client_cached_tokens_total" => s.cached_tokens = v,
+            "tachyon_client_output_tokens_total" => s.output_tokens = v,
+            "tachyon_client_ttft_ms" => s.ttft_ms = v,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses the gauges of a Prometheus text page; per-client series are left
+/// to [`parse_clients`].
 pub fn parse_metrics(text: &str) -> BTreeMap<String, f64> {
     text.lines()
-        .filter(|l| !l.starts_with('#'))
+        .filter(|l| !l.starts_with('#') && !l.starts_with("tachyon_client_"))
         .filter_map(|l| {
             let (name, value) = l.rsplit_once(' ')?;
             let name = name.split('{').next()?.trim();
@@ -446,6 +523,20 @@ mod tests {
         assert_eq!(m.get("tachyon_queue_depth"), Some(&2.0));
         assert!(!m.contains_key("tachyon_nan"));
         assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn client_series_parse_by_name() {
+        let text = "# TYPE tachyon_client_requests_total counter\n\
+            tachyon_client_requests_total{client=\"omp\"} 3\n\
+            tachyon_client_cached_tokens_total{client=\"omp\"} 900\n\
+            tachyon_client_requests_total{client=\"say \\\"hi\\\"\"} 1\n\
+            tachyon_ttft_ms 5\n";
+        let c = parse_clients(text);
+        assert_eq!(c["omp"].requests, 3.0);
+        assert_eq!(c["omp"].cached_tokens, 900.0);
+        assert_eq!(c["say \"hi\""].requests, 1.0);
+        assert_eq!(parse_metrics(text).len(), 1);
     }
 
     #[test]

@@ -3,10 +3,15 @@
 mod agents;
 mod app;
 mod bench;
+mod board;
+mod caches;
 mod catalog;
 mod chat;
 mod config;
 mod connect;
+mod control;
+mod front;
+mod gate;
 mod hf;
 mod quick;
 mod server;
@@ -51,6 +56,7 @@ pub fn request_quit(app: &AppHandle) {
         return;
     }
     hide_main(app);
+    control::forget(app);
     state.downloads.cancel_all();
     if let Some(r) = state.share.lock().unwrap().take() {
         r.stop();
@@ -68,6 +74,12 @@ pub fn request_quit(app: &AppHandle) {
 }
 
 fn main() {
+    // `tachyon-desktop status` and the other control commands talk to the
+    // running app and exit; they never open a window.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help") {
+        std::process::exit(control::client(&argv));
+    }
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -103,6 +115,8 @@ fn main() {
             app::model_delete,
             app::model_use,
             app::model_locate,
+            app::model_adopt,
+            app::caches_scan,
             app::model_add,
             app::model_forget,
             app::agents_list,
@@ -115,8 +129,13 @@ fn main() {
             app::prefix_clear,
             app::hub_search,
             app::hub_probe,
+            app::board_get,
             app::share_get,
             app::share_set,
+            app::clients_get,
+            app::client_add,
+            app::client_remove,
+            app::client_pin,
             app::share_discover,
             app::update_check,
             app::history_get,
@@ -155,7 +174,9 @@ fn main() {
             });
             tray::create(app.handle())?;
             quick::apply_saved(app.handle());
-            app::reconcile_share(&app.state::<App>());
+            app::reconcile_share(app.handle());
+            front::reconcile(app.handle());
+            control::serve(app.handle().clone());
             tauri::async_runtime::spawn(app::poll(app.handle().clone()));
             if start_hidden {
                 hide_main(app.handle());

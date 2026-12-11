@@ -82,7 +82,7 @@ pub fn omp_profile(dir: &Path, t: &Target) -> std::io::Result<()> {
         v1 = t.v1(),
         id = t.model_id
     );
-    std::fs::write(dir.join("models.yml"), models)?;
+    crate::config::write_private(&dir.join("models.yml"), models.as_bytes())?;
     let cfg = dir.join("config.yml");
     if !cfg.exists() {
         std::fs::write(
@@ -399,7 +399,7 @@ pub fn open_in_terminal(
         let mut cmd = vec![shell_quote(&launch.program)];
         cmd.extend(launch.args.iter().map(|a| shell_quote(a)));
         body.push_str(&format!("exec {}\n", cmd.join(" ")));
-        std::fs::write(&script, body).map_err(|e| e.to_string())?;
+        crate::config::write_private(&script, body.as_bytes()).map_err(|e| e.to_string())?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
         open_unix_terminal(&script)?;

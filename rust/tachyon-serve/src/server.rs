@@ -129,14 +129,19 @@ pub struct AppState {
     pub backend: Arc<dyn Backend>,
     pub ids: Arc<Ids>,
     pub config: ServerConfig,
+    /// Timing and usage per client ([`crate::meter`]).
+    pub meter: crate::meter::Meter,
 }
 
 impl AppState {
+    /// Every generation `backend` starts is timed and counted per client.
     pub fn new(backend: impl Backend) -> Self {
+        let meter = crate::meter::Meter::default();
         Self {
-            backend: Arc::new(backend),
+            backend: Arc::new(crate::meter::Metered::new(Arc::new(backend), meter.clone())),
             ids: Arc::new(Ids::default()),
             config: ServerConfig::default(),
+            meter,
         }
     }
 
@@ -208,12 +213,14 @@ pub fn app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/nice", get(nice))
+        .merge(crate::ollama::routes())
         .fallback(not_found)
         .with_state(state);
-    match mcp {
+    let router = match mcp {
         Some(mcp) => router.merge(mcp),
         None => router,
-    }
+    };
+    router.layer(axum::middleware::from_fn(crate::meter::client_layer))
 }
 
 /// `/mcp`, behind the bearer token when one is configured.
@@ -380,7 +387,8 @@ async fn embeddings(
 
 /// `GET /metrics` — Prometheus text exposition backed by the backend trait.
 async fn metrics(State(state): State<AppState>) -> Response {
-    let body = metrics_text(&state.backend.metrics());
+    let mut body = metrics_text(&state.backend.metrics());
+    crate::meter::render_clients(&mut body, &state.meter.clients());
     (
         [(
             header::CONTENT_TYPE,

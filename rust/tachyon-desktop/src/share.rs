@@ -1,80 +1,18 @@
 //! Sharing a server on the local network. The server keeps listening on
-//! loopback; this app listens on all interfaces and lets a connection through
-//! once its first request carries the share token (`Authorization: Bearer`
-//! or `x-api-key`). The rest of that connection, streaming included, is
-//! copied both ways as is. The service is announced over mDNS as
-//! `_tachyon._tcp`, so other Tachyon apps find it.
+//! loopback; this app listens on all interfaces and lets a request through
+//! when it carries the token of a named client ([`crate::gate`]). The service
+//! is announced over mDNS as `_tachyon._tcp`, so other Tachyon apps find it.
 
+use crate::gate;
 use serde::Serialize;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
 pub const SERVICE: &str = "_tachyon._tcp.local.";
-const MAX_HEAD: usize = 64 * 1024;
-
-/// Compares in time that does not depend on where the inputs differ.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Whether a request head carries the token.
-pub fn authorized(head: &str, token: &str) -> bool {
-    !token.is_empty()
-        && head.lines().skip(1).any(|line| {
-            let Some((k, v)) = line.split_once(':') else { return false };
-            let (k, v) = (k.trim(), v.trim());
-            if k.eq_ignore_ascii_case("authorization") {
-                v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer ")) && same(v[7..].trim(), token)
-            } else {
-                k.eq_ignore_ascii_case("x-api-key") && same(v, token)
-            }
-        })
-}
-
-fn reply(status: &str, message: &str) -> Vec<u8> {
-    let body = serde_json::json!({ "error": { "message": message, "type": "authentication_error" } }).to_string();
-    format!(
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
-}
-
-async fn handle(mut client: TcpStream, token: Arc<String>, backend: Arc<String>) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(4096);
-    let end = loop {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(20), client.read_buf(&mut buf))
-            .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-        if n == 0 {
-            return Ok(());
-        }
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
-        }
-        if buf.len() > MAX_HEAD {
-            return client.write_all(&reply("431 Request Header Fields Too Large", "request head too large")).await;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..end]);
-    if !authorized(&head, &token) {
-        return client
-            .write_all(&reply("401 Unauthorized", "This tachyon server is shared with a token. Send it as a bearer token."))
-            .await;
-    }
-    let mut server = match TcpStream::connect(backend.as_str()).await {
-        Ok(s) => s,
-        Err(_) => return client.write_all(&reply("502 Bad Gateway", "The tachyon server is not running.")).await,
-    };
-    server.write_all(&buf).await?;
-    tokio::io::copy_bidirectional(&mut client, &mut server).await.map(|_| ())
-}
 
 pub struct Running {
     pub key: String,
     pub port: u16,
-    task: tauri::async_runtime::JoinHandle<()>,
+    listener: gate::Listener,
     mdns: Option<(mdns_sd::ServiceDaemon, String)>,
 }
 
@@ -85,8 +23,13 @@ impl Running {
         self.mdns.as_ref().map(|(_, name)| name.as_str())
     }
 
+    /// New client tokens take effect at once, without a restart.
+    pub fn set_access(&self, access: gate::Access) {
+        *self.listener.access.write().unwrap() = access;
+    }
+
     pub fn stop(self) {
-        self.task.abort();
+        self.listener.stop();
         if let Some((d, name)) = self.mdns {
             let _ = d.unregister(&name);
             let _ = d.shutdown();
@@ -116,17 +59,8 @@ pub fn mdns_host(host: &str) -> String {
 
 /// Binds the port and starts serving; `key` identifies the settings it runs
 /// with, so a change restarts it.
-pub fn start(key: String, port: u16, token: String, backend: String, model: &str, announce: bool) -> Result<Running, String> {
-    let std_listener = std::net::TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("cannot listen on port {port}: {e}"))?;
-    std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let (token, backend) = (Arc::new(token), Arc::new(backend));
-    let task = tauri::async_runtime::spawn(async move {
-        let Ok(listener) = TcpListener::from_std(std_listener) else { return };
-        while let Ok((sock, _)) = listener.accept().await {
-            let _ = sock.set_nodelay(true);
-            tokio::spawn(handle(sock, token.clone(), backend.clone()));
-        }
-    });
+pub fn start(key: String, port: u16, access: gate::Access, up: Arc<dyn gate::Upstream>, model: &str, announce: bool) -> Result<Running, String> {
+    let listener = gate::Listener::bind(&format!("0.0.0.0:{port}"), access, up)?;
     let mdns = announce.then(mdns_sd::ServiceDaemon::new).and_then(Result::ok).and_then(|d| {
         let host = mdns_host(&host_name());
         let props = [("path", "/v1"), ("model", model), ("auth", "bearer")];
@@ -135,7 +69,7 @@ pub fn start(key: String, port: u16, token: String, backend: String, model: &str
         d.register(info).ok()?;
         Some((d, name))
     });
-    Ok(Running { key, port, task, mdns })
+    Ok(Running { key, port, listener, mdns })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -203,46 +137,6 @@ mod tests {
         assert_eq!(mdns_host("Pavels-MacBook-Pro"), "tachyon-pavels-macbook-pro.local.");
         assert_eq!(mdns_host("My Mac (2)"), "tachyon-my-mac--2.local.");
         assert_ne!(mdns_host("box"), "box.local.");
-    }
-
-    #[test]
-    fn token_in_either_header_lets_the_request_through() {
-        let head = |h: &str| format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\n{h}");
-        assert!(authorized(&head("Authorization: Bearer s3cret"), "s3cret"));
-        assert!(authorized(&head("authorization: bearer s3cret"), "s3cret"));
-        assert!(authorized(&head("x-api-key: s3cret"), "s3cret"));
-        assert!(!authorized(&head("Authorization: Bearer s3cre"), "s3cret"));
-        assert!(!authorized(&head("Authorization: s3cret"), "s3cret"));
-        assert!(!authorized(&head(""), "s3cret"));
-        assert!(!authorized(&head("x-api-key: "), ""));
-    }
-
-    #[tokio::test]
-    async fn proxy_refuses_without_the_token_and_forwards_with_it() {
-        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let up_addr = upstream.local_addr().unwrap().to_string();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for mut s in upstream.incoming().flatten() {
-                let mut b = [0u8; 1024];
-                let _ = s.read(&mut b);
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
-            }
-        });
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let run = start("k".into(), port, "tok".into(), up_addr, "m", false).unwrap();
-        let ask = |h: &'static str| async move {
-            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            c.write_all(format!("GET /health HTTP/1.1\r\nhost: x\r\n{h}\r\n").as_bytes()).await.unwrap();
-            let mut out = String::new();
-            c.read_to_string(&mut out).await.unwrap();
-            out
-        };
-        assert!(ask("").await.starts_with("HTTP/1.1 401"));
-        assert!(ask("authorization: Bearer tok\r\n").await.ends_with("ok"));
-        run.stop();
     }
 
     #[test]

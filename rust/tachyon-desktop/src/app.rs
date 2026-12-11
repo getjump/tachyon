@@ -1,7 +1,7 @@
 use crate::catalog::{self, Kind, Status};
 use crate::config::{self, Config, Profile, Store};
 use crate::server::{self, Phase, Server, Spawn};
-use crate::{agents, connect, hf, settings, share, storage, sys, tern, update, watch};
+use crate::{agents, connect, front, hf, settings, share, storage, sys, tern, update, watch};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,8 +25,14 @@ pub struct App {
     pub history: Mutex<watch::History>,
     pub share: Mutex<Option<share::Running>>,
     pub share_error: Mutex<Option<String>>,
+    pub front: front::Front,
     pub update: Mutex<Option<update::Update>>,
+    /// The last `tachyon-cli probe` answer.
+    backends: Mutex<Option<ProbedBackends>>,
 }
+
+/// A `tachyon-cli` binary, its mtime and the backends it reported.
+type ProbedBackends = (PathBuf, std::time::SystemTime, Option<Vec<String>>);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Notice {
@@ -56,7 +62,9 @@ impl App {
             history: Mutex::new(watch::History::new(360)),
             share: Mutex::new(None),
             share_error: Mutex::new(None),
+            front: front::Front::default(),
             update: Mutex::new(None),
+            backends: Mutex::new(None),
         }
     }
 
@@ -107,6 +115,33 @@ impl App {
 
     pub fn cli(&self, cfg: &Config) -> Option<PathBuf> {
         sys::find_cli(&cfg.binary, &self.path_env())
+    }
+
+    /// Backends the `tachyon-cli` at `cli` was built with, from its `probe`
+    /// output; remembered per binary until it changes. `None` when it
+    /// cannot tell (an older build prints no list).
+    pub fn cli_backends(&self, cli: &std::path::Path) -> Option<Vec<String>> {
+        let stamp = std::fs::metadata(cli).and_then(|m| m.modified()).ok()?;
+        let mut cache = self.backends.lock().unwrap();
+        if let Some((path, at, list)) = cache.as_ref()
+            && path == cli
+            && *at == stamp
+        {
+            return list.clone();
+        }
+        let list = std::process::Command::new(cli)
+            .arg("probe")
+            .env("PATH", self.path_env())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let line = String::from_utf8_lossy(&o.stdout).lines().last()?.to_string();
+                let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+                Some(v["backends"].as_array()?.iter().filter_map(|b| b.as_str().map(String::from)).collect())
+            });
+        *cache = Some((cli.to_path_buf(), stamp, list.clone()));
+        list
     }
 
     pub fn checkpoint(&self, cfg: &Config, p: &Profile) -> PathBuf {
@@ -184,6 +219,10 @@ pub struct Snapshot {
     swap_growth: u64,
     idle_left_s: Option<u64>,
     share_url: Option<String>,
+    /// The front door listens: a request starts a stopped server.
+    on_demand: bool,
+    /// The address clients use, which is the front door's when it listens.
+    client_url: String,
     update: Option<update::Update>,
 }
 
@@ -220,6 +259,8 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         idle_left_s: (cfg.idle_stop_min > 0 && state.server.owns_process() && state.server.phase() == Phase::Ready)
             .then(|| (u64::from(cfg.idle_stop_min) * 60).saturating_sub(state.idle_for().as_secs())),
         share_url,
+        on_demand: front::door_open(&state),
+        client_url: state.base_url(&cfg),
         update,
     })
 }
@@ -267,22 +308,38 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         return Err(format!("Fix the profile first: {}", errors.join("; ")));
     }
     let backend = settings::backend(&p);
-    if backend == "mlx" && !sys::ENGINE_SUPPORTED {
-        return Err("The engine runs on Apple Silicon Macs. Here, use the Mock profile to wire up clients, or connect to a server on a Mac in Preferences.".into());
-    }
     let cli = state
         .cli(&cfg)
         .filter(|p| server::executable(p))
         .ok_or("tachyon-cli not found. Build it with `cargo build --release -p tachyon-cli` or set its path in Preferences.")?;
-    let addr = settings::addr(&p);
-    if !server::port_free(&addr) {
+    if let Some(have) = state.cli_backends(&cli)
+        && !have.contains(&backend)
+    {
+        return Err(format!(
+            "This tachyon-cli has no {backend} backend (it has {}).{}",
+            have.join(", "),
+            if backend == "cpu" { " Build one with the portable feature: cargo build --release -p tachyon-cli --features portable." } else { "" }
+        ));
+    }
+    // Behind the front door the server listens on a loopback port of its
+    // own; the door keeps the profile's address. A door that could not bind
+    // while a server held the address gets it now.
+    if cfg.on_demand
+        && !front::door_open(state)
+        && let Some(h) = state.front.handle.get()
+    {
+        front::reconcile(h);
+    }
+    let door = front::door_open(state);
+    let addr = if door { format!("127.0.0.1:{}", front::free_port()?) } else { settings::addr(&p) };
+    if !door && !server::port_free(&addr) {
         return Err(format!(
             "{addr} is in use: another server is listening there. Stop it or change the listen address."
         ));
     }
     let ckpt = state.checkpoint(&cfg, &p);
     let mut warnings = Vec::new();
-    if backend == "mlx" {
+    if backend != "mock" {
         if !ckpt.join("model.safetensors.index.json").is_file() {
             return Err(format!(
                 "No checkpoint at {}. Download it on the Models page or pick its folder.",
@@ -318,7 +375,10 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
             warnings,
         });
     }
-    let launch = settings::compose(&p, Some(&ckpt.display().to_string()));
+    let mut launch = settings::compose(&p, Some(&ckpt.display().to_string()));
+    if let Some(i) = launch.args.iter().position(|a| a == "--addr") {
+        launch.args[i + 1] = addr.clone();
+    }
     state.server.start(Spawn {
         binary: cli,
         args: launch.args,
@@ -326,7 +386,7 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         path_env: Some(state.path_env()),
         base_url: format!("http://{}", server::connect_addr(&addr)),
         model_id: settings::model_id(&p),
-        take_lock: backend == "mlx",
+        take_lock: backend != "mock",
     })?;
     Ok(StartOutcome {
         started: true,
@@ -423,6 +483,8 @@ pub struct Prefs {
     chat_save: bool,
     update_check: bool,
     remote_token_set: bool,
+    on_demand: bool,
+    on_demand_error: Option<String>,
     releases: Option<String>,
 }
 
@@ -457,6 +519,8 @@ pub async fn prefs_get(app: AppHandle, state: State<'_, App>) -> Res<Prefs> {
         chat_save: cfg.chat_save,
         update_check: cfg.update_check,
         remote_token_set: !cfg.remote_token.trim().is_empty(),
+        on_demand: cfg.on_demand,
+        on_demand_error: state.front.door_error.lock().unwrap().clone(),
         releases: update::repo(),
     })
 }
@@ -479,6 +543,7 @@ pub struct PrefsIn {
     quick_shortcut: Option<String>,
     chat_save: Option<bool>,
     update_check: Option<bool>,
+    on_demand: Option<bool>,
 }
 
 #[tauri::command]
@@ -505,7 +570,14 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
         if let Some(v) = trim(prefs.models_dir) { c.models_dir = v; }
         if let Some(v) = trim(prefs.hf_endpoint) { c.hf_endpoint = v; }
         if let Some(v) = trim(prefs.hf_token) { c.hf_token = v; }
-        if let Some(v) = trim(prefs.remote_url) { c.remote_url = v; }
+        if let Some(v) = trim(prefs.remote_url) {
+            // A token belongs to the server it was entered for: a new address
+            // without a new token drops it rather than send it elsewhere.
+            if remote_base(&v) != remote_base(&c.remote_url) {
+                c.remote_token.clear();
+            }
+            c.remote_url = v;
+        }
         if let Some(v) = trim(prefs.remote_token) { c.remote_token = v; }
         if let Some(v) = trim(prefs.agent_cwd) { c.agent_cwd = v; }
         if let Some(v) = prefs.stop_on_quit { c.stop_on_quit = v; }
@@ -515,6 +587,13 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
         if let Some(v) = trim(prefs.quick_shortcut) { c.quick_shortcut = v; }
         if let Some(v) = prefs.chat_save { c.chat_save = v; }
         if let Some(v) = prefs.update_check { c.update_check = v; }
+        if let Some(v) = prefs.on_demand {
+            // Loading on demand without unloading would keep the memory.
+            if v && !c.on_demand && c.idle_stop_min == 0 {
+                c.idle_stop_min = 15;
+            }
+            c.on_demand = v;
+        }
     })?;
     if state.store.get().remote_url != before.remote_url {
         state.server.set_external(None);
@@ -523,6 +602,8 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
         let _ = std::fs::remove_file(state.data_dir.join("chats.json"));
     }
     state.touch();
+    front::reconcile(&app);
+    reconcile_share(&app);
     Ok(())
 }
 
@@ -545,6 +626,8 @@ pub struct ProfileView {
     issues: Vec<settings::Issue>,
     command: String,
     checkpoint: String,
+    /// Expected decode speed with this profile's budget on this computer.
+    speed: Option<catalog::Speed>,
 }
 
 fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileView {
@@ -554,12 +637,30 @@ fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileVi
         .cli(cfg)
         .map(|c| c.display().to_string())
         .unwrap_or_else(|| "tachyon-cli".into());
+    let mut issues = settings::validate(p);
+    let backend = settings::backend(p);
+    if let Some(have) = state.cli(cfg).and_then(|c| state.cli_backends(&c))
+        && !have.contains(&backend)
+    {
+        issues.push(settings::Issue {
+            key: "--backend".into(),
+            error: true,
+            message: format!("this tachyon-cli has no {backend} backend (it has {})", have.join(", ")),
+        });
+    }
+    let need = safetensors_bytes(&ckpt);
+    let speed = (backend != "mock" && need > 0 && catalog::supported_architecture(&catalog::architectures(&ckpt))).then(|| {
+        let budget = settings::value(p, "TACHYON_MEM_BUDGET").and_then(|v| v.parse::<f64>().ok());
+        let mem_total = state.probe.lock().unwrap().view(None).mem_total;
+        catalog::speed(budget, need, mem_total)
+    });
     ProfileView {
         name: name.into(),
         values: p.values.clone(),
-        issues: settings::validate(p),
+        issues,
         command: settings::preview(&cli, &launch, true),
         checkpoint: ckpt.display().to_string(),
+        speed,
     }
 }
 
@@ -662,6 +763,9 @@ pub struct ModelView {
     architectures: Vec<String>,
     supported: bool,
     located: bool,
+    /// Copies in the Hugging Face cache or LM Studio, for a model not on
+    /// disk at its own path.
+    found: Vec<crate::caches::Found>,
 }
 
 #[tauri::command]
@@ -685,7 +789,13 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
                 Kind::Checkpoint => architectures.is_empty() || catalog::supported_architecture(&architectures),
                 _ => true,
             };
+            let found = if status == Status::Ready {
+                Vec::new()
+            } else {
+                crate::caches::find(&e.repo, e.kind).into_iter().filter(|f| f.path != path).collect()
+            };
             ModelView {
+                found,
                 on_disk: if status == Status::Missing { 0 } else { catalog::dir_size(&path) },
                 download: jobs.iter().find(|j| j.id == e.id).cloned(),
                 located: cfg.model_paths.contains_key(&e.id),
@@ -760,6 +870,41 @@ pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
         state.notify("info", "Restart the server to switch models.", Some("restart"));
     }
     Ok(())
+}
+
+/// Checkpoints other apps downloaded that tachyon can serve and the
+/// catalog does not list yet.
+#[tauri::command]
+pub async fn caches_scan(state: State<'_, App>) -> Res<Vec<crate::caches::Found>> {
+    let cfg = state.store.get();
+    let known: Vec<String> = catalog::all(&cfg).into_iter().map(|e| e.repo).collect();
+    let all = tauri::async_runtime::spawn_blocking(crate::caches::scan).await.map_err(|e| e.to_string())?;
+    Ok(all.into_iter().filter(|f| !known.contains(&f.repo)).collect())
+}
+
+/// Uses a copy another app downloaded where it lies: the catalog entry of
+/// its repo, or a new one, points at that folder.
+#[tauri::command]
+pub async fn model_adopt(state: State<'_, App>, repo: String, path: String) -> Res<String> {
+    let dir = config::expand_home(path.trim());
+    let archs = catalog::architectures(&dir);
+    if !dir.join("config.json").is_file() {
+        return Err(format!("{} has no config.json.", dir.display()));
+    }
+    let cfg = state.store.get();
+    let existing = catalog::all(&cfg).into_iter().find(|e| e.repo == repo).map(|e| e.id);
+    if existing.is_none() && !catalog::supported_architecture(&archs) {
+        return Err(format!("{repo} is not a model tachyon serves ({}).", archs.join(", ")));
+    }
+    let id = existing.clone().unwrap_or_else(|| repo.clone());
+    let path = dir.display().to_string();
+    state.store.update(|c| {
+        if existing.is_none() {
+            c.custom_models.push(config::CustomModel { repo: repo.clone(), kind: "checkpoint".into() });
+        }
+        c.model_paths.insert(id.clone(), path.clone());
+    })?;
+    Ok(id)
 }
 
 #[tauri::command]
@@ -1072,6 +1217,15 @@ pub async fn hub_search(state: State<'_, App>, query: String) -> Res<Vec<hf::Fou
     hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token()).search(if q.is_empty() { "Qwen4" } else { q }, 20).await
 }
 
+/// Open-weight models ranked by public benchmarks, cached for a day.
+#[tauri::command]
+pub async fn board_get(state: State<'_, App>, refresh: bool) -> Res<crate::board::Board> {
+    let mut b = crate::board::load(&state.data_dir.join("board.json"), refresh).await;
+    let mem_total = state.probe.lock().unwrap().view(None).mem_total;
+    crate::board::mark_fit(&mut b, mem_total);
+    Ok(b)
+}
+
 #[derive(Serialize)]
 pub struct Probe {
     repo: String,
@@ -1149,7 +1303,7 @@ pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
 }
 
 #[tauri::command]
-pub async fn share_set(state: State<'_, App>, on: bool, port: u16, new_token: bool) -> Res<()> {
+pub async fn share_set(app: AppHandle, state: State<'_, App>, on: bool, port: u16, new_token: bool) -> Res<()> {
     if port < 1024 {
         return Err("Use a port from 1024 up.".into());
     }
@@ -1164,8 +1318,34 @@ pub async fn share_set(state: State<'_, App>, on: bool, port: u16, new_token: bo
             c.share_token = config::random_token();
         }
     })?;
-    reconcile_share(&state);
+    reconcile_share(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn clients_get(state: State<'_, App>) -> Res<Vec<front::ClientView>> {
+    Ok(front::list(&state))
+}
+
+#[tauri::command]
+pub async fn client_add(app: AppHandle, state: State<'_, App>, name: String) -> Res<config::ClientToken> {
+    let c = front::add(&state, &name)?;
+    front::reconcile(&app);
+    reconcile_share(&app);
+    Ok(c)
+}
+
+#[tauri::command]
+pub async fn client_remove(app: AppHandle, state: State<'_, App>, name: String) -> Res<()> {
+    front::remove(&state, &name)?;
+    front::reconcile(&app);
+    reconcile_share(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn client_pin(state: State<'_, App>, name: String, on: bool) -> Res<()> {
+    front::pin(&state, &name, on)
 }
 
 #[tauri::command]
@@ -1178,15 +1358,17 @@ pub async fn share_discover(state: State<'_, App>) -> Res<Vec<share::Found>> {
 
 /// Starts, restarts or stops sharing to match the preferences and the
 /// server's address.
-pub fn reconcile_share(state: &App) {
+pub fn reconcile_share(app: &AppHandle) {
+    let state = app.state::<App>();
     let cfg = state.store.get();
-    let p = cfg.profile();
-    let backend = server::connect_addr(&settings::addr(&p));
-    let model = settings::model_id(&p);
+    let model = settings::model_id(&cfg.profile());
     let want = (cfg.share && remote_base(&cfg.remote_url).is_empty() && !cfg.share_token.is_empty())
-        .then(|| format!("{}|{}|{}|{}", cfg.share_port, cfg.share_token, backend, model));
+        .then(|| format!("{}|{}", cfg.share_port, model));
     let mut cur = state.share.lock().unwrap();
     if cur.as_ref().map(|r| &r.key) == want.as_ref() {
+        if let Some(r) = cur.as_ref() {
+            r.set_access(front::access(&cfg, false));
+        }
         return;
     }
     if let Some(r) = cur.take() {
@@ -1194,7 +1376,8 @@ pub fn reconcile_share(state: &App) {
     }
     *state.share_error.lock().unwrap() = None;
     if let Some(key) = want {
-        match share::start(key, cfg.share_port, cfg.share_token.clone(), backend, &model, true) {
+        let up = Arc::new(front::Upstream { app: app.clone() });
+        match share::start(key, cfg.share_port, front::access(&cfg, false), up, &model, true) {
             Ok(r) => *cur = Some(r),
             Err(e) => *state.share_error.lock().unwrap() = Some(e),
         }
@@ -1262,6 +1445,17 @@ pub async fn poll(app: AppHandle) {
         let phase = state.server.phase();
         if phase == Phase::Ready && last_phase != Phase::Ready {
             state.touch();
+            if state.server.owns_process() {
+                tauri::async_runtime::spawn(front::warm(app.clone()));
+            }
+        }
+        if state.server.take_nice_exit() {
+            alert(
+                &app,
+                "warn",
+                "The server gave its memory back: memory ran critically short and nice mode let other apps have it. Start it again once memory frees up.",
+                None,
+            );
         }
         last_phase = phase;
         if tick % 2 == 0 {
@@ -1275,10 +1469,11 @@ pub async fn poll(app: AppHandle) {
             let n = cfg.idle_stop_min;
             if n > 0 && state.idle_for() >= Duration::from_secs(u64::from(n) * 60) {
                 state.server.stop();
+                let again = if front::door_open(&state) { "The next request starts it again." } else { "The chat and agent launches start it again." };
                 alert(
                     &app,
                     "info",
-                    format!("Stopped the server after {n} min without requests; its memory is free again. The chat and agent launches start it again."),
+                    format!("Stopped the server after {n} min without requests; its memory is free again. {again}"),
                     None,
                 );
             }
@@ -1297,7 +1492,8 @@ pub async fn poll(app: AppHandle) {
             });
         }
         if tick % 5 == 0 {
-            reconcile_share(&state);
+            reconcile_share(&app);
+            front::reconcile(&app);
         }
         if cfg.update_check && update::repo().is_some() && (tick == 20 || tick % 86_400 == 0) {
             let app = app.clone();
@@ -1329,7 +1525,18 @@ pub async fn poll(app: AppHandle) {
             Phase::Ready | Phase::External if tick % 2 == 0 => {
                 if let Ok(r) = get("/metrics").await {
                     if let Ok(text) = r.text().await {
-                        state.server.set_metrics(server::parse_metrics(&text));
+                        let m = server::parse_metrics(&text);
+                        state.server.set_clients(server::parse_clients(&text));
+                        let backing_off = m.get("tachyon_nice_level").is_some_and(|l| *l > 0.0);
+                        state.server.set_metrics(m);
+                        let mut reasons = String::new();
+                        if backing_off
+                            && let Ok(r) = get("/nice").await
+                            && let Ok(v) = r.json::<serde_json::Value>().await
+                        {
+                            reasons = v["reasons"].as_str().unwrap_or("").to_string();
+                        }
+                        state.server.set_nice_reasons(reasons);
                     }
                 }
                 if phase == Phase::External {
@@ -1337,7 +1544,8 @@ pub async fn poll(app: AppHandle) {
                     state.server.set_external(alive.then(|| base.clone()));
                 }
             }
-            Phase::Stopped | Phase::Failed if !owned && tick % 3 == 0 => {
+            // Behind the front door the profile's address is this app's own.
+            Phase::Stopped | Phase::Failed if !owned && tick.is_multiple_of(3) && !front::door_open(&state) => {
                 if let Ok(r) = get("/health").await {
                     if r.status().is_success() {
                         state.server.set_external(Some(base.clone()));
@@ -1362,8 +1570,10 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
         (rose, hf::gb(g.growth()))
     };
     let owned = state.server.owns_process();
+    // In nice mode the server sheds and, at worst, exits by itself.
+    let nice = settings::switch_on(&cfg.profile(), "--nice");
     match rose {
-        Some(watch::Level::Critical) if cfg.memory_guard == "stop" && owned => {
+        Some(watch::Level::Critical) if cfg.memory_guard == "stop" && owned && !nice => {
             state.server.stop();
             alert(
                 app,

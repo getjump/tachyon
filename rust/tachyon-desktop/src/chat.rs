@@ -39,6 +39,8 @@ pub struct Stats {
     pub chunks: u64,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    /// Prompt tokens the prefix cache served.
+    pub cached_tokens: Option<u64>,
 }
 
 impl Stats {
@@ -58,7 +60,7 @@ impl Stats {
 #[derive(Debug, PartialEq)]
 pub enum Sse {
     Delta { content: String, reasoning: String },
-    Usage { prompt: Option<u64>, completion: Option<u64> },
+    Usage { prompt: Option<u64>, completion: Option<u64>, cached: Option<u64> },
     Error(String),
     Done,
     Skip,
@@ -79,7 +81,12 @@ pub fn parse_line(line: &str) -> Sse {
     let reasoning = d["reasoning_content"].as_str().or(d["reasoning"].as_str()).unwrap_or("").to_string();
     if content.is_empty() && reasoning.is_empty() {
         if v["usage"].is_object() {
-            return Sse::Usage { prompt: v["usage"]["prompt_tokens"].as_u64(), completion: v["usage"]["completion_tokens"].as_u64() };
+            let u = &v["usage"];
+            return Sse::Usage {
+                prompt: u["prompt_tokens"].as_u64(),
+                completion: u["completion_tokens"].as_u64(),
+                cached: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
+            };
         }
         return Sse::Skip;
     }
@@ -92,6 +99,7 @@ pub fn parse_line(line: &str) -> Sse {
 pub async fn stream(
     base: &str,
     key: &str,
+    client: &str,
     mut body: serde_json::Value,
     cancel: &AtomicBool,
     mut on_delta: impl FnMut(&str, &str),
@@ -103,6 +111,8 @@ pub async fn stream(
     let resp = reqwest::Client::new()
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(key)
+        // The server's per-client metrics keep this app's own traffic apart.
+        .header("x-tachyon-client", client)
         .json(&body)
         .timeout(Duration::from_secs(3600))
         .send()
@@ -131,9 +141,10 @@ pub async fn stream(
                     stats.chunks += 1;
                     on_delta(&content, &reasoning);
                 }
-                Sse::Usage { prompt, completion } => {
+                Sse::Usage { prompt, completion, cached } => {
                     stats.prompt_tokens = prompt.or(stats.prompt_tokens);
                     stats.completion_tokens = completion.or(stats.completion_tokens);
+                    stats.cached_tokens = cached.or(stats.cached_tokens);
                 }
                 Sse::Error(e) => return Err(e),
                 Sse::Done => return Ok(stats),
@@ -201,7 +212,7 @@ pub async fn chat_send(app: AppHandle, req: Request, on_event: Channel<Event>) -
         }
         state.touch();
         let t0 = Instant::now();
-        let stats = stream(&base, &key, body, &cancel, |c, r| {
+        let stats = stream(&base, &key, "chat", body, &cancel, |c, r| {
             send(Event::Delta { content: c.into(), reasoning: r.into() })
         })
         .await?;
@@ -278,8 +289,8 @@ mod tests {
             Sse::Delta { content: String::new(), reasoning: "hmm".into() }
         );
         assert_eq!(
-            parse_line(r#"data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7}}"#),
-            Sse::Usage { prompt: Some(5), completion: Some(7) }
+            parse_line(r#"data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}"#),
+            Sse::Usage { prompt: Some(5), completion: Some(7), cached: Some(3) }
         );
         assert_eq!(parse_line(r#"data: {"error":{"message":"boom"}}"#), Sse::Error("boom".into()));
     }

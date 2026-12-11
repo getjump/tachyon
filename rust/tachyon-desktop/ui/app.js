@@ -12,6 +12,7 @@ const errText = (e) => (typeof e === "string" ? e : e?.message || JSON.stringify
 if (/Mac/.test(navigator.platform || navigator.userAgent)) document.documentElement.classList.add("mac");
 
 const S = {
+  cpuNoticeSeen: localStorage.getItem("cpuNoticeSeen") === "1",
   page: "server",
   snap: null,
   schema: null,
@@ -196,10 +197,16 @@ function renderChrome() {
   const banner = $("#banner");
   let msg = "";
   if (s.remote) msg = `Connected to a remote server at ${esc(s.remote)}. Start and stop it on that machine.`;
-  else if (!s.system.engine_supported) msg = "The tachyon engine runs on Apple Silicon Macs. On this computer, download models, run the Mock profile to wire up clients, or connect to a Mac in Preferences.";
+  else if (!s.system.engine_supported && !S.cpuNoticeSeen) msg = `On this computer the model runs on the cpu backend: plain Rust on the CPU, much slower than on an Apple Silicon Mac. Or connect to a Mac in Preferences. <a data-act="dismiss-cpu">Got it</a>`;
   else if (!s.cli_found) msg = `tachyon-cli was not found${s.cli ? ` at ${esc(s.cli)}` : ""}. Build it with <code>cargo build --release -p tachyon-cli</code> or set its path in Preferences.`;
   banner.hidden = !msg;
   if (msg && banner.dataset.msg !== msg) { banner.innerHTML = msg; banner.dataset.msg = msg; }
+  if (!banner.dataset.wired) {
+    banner.dataset.wired = "1";
+    banner.addEventListener("click", (e) => {
+      if (e.target.closest("[data-act=dismiss-cpu]")) { S.cpuNoticeSeen = true; localStorage.setItem("cpuNoticeSeen", "1"); banner.hidden = true; }
+    });
+  }
   renderToasts();
 }
 
@@ -242,7 +249,7 @@ function spark(h, total) {
   const swapMax = Math.max(...h.map((s) => s.swap));
   return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Memory over the last hour">
     <path class="a" d="${line((s) => s.used)}"/>${swapMax > 1e8 ? `<path class="b" d="${line((s) => s.swap)}"/>` : ""}</svg>
-    <div class="row small faint"><span>${dur(h[h.length - 1].t - t0)} ago</span><span class="spacer"></span><span><i class="key a"></i>in use${swapMax > 1e8 ? ` <i class="key b"></i>swap` : ""}</span></div>`;
+    <div class="row small faint"><span>${dur(h[h.length - 1].t - t0)} ago</span><span class="spacer"></span><span><i class="legend-key a"></i>in use${swapMax > 1e8 ? ` <i class="legend-key b"></i>swap` : ""}</span></div>`;
 }
 
 function benchCard(live) {
@@ -250,12 +257,20 @@ function benchCard(live) {
   const rows = (S.bench || []).slice(-6).reverse();
   const tps = (v) => (v == null ? "-" : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${Math.round(v / 1e3)}k` : v >= 100 ? Math.round(v) : v.toFixed(1));
   const pre = (b, i) => (b.prefill[i] ? `${tps(b.prefill[i].tps)} <span class="faint">${(b.prefill[i].ttft_ms / 1000).toFixed(1)} s</span>` : "-");
+  const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v} ms`);
+  // Agent trace: the cold first turn, then the warm turns of the same conversation.
+  const agent = (b) => {
+    const a = b.agent;
+    if (!a) return "-";
+    const warm = a.warm_ttft_ms.length ? Math.max(...a.warm_ttft_ms) : null;
+    return `${ms(a.cold_ttft_ms)} <span class="faint">→</span> ${warm == null ? "-" : ms(warm)}${a.cached_ratio != null ? ` <span class="faint">${Math.round(a.cached_ratio * 100)}% cached</span>` : ""}`;
+  };
   return `<div class="card stack">
-    <div class="row"><h3>Benchmark</h3><span class="small muted">Prefill at 4k and 16k tokens, then 256 tokens of decode. Takes under a minute.</span><span class="spacer"></span>
+    <div class="row"><h3>Benchmark</h3><span class="small muted">Prefill at 4k and 16k tokens, 256 tokens of decode, then an agent trace: a 6k-token agent prompt over three turns, first token cold and warm. Takes about a minute.</span><span class="spacer"></span>
       <button class="btn" data-act="bench" ${r?.pending ? "disabled" : ""}>${r?.pending ? "Running..." : "Run"}</button></div>
     ${r?.pending ? `<div class="small muted">${esc(r.step || "")}</div>` : r?.error ? `<div class="small" style="color:var(--signal-err)">${esc(r.error)}</div>` : ""}
-    ${rows.length ? `<table class="bench"><thead><tr><th>When</th><th>Profile</th><th>Prefill 4k, tok/s</th><th>Prefill 16k, tok/s</th><th>Decode, tok/s</th></tr></thead><tbody>
-      ${rows.map((b) => `<tr><td>${new Date(b.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</td><td>${esc(b.profile)}</td><td class="mono">${pre(b, 0)}</td><td class="mono">${pre(b, 1)}</td><td class="mono">${tps(b.decode_tps)}</td></tr>`).join("")}
+    ${rows.length ? `<table class="bench"><thead><tr><th>When</th><th>Profile</th><th>Prefill 4k, tok/s</th><th>Prefill 16k, tok/s</th><th>Decode, tok/s</th><th title="Time to the first token: the first turn of an agent conversation (nothing cached), then the slowest later turn">Agent first token, cold → warm</th></tr></thead><tbody>
+      ${rows.map((b) => `<tr><td>${new Date(b.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</td><td>${esc(b.profile)}</td><td class="mono">${pre(b, 0)}</td><td class="mono">${pre(b, 1)}</td><td class="mono">${tps(b.decode_tps)}</td><td class="mono">${agent(b)}</td></tr>`).join("")}
       </tbody></table>` : `<div class="small faint">${live ? "No runs yet." : "No runs yet. The server starts for the run."}</div>`}
   </div>`;
 }
@@ -275,6 +290,7 @@ async function runBench() {
   serverPage.tick();
 }
 
+const url_of = (s) => (s.on_demand && s.client_url ? `${s.client_url}/v1` : `${s.server.base_url}/v1`);
 const serverPage = {
   el: $("#page-server"),
   show() {
@@ -287,7 +303,8 @@ const serverPage = {
     const v = s.server;
     const m = v.metrics || {};
     const running = ["ready", "starting", "stopping"].includes(v.phase);
-    const url = v.base_url ? `${v.base_url}/v1` : "";
+    // Behind the front door clients use its address, not the server's own port.
+    const url = s.on_demand && s.client_url ? `${s.client_url}/v1` : v.base_url ? `${v.base_url}/v1` : "";
     let title, sub;
     switch (v.phase) {
       case "ready":
@@ -312,6 +329,11 @@ const serverPage = {
         sub = `Something answers at <span class="mono selectable">${esc(url)}</span> that this app did not start. Agents can use it as is.`;
         break;
       default:
+        if (s.on_demand && v.phase === "stopped") {
+          title = "Starts on the first request";
+          sub = `Listening at <span class="mono selectable">${esc(url)}</span>. A request that needs the model loads it; health checks and model lists do not.`;
+          break;
+        }
         title = "The server is stopped";
         sub = S.profileView
           ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>`
@@ -332,6 +354,17 @@ const serverPage = {
     if (s.share_url) sub += `<br>Shared on the network at <span class="mono selectable">${esc(s.share_url)}</span>.`;
     const growth = s.swap_growth || 0;
     const guardChip = s.guard === "critical" ? `<span class="chip err">Swap +${gb(growth)}/min</span>` : s.guard === "warn" ? `<span class="chip warn">Swap +${gb(growth)}/min</span>` : "";
+    // Nice mode: 0 normal, 1 ease, 2 shed, 3 hold (tachyon_nice_level).
+    const NICE = [["ok", "Nice: normal", "Nice mode is on and nothing asks it to back off."],
+      ["warn", "Nice: easing", "Pausing between steps so other apps get GPU and CPU time."],
+      ["warn", "Nice: shedding", "Dropping caches so other apps get memory."],
+      ["err", "Nice: holding", "Waiting until memory frees up; requests are delayed."]];
+    const nl = live ? m.tachyon_nice_level : undefined;
+    const nice = nl != null && NICE[nl] ? `<span class="chip ${NICE[nl][0]}" title="${esc(NICE[nl][2] + (v.nice_reasons ? ` Why: ${v.nice_reasons}.` : ""))}">${NICE[nl][1]}</span>` : "";
+    if (!s.remote && Date.now() - (this.clientsAt || 0) > 3000) {
+      this.clientsAt = Date.now();
+      invoke("clients_get").then((c) => { S.clients = c; }).catch(() => {});
+    }
     if (Date.now() - (this.histAt || 0) > 10000) {
       this.histAt = Date.now();
       invoke("history_get").then((h) => { S.history = h; }).catch(() => {});
@@ -357,7 +390,7 @@ const serverPage = {
       </div>
       <div class="grid2">
         <div class="card stack">
-          <div class="row"><h3>Memory</h3>${guardChip}<span class="spacer"></span><span class="small muted mono">${gb(sys.mem_total - sys.mem_available)} of ${gb(sys.mem_total)} used</span></div>
+          <div class="row"><h3>Memory</h3>${guardChip}${nice}<span class="spacer"></span><span class="small muted mono">${gb(sys.mem_total - sys.mem_available)} of ${gb(sys.mem_total)} used</span></div>
           <div class="meter"><span class="model" style="width:${rssPct.toFixed(1)}%"></span><span class="used" style="width:${Math.max(0, usedPct - rssPct).toFixed(1)}%"></span></div>
           ${spark(S.history, sys.mem_total)}
           <div class="small muted">${sys.swap_used > 1e9 ? `Swap in use: <span class="mono">${gb(sys.swap_used)}</span>. Heavy swapping slows decoding; a memory budget avoids it.` : "No heavy swapping."}${s.lock_present ? " The model lock is held by another process." : ""}</div>
@@ -370,6 +403,7 @@ const serverPage = {
           </div>
         </div>
       </div>
+      ${clientsCard()}
       ${benchCard(live)}
       ${S.profileView && !s.remote ? `<div class="card stack">
         <div class="row"><h3>Command</h3><span class="spacer"></span>
@@ -379,15 +413,63 @@ const serverPage = {
     `);
   },
 };
+/* Clients: usage by the token or app a request comes from, tokens for the
+   network share, and pinned prefixes. */
+function clientsCard() {
+  const list = S.clients;
+  if (S.snap?.remote || !list) return "";
+  const num = (x) => (x == null ? "-" : x >= 1e6 ? `${(x / 1e6).toFixed(1)}M` : x >= 1e4 ? `${Math.round(x / 1e3)}k` : String(Math.round(x)));
+  const ago = (t) => { if (!t) return "-"; const d = Math.max(0, Math.round(Date.now() / 1000 - t)); return d < 60 ? "now" : `${dur(d)} ago`; };
+  const rows = list.map((c) => {
+    const st = c.stats || {};
+    const hit = st.prompt_tokens ? `${Math.round((st.cached_tokens * 100) / st.prompt_tokens)}%` : "-";
+    const pin = c.pinned
+      ? `<button class="btn ghost" data-act="client-pin" data-name="${esc(c.name)}" data-on="0" title="Stop loading this prompt after a start">Pinned</button>`
+      : `<button class="btn ghost" data-act="client-pin" data-name="${esc(c.name)}" data-on="1" ${c.can_pin ? "" : "disabled"} title="${c.can_pin ? "Load this client's last prompt into the prefix cache after every start" : "No request from it through Tachyon yet"}">Pin</button>`;
+    const tok = c.token
+      ? `<button class="btn icon ghost" data-act="client-copy" data-name="${esc(c.name)}" title="Copy its token">${ICON.copy}</button><button class="btn ghost danger" data-act="client-remove" data-name="${esc(c.name)}">Remove</button>`
+      : "";
+    return `<tr data-key="${esc(c.name)}"><td><div class="board-name">${esc(c.name)}${c.token ? `<span class="chip">token</span>` : ""}</div></td>
+      <td class="num mono">${num(st.requests)}${st.failed ? ` <span class="faint">(${num(st.failed)} failed)</span>` : ""}</td>
+      <td class="num mono">${num(st.prompt_tokens)}</td><td class="num mono">${hit}</td><td class="num mono">${num(st.output_tokens)}</td>
+      <td class="num mono">${st.ttft_ms ? `${Math.round(st.ttft_ms)} ms` : "-"}</td><td class="small muted">${ago(c.last_used)}</td>
+      <td><div class="row">${pin}${tok}</div></td></tr>`;
+  }).join("");
+  return `<div class="card stack">
+    <div class="row"><h3>Clients</h3><span class="spacer"></span>
+      <input id="client-name" placeholder="name, for example laptop" style="width:200px" spellcheck="false" autocomplete="off">
+      <button class="btn" data-act="client-add">Add client</button></div>
+    <div class="small muted">Requests count under the token they carry, else under the app that sends them. A client's token lets it in through Share on the network. Pin loads a client's last prompt into the prefix cache after every start, so its first request is fast.</div>
+    ${list.length ? `<div class="board-scroll"><table class="board"><thead><tr><th>Client</th><th class="num">Requests</th><th class="num">Prompt tokens</th><th class="num">Cached</th><th class="num">Output</th><th class="num">First token</th><th>Last</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : `<div class="small muted">No requests yet.</div>`}
+  </div>`;
+}
+
 serverPage.el.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b || b.disabled) return;
   const v = S.snap?.server;
+  const name = b.dataset.name;
+  const refreshClients = async () => { try { S.clients = await invoke("clients_get"); } catch {} serverPage.tick(); };
   switch (b.dataset.act) {
+    case "client-add": {
+      const input = $("#client-name");
+      const made = await run(() => invoke("client_add", { name: input.value }));
+      if (made) { input.value = ""; await copy(made.token); toast("info", `Made a token for ${made.name} and copied it.`); }
+      return refreshClients();
+    }
+    case "client-copy": return copy((S.clients || []).find((c) => c.name === name)?.token || "");
+    case "client-remove":
+      if (!(await ask({ title: `Remove ${name}?`, body: "Its token stops working at once.", ok: "Remove", danger: true }))) return;
+      await run(() => invoke("client_remove", { name }));
+      return refreshClients();
+    case "client-pin":
+      await run(() => invoke("client_pin", { name, on: b.dataset.on === "1" }), b.dataset.on === "1" ? `Pinned ${name}: its prompt loads after every start.` : undefined);
+      return refreshClients();
     case "start": return startServer(false);
     case "stop": return run(() => invoke("server_stop"));
     case "restart": return run(() => invoke("server_restart"));
-    case "copy-url": return copy(`${v.base_url}/v1`);
+    case "copy-url": return copy(url_of(S.snap));
     case "copy-cmd": return copy(S.profileView.command);
     case "logs": return go("logs");
     case "settings": return go("settings");
@@ -405,9 +487,14 @@ const modelsPage = {
   el: $("#page-models"),
   list: null,
   timer: 0,
+  tab: "mine",
   show() {
     if (!this.list) {
-      this.el.innerHTML = `<div id="model-list" class="stack"></div>
+      this.el.innerHTML = `<div class="seg" id="models-tabs"><button data-act="tab" data-tab="mine" class="on">My models</button><button data-act="tab" data-tab="best">Best open models</button></div>
+        <div id="tab-best" class="tabbody" hidden></div>
+        <div id="tab-mine" class="tabbody">
+        <div id="model-list" class="stack"></div>
+        <div id="found-list" class="stack"></div>
         <div class="card stack">
           <div class="row"><h3>Find a model on Hugging Face</h3><span class="spacer"></span><span class="small muted">tachyon serves Qwen4 MoE checkpoints in MLX 4-bit and DFlash drafts.</span></div>
           <form class="add-model" id="hub-form">
@@ -417,12 +504,42 @@ const modelsPage = {
           </form>
           <div id="hub-results" class="stack"></div>
         </div>
-        <div class="card stack" id="storage"></div>`;
+        <div class="card stack" id="storage"></div>
+        </div>`;
       this.list = $("#model-list", this.el);
       $("#hub-form").addEventListener("submit", (e) => { e.preventDefault(); this.search(e.target.q.value.trim()); });
     }
+    if (this.tab === "best") return this.board.show();
     this.refresh();
     this.storage();
+    this.found();
+  },
+  /** Checkpoints other apps downloaded that tachyon serves. */
+  async found() {
+    let list = [];
+    try { list = await invoke("caches_scan"); } catch { return; }
+    morph($("#found-list"), list.length ? `<div class="card stack">
+      <div class="row"><h3>Found on this computer</h3><span class="spacer"></span><span class="small muted">In the Hugging Face cache and LM Studio; used where they are, not copied.</span></div>
+      ${list.map((f) => `<div class="row" data-key="${esc(f.path)}"><b>${esc(f.repo)}</b><span class="chip">${esc(f.source)}</span>${f.complete ? "" : `<span class="chip warn">Incomplete</span>`}
+        ${f.bytes ? `<span class="mono small">${gb(f.bytes)}</span>` : ""}<span class="mono faint small selectable" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1">${esc(f.path)}</span>
+        <button class="btn" data-act="adopt-found" data-repo="${esc(f.repo)}" data-path="${esc(f.path)}" ${f.complete ? "" : "disabled"}>Add</button></div>`).join("")}
+    </div>` : "");
+  },
+  setTab(tab) {
+    this.tab = tab;
+    $$("#models-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+    $("#tab-mine").hidden = tab !== "mine";
+    $("#tab-best").hidden = tab !== "best";
+    this.show();
+  },
+  /** Finds MLX quants of a model from the leaderboard. */
+  findMlx(query) {
+    this.setTab("mine");
+    const f = $("#hub-form");
+    f.q.value = query;
+    f.kind.value = "auto";
+    f.scrollIntoView({ block: "center" });
+    this.search(query);
   },
   async storage() {
     let st;
@@ -475,7 +592,7 @@ const modelsPage = {
     }).join("") || `<div class="small faint">Nothing found.</div>`);
   },
   tick() {
-    if (Date.now() - this.timer > 1500) this.refresh();
+    if (this.tab === "mine" && Date.now() - this.timer > 1500) this.refresh();
   },
   async refresh() {
     this.timer = Date.now();
@@ -523,6 +640,9 @@ const modelsPage = {
             ${m.on_disk && m.status !== "missing" ? `<span>on disk <span class="mono">${gb(m.on_disk)}</span></span>` : ""}
             <span class="mono faint selectable">${esc(m.path)}</span>
           </div>
+          ${(m.found || []).map((f) => `<div class="row small"><span class="chip ${f.complete ? "ok" : "warn"}">${f.complete ? "Found" : "Found, incomplete"}</span><span class="muted">in the ${esc(f.source)}</span>
+            <span class="mono faint selectable" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${esc(f.path)}</span>
+            ${f.complete ? `<button class="btn" data-act="adopt" data-path="${esc(f.path)}" title="Use this folder as it is; nothing is copied">Use this copy</button>` : ""}</div>`).join("")}
         </div>
         <div class="actions">${primary}
           ${m.status !== "missing" ? `<button class="btn icon" data-act="reveal" title="Show in file manager">${ICON.folder}</button>` : ""}
@@ -536,11 +656,122 @@ const modelsPage = {
     morph(this.list, rows.join("") || `<div class="empty">No models.</div>`);
   },
 };
+/* Best open models: public benchmark results per open-weight model. */
+const BOARD_GROUPS = {
+  all: { label: "Overview", keys: ["aa_intelligence", "arena_text", "gpqa_diamond", "swe_bench_verified", "terminal_bench", "aime"] },
+  coding: { label: "Coding", keys: ["aa_coding", "swe_bench_verified", "aider_polyglot", "webdev_arena"] },
+  agentic: { label: "Agents", keys: ["aa_agentic", "terminal_bench"] },
+  reasoning: { label: "Reasoning", keys: ["aa_intelligence", "gpqa_diamond", "hle", "aime", "math_level_5", "livebench"] },
+  chat: { label: "Chat", keys: ["arena_text"] },
+};
+modelsPage.board = {
+  data: null,
+  loading: false,
+  error: "",
+  group: "all",
+  sort: "",
+  fits: false,
+  repo: false,
+  q: "",
+  limit: 50,
+  async show(refresh = false) {
+    const box = $("#tab-best");
+    if (!box.firstChild) {
+      box.innerHTML = `<div class="card stack">
+          <div class="row"><h3>Best open models</h3><span class="spacer"></span><span class="small muted" id="board-at"></span><button class="btn ghost" data-act="board-refresh">Refresh</button></div>
+          <div class="small muted">Open-weight models ranked by public benchmark results. Sources test different setups, so compare within a column, not across columns. A score is the best a model reached over its effort settings.</div>
+          <form class="row wrap board-filters" id="board-filters">
+            <div class="seg" id="board-groups">${Object.entries(BOARD_GROUPS).map(([k, g]) => `<button type="button" data-act="board-group" data-g="${k}" class="${k === this.group ? "on" : ""}">${g.label}</button>`).join("")}</div>
+            <label class="check"><input type="checkbox" name="fits"> Fits this computer at 4-bit</label>
+            <label class="check"><input type="checkbox" name="repo"> Weights on Hugging Face</label>
+            <span class="spacer"></span>
+            <input type="search" name="q" placeholder="Filter by name" autocomplete="off" spellcheck="false">
+          </form>
+          <div id="board-table"></div>
+        </div>
+        <div class="small faint" id="board-sources"></div>`;
+      $("#board-filters").addEventListener("input", (e) => {
+        const f = e.currentTarget;
+        Object.assign(this, { fits: f.fits.checked, repo: f.repo.checked, q: f.q.value.trim().toLowerCase(), limit: 50 });
+        this.render();
+      });
+      $("#board-filters").addEventListener("submit", (e) => e.preventDefault());
+    }
+    if (this.loading || (this.data && !refresh)) return this.render();
+    this.loading = true;
+    this.render();
+    try { this.data = await invoke("board_get", { refresh }); this.error = ""; } catch (e) { this.error = errText(e); }
+    this.loading = false;
+    this.render();
+  },
+  rows() {
+    const keys = BOARD_GROUPS[this.group].keys;
+    const sort = keys.includes(this.sort) ? this.sort : keys[0];
+    const rows = (this.data?.models || []).filter((m) =>
+      keys.some((k) => m.scores[k] != null)
+      && (!this.fits || m.fit === "fits" || m.fit === "budget")
+      && (!this.repo || m.hf)
+      && (!this.q || `${m.name} ${m.hf || ""} ${m.org}`.toLowerCase().includes(this.q)));
+    // Sorted by the chosen column; rows without it follow, by how many of the
+    // group's columns they have.
+    rows.sort((a, b) => {
+      const x = a.scores[sort], y = b.scores[sort];
+      if (x != null || y != null) return x == null ? 1 : y == null ? -1 : y - x;
+      return keys.filter((k) => b.scores[k] != null).length - keys.filter((k) => a.scores[k] != null).length;
+    });
+    return { keys, sort, rows };
+  },
+  render() {
+    if (!$("#board-table")) return;
+    const d = this.data;
+    $("#board-at").textContent = this.loading ? "Updating..." : d ? `Updated ${dur(Math.max(60, Date.now() / 1000 - d.at))} ago` : "";
+    if (!d) {
+      morph($("#board-table"), this.error ? `<div class="small" style="color:var(--signal-err)">${esc(this.error)}</div>` : `<div class="small muted">Loading benchmark results...</div>`);
+      return;
+    }
+    const metric = Object.fromEntries(d.metrics.map((m) => [m.key, m]));
+    const { keys, sort, rows } = this.rows();
+    const fmt = (m, v) => v == null ? `<span class="faint">-</span>` : m.unit === "%" ? v.toFixed(1) : Math.round(v);
+    const FIT = { fits: ["ok", "Fits"], budget: ["warn", "With a budget"], too_big: ["", "Too big"] };
+    const size = (m) => m.params_b == null ? "" : `${m.params_b >= 1000 ? `${+(m.params_b / 1000).toFixed(1)}T` : `${+m.params_b.toFixed(1)}B`}${m.active_b ? ` · A${+m.active_b.toFixed(1)}B` : ""}`;
+    const head = `<tr><th>#</th><th>Model</th><th>Size</th><th></th>${keys.map((k) => `<th class="num"><a data-act="board-sort" data-k="${k}" class="${k === sort ? "on" : ""}" title="${esc(`${metric[k].label}: ${metric[k].source}`)}">${esc(metric[k].label)}${k === sort ? " ↓" : ""}</a></th>`).join("")}<th></th></tr>`;
+    const body = rows.slice(0, this.limit).map((m, i) => {
+      const fit = FIT[m.fit];
+      return `<tr data-key="${esc(m.key)}">
+        <td class="faint mono">${i + 1}</td>
+        <td><div class="board-name">${m.hf ? `<a data-act="board-open" data-k="${esc(m.key)}">${esc(m.name)}</a>` : esc(m.name)}${m.serves ? ` <span class="chip accent" title="A Qwen4 MoE model: tachyon serves its MLX 4-bit quants.">tachyon</span>` : ""}</div>
+          <div class="small faint board-sub" title="${esc([m.hf || m.org, m.license && `License: ${m.license}`].filter(Boolean).join("\n"))}">${esc(m.hf || m.org || "")}</div></td>
+        <td class="mono small">${size(m)}</td>
+        <td>${fit ? `<span class="chip ${fit[0]}" title="Estimated from the parameter count at 4-bit.">${fit[1]}</span>` : ""}</td>
+        ${keys.map((k) => `<td class="num mono${k === sort ? " on" : ""}">${fmt(metric[k], m.scores[k])}</td>`).join("")}
+        <td><button class="btn ghost" data-act="board-find" data-k="${esc(m.key)}" title="Search Hugging Face for MLX weights of this model">MLX</button></td>
+      </tr>`;
+    }).join("");
+    morph($("#board-table"), rows.length
+      ? `<div class="board-scroll"><table class="board"><thead>${head}</thead><tbody>${body}</tbody></table></div>
+         ${rows.length > this.limit ? `<div class="row"><button class="btn ghost" data-act="board-more">Show all ${rows.length}</button></div>` : ""}`
+      : `<div class="small faint">No models match.</div>`);
+    morph($("#board-sources"), `Sources: ${d.sources.map((s) => `<a data-act="board-src" data-url="${esc(s.url)}">${esc(s.name)}</a> (${esc(s.license)}, ${s.rows} results${s.error ? `, <span style="color:var(--signal-warn)" title="${esc(s.error)}">last update failed</span>` : ""})`).join("; ")}.`);
+  },
+};
 modelsPage.el.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b || b.disabled) return;
   const r = modelsPage.results?.[Number(b.dataset.i)];
+  const bd = modelsPage.board;
+  const bm = b.dataset.k && bd.data?.models.find((m) => m.key === b.dataset.k);
   switch (b.dataset.act) {
+    case "tab": return modelsPage.setTab(b.dataset.tab);
+    case "board-refresh": return bd.show(true);
+    case "board-group":
+      bd.group = b.dataset.g;
+      $$("#board-groups button").forEach((x) => x.classList.toggle("on", x === b));
+      return bd.render();
+    case "board-sort": bd.sort = b.dataset.k; return bd.render();
+    case "board-more": bd.limit = Infinity; return bd.render();
+    case "board-open": return bm && run(() => invoke("open_url", { url: `https://huggingface.co/${bm.hf}` }));
+    case "board-find": return bm && modelsPage.findMlx(bm.hf ? bm.hf.split("/")[1] : bm.name);
+    case "board-src": return run(() => invoke("open_url", { url: b.dataset.url }));
     case "hub-probe": return modelsPage.probe(r);
     case "hub-open": return run(() => invoke("open_url", { url: `https://huggingface.co/${r.id}` }));
     case "hub-add": {
@@ -559,6 +790,10 @@ modelsPage.el.addEventListener("click", async (e) => {
       return;
     }
     case "reveal-path": return run(() => invoke("reveal", { path: b.dataset.path }));
+    case "adopt-found":
+      await run(() => invoke("model_adopt", { repo: b.dataset.repo, path: b.dataset.path }), `Added ${b.dataset.repo}; Serve this uses it where it is.`);
+      modelsPage.refresh();
+      return modelsPage.found();
   }
   const id = b.closest("[data-id]")?.dataset.id;
   const m = S.models?.find((x) => x.id === id);
@@ -568,6 +803,7 @@ modelsPage.el.addEventListener("click", async (e) => {
     case "cancel": await run(() => invoke("model_cancel", { id }), "Download paused. Resume continues where it stopped."); break;
     case "dismiss": await run(() => invoke("model_dismiss", { id })); break;
     case "use": await run(() => invoke("model_use", { id })); break;
+    case "adopt": await run(() => invoke("model_adopt", { repo: m.repo, path: b.dataset.path }), "Using that copy where it is."); break;
     case "reveal": await run(() => invoke("reveal", { path: m.path })); break;
     case "hf": await run(() => invoke("open_url", { url: `https://huggingface.co/${m.repo}` })); break;
     case "locate": {
@@ -678,6 +914,16 @@ const settingsPage = {
       box.classList.toggle("warn", issue && !issue.error);
       row.classList.toggle("field-error", !!issue?.error);
       row.classList.toggle("changed", (S.draft[key] ?? "") !== (S.saved[key] ?? ""));
+      // The budget row also says what speed to expect.
+      box.classList.remove("info");
+      if (key === "TACHYON_MEM_BUDGET" && !issue && pv.speed) {
+        const sp = pv.speed;
+        box.hidden = false;
+        box.classList.add("info");
+        box.textContent = sp.high > 0
+          ? `Expect about ${sp.low.toFixed(0)}-${sp.high.toFixed(0)} tok/s decoding (${sp.note}; from measurements of Qwen4 35B-A3B on an Apple Silicon Mac).`
+          : `Expect no useful speed: ${sp.note}.`;
+      }
     }
   },
 };
@@ -1048,7 +1294,8 @@ const prefsPage = {
       <div class="card"><h3>Server</h3>
         ${row("tachyon-cli", "The server binary. Empty: found next to this app, in a target/release build or on PATH.", text("binary", p.binary, p.binary_resolved || "not found"))}
         ${row("Start with Tachyon", "Starts the server when the app starts.", sw("start_server_on_launch", p.start_server_on_launch))}
-        ${row("Stop when idle", "Frees the model's memory after a stretch without requests. The chat and agent launches start it again.", select("idle_stop_min", p.idle_stop_min, [[0, "Never"], [15, "After 15 min"], [30, "After 30 min"], [60, "After 1 hour"], [120, "After 2 hours"], [240, "After 4 hours"]]))}
+        ${row("Start on the first request", `Tachyon listens at the server's address and loads the model when a request needs it; with Stop when idle it unloads again.${p.on_demand_error ? ` <span style="color:var(--signal-err)">${esc(p.on_demand_error)}</span>` : ""}`, sw("on_demand", p.on_demand))}
+        ${row("Stop when idle", "Frees the model's memory after a stretch without requests. The chat, agent launches and, with Start on the first request, any request start it again.", select("idle_stop_min", p.idle_stop_min, [[0, "Never"], [15, "After 15 min"], [30, "After 30 min"], [60, "After 1 hour"], [120, "After 2 hours"], [240, "After 4 hours"]]))}
         ${row("Memory guard", "Watches swap while the server runs: swap growing by gigabytes a minute comes before a stalled computer.", select("memory_guard", p.memory_guard, [["warn", "Warn me"], ["stop", "Warn and stop the server"], ["off", "Off"]]))}
         ${row("Stop the server on quit", "Quitting the app stops a server it started.", sw("stop_on_quit", p.stop_on_quit))}
       </div>
@@ -1113,7 +1360,7 @@ prefsPage.el.addEventListener("submit", async (e) => {
   const prefs = {
     binary: f.binary.value, models_dir: f.models_dir.value, hf_endpoint: f.hf_endpoint.value, remote_url: f.remote_url.value,
     stop_on_quit: f.stop_on_quit.checked, start_server_on_launch: f.start_server_on_launch.checked,
-    idle_stop_min: Number(f.idle_stop_min.value), memory_guard: f.memory_guard.value,
+    idle_stop_min: Number(f.idle_stop_min.value), memory_guard: f.memory_guard.value, on_demand: f.on_demand.checked,
     quick_shortcut: f.quick_shortcut.value, chat_save: f.chat_save.checked,
   };
   if (f.hf_token.value) prefs.hf_token = f.hf_token.value;

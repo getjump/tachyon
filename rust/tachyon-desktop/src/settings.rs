@@ -29,6 +29,8 @@ pub struct Setting {
 }
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:9000";
+/// `mlx` on Apple Silicon Macs, the plain-Rust `cpu` backend elsewhere.
+pub const DEFAULT_BACKEND: &str = if crate::sys::ENGINE_SUPPORTED { "mlx" } else { "cpu" };
 pub const DEFAULT_MODEL_ID: &str = "qwen4-35b";
 
 const fn s(
@@ -62,8 +64,8 @@ pub static SCHEMA: &[Setting] = &[
       "HOST:PORT the server listens on. Use 0.0.0.0 only on a trusted network."),
     s("--model-id", "Server", "Model id", Ty::Text, DEFAULT_MODEL_ID,
       "Id served in /v1/models; clients must send exactly this id."),
-    s("--backend", "Server", "Backend", Ty::Choice { options: &["mlx", "mock"] }, "mlx",
-      "mlx runs the model; mock answers without a model, for wiring up clients."),
+    s("--backend", "Server", "Backend", Ty::Choice { options: &["mlx", "cpu", "mock"] }, DEFAULT_BACKEND,
+      "mlx runs the model on the Apple GPU; cpu runs it in plain Rust on any OS and CPU, much slower; mock answers without a model, for wiring up clients."),
     s("--reasoning", "Server", "Reasoning in Chat Completions", Ty::Choice { options: &["inline", "field", "hidden"] }, "inline",
       "inline: inside think tags in content; field: reasoning_content; hidden: dropped."),
 
@@ -100,6 +102,24 @@ pub static SCHEMA: &[Setting] = &[
       "MLX command-buffer size cap.")),
     adv(s("MLX_MAX_OPS_PER_BUFFER", "Memory", "Command buffer op cap", Ty::Int { min: 1, max: 1 << 16 }, "60",
       "MLX command-buffer op cap.")),
+
+    s("--nice", "Nice mode", "Share the computer", Ty::Switch, "",
+      "Back off when other apps need memory, GPU or disk: pause between steps, drop caches, wait under pressure. Under critical memory the server exits and gives its memory back."),
+    s("TACHYON_NICE_SHARE", "Nice mode", "Share of memory", Ty::Float { min: 0.05 }, "0.5",
+      "Share of physical memory the server should stay under before it drops caches."),
+    adv(s("TACHYON_NICE_HOLD_S", "Nice mode", "Longest wait per request, s", Ty::Int { min: 0, max: 3600 }, "60",
+      "How long a request may wait while memory is short.")),
+    adv(s("TACHYON_NICE_CALM_S", "Nice mode", "Calm period, s", Ty::Int { min: 1, max: 600 }, "5",
+      "Seconds of calm before the server steps back up one level.")),
+    adv(s("TACHYON_NICE_EXIT_S", "Nice mode", "Exit under critical memory, s", Ty::Text, "5",
+      "Seconds of critical memory before the server exits to free its memory; off never exits.")),
+    adv(s("TACHYON_NICE_GPU_PRIORITY", "Nice mode", "GPU queue priority", Ty::Text, "2",
+      "Metal queue priority of the server's GPU work (1 is the default); off leaves it.")),
+
+    adv(s("RAYON_NUM_THREADS", "CPU backend", "Threads", Ty::Int { min: 1, max: 1024 }, "",
+      "Worker threads of the cpu backend; default: all cores.")),
+    adv(s("TACHYON_PORTABLE_CHUNK", "CPU backend", "Prefill chunk, tokens", Ty::Int { min: 1, max: 1 << 20 }, "256",
+      "Prompt tokens the cpu backend prefills at a time.")),
 
     s("TACHYON_PREFIX", "Prefix cache", "Prefix reuse", Ty::Toggle, "1",
       "A prompt that extends an earlier one restores a snapshot and prefills only the new tokens."),
@@ -181,7 +201,7 @@ pub fn model_id(p: &Profile) -> String {
 }
 
 pub fn backend(p: &Profile) -> String {
-    value(p, "--backend").unwrap_or("mlx").to_string()
+    value(p, "--backend").unwrap_or(DEFAULT_BACKEND).to_string()
 }
 
 pub fn switch_on(p: &Profile, key: &str) -> bool {
@@ -240,6 +260,17 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
             }
             Ty::Text | Ty::Secret | Ty::List => {}
         }
+    }
+    for key in ["TACHYON_NICE_EXIT_S", "TACHYON_NICE_GPU_PRIORITY"] {
+        if let Some(v) = value(p, key)
+            && v != "off"
+            && v.parse::<u32>().is_err()
+        {
+            out.push(issue(key, true, "must be a whole number or off"));
+        }
+    }
+    if backend(p) == "mlx" && !crate::sys::ENGINE_SUPPORTED {
+        out.push(issue("--backend", true, "mlx needs an Apple Silicon Mac; use cpu on this computer"));
     }
     if let Some(w) = value(p, "TACHYON_WIRED_MB") {
         if w != "max" && w.parse::<u64>().is_err() {
@@ -403,6 +434,24 @@ mod tests {
     }
 
     #[test]
+    fn nice_mode_is_a_flag_with_checked_values() {
+        let p = profile(&[("--nice", "1"), ("TACHYON_NICE_EXIT_S", "off"), ("TACHYON_NICE_SHARE", "0.4")]);
+        let l = compose(&p, Some("/m/qwen"));
+        assert!(l.args.iter().any(|a| a == "--nice"));
+        assert!(l.env.contains(&("TACHYON_NICE_EXIT_S".into(), "off".into())));
+        assert!(validate(&p).iter().all(|i| !i.error));
+        let bad = profile(&[("TACHYON_NICE_GPU_PRIORITY", "high")]);
+        assert!(validate(&bad).iter().any(|i| i.key == "TACHYON_NICE_GPU_PRIORITY" && i.error));
+    }
+
+    #[test]
+    fn cpu_backend_gets_the_checkpoint() {
+        let l = compose(&profile(&[("--backend", "cpu")]), Some("/m/qwen"));
+        assert!(l.args.windows(2).any(|w| w == ["--backend", "cpu"]));
+        assert!(l.args.windows(2).any(|w| w == ["--model", "/m/qwen"]));
+    }
+
+    #[test]
     fn mock_backend_never_gets_a_checkpoint() {
         let l = compose(&profile(&[("--backend", "mock")]), Some("/m/qwen"));
         assert!(!l.args.contains(&"--model".to_string()));
@@ -493,7 +542,8 @@ mod tests {
         }
         let missing: Vec<_> = SCHEMA
             .iter()
-            .filter(|x| !x.key.starts_with("MLX_"))
+            // Read by the MLX and rayon libraries, not by tachyon's sources.
+            .filter(|x| !x.key.starts_with("MLX_") && !x.key.starts_with("RAYON_"))
             .filter(|x| !text.contains(&format!("\"{}\"", x.key)))
             .map(|x| x.key)
             .collect();

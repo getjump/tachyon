@@ -1,7 +1,10 @@
 //! A short benchmark against the running server: prefill at about 4k and 16k
-//! tokens (time to the first token) and 256 tokens of decode. Prompts start
-//! with a random tag, so the prefix cache cannot answer them. Results are
-//! kept per profile in `bench.json` in the app data folder.
+//! tokens (time to the first token), 256 tokens of decode, and an agent
+//! trace: a coding-agent system prompt with tool definitions and code, then
+//! three turns of one conversation, the way an agent sends them. Its first
+//! turn is cold; the later ones show what the prefix cache saves. Prompts
+//! start with a random tag, so the cache cannot answer from an earlier run.
+//! Results are kept per profile in `bench.json` in the app data folder.
 
 use crate::app::App;
 use crate::chat;
@@ -20,6 +23,21 @@ pub struct Result {
     pub prefill: Vec<Prefill>,
     pub decode_tps: Option<f64>,
     pub decode_tokens: u64,
+    #[serde(default)]
+    pub agent: Option<Agent>,
+}
+
+/// Time to the first token over the turns of one agent conversation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Agent {
+    /// Prompt tokens of the first turn.
+    pub tokens: u64,
+    /// First turn: nothing cached.
+    pub cold_ttft_ms: u64,
+    /// The later turns, in order.
+    pub warm_ttft_ms: Vec<u64>,
+    /// Cached over prompt tokens of the last turn, when the server reports it.
+    pub cached_ratio: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +67,79 @@ pub fn filler(tokens: usize, tag: &str) -> String {
     out
 }
 
+/// About `tokens` tokens of a coding agent's system prompt: rules, tool
+/// definitions and source files, behind a tag that differs from run to run.
+pub fn agent_prompt(tokens: usize, tag: &str) -> String {
+    let mut out = format!(
+        "[{tag}] You are a coding agent working in a Rust repository. Read files before editing them, \
+         keep changes small, run the tests after every change and report what you did.\n\n# Tools\n"
+    );
+    for (name, what) in [
+        ("read_file", "Read a file. Arguments: path, offset, limit."),
+        ("edit_file", "Replace exact text in a file. Arguments: path, old_text, new_text."),
+        ("run", "Run a shell command in the repository. Arguments: command, timeout_s."),
+        ("search", "Search the repository with a regular expression. Arguments: pattern, glob."),
+    ] {
+        out.push_str(&format!(
+            "{{\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"description\":\"{what}\",\"parameters\":{{\"type\":\"object\"}}}}}}\n"
+        ));
+    }
+    out.push_str("\n# Files\n");
+    let mut i = 0usize;
+    while out.len() / 4 < tokens {
+        if i.is_multiple_of(12) {
+            out.push_str(&format!("\n// file: src/module_{}.rs\n", i / 12));
+        }
+        out.push_str(&format!(
+            "/// Returns the {i}th step of the schedule, or None past the end.\npub fn step_{i}(xs: &[u32], k: usize) -> Option<u32> {{\n    let v = xs.get(k.checked_add({})?)?;\n    Some(v.wrapping_mul({}) ^ {})\n}}\n",
+            i % 7,
+            i % 31 + 3,
+            i * 17 % 1000
+        ));
+        i += 1;
+    }
+    out
+}
+
+/// Three turns of one conversation over the agent prompt, 32 tokens each.
+async fn agent_trace(base: &str, key: &str, model: &str, tag: &str, state: &App, never: &AtomicBool) -> std::result::Result<Agent, String> {
+    let mut messages = vec![serde_json::json!({ "role": "system", "content": agent_prompt(6000, tag) })];
+    let mut out = Agent::default();
+    for (t, q) in [
+        "List three functions defined above and what they return, briefly.",
+        "Pick one of them and point out a possible edge case.",
+        "Summarize that edge case in one sentence.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        messages.push(serde_json::json!({ "role": "user", "content": q }));
+        let body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": 32,
+            "temperature": 0,
+            "reasoning_effort": "none",
+        });
+        state.touch();
+        let mut text = String::new();
+        let s = chat::stream(base, key, "bench", body, never, |c, _| text.push_str(c)).await?;
+        let ttft = s.ttft.ok_or("the server sent no token")?.as_millis() as u64;
+        if t == 0 {
+            out.tokens = s.prompt_tokens.unwrap_or(0);
+            out.cold_ttft_ms = ttft;
+        } else {
+            out.warm_ttft_ms.push(ttft);
+            out.cached_ratio = match (s.cached_tokens, s.prompt_tokens) {
+                (Some(c), Some(p)) if p > 0 => Some(c as f64 / p as f64),
+                _ => None,
+            };
+        }
+        messages.push(serde_json::json!({ "role": "assistant", "content": text }));
+    }
+    Ok(out)
+}
+
 fn path(app: &AppHandle) -> std::path::PathBuf {
     app.state::<App>().data_dir.join("bench.json")
 }
@@ -75,20 +166,23 @@ pub async fn bench_run(app: AppHandle, on_event: Channel<Event>) -> std::result:
     let send = |e: Event| {
         let _ = on_event.send(e);
     };
-    let out = run(&app, &send).await;
-    match out {
-        Ok(result) => {
-            let mut all = load(&app);
-            all.push(result.clone());
-            if all.len() > KEEP {
-                all.drain(..all.len() - KEEP);
-            }
-            let _ = crate::config::write_private(&path(&app), &serde_json::to_vec_pretty(&all).unwrap());
-            send(Event::Done { result });
-        }
+    match run_and_keep(&app, &send).await {
+        Ok(result) => send(Event::Done { result }),
         Err(message) => send(Event::Error { message }),
     }
     Ok(())
+}
+
+/// Runs the benchmark and keeps the result with the last runs.
+pub async fn run_and_keep(app: &AppHandle, send: &(dyn Fn(Event) + Send + Sync)) -> std::result::Result<Result, String> {
+    let result = run(app, &send).await?;
+    let mut all = load(app);
+    all.push(result.clone());
+    if all.len() > KEEP {
+        all.drain(..all.len() - KEEP);
+    }
+    let _ = crate::config::write_private(&path(app), &serde_json::to_vec_pretty(&all).unwrap());
+    Ok(result)
 }
 
 async fn run(app: &AppHandle, send: &impl Fn(Event)) -> std::result::Result<Result, String> {
@@ -113,7 +207,7 @@ async fn run(app: &AppHandle, send: &impl Fn(Event)) -> std::result::Result<Resu
             "reasoning_effort": "none",
         });
         state.touch();
-        let s = chat::stream(&base, &key, body, &never, |_, _| {}).await?;
+        let s = chat::stream(&base, &key, "bench", body, &never, |_, _| {}).await?;
         let ttft = s.ttft.ok_or("the server sent no token")?;
         let tokens = s.prompt_tokens.unwrap_or((size as u64) * 9 / 10);
         result.prefill.push(Prefill {
@@ -131,16 +225,27 @@ async fn run(app: &AppHandle, send: &impl Fn(Event)) -> std::result::Result<Resu
         "reasoning_effort": "none",
     });
     state.touch();
-    let s = chat::stream(&base, &key, body, &never, |_, _| {}).await?;
+    let s = chat::stream(&base, &key, "bench", body, &never, |_, _| {}).await?;
     state.touch();
     result.decode_tps = s.decode_tps();
     result.decode_tokens = s.tokens();
+    send(Event::Step { text: "Agent trace: three turns of one conversation...".into() });
+    result.agent = Some(agent_trace(&base, &key, &model, &format!("{tag}-a"), &state, &never).await?);
+    state.touch();
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_prompt_carries_tools_and_code() {
+        let p = agent_prompt(6000, "t1");
+        assert!(p.starts_with("[t1] You are a coding agent"));
+        assert!(p.contains("\"name\":\"edit_file\"") && p.contains("pub fn step_0("));
+        assert!((24_000..25_000).contains(&p.len()), "{}", p.len());
+    }
 
     #[test]
     fn filler_is_about_the_size_asked_and_tagged() {
