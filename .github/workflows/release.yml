@@ -5,6 +5,12 @@
 # target, checks that each packaged binary starts, attaches the archives with
 # SHA256SUMS and build-provenance attestations, and leaves the release as a
 # draft: a maintainer reviews the notes and publishes it.
+#
+# Supply chain: no job here restores a cache, so nothing a pull request wrote
+# into the Actions cache can reach a release binary. Only the publish job can
+# write to the repository, and it runs in the `release` environment, which
+# deploys only from v* tags (and a tag ruleset lets only maintainers create
+# them).
 name: release
 
 on:
@@ -130,6 +136,7 @@ jobs:
     name: draft the release
     needs: [version, build]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
       id-token: write

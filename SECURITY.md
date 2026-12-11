@@ -14,5 +14,19 @@ one machine:
   you trust as much as yourself.
 - Steering tools read vector files only from `TACHYON_MCP_DATA_DIR`.
 
+## Releases and CI
+
+- Release archives are built by the release workflow from a `v*` tag, never
+  on a developer machine. Each release lists `SHA256SUMS` and carries a
+  build-provenance attestation:
+  `gh attestation verify <archive> --repo getjump/tachyon`.
+- Workflows get a read-only token unless a job needs more, pin every action
+  to a commit, and give pull requests from forks no secrets; their runs wait
+  for a maintainer's approval. Release jobs restore no caches. The only
+  secret, the coding agent's token, is readable only by jobs that run on
+  main.
+
+## Reporting
+
 Report vulnerabilities privately through the repository's security advisory
-form rather than in a public issue.
+form (Security, then "Report a vulnerability") rather than in a public issue.
