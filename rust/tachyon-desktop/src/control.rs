@@ -17,7 +17,8 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-pub const IDENTIFIER: &str = "dev.tachyon.desktop";
+pub const IDENTIFIER: &str = "me.getjump.tachyon";
+const LEGACY_IDENTIFIER: &str = "dev.tachyon.desktop";
 const FILE: &str = "control.json";
 
 pub const COMMANDS: &[&str] = &["status", "start", "stop", "restart", "clients", "bench", "agents", "quit"];
@@ -42,6 +43,18 @@ The Tachyon app must be running (macOS: open -a Tachyon --args --hidden).";
 /// The data folder the app uses, as Tauri derives it.
 pub fn data_dir() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join(IDENTIFIER))
+}
+
+pub fn migrate_legacy_dirs() {
+    for base in [dirs::data_dir(), dirs::config_dir()].into_iter().flatten() {
+        let (old, new) = (base.join(LEGACY_IDENTIFIER), base.join(IDENTIFIER));
+        if old.is_dir()
+            && !new.exists()
+            && let Err(e) = std::fs::rename(&old, &new)
+        {
+            eprintln!("tachyon: could not move {} to {}: {e}", old.display(), new.display());
+        }
+    }
 }
 
 /// Listens for commands; called once at startup.

@@ -19,7 +19,8 @@ A small tray app for macOS, Windows and Linux that downloads models, configures 
 - Mesh: Settings, Mesh splits the model across this computer and others running `tachyon-cli worker` or `tachyon-worker`. List the workers, generate a token and copy it to them, and move one slider from speed (keep every layer that fits here; the workers stay idle while the model fits) to save memory (keep as few layers here as the workers can take). The app passes `--mesh`, `--mesh-balance` and `TACHYON_MESH_TOKEN` (in the environment, masked in the preview) and skips its memory check, since the head plans to its own budget; the plan shows in the server log.
 - Agents: opens Claude Code, Codex, OpenCode, omp or Aider in a terminal with environment variables pointed at the local server, without changing their configs. Make default writes the server into the agent's own config (`~/.claude/settings.json`, `$CODEX_HOME/config.toml`, `opencode.json`) after a confirmation, keeps a `.before-tachyon` copy, leaves the file readable only by its owner (it can hold an API key) and records the values it replaced; Disconnect puts them back. Add to Tern registers omp and Claude Code as ACP agents in Tern; `tachyon-desktop agents --json` prints the same agents for any other ACP host (see `docs/API.md`, "Desktop app"). Snippets for editors and MCP clients.
 - Share on the network: an optional proxy on all interfaces (default port 9001) that accepts requests with the share token or a client token as `Authorization: Bearer` or `x-api-key` and passes them to the server, which stays on loopback. Each request gets a connection of its own, so each one is checked. It announces itself over mDNS as `_tachyon._tcp` under its own host name (`tachyon-<host>.local`), so it never claims the computer's name. Preferences shows the URL, the token and a QR code; Find lists other shared servers for the Remote server setting.
-- Updates: with a release channel built in, a daily check of the latest GitHub release and a notice when it is newer.
+- Engine: the app does not carry the engine. It runs the `tachyon-cli` it finds (see Build and run); when there is none, Preferences, Engine downloads the engine archive of the app's own version from the release, checks its signature against the release key built into the app and keeps it in the app data folder (`engine/VERSION`). After an app update the same button brings the engine to the new version.
+- Updates: with a release channel built in, a daily check of the latest GitHub release and a notice when it is newer. A build that also carries the release key installs the update in place (Tauri updater: it stops a server the app started, installs and restarts); other builds link to the release page.
 
 The MLX engine runs on Apple Silicon Macs. On other systems the profiles use the `cpu` backend, the plain-Rust engine of a `tachyon-cli` built with `--features portable`; the app checks with `tachyon-cli probe` that the build has the chosen backend before it starts it. The cpu backend maps the checkpoint instead of loading it, so a checkpoint larger than memory starts without a memory check and reads the part that does not fit from disk on every token; the Models page marks such models "Reads from disk". The Mock profile and a server on another computer (Preferences, Remote server) work everywhere.
 
@@ -32,7 +33,7 @@ cd tachyon-desktop
 cargo run
 ```
 
-`cargo run -- --hidden` starts in the tray without opening the window; Open at login registers the app with that flag. The app finds `tachyon-cli` next to its own executable, in `../target/release`, on `PATH`, or at the path set in Preferences.
+`cargo run -- --hidden` starts in the tray without opening the window; Open at login registers the app with that flag. The app finds `tachyon-cli` at the path set in Preferences, in `$TACHYON_CLI`, next to its own executable, in `../target/release`, in the engine it installed, or on `PATH` (the login shell's, plus `~/.local/bin` and, on macOS, Homebrew's folders).
 
 ## From a terminal
 
@@ -83,7 +84,7 @@ Preferences are in `config.json` (see below); a key that is missing takes its de
 
 Open at login is kept by the OS (a LaunchAgent on macOS), not in the config.
 
-`TACHYON_RELEASES_REPO=owner/name`, set at build time or at run time, names the GitHub repository the update check reads; without it the build has no release channel and makes no update requests.
+`TACHYON_RELEASES_REPO=owner/name`, set at build time or at run time, names the GitHub repository the update check reads; without it the build has no release channel and makes no update requests. `TACHYON_UPDATE_PUBKEY`, set at build time only, is the release key (the public key of `cargo tauri signer generate`, as printed); with it the app installs updates in place and can download the engine, and both refuse anything the key did not sign. Release builds set both.
 
 ## Test
 
@@ -114,10 +115,11 @@ cargo test
 | `src/caches.rs` | copies in the Hugging Face cache and LM Studio |
 | `src/board.rs` | the best open models table: sources, join, fit |
 | `src/storage.rs` | disk use of models and prefix snapshots |
-| `src/update.rs` | release check |
+| `src/update.rs` | release check and in-place updates |
+| `src/engine.rs` | engine download: release archive, signature check, unpack |
 | `src/tray.rs` | tray icon and menu |
 | `src/app.rs` | commands for the UI, start preflight, poll loop |
 | `ui/` | the window: `tokens.css` (brand tokens), `app.css`, `app.js`; `chat-core.js` (streaming, Markdown) shared with the quick prompt (`quick.html`, `quick.js`, `quick.css`) |
 | `brand/` | logo sources; `brand/render.sh` renders `icons/` (needs `rsvg-convert`, and `iconutil` on macOS) |
 
-Config is stored in the OS config directory (`dev.tachyon.desktop/config.json`, mode 0600 on Unix); agent profiles that need a directory go in the app data directory.
+Config is stored in the OS config directory (`me.getjump.tachyon/config.json`, mode 0600 on Unix; builds before 0.1 used `dev.tachyon.desktop`, and the app moves that folder on first start); agent profiles that need a directory go in the app data directory.

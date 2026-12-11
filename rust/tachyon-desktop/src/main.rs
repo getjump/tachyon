@@ -13,6 +13,7 @@ mod connect;
 mod control;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_entry;
+mod engine;
 mod front;
 mod gate;
 mod hf;
@@ -90,7 +91,14 @@ fn main() {
         desktop_entry::ensure_here();
     }
     let start_hidden = std::env::args().any(|a| a == "--hidden");
-    let app = tauri::Builder::default()
+    control::migrate_legacy_dirs();
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = match update::pubkey() {
+        Some(key) => builder.plugin(tauri_plugin_updater::Builder::new().pubkey(key).build()),
+        None => builder,
+    };
+    let app = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }))
@@ -147,6 +155,9 @@ fn main() {
             app::client_pin,
             app::share_discover,
             app::update_check,
+            update::update_install,
+            engine::engine_get,
+            engine::engine_install,
             app::history_get,
             app::autostart_set,
             chat::chat_send,
