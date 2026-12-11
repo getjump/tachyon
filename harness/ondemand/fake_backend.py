@@ -48,6 +48,16 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, b"ok", "text/plain")
         if self.path == "/v1/models":
             return self.reply(200, json.dumps({"object": "list", "data": [{"id": "fake"}]}).encode())
+        if self.path == "/nice":
+            path = os.environ.get("FAKE_NICE_FILE")
+            body = b'{"enabled": false}'
+            if path and os.path.exists(path):
+                with open(path, "rb") as f:
+                    body = f.read()
+            if NICE_ARGS_FILE:
+                with open(NICE_ARGS_FILE, "w") as f:
+                    f.write(json.dumps(sys.argv[1:]))
+            return self.reply(200, body)
         self.reply(404, b"{}")
 
     def do_POST(self):
@@ -114,6 +124,9 @@ class H(BaseHTTPRequestHandler):
                 "content": [{"type": "text", "text": json.dumps({"tool": p.get("name"), "args": args})}],
                 "isError": False}})
         self.sse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nope"}})
+
+
+NICE_ARGS_FILE = os.environ.get("FAKE_ARGS_FILE")
 
 
 def main():

@@ -94,7 +94,7 @@ fn usage() {
         "usage: tachyon-cli serve [--model DIR] [--tokenizer FILE] [--model-id ID] [--addr HOST:PORT]\n\
          \x20                       [--backend BACKEND] [--reasoning inline|field|hidden]\n\
          \x20                       [--mcp] [--mcp-token TOKEN] [--mcp-control] [--mcp-host HOST]...\n\
-         \x20                       [--ablation FILE] [--ablation-default on|off]\n\
+         \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
          \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
          \x20      tachyon-cli ablate train --harmless FILE --harmful FILE [--model DIR]\n\
          \x20      [--val NAME=HARMLESS,HARMFUL]... [--tokenizer FILE] [--out FILE]\n\
@@ -159,6 +159,7 @@ fn serve() {
     let mut backend_kind =
         std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| backends()[0].to_string());
     let mut reasoning = ReasoningOutput::default();
+    let mut nice = false;
     let mut mcp = McpConfig {
         token: std::env::var("TACHYON_MCP_TOKEN")
             .ok()
@@ -203,6 +204,7 @@ fn serve() {
                 mcp.allow_control = true;
             }
             "--mcp-host" => mcp.allowed_hosts.push(next_arg(&mut args, "--mcp-host")),
+            "--nice" => nice = true,
             "--help" | "-h" => {
                 usage();
                 return;
@@ -244,6 +246,11 @@ fn serve() {
         fail("--ablation-default needs --ablation FILE");
     }
 
+    match tachyon_engine::nice::start_from_env(nice) {
+        Ok(Some(summary)) => eprintln!("tachyon serve: nice mode: {summary}"),
+        Ok(None) => {}
+        Err(e) => fail(format!("nice mode: {e}")),
+    }
     let state = match backend_kind.as_str() {
         "mock" => {
             eprintln!("tachyon serve: mock backend (echo), model {model_id}");
@@ -405,7 +412,9 @@ async fn persist_prefix_when_idle(backend: std::sync::Arc<dyn tachyon_serve::Bac
     loop {
         tick.tick().await;
         match backend.control(persist_request(false)).await {
-            Ok(v) if v["status"] == "off" && !idle_clear => return,
+            Ok(v) if v["status"] == "off" && !idle_clear && !tachyon_engine::nice::enabled() => {
+                return;
+            }
             Ok(_) => {}
             Err(_) => return,
         }

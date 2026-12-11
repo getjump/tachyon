@@ -1234,10 +1234,12 @@ impl ModelGraph {
             // of that chunk, so waiting on them waits for the whole chunk
             // without holding a handle on any cache buffer.
             let mut pending: Option<MlxArray> = None;
+            let mut submitted: Option<Instant> = None;
             while let Some(chunk) = plan.next_chunk(at) {
                 if self.cancelled() {
                     return self.abort_prefill(pending);
                 }
+                let chunk_t0 = Instant::now();
                 let t0 = traced.map(|_| Instant::now());
                 let end = chunk.end;
                 let row = self
@@ -1275,6 +1277,7 @@ impl ModelGraph {
                             .map(MlxArray::try_clone)
                             .collect::<Result<Vec<_>, _>>()?;
                         tachyon_mlx::eval(&state)?;
+                        crate::nice::prefill_chunk(chunk_t0.elapsed());
                     }
                     // This chunk's graph was built while the previous one ran.
                     // Wait for that one before submitting: an in-flight chunk
@@ -1283,10 +1286,14 @@ impl ModelGraph {
                     PrefillEval::Async => {
                         if let Some(prev) = pending.take() {
                             prev.eval()?;
+                            if let Some(t) = submitted {
+                                crate::nice::prefill_chunk(t.elapsed());
+                            }
                         }
                         let mut refs = self.cache.arrays();
                         refs.push(&row);
                         tachyon_mlx::async_eval(&refs)?;
+                        submitted = Some(Instant::now());
                         drop(refs);
                         // A traced prefill times each chunk to its end.
                         if t0.is_some() {
@@ -1915,6 +1922,9 @@ impl ModelGraph {
             Poll::Waiting => PrefixPersist::Waiting,
             Poll::Busy => PrefixPersist::Busy,
             Poll::NoRoom => PrefixPersist::NoRoom,
+            Poll::Write if !now && crate::nice::level() >= crate::nice::Level::Shed => {
+                PrefixPersist::Waiting
+            }
             Poll::Write => match snap.cache.to_image() {
                 Err(e) => {
                     eprintln!("tachyon: prefix snapshot not exported: {e}");
@@ -1935,6 +1945,33 @@ impl ModelGraph {
         self.prefix_disk
             .as_ref()
             .map(|d| (d.stats(), d.dir().to_path_buf(), d.budget()))
+    }
+
+    pub fn shed(&mut self, deep: bool) -> (i64, usize, usize) {
+        let before = crate::nice::footprint();
+        tachyon_mlx::memory_clear_cache();
+        let ident = self.disk_identity();
+        let snaps = std::mem::take(&mut self.prefix);
+        let newest = snaps.len().saturating_sub(1);
+        let mut dropped = 0;
+        for (i, s) in snaps.into_iter().enumerate() {
+            let on_disk = match (ident, self.prefix_disk.as_ref()) {
+                (Some(id), Some(disk)) => disk.contains(id, &s.tokens, &s.splits),
+                _ => false,
+            };
+            if on_disk || (deep && i != newest) {
+                self.tombs[s.ablated as usize].push(&s.tokens, &s.splits, Cause::Budget);
+                dropped += 1;
+            } else {
+                self.prefix.push(s);
+            }
+        }
+        crate::nice::malloc_relief();
+        let freed = match (before, crate::nice::footprint()) {
+            (Some(b), Some(a)) => b as i64 - a as i64,
+            _ => 0,
+        };
+        (freed, dropped, self.prefix.len())
     }
 
     /// Drop every prefix snapshot, keeping reuse enabled or not as it was.

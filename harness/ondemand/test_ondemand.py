@@ -55,6 +55,7 @@ class Base(unittest.TestCase):
     lock_wait = 5
     min_gb = 0
     swap_reserve = None
+    extra = []
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ondemand-test-")
@@ -62,7 +63,10 @@ class Base(unittest.TestCase):
         self.pidfile = os.path.join(self.tmp, "backend.pid")
         self.togglelog = os.path.join(self.tmp, "toggles.log")
         self.port, self.bport = free_ports()
-        env = dict(os.environ, FAKE_PID_FILE=self.pidfile, FAKE_TOGGLE_LOG=self.togglelog)
+        self.nicefile = os.path.join(self.tmp, "nice.json")
+        self.argsfile = os.path.join(self.tmp, "args.json")
+        env = dict(os.environ, FAKE_PID_FILE=self.pidfile, FAKE_TOGGLE_LOG=self.togglelog,
+                   FAKE_NICE_FILE=self.nicefile, FAKE_ARGS_FILE=self.argsfile)
         self.errlog = open(os.path.join(self.tmp, "launcher.err"), "wb")
         self.env = env
         self.proc = self.spawn()
@@ -75,7 +79,7 @@ class Base(unittest.TestCase):
             [sys.executable, LAUNCHER, "--listen", "127.0.0.1:%d" % self.port,
              "--backend-port", str(self.bport), "--idle-seconds", str(self.idle),
              "--lock", self.lock, "--lock-wait-seconds", str(self.lock_wait),
-             "--min-available-gb", str(self.min_gb)] + swap +
+             "--min-available-gb", str(self.min_gb)] + swap + list(self.extra) +
             ["--state-dir", os.path.join(self.tmp, "state"),
              "--", sys.executable, FAKE, "serve", "--ablation", "x", "--mcp-control"],
             env=self.env, stdout=self.errlog, stderr=subprocess.STDOUT)
@@ -266,6 +270,46 @@ class TestIdle(Base):
         # and it comes back on demand with a new pid
         self.assertEqual(self.chat()[0], 200)
         self.assertNotEqual(self.backend_pid(), pid)
+
+
+class TestNice(Base):
+    extra = ["--nice", "--nice-unload-seconds", "1"]
+
+    def set_nice(self, level, reasons):
+        with open(self.nicefile, "w") as f:
+            json.dump({"enabled": True, "level": level, "reasons": reasons}, f)
+
+    def test_l_nice_passes_the_flag_and_unloads_under_pressure_when_idle(self):
+        self.set_nice("normal", "-")
+        self.assertEqual(self.chat()[0], 200)
+        pid = self.backend_pid()
+        self.wait_for(lambda: os.path.exists(self.argsfile), 10, "backend polled for /nice")
+        with open(self.argsfile) as f:
+            self.assertIn("--nice", json.load(f))
+        self.set_nice("ease", "gpu")
+        time.sleep(4)
+        self.assertEqual(self.status()["state"], "ready", "a responsiveness signal never unloads")
+        self.set_nice("shed", "footprint")
+        time.sleep(4)
+        self.assertEqual(self.status()["state"], "ready", "our own footprint alone never unloads")
+        self.set_nice("shed", "pressure+gpu")
+        self.wait_for(lambda: self.status()["state"] == "stopped", 15, "nice unload")
+        self.wait_for(lambda: not alive(pid), 5, "backend killed")
+        self.assertFalse(os.path.exists(self.lock))
+        self.assertIn("nice", self.launcher_log())
+
+
+class TestNiceHeadroom(Base):
+    min_gb = 1
+    swap_reserve = -1e9
+    extra = ["--nice", "--nice-headroom-gb", "1e6"]
+
+    def test_m_nice_needs_headroom_and_never_starts_into_swap(self):
+        st, raw, _ = self.chat()
+        self.assertEqual(st, 503)
+        self.assertEqual(json.loads(raw)["error"]["code"], "insufficient_memory")
+        self.assertIsNone(self.backend_pid())
+        self.assertFalse(os.path.isdir(self.lock))
 
 
 class TestMemoryGuard(Base):

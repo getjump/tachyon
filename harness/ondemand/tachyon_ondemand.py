@@ -113,6 +113,20 @@ def available_gb():
     return total * page / 1e9
 
 
+def pressure_level():
+    """kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical (None if unknown)."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                             capture_output=True, text=True, timeout=2).stdout
+        return int(out.strip())
+    except Exception:
+        return None
+
+
+NICE_MEMORY_REASONS = {"pressure", "critical", "swapout", "swapout-heavy"}
+NICE_EXIT_CODE = 75
+
+
 def free_disk_gb():
     """Free space on the volume that holds the swap files, in GB (None if unknown)."""
     for path in ("/System/Volumes/VM", "/"):
@@ -317,6 +331,10 @@ class Launcher(object):
         self.lock_owned = False
         self.last_error = None
         self.gpu_fault = None   # pid of a backend that answered with a Metal command buffer error
+        self.nice_since = None
+        self.nice_why = None
+        self._nice_checked = 0.0
+        self._nice_last = None
         self.fail_seq = 0
         self.fail_exc = None
         self.shutting_down = False
@@ -358,6 +376,9 @@ class Launcher(object):
                 "backend_port": self.a.backend_port,
                 "models": self.models,
                 "idle_limit_seconds": self.a.idle_seconds,
+                "nice": self.a.nice,
+                "nice_pressure": self.nice_why,
+                "nice_pressure_seconds": round(now - self.nice_since, 1) if self.nice_since else None,
                 "persisted_toggles": self.load_toggles(),
             }
 
@@ -490,9 +511,14 @@ class Launcher(object):
             rc = proc.poll()
             if rc is not None and self.state in ("ready", "starting"):
                 if self.state == "ready":
-                    log("backend exited on its own (code %s); releasing lock" % rc)
+                    if rc == NICE_EXIT_CODE:
+                        log("backend left under critical memory pressure (nice, code %s); releasing lock" % rc)
+                        what = "backend exited to give memory back under critical pressure (nice)"
+                    else:
+                        log("backend exited on its own (code %s); releasing lock" % rc)
+                        what = "backend exited unexpectedly (code %s)" % rc
                     with self._mu:
-                        self.last_error = "backend exited unexpectedly (code %s)\n%s" % (rc, self.tail_log())
+                        self.last_error = "%s\n%s" % (what, self.tail_log())
                     self._cleanup()
                 return
             if self.state != "ready":
@@ -510,8 +536,63 @@ class Launcher(object):
                 busy = self.active > 0
             if not busy and idle > self.a.idle_seconds:
                 self._stop_locked("idle for %.0fs" % idle)
+                return
+            if self.a.nice:
+                self._nice_check(busy)
         finally:
             self.lifecycle.release()
+
+    def _nice_signal(self):
+        """Why the machine is short of memory, or None: the backend's nice level when it
+        answers, else the kernel's pressure level. Polled at most every 2 s."""
+        now = time.time()
+        if now - self._nice_checked < 2.0:
+            return self._nice_last
+        self._nice_checked = now
+        why = None
+        answered = False
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.a.backend_port, timeout=1)
+            try:
+                conn.request("GET", "/nice")
+                r = conn.getresponse()
+                body = json.loads(r.read() or b"{}")
+            finally:
+                conn.close()
+            if r.status == 200 and body.get("enabled"):
+                answered = True
+                mem = NICE_MEMORY_REASONS & set(str(body.get("reasons", "")).split("+"))
+                if body.get("level") in ("shed", "hold") and mem:
+                    why = "backend %s: %s" % (body["level"], "+".join(sorted(mem)))
+        except Exception:
+            pass
+        if not answered:
+            level = pressure_level()
+            if level is not None and level >= 2:
+                why = "kern.memorystatus_vm_pressure_level=%d" % level
+        self._nice_last = why
+        return why
+
+    def _nice_check(self, busy):
+        why = None if busy else self._nice_signal()
+        now = time.time()
+        with self._mu:
+            if why is None:
+                if self.nice_since is not None:
+                    log("nice: pressure cleared or a request arrived; backend stays loaded")
+                self.nice_since, self.nice_why = None, None
+                return
+            if self.nice_since is None:
+                self.nice_since, self.nice_why = now, why
+                log("nice: memory pressure while idle (%s); unloading in %.0fs unless it clears"
+                    % (why, self.a.nice_unload_seconds))
+                return
+            self.nice_why = why
+            held = now - self.nice_since
+        if held >= self.a.nice_unload_seconds:
+            with self._mu:
+                self.nice_since, self.nice_why = None, None
+            self._stop_locked("nice: memory pressure while idle for %.0fs (%s)" % (held, why))
 
     def reaper_loop(self):
         while not self.stop_event.wait(0.5):
@@ -556,7 +637,10 @@ class Launcher(object):
     def _spawn(self):
         self.rotate_backend_log()
         logf = open(self.backend_log, "ab")
-        cmd = self.cmd + ["--addr", "127.0.0.1:%d" % self.a.backend_port]
+        cmd = list(self.cmd)
+        if self.a.nice and "--nice" not in cmd:
+            cmd.append("--nice")
+        cmd += ["--addr", "127.0.0.1:%d" % self.a.backend_port]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=logf,
                                     stderr=subprocess.STDOUT, start_new_session=True)
@@ -589,6 +673,8 @@ class Launcher(object):
     def _start_locked(self):
         avail = available_gb()
         need = self.a.min_available_gb
+        if self.a.nice and need > 0:
+            need += self.a.nice_headroom_gb
         if avail is not None and avail < need:
             # Short of free memory: the backend wires its weights (TACHYON_WIRED_MB),
             # so macOS makes room by compressing other processes and swapping them
@@ -596,7 +682,7 @@ class Launcher(object):
             # after the whole deficit lands there (compression only helps).
             deficit = need - avail
             disk = free_disk_gb()
-            reserve = self.a.swap_reserve_gb
+            reserve = None if self.a.nice else self.a.swap_reserve_gb
             if reserve is not None and disk is not None and disk - deficit >= reserve:
                 log("starting with %.1f GB available: up to %.1f GB of other processes go to "
                     "compression/swap (disk free %.1f GB, reserve %.0f GB)" % (avail, deficit, disk, reserve))
@@ -1179,6 +1265,14 @@ def parse_args(argv):
     ap.add_argument("--swap-reserve-gb", type=float, default=None,
                     help="start below --min-available-gb anyway, pushing other processes to swap, "
                          "while the swap volume keeps this many GB free after the deficit (unset: never)")
+    ap.add_argument("--nice", action="store_true",
+                    help="run the backend with --nice, never start it into swap (ignores --swap-reserve-gb), "
+                         "and unload it when it is idle under memory pressure")
+    ap.add_argument("--nice-unload-seconds", type=float, default=30,
+                    help="with --nice: how long memory pressure must last while idle before the unload")
+    ap.add_argument("--nice-headroom-gb", type=float, default=6,
+                    help="with --nice: free memory to leave to the rest of the system on top of "
+                         "--min-available-gb before starting the backend")
     ap.add_argument("--state-dir", default="~/.local/state/tachyon-ondemand")
     ap.add_argument("--keep-logs", type=int, default=20,
                     help="rotated backend.<start time>.log files to keep")

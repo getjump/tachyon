@@ -11,7 +11,11 @@
 #include "bridge.h"
 #include "tachyon-mlx/src/lib.rs.h"
 
+#include <objc/message.h>
+#include <objc/runtime.h>
+
 #include <chrono>
+#include <mutex>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -151,6 +155,90 @@ rust::Vec<double> probe_replay(uint32_t n) {
     result.push_back(ms_since(t0));
   }
   return result;
+}
+
+} // namespace tachyon
+
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void*);
+
+namespace tachyon {
+
+namespace {
+
+template <typename R, typename... A>
+R objc_call(id target, const char* selector, A... args) {
+  return reinterpret_cast<R (*)(id, SEL, A...)>(objc_msgSend)(
+      target, sel_registerName(selector), args...);
+}
+
+bool answers(id target, const char* selector) {
+  return target != nullptr &&
+      class_respondsToSelector(object_getClass(target), sel_registerName(selector));
+}
+
+struct ObjcRange {
+  unsigned long location;
+  unsigned long length;
+};
+
+} // namespace
+
+int64_t gpu_queue_priority(int64_t prio) {
+  try {
+    auto& enc = mx::metal::get_command_encoder(mx::default_stream(mx::Device::gpu));
+    auto* buffer = enc.get_command_buffer();
+    if (buffer == nullptr) {
+      return -1;
+    }
+    id queue = objc_call<id>(reinterpret_cast<id>(buffer), "commandQueue");
+    if (!answers(queue, "getGPUPriority") || !answers(queue, "setGPUPriority:")) {
+      return -2;
+    }
+    auto before = objc_call<uint64_t>(queue, "getGPUPriority");
+    if (prio >= 0 && !objc_call<BOOL>(queue, "setGPUPriority:", static_cast<uint64_t>(prio))) {
+      return -3;
+    }
+    return static_cast<int64_t>(before);
+  } catch (const std::exception&) {
+    return -1;
+  }
+}
+
+double gpu_probe_ms() {
+  static id queue = nullptr;
+  static id target = nullptr;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    id device = reinterpret_cast<id>(MTLCreateSystemDefaultDevice());
+    if (device == nullptr) {
+      return;
+    }
+    queue = objc_call<id>(device, "newCommandQueue");
+    target = objc_call<id, unsigned long, unsigned long>(
+        device, "newBufferWithLength:options:", 256ul, 0ul);
+  });
+  if (queue == nullptr || target == nullptr) {
+    return -1.0;
+  }
+  void* pool = objc_autoreleasePoolPush();
+  id cb = objc_call<id>(queue, "commandBuffer");
+  id blit = cb == nullptr ? nullptr : objc_call<id>(cb, "blitCommandEncoder");
+  if (blit == nullptr) {
+    objc_autoreleasePoolPop(pool);
+    return -1.0;
+  }
+  objc_call<void, id, ObjcRange, uint8_t>(
+      blit, "fillBuffer:range:value:", target, ObjcRange{0, 256}, uint8_t{0});
+  objc_call<void>(blit, "endEncoding");
+  auto t0 = std::chrono::steady_clock::now();
+  objc_call<void>(cb, "commit");
+  objc_call<void>(cb, "waitUntilCompleted");
+  auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+  objc_autoreleasePoolPop(pool);
+  return ms;
 }
 
 } // namespace tachyon

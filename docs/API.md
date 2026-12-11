@@ -12,7 +12,8 @@ listener (default `http://127.0.0.1:9000`).
 | `POST /v1/responses` | OpenAI Responses, streaming as named SSE events |
 | `POST /v1/messages` | Anthropic Messages, streaming as `event:` + `data:` SSE |
 | `GET /v1/models`, `GET /v1/models/{id}` | model list and detail |
-| `GET /health`, `GET /ready`, `GET /metrics` | liveness, model readiness, metrics |
+| `GET /health`, `GET /ready`, `GET /metrics` | liveness, model readiness, metrics (`tachyon_nice_*` series in nice mode) |
+| `GET /nice` | nice mode state: level, reasons, signals, time per level, pauses, sheds; `{"enabled": false}` without nice mode |
 | `/mcp` | MCP over streamable HTTP, only with `--mcp` |
 
 `POST /v1/embeddings` exists for API completeness; the local chat model has no

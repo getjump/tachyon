@@ -102,6 +102,8 @@ double probe_qmm(uint32_t m);
 
 /// Per-op host cost: lazy graph vs hand-called eval_gpu vs raw dispatch.
 rust::Vec<double> probe_replay(uint32_t n);
+int64_t gpu_queue_priority(int64_t prio);
+double gpu_probe_ms();
 
 /// True when the compute device is a Metal GPU.
 bool metal_available();

@@ -79,6 +79,8 @@ pub trait Introspect {
         Ok(json!({"status": "off"}))
     }
 
+    fn shed_memory(&mut self, _deep: bool) {}
+
     /// Run the prompt through the tapped (op-by-op) forward.
     fn probe(&mut self, _ids: &[u32], _spec: CaptureSpec) -> Result<ProbeOutput, String> {
         Err("this backend has no activation probes".into())
@@ -184,8 +186,16 @@ impl Introspect for ModelGraph {
         ModelGraph::prefix_report(self)
     }
 
+    fn shed_memory(&mut self, deep: bool) {
+        let (freed, dropped, kept) = ModelGraph::shed(self, deep);
+        tachyon_engine::nice::record_shed(freed, dropped, kept, deep);
+    }
+
     fn persist_prefix(&mut self, now: bool) -> Result<Value, String> {
         use tachyon_engine::decode::PrefixPersist as P;
+        if let Some(deep) = tachyon_engine::nice::shed_due() {
+            Introspect::shed_memory(self, deep);
+        }
         let persisted = ModelGraph::persist_prefix(self, now);
         // The idle tick of `tachyon-cli serve` is the between-requests hook.
         if !now {

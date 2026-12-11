@@ -818,7 +818,11 @@ impl PrefixDisk {
         let idle_s = std::env::var("TACHYON_PREFIX_DISK_IDLE_S")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(30.0)
+            .unwrap_or(if crate::nice::enabled() || crate::nice::requested() {
+                0.0
+            } else {
+                30.0
+            })
             .max(0.0);
         let base = model_identity(model_dir, cfg, ablation_file);
         Self::open(
@@ -918,6 +922,10 @@ impl PrefixDisk {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn contains(&self, identity: u64, tokens: &[u32], splits: &[usize]) -> bool {
+        self.dir.join(file_name(key_of(identity, tokens, splits))).is_file()
     }
 
     pub fn budget(&self) -> u64 {

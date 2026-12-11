@@ -14,6 +14,7 @@ pub mod kv;
 pub mod memory;
 #[cfg(feature = "mlx")]
 pub mod mtp_rounds;
+pub mod nice;
 pub mod prefill;
 pub mod sample;
 pub mod prefix_obs;

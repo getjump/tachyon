@@ -207,6 +207,7 @@ pub fn app(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/health", get(health))
         .route("/ready", get(ready))
+        .route("/nice", get(nice))
         .fallback(not_found)
         .with_state(state);
     match mcp {
@@ -428,7 +429,111 @@ fn metrics_text(metrics: &Metrics) -> String {
         "Bytes swapped out of the KV cache.",
         metrics.swap_bytes as f64,
     );
+    if let Some(n) = tachyon_engine::nice::status() {
+        let m = &n.metrics;
+        for (name, help, value) in [
+            (
+                "tachyon_nice_level",
+                "Nice level: 0 normal, 1 ease, 2 shed, 3 hold.",
+                n.level as u8 as f64,
+            ),
+            (
+                "tachyon_nice_paused_seconds_total",
+                "Time the worker paused to leave the GPU idle.",
+                n.slept_s,
+            ),
+            (
+                "tachyon_nice_held_seconds_total",
+                "Time the worker waited in hold.",
+                n.held_s,
+            ),
+            ("tachyon_nice_sheds_total", "Memory sheds.", n.sheds as f64),
+            (
+                "tachyon_nice_freed_bytes_total",
+                "Footprint returned by sheds.",
+                n.freed_gb * 1e9,
+            ),
+            (
+                "tachyon_nice_pressure_level",
+                "kern.memorystatus_vm_pressure_level (1, 2, 4).",
+                m.pressure as f64,
+            ),
+            (
+                "tachyon_nice_swapout_mb_per_second",
+                "System swap-out rate.",
+                m.swapout_mb_s,
+            ),
+            (
+                "tachyon_nice_footprint_bytes",
+                "Process physical footprint.",
+                m.footprint_gb * 1e9,
+            ),
+            (
+                "tachyon_nice_gpu_probe_ms",
+                "Latency of a tiny job on another GPU queue.",
+                m.gpu_ms.unwrap_or(0.0),
+            ),
+            (
+                "tachyon_nice_hiccup_ms",
+                "Scheduler wake-up lateness.",
+                m.hiccup_ms,
+            ),
+            (
+                "tachyon_nice_disk_queue_depth",
+                "Mean outstanding disk I/O.",
+                m.disk_qd,
+            ),
+            (
+                "tachyon_nice_thermal_level",
+                "Thermal pressure level.",
+                m.thermal as f64,
+            ),
+        ] {
+            gauge(&mut out, name, help, value);
+        }
+    }
     out
+}
+
+async fn nice() -> Response {
+    let Some(n) = tachyon_engine::nice::status() else {
+        return (StatusCode::OK, Json(serde_json::json!({"enabled": false}))).into_response();
+    };
+    let m = &n.metrics;
+    let levels = tachyon_engine::nice::Level::ALL;
+    Json(serde_json::json!({
+        "enabled": true,
+        "level": n.level.name(),
+        "reasons": n.reasons,
+        "config": n.config,
+        "gpu_priority": n.gpu_priority,
+        "paused_s": n.slept_s,
+        "held_s": n.held_s,
+        "sheds": n.sheds,
+        "freed_gb": n.freed_gb,
+        "transitions": n.transitions,
+        "level_s": levels
+            .iter()
+            .map(|l| (l.name().to_string(), serde_json::json!(n.level_s[*l as usize])))
+            .collect::<serde_json::Map<_, _>>(),
+        "signals": {
+            "pressure": m.pressure,
+            "swapout_mb_s": m.swapout_mb_s,
+            "swapin_mb_s": m.swapin_mb_s,
+            "decomp_mb_s": m.decomp_mb_s,
+            "pagein_mb_s": m.pagein_mb_s,
+            "footprint_gb": m.footprint_gb,
+            "share_gb": m.share_gb,
+            "thermal": m.thermal,
+            "load_per_core": m.load_per_core,
+            "hiccup_ms": m.hiccup_ms,
+            "gpu_ms": m.gpu_ms,
+            "disk_mb_s": m.disk_mb_s,
+            "disk_qd": m.disk_qd,
+            "own_disk_mb_s": m.own_disk_mb_s,
+        },
+    }))
+    .into_response()
 }
 
 fn gauge(out: &mut String, name: &str, help: &str, value: f64) {

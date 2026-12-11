@@ -59,6 +59,14 @@ rust::Vec<double> probe_replay(uint32_t) {
   return rust::Vec<double>();
 }
 
+int64_t gpu_queue_priority(int64_t) {
+  return -1;
+}
+
+double gpu_probe_ms() {
+  return -1.0;
+}
+
 Status fused_kernel(
     rust::Str,
     rust::Str,

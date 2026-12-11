@@ -63,6 +63,8 @@ mod ffi {
         fn memory_reset_peak();
         fn probe_qmm(m: u32) -> f64;
         fn probe_replay(n: u32) -> Vec<f64>;
+        fn gpu_queue_priority(prio: i64) -> i64;
+        fn gpu_probe_ms() -> f64;
 
         /// Opaque `std::shared_ptr<mlx::core::Array>`.
         type MlxArray;
@@ -1467,6 +1469,15 @@ pub fn eval(arrays: &[MlxArray]) -> Result<()> {
 /// Per-op host cost probe; see `direct.cc`.
 pub fn probe_replay(n: u32) -> Vec<f64> {
     ffi::probe_replay(n)
+}
+
+pub fn gpu_queue_priority(prio: i64) -> i64 {
+    ffi::gpu_queue_priority(prio)
+}
+
+pub fn gpu_probe_ms() -> Option<f64> {
+    let ms = ffi::gpu_probe_ms();
+    (ms >= 0.0).then_some(ms)
 }
 
 /// Schedule the graph on the device and return without waiting for it.

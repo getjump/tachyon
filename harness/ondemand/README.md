@@ -60,6 +60,9 @@ The launcher appends `--addr 127.0.0.1:<backend-port>` itself.
 | `--start-timeout-seconds` | `600` |
 | `--state-dir` | `~/.local/state/tachyon-ondemand` |
 | `--models` | `qwen4-35b,qwen4-35b-abliterated` |
+| `--nice` | off: pass `--nice` to the backend, never start into swap (`--swap-reserve-gb` is ignored), unload when idle under memory pressure (docs/NICE.md) |
+| `--nice-unload-seconds` | `30`: how long memory pressure must last while idle before the unload |
+| `--nice-headroom-gb` | `6`: with `--nice`, free memory left to the system on top of `--min-available-gb` |
 
 ## Files and logs (`<state-dir>`)
 

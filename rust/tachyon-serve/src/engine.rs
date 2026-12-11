@@ -767,6 +767,10 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             ),
             Some(_) => Vec::new(),
         };
+        let _nice = tachyon_engine::nice::request_start();
+        if let Some(deep) = tachyon_engine::nice::shed_due() {
+            self.graph.shed_memory(deep);
+        }
         self.graph.set_prefill_splits(prompt.len(), splits);
         self.graph.set_prefix_use(req.prefix_use);
         let prefilled = if sampled_fast {
@@ -989,7 +993,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                     t
                 }
             };
-            graph_time += graph_t0.elapsed();
+            let step_t = graph_t0.elapsed();
+            graph_time += step_t;
+            if let Some(deep) = tachyon_engine::nice::shed_due() {
+                self.graph.shed_memory(deep);
+            }
+            tachyon_engine::nice::decode_step(step_t);
         }
 
         self.counters.requests += 1;

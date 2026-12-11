@@ -1665,6 +1665,7 @@ version = "0.0.1"
 dependencies = [
  "libc",
  "serde_json",
+ "tachyon-engine",
  "tachyon-mlx",
  "tachyon-model",
  "tachyon-portable",

@@ -21,6 +21,7 @@ notice.
 | `--mcp-host HOST` | | extra allowed `Host` for `/mcp` (repeatable) |
 | `--ablation FILE` | `$TACHYON_ABLATION` | directional ablation sidecar applied at runtime (`mlx` only) |
 | `--ablation-default on\|off` | `on` | whether the plain model id uses the sidecar |
+| `--nice` | `$TACHYON_NICE`, else off | back off when the rest of the machine needs memory, GPU or disk (see [Nice mode](#nice-mode)) |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
@@ -72,11 +73,34 @@ running server's `/mcp`; it never loads a model.
 | `TACHYON_PREFIX_DISK_DIR` | `~/.cache/tachyon/prefix` | on-disk snapshot directory |
 | `TACHYON_PREFIX_DISK_GB` | `16` | on-disk snapshot budget |
 | `TACHYON_PREFIX_DISK_RESERVE_GB` | `8` | stop writing snapshots while less than this much plus the file would remain free on the volume |
+| `TACHYON_PREFIX_DISK_IDLE_S` | `30`, `0` in nice mode | seconds without requests before RAM snapshots are written to disk |
 | `TACHYON_PREFILL_CHUNK` | from the plan | prefill chunk length in tokens |
 
 A snapshot is keyed by the checkpoint, the ablation sidecar and the switches
 that change numerics, so a restart with different settings never restores a
 mismatched state.
+
+## Nice mode
+
+With `--nice` or `TACHYON_NICE=1` the server watches memory pressure, swap,
+its own footprint, thermal pressure, scheduler and GPU latency, disk queue
+depth and load, paces decode and prefill, sheds caches, waits while memory
+is short and exits (code 75) after sustained critical memory. Details,
+signals and log lines: [NICE.md](NICE.md).
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_NICE` | off | `1` turns nice mode on (same as `--nice`) |
+| `TACHYON_NICE_SHARE` | `0.5` | share of physical RAM the process footprint should stay under |
+| `TACHYON_NICE_CALM_S` | `5` | calm seconds before stepping one level down |
+| `TACHYON_NICE_HOLD_S` | `60` | longest wait per request while memory is short |
+| `TACHYON_NICE_EXIT_S` | `5` | seconds of critical memory before the process exits with code 75; `off` never exits |
+| `TACHYON_NICE_GPU_PRIORITY` | `2` | Metal queue priority for the default GPU stream (1 is Metal's default); `off` leaves it |
+| `TACHYON_NICE_LIMITS` | see NICE.md | thresholds, `key=value,...`: `swapout_shed`, `swapout_hold`, `thrash`, `hiccup_ms`, `gpu_ms`, `disk_qd`, `load`, `thermal` |
+| `TACHYON_NICE_SIGNALS` | unset | file of `key=value` that overrides measured signals each tick (tests) |
+
+The on-demand launcher (`harness/ondemand`) has matching flags: `--nice`,
+`--nice-unload-seconds`, `--nice-headroom-gb`.
 
 ## Speculative decoding
 
