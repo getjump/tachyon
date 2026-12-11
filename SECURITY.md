@@ -6,6 +6,14 @@ one machine:
 - `serve` listens on `127.0.0.1:9000`. The OpenAI and Anthropic endpoints have
   no authentication; any process that can reach the port can use the model.
   Put an authenticating proxy in front before exposing it to a network.
+- Web pages the user opens are kept out by a browser guard on every route: a
+  request with an `Origin` header is served only from loopback pages, local
+  app schemes, the server's own origin or `--allow-origin`, and only `Host`
+  names that are IP literals, loopback, single-label, `.local` or listed with
+  `--allow-host` are answered (DNS rebinding). `*` turns a check off; do that
+  only behind authentication (`docs/API.md`, "Browser guard").
+- Request size is bounded: body size (`--max-body-mb`), `max_tokens`
+  (`--max-tokens-limit`) and waiting requests (`--max-queue`, then 429).
 - `/mcp` is off unless `--mcp` is given. On a non-loopback address the server
   refuses to start it without `--mcp-token`. It checks the `Host` header as a
   DNS-rebinding guard; `--mcp-host` adds accepted names.

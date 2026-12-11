@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::access::AccessConfig;
 use crate::anthropic;
 use crate::backend::{Backend, Health, Metrics};
 use crate::chat;
@@ -111,18 +112,29 @@ pub struct ServerConfig {
     /// Token every request must carry, as `Authorization: Bearer` or
     /// `x-api-key`, when set. `/health` and `/ready` stay open.
     pub api_token: Option<String>,
+    /// Largest `max_tokens` (or its per-protocol name) a request may ask for.
+    pub max_tokens_limit: usize,
+    /// `Host` / `Origin` guard ([`crate::access`]).
+    pub access: AccessConfig,
 }
+
+/// Default ceiling on a request's `max_tokens`.
+pub const DEFAULT_MAX_TOKENS_LIMIT: usize = 131_072;
+/// Default request body limit.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             created_at: None,
-            max_body_bytes: 2 * 1024 * 1024,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             default_max_tokens: 256,
             upstreams: Vec::new(),
             reasoning: ReasoningOutput::default(),
             mcp: McpConfig::default(),
             api_token: None,
+            max_tokens_limit: DEFAULT_MAX_TOKENS_LIMIT,
+            access: AccessConfig::default(),
         }
     }
 }
@@ -207,6 +219,8 @@ pub fn now_secs() -> u64 {
 pub fn app(state: AppState) -> Router {
     let mcp = state.config.mcp.enabled.then(|| mcp_router(&state));
     let token: Option<Arc<str>> = state.config.api_token.as_deref().map(Arc::from);
+    let access = state.config.access.clone();
+    let body_limit = state.config.max_body_bytes;
     let api = Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::create_completion))
@@ -237,7 +251,30 @@ pub fn app(state: AppState) -> Router {
         Some(mcp) => router.merge(mcp),
         None => router,
     };
-    router.layer(axum::middleware::from_fn(crate::meter::client_layer))
+    router
+        .layer(axum::middleware::from_fn(crate::meter::client_layer))
+        .layer(axum::middleware::map_response(
+            move |response: Response| async move { body_limit_envelope(response, body_limit) },
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit))
+        .layer(axum::middleware::from_fn_with_state(
+            access,
+            crate::access::guard,
+        ))
+}
+
+/// A body over the limit is refused by the extractor with a plain-text 413
+/// before a handler runs; give it the same JSON envelope as other errors.
+fn body_limit_envelope(response: Response, limit: usize) -> Response {
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE && !json {
+        return ApiError::payload_too_large(limit).into_response();
+    }
+    response
 }
 
 /// API requests without the token get the error envelope of their protocol.
@@ -337,6 +374,28 @@ pub fn parse_body<T: DeserializeOwned>(body: &Bytes, max: usize) -> Result<T, Ap
         return Err(ApiError::payload_too_large(max));
     }
     serde_json::from_slice(body).map_err(|e| ApiError::invalid_json(&e.to_string()))
+}
+
+/// `max_tokens` as a request gave it, checked against the server ceiling.
+/// `param` names the field in the protocol's own spelling.
+pub fn check_max_tokens(
+    state: &AppState,
+    requested: usize,
+    param: &str,
+) -> Result<usize, ApiError> {
+    let limit = state.config.max_tokens_limit;
+    if requested > limit {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "{param} is {requested}; this server allows at most {limit} (--max-tokens-limit)"
+            ),
+            Some(param),
+            Some("invalid_max_tokens"),
+        ));
+    }
+    Ok(requested)
 }
 
 /// Reject model ids the backend does not advertise.

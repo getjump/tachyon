@@ -15,7 +15,9 @@ use crate::backend::{
 };
 use crate::error::ApiError;
 use crate::proxy;
-use crate::server::{AppState, check_model, default_max_tokens, parse_body, peek_model};
+use crate::server::{
+    AppState, check_max_tokens, check_model, default_max_tokens, parse_body, peek_model,
+};
 use crate::sse;
 use crate::types::{ContentIn, RoleIn, thinking_from_effort};
 
@@ -177,6 +179,7 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
         )
         .with_code("invalid_max_output_tokens"));
     }
+    let max_output_tokens = check_max_tokens(state, max_output_tokens, "max_output_tokens")?;
 
     let temperature = req.temperature.unwrap_or(1.0);
     if !(0.0..=2.0).contains(&temperature) {
@@ -203,6 +206,11 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
         .filter(|thinking| thinking.enabled);
     // `text.format` is the Responses spelling of a structured-output schema.
     let response_format = req.text.take().and_then(|text| text.get("format").cloned());
+    if let Some(format) = &response_format {
+        crate::constraint::ResponseFormat::check_wire(format).map_err(|e| {
+            ApiError::invalid_request(e, "text.format").with_code("invalid_response_format")
+        })?;
+    }
 
     Ok(ValidatedResponse {
         model,

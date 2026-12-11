@@ -189,12 +189,20 @@ impl Backend for Metered {
         self.inner.health()
     }
 
+    /// The backend's own figures, with the latencies measured here filling
+    /// the ones it leaves at zero (the engine reports only its queue).
     fn metrics(&self) -> Metrics {
         let own = self.inner.metrics();
-        if own != Metrics::default() {
-            return own;
+        let recent = self.meter.recent();
+        let or = |a: f64, b: f64| if a == 0.0 { b } else { a };
+        Metrics {
+            ttft_ms: or(own.ttft_ms, recent.ttft_ms),
+            itl_ms: or(own.itl_ms, recent.itl_ms),
+            queue_depth: own.queue_depth.max(recent.queue_depth),
+            kv_occupancy: or(own.kv_occupancy, recent.kv_occupancy),
+            prefix_hit_rate: or(own.prefix_hit_rate, recent.prefix_hit_rate),
+            swap_bytes: own.swap_bytes.max(recent.swap_bytes),
         }
-        self.meter.recent()
     }
 
     fn count_tokens(&self, messages: &[Message]) -> u32 {

@@ -20,6 +20,7 @@
 //! adapters never load a model. [`MockBackend`] is a deterministic echo
 //! backend used by the tests.
 
+pub mod access;
 pub mod anthropic;
 pub mod backend;
 pub mod bridge;
@@ -58,6 +59,9 @@ pub use engine::Qwen4Engine;
 pub use engine::{Engine, EngineBackend, EngineRequest, GraphEngine};
 pub use introspect::Introspect;
 pub use error::ApiError;
+pub use access::AccessConfig;
+pub use engine::DEFAULT_QUEUE_LIMIT;
 pub use server::{
-    AppState, McpConfig, ReasoningOutput, ServerConfig, UpstreamConfig, app, serve,
+    AppState, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_TOKENS_LIMIT, McpConfig, ReasoningOutput,
+    ServerConfig, UpstreamConfig, app, serve,
 };

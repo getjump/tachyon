@@ -233,8 +233,26 @@ impl ApiError {
                 message: &self.message,
             },
         };
-        (status, Json(body)).into_response()
+        with_retry_after((status, Json(body)).into_response())
     }
+}
+
+/// Seconds a client should wait before retrying a `429` or `503`.
+const RETRY_AFTER_SECS: &str = "1";
+
+/// `Retry-After` on refusals that clear by themselves (a full queue, a model
+/// still loading), so SDK retry loops back off instead of failing at once.
+fn with_retry_after(mut response: Response) -> Response {
+    if matches!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static(RETRY_AFTER_SECS),
+        );
+    }
+    response
 }
 
 impl IntoResponse for ApiError {
@@ -248,7 +266,7 @@ impl IntoResponse for ApiError {
                 code: self.code.as_deref(),
             },
         };
-        (status, Json(envelope)).into_response()
+        with_retry_after((status, Json(envelope)).into_response())
     }
 }
 

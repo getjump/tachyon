@@ -23,7 +23,7 @@ use crate::backend::{CancelToken, Delta, FinishReason, GenerateRequest, TokenLog
 use crate::chat::{ChatUsage, MAX_N, Merged, SamplingIn, bad, finite, sampling, start_choices};
 use crate::error::ApiError;
 use crate::proxy;
-use crate::server::{AppState, check_model, parse_body, peek_model};
+use crate::server::{AppState, check_max_tokens, check_model, parse_body, peek_model};
 use crate::sse;
 use crate::types::{StopSpec, stop_sequences};
 
@@ -183,6 +183,7 @@ async fn inner(
             "invalid_max_tokens",
         ));
     }
+    let max_tokens = check_max_tokens(&state, max_tokens, "max_tokens")?;
     let sampling = sampling(&SamplingIn {
         temperature: req.temperature,
         top_p: req.top_p,

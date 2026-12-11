@@ -13,7 +13,10 @@ use tachyon_model::qwen4::{
 use tachyon_model::tokenizer::Tokenizer;
 #[cfg(any(feature = "mlx", feature = "portable"))]
 use tachyon_serve::EngineBackend;
-use tachyon_serve::{AppState, McpConfig, MockBackend, ReasoningOutput, ServerConfig};
+use tachyon_serve::{
+    AccessConfig, AppState, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_TOKENS_LIMIT, DEFAULT_QUEUE_LIMIT,
+    Health, McpConfig, MockBackend, ReasoningOutput, ServerConfig,
+};
 
 #[cfg(feature = "mesh")]
 mod mesh;
@@ -151,6 +154,8 @@ fn usage() {
         "usage: tachyon-cli serve [--model DIR] [--tokenizer FILE] [--model-id ID] [--addr HOST:PORT]\n\
          \x20                       [--backend BACKEND] [--reasoning inline|field|hidden] [--api-token TOKEN]\n\
          \x20                       [--mcp] [--mcp-token TOKEN] [--mcp-control] [--mcp-host HOST]...\n\
+         \x20                       [--allow-host HOST]... [--allow-origin ORIGIN]...\n\
+         \x20                       [--max-queue N] [--max-tokens-limit N] [--max-body-mb N]\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
          \x20                       [--mesh-balance 0..1]\n\
@@ -176,6 +181,11 @@ fn usage() {
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
+         \n\
+         serve answers browsers only from loopback pages and local apps (Origin) and only\n\
+         for IP, localhost, single-label and .local host names (Host); --allow-origin and\n\
+         --allow-host add more, `*` turns a check off. Past --max-queue waiting requests\n\
+         (default {DEFAULT_QUEUE_LIMIT}) new ones get 429 with Retry-After.\n\
          \n\
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
@@ -244,6 +254,10 @@ fn serve() {
     let mut api_token = std::env::var("TACHYON_API_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
+    let mut access = AccessConfig::default();
+    let mut max_queue = DEFAULT_QUEUE_LIMIT;
+    let mut max_tokens_limit = DEFAULT_MAX_TOKENS_LIMIT;
+    let mut max_body_bytes = DEFAULT_MAX_BODY_BYTES;
     let mut mcp = McpConfig {
         token: std::env::var("TACHYON_MCP_TOKEN")
             .ok()
@@ -288,7 +302,23 @@ fn serve() {
                 mcp.enabled = true;
                 mcp.allow_control = true;
             }
-            "--mcp-host" => mcp.allowed_hosts.push(next_arg(&mut args, "--mcp-host")),
+            "--mcp-host" | "--allow-host" => {
+                let host = next_arg(&mut args, &arg);
+                mcp.allowed_hosts.push(host.clone());
+                access.allowed_hosts.push(host);
+            }
+            "--allow-origin" => access
+                .allowed_origins
+                .push(next_arg(&mut args, "--allow-origin")),
+            "--max-queue" => max_queue = positive(&next_arg(&mut args, "--max-queue"), "--max-queue"),
+            "--max-tokens-limit" => {
+                max_tokens_limit =
+                    positive(&next_arg(&mut args, "--max-tokens-limit"), "--max-tokens-limit")
+            }
+            "--max-body-mb" => {
+                max_body_bytes = positive(&next_arg(&mut args, "--max-body-mb"), "--max-body-mb")
+                    .saturating_mul(1024 * 1024)
+            }
             "--nice" => nice = true,
             #[cfg(feature = "mesh")]
             "--mesh" => mesh_args.peers.extend(
@@ -339,6 +369,9 @@ fn serve() {
         reasoning,
         mcp,
         api_token: api_token.clone(),
+        access: access.clone(),
+        max_tokens_limit,
+        max_body_bytes,
         ..ServerConfig::default()
     };
 
@@ -385,7 +418,8 @@ fn serve() {
             if ablation.is_some() {
                 fail("--ablation needs the whole model on one machine; drop --mesh");
             }
-            let backend = mesh::spawn(&model_dir, tokenizer, &model_id, mesh_args);
+            let backend =
+                mesh::spawn(&model_dir, tokenizer, &model_id, mesh_args).with_queue_limit(max_queue);
             mcp.model_dir = Some(model_dir.clone());
             AppState::new(backend).with_config(config(mcp))
         }
@@ -429,7 +463,7 @@ fn serve() {
                 std::process::exit(1);
             }
             mcp.model_dir = Some(model_dir.clone());
-            AppState::new(backend).with_config(config(mcp))
+            AppState::new(backend.with_queue_limit(max_queue)).with_config(config(mcp))
         }
         #[cfg(feature = "portable")]
         name if tachyon_portable::available().contains(&name) => {
@@ -465,7 +499,7 @@ fn serve() {
                 std::process::exit(1);
             }
             mcp.model_dir = Some(model_dir.clone());
-            AppState::new(backend).with_config(config(mcp))
+            AppState::new(backend.with_queue_limit(max_queue)).with_config(config(mcp))
         }
         other => fail(format!(
             "unknown backend {other:?} (this build has: {})",
@@ -524,11 +558,36 @@ fn serve() {
             #[cfg(unix)]
             tokio::spawn(persist_prefix_on_signal(backend));
         }
+        tokio::spawn(exit_when_engine_dies(std::sync::Arc::clone(&state.backend)));
         tachyon_serve::serve(addr, state).await
     });
     if let Err(err) = result {
         eprintln!("tachyon serve: {err}");
         std::process::exit(1);
+    }
+}
+
+/// A panic on the engine thread leaves the backend refusing every request
+/// (`/ready` says `engine_dead`). Leave with a non-zero status so a supervisor
+/// or the desktop app restarts the server instead of keeping a dead one.
+async fn exit_when_engine_dies(backend: std::sync::Arc<dyn tachyon_serve::Backend>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        if backend.health() == Health::EngineDead {
+            eprintln!("tachyon serve: the engine thread died; exiting (status 70)");
+            // Let the failing request's error reach its client first.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::process::exit(70);
+        }
+    }
+}
+
+/// A positive integer flag value.
+fn positive(raw: &str, flag: &str) -> usize {
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => n,
+        _ => fail(format!("{flag} needs a positive integer, got {raw:?}")),
     }
 }
 

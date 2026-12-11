@@ -26,7 +26,8 @@ use crate::error::ApiError;
 use crate::output::{OutEvent, OutputParser, THINK_CLOSE, THINK_OPEN, TOOL_CLOSE};
 use crate::proxy;
 use crate::server::{
-    AppState, ReasoningOutput, check_model, default_max_tokens, parse_body, peek_model,
+    AppState, ReasoningOutput, check_max_tokens, check_model, default_max_tokens, parse_body,
+    peek_model,
 };
 use crate::sse;
 use crate::types::{ContentIn, RoleIn, StopSpec, stop_sequences, thinking_from_effort};
@@ -213,6 +214,7 @@ fn validate_chat(
             "invalid_max_tokens",
         ));
     }
+    let max_tokens = check_max_tokens(state, max_tokens, "max_tokens")?;
 
     let sampling = sampling(
         &SamplingIn {
@@ -258,7 +260,7 @@ fn validate_chat(
     let response_format = match req.response_format.take() {
         None => None,
         Some(value) => {
-            ResponseFormat::from_wire(&value)
+            ResponseFormat::check_wire(&value)
                 .map_err(|e| bad(e, "response_format", "invalid_response_format"))?;
             Some(value)
         }
@@ -409,7 +411,7 @@ fn history_call(call: &Value, param: &str) -> Result<ToolCall, ApiError> {
     })
 }
 
-fn chat_tools(raw: Vec<Value>) -> Result<Vec<ToolSpec>, ApiError> {
+pub(crate) fn chat_tools(raw: Vec<Value>) -> Result<Vec<ToolSpec>, ApiError> {
     let mut tools: Vec<ToolSpec> = Vec::with_capacity(raw.len());
     for (i, tool) in raw.iter().enumerate() {
         let param = format!("tools[{i}]");
@@ -785,13 +787,33 @@ pub(crate) fn single_choice(
     let mut validated = validate_chat(raw, state)?;
     validated.request.prefix_use = prefix_use;
     let id = state.ids.next("chatcmpl-");
-    let mut choice = ChoiceState::new(0, validated.parse_tools.clone(), call_seed(&id), placement);
-    if !validated.request.prefill.is_empty() {
-        let events = choice.parser.push(&validated.request.prefill);
+    run_single(
+        state,
+        validated.request,
+        validated.parse_tools,
+        placement,
+        call_seed(&id),
+    )
+}
+
+/// The output stream of one already validated request: [`single_choice`]
+/// without the chat wire format, for adapters that validate their own
+/// ([`crate::anthropic`]). `parse_tools` are the tools whose calls are parsed
+/// out of the text; `seed` numbers the call ids.
+pub(crate) fn run_single(
+    state: &AppState,
+    request: GenerateRequest,
+    parse_tools: Vec<ToolSpec>,
+    placement: ReasoningOutput,
+    seed: u64,
+) -> Result<(String, OutStream), ApiError> {
+    let mut choice = ChoiceState::new(0, parse_tools, seed, placement);
+    if !request.prefill.is_empty() {
+        let events = choice.parser.push(&request.prefill);
         choice.pending_events.extend(events);
     }
-    let model = validated.request.model.clone();
-    let merged = futures_util::stream::select_all(start_choices(state, &validated.request, 1)?).boxed();
+    let model = request.model.clone();
+    let merged = futures_util::stream::select_all(start_choices(state, &request, 1)?).boxed();
     struct Run {
         choice: ChoiceState,
         merged: Merged,
@@ -898,7 +920,7 @@ async fn drain_choices(
     Ok(choices)
 }
 
-fn call_seed(id: &str) -> u64 {
+pub(crate) fn call_seed(id: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in id.bytes() {
         h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);

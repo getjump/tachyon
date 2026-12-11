@@ -693,7 +693,7 @@ impl Backend for MockBackend {
                 return Err(BackendError::Unavailable("model_unloaded".to_string()));
             }
             Health::EngineDead => {
-                return Err(BackendError::Internal("engine_dead".to_string()));
+                return Err(BackendError::Unavailable("engine_dead".to_string()));
             }
         }
 

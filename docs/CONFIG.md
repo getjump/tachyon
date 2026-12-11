@@ -38,6 +38,11 @@ disagree.
 | `--mesh-split A..B,...` | split by memory | explicit spans, the first one this machine's: `0..20,20..40` |
 | `--mesh-mem-gb N` | three quarters of RAM | memory this machine offers to the split by memory |
 | `--mesh-balance B` | off: split in proportion to memory | plan by preference from 0 (speed: keep the most layers here, run alone when the model fits) to 1 (economy: keep the fewest); not with `--mesh-split` |
+| `--allow-host HOST` | | extra `Host` name the server answers (repeatable; `--mcp-host` adds to the same list). IP literals, `localhost`, single-label and `.local` names are always served; `*` serves any. See `docs/API.md`, "Browser guard" |
+| `--allow-origin ORIGIN` | | extra browser `Origin` allowed to call the API (repeatable), e.g. `https://chat.example.com`; `*` allows any |
+| `--max-queue N` | `64` | generations that may wait for the engine; past it a request gets 429 with `Retry-After` |
+| `--max-tokens-limit N` | `131072` | ceiling on `max_tokens` (`max_output_tokens` on Responses); a larger request gets 400 |
+| `--max-body-mb N` | `8` | request body limit in MiB; a larger body gets 413 |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
@@ -217,6 +222,15 @@ measured slower than plain decoding.
 | `HF_TOKEN`, `HF_HOME`, `HF_ENDPOINT` | Hugging Face defaults | token, token directory and mirror for model downloads |
 
 `tachyon-desktop --hidden` starts in the tray without opening the window.
+
+## Debugging
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_DUMP_REQUEST` | unset | file the server overwrites with the body of each Chat Completions request |
+| `TACHYON_DUMP_PROMPT` | unset | file the server overwrites with each rendered prompt, the text the model sees |
+
+Both files hold the conversation in clear text.
 
 ## Tests
 

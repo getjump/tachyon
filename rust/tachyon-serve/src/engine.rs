@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -33,8 +33,8 @@ use tachyon_model::tokenizer::Tokenizer;
 
 use crate::backend::{
     Backend, BackendError, BoxStream, ControlFuture, ControlRequest, Delta, FinishReason,
-    GenerateRequest, Health, Message, ReasoningEffort, Role, Thinking, TokenLogprob, TopLogprob,
-    Usage,
+    GenerateRequest, Health, Message, Metrics, ReasoningEffort, Role, Thinking, TokenLogprob,
+    TopLogprob, Usage,
 };
 use crate::constraint::{JsonConstraint, ResponseFormat};
 use crate::introspect::Introspect;
@@ -150,16 +150,54 @@ enum Command {
     },
 }
 
+/// Generation requests allowed to wait behind the running one before new ones
+/// are refused with `429` (`EngineBackend::with_queue_limit`).
+pub const DEFAULT_QUEUE_LIMIT: usize = 64;
+
 /// [`Backend`] that owns a dedicated inference thread.
 ///
 /// Requests queue while the engine loads; `/ready` reports `model_unloaded`
-/// until the loader returns. A load failure marks the backend dead and every
-/// queued or later request receives that error.
+/// until the loader returns. A load failure, or a panic while serving, marks
+/// the backend dead: `/ready` reports `engine_dead` and every queued or later
+/// request receives an error. At most `queue_limit` generations wait; past
+/// that `stream` returns [`BackendError::Overloaded`].
 pub struct EngineBackend {
     models: Vec<String>,
     status: Arc<AtomicU8>,
     commands: mpsc::UnboundedSender<Command>,
     next_request: AtomicU64,
+    /// Generations sent to the engine thread and not yet started.
+    pending: Arc<AtomicUsize>,
+    queue_limit: usize,
+}
+
+/// Text of a panic payload, for the log and the error sent to the client.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
+}
+
+/// Answer every queued and later command with `err` until the backend is
+/// dropped. Runs on the engine thread once it can no longer serve.
+fn refuse_all(
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    pending: &AtomicUsize,
+    err: &BackendError,
+) {
+    while let Some(command) = rx.blocking_recv() {
+        match command {
+            Command::Generate { out, .. } => {
+                pending.fetch_sub(1, Ordering::SeqCst);
+                let _ = out.blocking_send(Err(err.clone()));
+            }
+            Command::Control { out, .. } => {
+                let _ = out.send(Err(err.clone()));
+            }
+        }
+    }
 }
 
 impl EngineBackend {
@@ -173,34 +211,48 @@ impl EngineBackend {
         let (commands, mut rx) = mpsc::unbounded_channel::<Command>();
         let status = Arc::new(AtomicU8::new(STATUS_LOADING));
         let thread_status = Arc::clone(&status);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let thread_pending = Arc::clone(&pending);
 
         let spawned = std::thread::Builder::new()
             .name("tachyon-engine".to_string())
             .spawn(move || {
-                let mut engine = match make_engine() {
+                let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make_engine))
+                    .unwrap_or_else(|payload| {
+                        Err(BackendError::Unavailable(format!(
+                            "engine_dead: model load panicked: {}",
+                            panic_message(payload.as_ref())
+                        )))
+                    });
+                let mut engine = match loaded {
                     Ok(engine) => {
                         thread_status.store(STATUS_READY, Ordering::SeqCst);
                         engine
                     }
                     Err(err) => {
                         thread_status.store(STATUS_DEAD, Ordering::SeqCst);
-                        while let Some(command) = rx.blocking_recv() {
-                            match command {
-                                Command::Generate { out, .. } => {
-                                    let _ = out.blocking_send(Err(err.clone()));
-                                }
-                                Command::Control { out, .. } => {
-                                    let _ = out.send(Err(err.clone()));
-                                }
-                            }
-                        }
+                        refuse_all(&mut rx, &thread_pending, &err);
                         return;
                     }
                 };
 
+                // A panic leaves the graph and its caches in an unknown state,
+                // so the engine is not reused: the request that hit it gets an
+                // error, the backend turns dead and refuses the rest.
+                let dead = |what: &str, payload: Box<dyn std::any::Any + Send>| {
+                    let message = panic_message(payload.as_ref());
+                    eprintln!("tachyon-engine: {what} panicked, engine is dead: {message}");
+                    thread_status.store(STATUS_DEAD, Ordering::SeqCst);
+                    BackendError::Unavailable(format!("engine_dead: {what} panicked: {message}"))
+                };
                 while let Some(command) = rx.blocking_recv() {
                     match command {
                         Command::Generate { request, out } => {
+                            thread_pending.fetch_sub(1, Ordering::SeqCst);
+                            // The client left while the request waited.
+                            if request.cancel.is_cancelled() || out.is_closed() {
+                                continue;
+                            }
                             let cancel = request.cancel.clone();
                             let mut emit = |delta: Delta| -> bool {
                                 if cancel.is_cancelled() {
@@ -208,12 +260,39 @@ impl EngineBackend {
                                 }
                                 out.blocking_send(Ok(delta)).is_ok()
                             };
-                            if let Err(err) = engine.run(request, &mut emit) {
-                                let _ = out.blocking_send(Err(err));
+                            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || engine.run(request, &mut emit),
+                            ));
+                            match ran {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    let _ = out.blocking_send(Err(err));
+                                }
+                                Err(payload) => {
+                                    let err = dead("generation", payload);
+                                    let _ = out.blocking_send(Err(err.clone()));
+                                    drop(engine);
+                                    refuse_all(&mut rx, &thread_pending, &err);
+                                    return;
+                                }
                             }
                         }
                         Command::Control { request, out } => {
-                            let _ = out.send(engine.control(request));
+                            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || engine.control(request),
+                            ));
+                            match ran {
+                                Ok(result) => {
+                                    let _ = out.send(result);
+                                }
+                                Err(payload) => {
+                                    let err = dead("control operation", payload);
+                                    let _ = out.send(Err(err.clone()));
+                                    drop(engine);
+                                    refuse_all(&mut rx, &thread_pending, &err);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -228,7 +307,16 @@ impl EngineBackend {
             status,
             commands,
             next_request: AtomicU64::new(1),
+            pending,
+            queue_limit: DEFAULT_QUEUE_LIMIT,
         }
+    }
+
+    /// Generations allowed to wait behind the running one; more are refused
+    /// with [`BackendError::Overloaded`] (`429`). At least 1.
+    pub fn with_queue_limit(mut self, limit: usize) -> Self {
+        self.queue_limit = limit.max(1);
+        self
     }
 
     /// Spawn a Qwen4 engine on the MLX graph. Nothing loads until the worker
@@ -324,17 +412,39 @@ impl Backend for EngineBackend {
         }
     }
 
+    fn metrics(&self) -> Metrics {
+        Metrics {
+            queue_depth: self.pending.load(Ordering::SeqCst) as u64,
+            ..Metrics::default()
+        }
+    }
+
     fn stream(&self, mut req: GenerateRequest) -> Result<BoxStream, BackendError> {
         if self.status.load(Ordering::SeqCst) == STATUS_DEAD {
-            return Err(BackendError::Internal("engine_dead".to_string()));
+            return Err(BackendError::Unavailable("engine_dead".to_string()));
+        }
+        let queued = self.pending.fetch_add(1, Ordering::SeqCst);
+        if queued >= self.queue_limit {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(BackendError::Overloaded(format!(
+                "{queued} requests are already waiting (queue limit {}); retry later",
+                self.queue_limit
+            )));
         }
         if req.request_id.is_empty() {
             req.request_id = format!("r{}", self.next_request.fetch_add(1, Ordering::Relaxed));
         }
         let (out, rx) = mpsc::channel(STREAM_CAPACITY);
-        self.commands
+        if self
+            .commands
             .send(Command::Generate { request: req, out })
-            .map_err(|_| BackendError::Unavailable("engine worker stopped".to_string()))?;
+            .is_err()
+        {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(BackendError::Unavailable(
+                "engine worker stopped".to_string(),
+            ));
+        }
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
@@ -893,7 +1003,8 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         let ttft = started.elapsed();
         let cached = self.graph.cached_tokens();
 
-        let mut generated = Vec::<u32>::with_capacity(req.max_tokens);
+        // `max_tokens` comes from the client: reserve a bounded amount up front.
+        let mut generated = Vec::<u32>::with_capacity(req.max_tokens.min(4096));
         let mut text = String::new();
         let mut detok = IncrementalDecode::default();
         let mut emitted = 0usize;

@@ -67,6 +67,13 @@ impl ResponseFormat {
     }
 
     /// The automaton for this format, `None` for plain text.
+    /// Parse and compile a wire value without keeping the result: what an
+    /// adapter runs before queueing, so a bad schema is a `400`, not an
+    /// engine error.
+    pub fn check_wire(value: &Value) -> Result<(), String> {
+        Self::from_wire(value)?.constraint().map(|_| ())
+    }
+
     pub fn constraint(&self) -> Result<Option<JsonConstraint>, String> {
         match self {
             Self::Text => Ok(None),

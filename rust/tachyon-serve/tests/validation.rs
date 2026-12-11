@@ -293,6 +293,6 @@ async fn engine_dead_readiness_is_reported() {
         r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"Hi"}]}"#,
     )
     .await;
-    assert_eq!(sent.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(sent.json()["error"]["code"], "server_error");
+    assert_eq!(sent.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(sent.json()["error"]["code"], "model_unavailable");
 }

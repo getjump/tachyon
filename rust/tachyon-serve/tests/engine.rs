@@ -172,7 +172,7 @@ async fn load_failure_marks_the_engine_dead() {
         Ok(_) => panic!("dead engine must not start a stream"),
     };
     assert!(
-        matches!(&err, BackendError::Internal(message) if message.contains("engine_dead")),
+        matches!(&err, BackendError::Unavailable(message) if message.contains("engine_dead")),
         "got {err:?}"
     );
 }
@@ -306,6 +306,151 @@ async fn a_slow_consumer_does_not_stall_the_engine_and_cancel_still_stops_it() {
     cancel.cancel();
     drop(stream);
     wait_until(|| stopped.load(Ordering::SeqCst)).await;
+}
+
+struct PanickingEngine;
+
+impl Engine for PanickingEngine {
+    fn run(
+        &mut self,
+        _request: EngineRequest,
+        _emit: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(), BackendError> {
+        panic!("kernel exploded");
+    }
+}
+
+fn hi(cancel: CancelToken) -> GenerateRequest {
+    GenerateRequest {
+        model: "engine-mock".to_string(),
+        messages: vec![Message::new(Role::User, "Hi")],
+        max_tokens: 4,
+        cancel,
+        ..GenerateRequest::default()
+    }
+}
+
+#[tokio::test]
+async fn a_panic_in_the_engine_marks_it_dead() {
+    use futures_util::StreamExt;
+    let backend = EngineBackend::spawn(|| Ok(PanickingEngine), vec!["engine-mock".into()]);
+    wait_until(|| backend.health() == Health::Ready).await;
+
+    let mut stream = backend.stream(hi(CancelToken::new())).expect("stream");
+    let first = stream.next().await.expect("an error item");
+    assert!(
+        matches!(&first, Err(BackendError::Unavailable(m)) if m.contains("engine_dead") && m.contains("kernel exploded")),
+        "got {first:?}"
+    );
+    assert_eq!(backend.health(), Health::EngineDead);
+    assert!(matches!(
+        backend.stream(hi(CancelToken::new())),
+        Err(BackendError::Unavailable(_))
+    ));
+}
+
+/// Blocks each run until released, so tests control what is running.
+struct GatedEngine {
+    gate: std::sync::mpsc::Receiver<()>,
+    runs: Arc<AtomicU32>,
+}
+
+impl Engine for GatedEngine {
+    fn run(
+        &mut self,
+        _request: EngineRequest,
+        emit: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(), BackendError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let _ = self.gate.recv();
+        let _ = emit(Delta::Done {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::new(1, 0),
+        });
+        Ok(())
+    }
+}
+
+fn gated() -> (EngineBackend, std::sync::mpsc::Sender<()>, Arc<AtomicU32>) {
+    let (release, gate) = std::sync::mpsc::channel();
+    let runs = Arc::new(AtomicU32::new(0));
+    let engine_runs = Arc::clone(&runs);
+    let backend = EngineBackend::spawn(
+        move || {
+            Ok(GatedEngine {
+                gate,
+                runs: engine_runs,
+            })
+        },
+        vec!["engine-mock".into()],
+    );
+    (backend, release, runs)
+}
+
+#[tokio::test]
+async fn a_full_queue_refuses_new_requests() {
+    let (backend, release, runs) = gated();
+    let backend = backend.with_queue_limit(1);
+    let running = backend.stream(hi(CancelToken::new())).expect("first runs");
+    wait_until(|| runs.load(Ordering::SeqCst) == 1).await;
+    let waiting = backend
+        .stream(hi(CancelToken::new()))
+        .expect("second waits");
+    assert_eq!(backend.metrics().queue_depth, 1);
+    match backend.stream(hi(CancelToken::new())) {
+        Err(BackendError::Overloaded(m)) => assert!(m.contains("queue limit 1"), "{m}"),
+        Err(other) => panic!("expected Overloaded, got {other:?}"),
+        Ok(_) => panic!("expected Overloaded, got a stream"),
+    }
+    release.send(()).unwrap();
+    wait_until(|| runs.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(backend.metrics().queue_depth, 0);
+    release.send(()).unwrap();
+    drop((running, waiting));
+}
+
+#[tokio::test]
+async fn a_request_cancelled_while_queued_never_runs() {
+    let (backend, release, runs) = gated();
+    let running = backend.stream(hi(CancelToken::new())).expect("first runs");
+    wait_until(|| runs.load(Ordering::SeqCst) == 1).await;
+    let cancel = CancelToken::new();
+    let left = backend.stream(hi(cancel.clone())).expect("queued");
+    let kept = backend.stream(hi(CancelToken::new())).expect("queued");
+    cancel.cancel();
+    drop(left);
+    release.send(()).unwrap();
+    wait_until(|| runs.load(Ordering::SeqCst) == 2).await;
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the cancelled request ran");
+    assert_eq!(backend.metrics().queue_depth, 0);
+    drop((running, kept));
+}
+
+#[tokio::test]
+async fn overloaded_is_a_429_with_retry_after() {
+    let (backend, release, runs) = gated();
+    let backend = backend.with_queue_limit(1);
+    let running = backend.stream(hi(CancelToken::new())).expect("first runs");
+    wait_until(|| runs.load(Ordering::SeqCst) == 1).await;
+    let waiting = backend
+        .stream(hi(CancelToken::new()))
+        .expect("second waits");
+
+    let app = app_with(backend);
+    let sent = common::post(
+        &app,
+        "/v1/chat/completions",
+        r#"{"model":"engine-mock","messages":[{"role":"user","content":"Hi"}]}"#,
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(sent.headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(sent.json()["error"]["code"], "engine_overloaded");
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    drop((running, waiting));
 }
 
 #[cfg(feature = "mlx")]
