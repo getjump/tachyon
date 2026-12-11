@@ -2,8 +2,8 @@
 //! the network. It finds servers over mDNS, pairs with the share token, keeps
 //! the link in the app's private storage and passes chat and status requests
 //! on with the token. The token never reaches the page: the webview asks for
-//! "the linked server" and this side adds the credentials. Nothing here runs
-//! a model. Command names carry a `phone_` prefix because `tauri::command`
+//! "the linked server" and this side adds the credentials. A model on the
+//! phone itself is `local`. Command names carry a `phone_` prefix because `tauri::command`
 //! exports one macro per name for the whole crate, and the desktop commands
 //! (`chat_send`, ...) live in the same crate.
 
@@ -235,10 +235,11 @@ pub async fn phone_chat(phone: State<'_, Phone>, req: ChatReq, on_event: Channel
 }
 
 #[tauri::command]
-pub async fn phone_stop(phone: State<'_, Phone>, id: u64) -> Res<()> {
+pub async fn phone_stop(phone: State<'_, Phone>, local: State<'_, crate::local::Local>, id: u64) -> Res<()> {
     if let Some(c) = phone.chats.lock().unwrap().get(&id) {
         c.store(true, Ordering::Relaxed);
     }
+    local.stop(id);
     Ok(())
 }
 
@@ -248,10 +249,29 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
-            app.manage(Phone::load(app.path().app_config_dir()?.join("phone.json")));
+            let config = app.path().app_config_dir()?;
+            app.manage(Phone::load(config.join("phone.json")));
+            #[cfg(feature = "ondevice")]
+            tachyon_ggml::set_kernel_cache(&app.path().app_cache_dir()?.join("opencl"));
+            let models = app.path().app_data_dir()?.join("models");
+            app.manage(crate::local::Local::new(models, app.path().download_dir().ok(), config.join("local.json")));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![phone_link, phone_connect, phone_forget, phone_find, phone_get, phone_chat, phone_stop])
+        .invoke_handler(tauri::generate_handler![
+            phone_link,
+            phone_connect,
+            phone_forget,
+            phone_find,
+            phone_get,
+            phone_chat,
+            phone_stop,
+            crate::local::phone_local_state,
+            crate::local::phone_local_backend,
+            crate::local::phone_local_download,
+            crate::local::phone_local_cancel,
+            crate::local::phone_local_delete,
+            crate::local::phone_local_chat
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");
 }

@@ -64,6 +64,9 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 .btn:disabled { opacity: 0.5; }
 .link { border: 0; background: none; color: var(--accent-text); font: 600 13px/18px var(--font-sans); padding: 6px 0; }
 .error { color: var(--signal-err); font-size: 14px; line-height: 20px; }
+.progress { height: 6px; border-radius: 3px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; }
+.progress span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
+.status-line { color: var(--ink-faint); font: var(--text-small); }
 
 .log { overflow-y: auto; padding: var(--space-4); display: grid; gap: var(--space-3); align-content: start; -webkit-overflow-scrolling: touch; }
 .empty { color: var(--ink-faint); text-align: center; padding: var(--space-8) var(--space-4); }

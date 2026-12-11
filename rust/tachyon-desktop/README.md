@@ -1,6 +1,6 @@
 # tachyon desktop
 
-A small tray app for macOS, Windows and Linux that downloads models, configures and runs `tachyon-cli serve`, and connects coding agents to it. Tauri 2 shell, plain HTML/CSS/JS UI, no bundler. The app never links MLX: it runs the server as a child process. The same crate builds an Android app, a client for a server another computer shares (see [Phones](#phones)).
+A small tray app for macOS, Windows and Linux that downloads models, configures and runs `tachyon-cli serve`, and connects coding agents to it. Tauri 2 shell, plain HTML/CSS/JS UI, no bundler. The app never links MLX: it runs the server as a child process. The same crate builds an Android app, a client for a server another computer shares that can also run a small model on the phone itself (see [Phones](#phones)).
 
 ## What it does
 
@@ -35,7 +35,7 @@ Linux needs `webkit2gtk-4.1` and `libayatana-appindicator3` (Debian/Ubuntu: `lib
 
 ## Phones
 
-A phone is a client of a tachyon server that runs on a Mac in the same network. Nothing runs a model on the phone. Both ways in use the same page (`ui/mobile.html`, `mobile.css`, `mobile.js`): chat with streaming and a thinking section, and a status tab with readiness, model id and the server's metrics.
+A phone is a client of a tachyon server that runs on a Mac in the same network; an Android build with the `ondevice` feature can also run a small model on the phone (see [Model on the phone](#model-on-the-phone)). Both ways in use the same page (`ui/mobile.html`, `mobile.css`, `mobile.js`): chat with streaming and a thinking section, and a status tab with readiness, model id and the server's metrics.
 
 **On the Mac:** Preferences, Share on the network. The app shows an address, the token, and a QR code that encodes `http://<mac-ip>:<port>/#token=<token>`. Anyone with the token can use the server; make a new token to cut off a phone.
 
@@ -46,6 +46,22 @@ A phone is a client of a tachyon server that runs on a Mac in the same network. 
 **What the share listener answers without a token:** `GET` and `HEAD` of `/`, `/mobile.css`, `/mobile.js`, `/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico`, which are fixed files built into the app (`src/web.rs`). Every other request needs the token, and the token is checked on every request (the proxy closes the connection after one answer). `docs/API.md` has the list.
 
 **Trust.** The token is a bearer secret and travels in plain `http` on the local network, like for any other client of the share address, so share only on a network you trust. Another device on that network can announce `_tachyon._tcp` too: pair with the QR code (it carries the address and the token together), or compare the address in the list with the one the Mac shows before you paste the token, and make a new token if a phone or a network is in doubt. Connections that have not shown a token are limited in total and per address, and are cut after 10 seconds.
+
+### Model on the phone
+
+Android builds with the `ondevice` feature also show a **Run on this phone** card on the connect screen. It downloads Qwen3.5 2B (Q4_0 GGUF, 1.2 GB) from Hugging Face into the app's private storage and checks its SHA-256; a download pauses and resumes. **Start** opens the chat on the phone, without a Mac and, once the model is there, without a network; the menu switches between the phone and a Mac. The runtime is `rust/tachyon-ggml` (llama.cpp): the tachyon engine and its models do not run on a phone.
+
+**Compute.** *Fastest* (the default) answers on the CPU and, when the phone has an OpenCL GPU (Adreno), loads a second copy on the GPU in the background that reads prompts of 96 tokens or more and hands the state back; the GPU reads prompts about four times faster, the CPU generates faster. *CPU* and *GPU* run everything on one of them. The first GPU load compiles kernels (about 45 s) and keeps them in the app's cache folder; later loads take seconds. Fastest holds two copies of the model, about 3 GB of RAM in all.
+
+**Status.** In on-device mode the status tab shows answer and prompt speed (and where the prompt was read), time to first token, how much of the prompt came from the cache, context use, and load time. Each chat turn reuses the cache of the previous one, so only the new message is read.
+
+**Limits.** The model needs a 64-bit ARM CPU with dot product instructions (Snapdragon 855 and newer, and alike); on others the card says so and the app stays a client. Context is 8192 tokens; a longer chat asks to start a new one. Reasoning effort turns on the model's thinking.
+
+To skip the download, copy the file into the app's external folder; the app takes a complete file found there:
+
+```sh
+adb push Qwen3.5-2B-Q4_0.gguf /sdcard/Android/data/dev.tachyon.mobile/files/Download/
+```
 
 ### Build the Android app
 
@@ -65,6 +81,15 @@ export JAVA_HOME=/path/to/jdk
 cargo tauri android build --debug --apk --target aarch64
 adb install -r gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 ```
+
+For the model on the phone, fetch llama.cpp once and add the feature (64-bit ARM only):
+
+```sh
+../tachyon-ggml/fetch.sh
+cargo tauri android build --apk --target aarch64 --features ondevice
+```
+
+Without the feature the app is the client alone and does not build llama.cpp. A build without `--debug` is unsigned: sign it with `apksigner` from the build tools (the debug key is fine for testing) before `adb install`.
 
 `--target aarch64` builds for 64-bit ARM phones only; leave it out to include all four ABIs. The Android project in `gen/android` is committed (it was made by `cargo tauri android init`); Gradle is capped there at `-Xmx2048m` and two workers, so a build does not take more than a few GB. `tauri.android.conf.json` points the window at `mobile.html` and sets the app id `dev.tachyon.mobile`; `capabilities/mobile.json` allows the camera for the QR scanner. The desktop build does not use any of this: `cargo build` and `cargo tauri build` are unchanged.
 
@@ -89,6 +114,7 @@ cargo test
 | `src/share.rs` | sharing on the network: token proxy, mDNS announce and discovery, QR code |
 | `src/web.rs` | the phone page's files, built in and served by the share listener |
 | `src/mobile.rs` | the Android app's side: link storage, discovery, status and chat requests with the token |
+| `src/local.rs` | the model on the phone: download, compute choice, loading and chat through `tachyon-ggml` (`ondevice` feature) |
 | `src/lib.rs` | app entry: the tray app on desktop, `mobile.rs` on Android (`src/main.rs` only calls it) |
 | `ui/` | the window: `tokens.css` (brand tokens), `app.css`, `app.js`; the phone page: `mobile.html`, `mobile.css`, `mobile.js` |
 | `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`) |

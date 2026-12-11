@@ -11,6 +11,9 @@ description = "Tray app for tachyon: model downloads, server settings, agent wir
 name = "tachyon_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+ondevice = ["dep:tachyon-ggml"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -26,6 +29,7 @@ sysinfo = { version = "0.37", default-features = false, features = ["system", "d
 dirs = "6"
 mdns-sd = "0.22.1"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+tachyon-ggml = { path = "../tachyon-ggml", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

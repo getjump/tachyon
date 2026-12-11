@@ -88,7 +88,9 @@ it. It does not link MLX and runs on macOS, Windows and Linux; away from an
 Apple Silicon Mac it runs the Mock profile or connects to a remote server.
 The same app shares a running server on the local network behind a token; an
 Android app (built from the same crate) and any phone browser, iPhone Safari
-included, use it as a chat client. Build and usage:
+included, use it as a chat client. Built with the `ondevice` feature, the
+Android app also runs a small model on the phone itself through llama.cpp
+(`rust/tachyon-ggml/README.md`). Build and usage:
 `rust/tachyon-desktop/README.md`; the share listener: `docs/API.md`.
 
 ## On demand

@@ -57,6 +57,21 @@
           </div>
         </form>
       </div>
+      <div class="card stack" id="local-card" hidden>
+        <h2>Run on this phone</h2>
+        <p class="muted" id="local-hint"></p>
+        <label id="local-backend-row" hidden><span class="label">Compute</span>
+          <select id="local-backend"></select>
+        </label>
+        <div class="progress" id="local-progress" hidden><span id="local-bar"></span></div>
+        <div class="error" id="local-error" role="alert" hidden></div>
+        <div class="row">
+          <span class="faint small" id="local-note"></span>
+          <span class="spacer"></span>
+          <button type="button" class="btn danger" id="local-delete" hidden>Delete</button>
+          <button type="button" class="btn primary" id="local-go">Download</button>
+        </div>
+      </div>
     </section>
 
     <section id="view-chat" class="view chat" hidden>
@@ -74,7 +89,7 @@
       <div class="card stack">
         <div class="row"><h2 id="st-state">Checking</h2><span class="spacer"></span><span class="faint" id="st-note"></span></div>
         <div class="kv"><span>Model</span><b id="st-model" class="mono">-</b></div>
-        <div class="kv"><span>Server</span><b id="st-base" class="mono">-</b></div>
+        <div class="kv"><span id="st-base-label">Server</span><b id="st-base" class="mono">-</b></div>
       </div>
       <div class="grid" id="st-metrics">
         <div class="metric"><span>Decode speed</span><b id="m-tps">-</b><small>tokens/s</small></div>
@@ -83,6 +98,14 @@
         <div class="metric"><span>KV cache</span><b id="m-kv">-</b><small>full</small></div>
         <div class="metric"><span>Prefix cache</span><b id="m-prefix">-</b><small>hits</small></div>
         <div class="metric"><span>Swap</span><b id="m-swap">-</b><small>GB</small></div>
+      </div>
+      <div class="grid" id="st-local" hidden>
+        <div class="metric"><span>Answer speed</span><b id="l-tps">-</b><small>tokens/s</small></div>
+        <div class="metric"><span>Prompt speed</span><b id="l-pps">-</b><small id="l-pps-on">tokens/s</small></div>
+        <div class="metric"><span>First token</span><b id="l-ttft">-</b><small>ms</small></div>
+        <div class="metric"><span>Reused</span><b id="l-reused">-</b><small>of the prompt</small></div>
+        <div class="metric"><span>Context</span><b id="l-ctx">-</b><small>in use</small></div>
+        <div class="metric"><span>Load</span><b id="l-load">-</b><small>s</small></div>
       </div>
     </section>
   </main>
@@ -106,8 +129,9 @@
       </label>
       <label class="check"><input type="checkbox" id="keep"> Keep this chat on the phone</label>
       <button class="btn" id="clear" value="clear">New chat</button>
-      <h2>Server</h2>
+      <h2 id="menu-server-title">Server</h2>
       <div class="muted small" id="menu-server"></div>
+      <button type="button" class="btn" id="switch" hidden>Run on this phone</button>
       <button type="button" class="btn danger" id="forget">Disconnect</button>
       <button class="btn" value="close">Close</button>
     </form>

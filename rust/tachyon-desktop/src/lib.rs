@@ -1,5 +1,7 @@
 //! tachyon-desktop: on macOS, Windows and Linux a tray app that runs the
-//! server; on Android a client for a server another computer shares (`mobile`).
+//! server; on Android a client for a server another computer shares
+//! (`mobile`) and, in builds with the `ondevice` feature, a model on the
+//! phone itself (`local`).
 
 #[cfg(desktop)]
 mod agents;
@@ -15,6 +17,7 @@ mod config;
 mod connect;
 #[cfg(desktop)]
 mod hf;
+mod local;
 mod mobile;
 #[cfg(desktop)]
 mod quick;

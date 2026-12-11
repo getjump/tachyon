@@ -151,18 +151,36 @@
     };
   }
 
-  const api = native ? nativeTransport() : webTransport();
+  /* The model on the phone itself; only the Android app has it. */
+  function localTransport() {
+    const inv = core.invoke;
+    return {
+      local: true,
+      stop: (id) => inv("phone_stop", { id }),
+      async chat(req, on) {
+        const ch = new core.Channel();
+        ch.onmessage = on;
+        const { id, messages, temperature, max_tokens, reasoning } = req;
+        await inv("phone_local_chat", { req: { id, messages, temperature, max_tokens, reasoning }, onEvent: ch });
+      },
+    };
+  }
+
+  const remote = native ? nativeTransport() : webTransport();
+  const local = native ? localTransport() : null;
+  let api = remote;
 
   /* ---- state ---- */
 
   const S = {
     link: null,
+    mode: "remote",
     view: "connect",
     model: "",
     msgs: [],
     busy: false,
     chatId: 0,
-    prefs: { effort: "", keep: false },
+    prefs: { effort: "", keep: false, mode: "" },
     pick: null,
     health: "checking",
     metrics: {},
@@ -222,7 +240,7 @@
     $("#token").value = "";
     showError(message);
     show("connect");
-    if (native) find();
+    if (native) { find(); localRefresh(); }
   }
 
   async function find() {
@@ -301,6 +319,7 @@
 
   function bubble(m, live) {
     if (m.role === "user") return esc(m.content);
+    if (live && !m.content && !m.reasoning && m.status) return `<span class="status-line">${esc(m.status)}</span>`;
     const sp = splitThink(m.content);
     const reasoning = [m.reasoning, sp.think].filter(Boolean).join("\n");
     let h = "";
@@ -326,7 +345,9 @@
     if (!S.msgs.length) {
       const e = document.createElement("div");
       e.className = "empty";
-      e.textContent = S.model ? `Ask ${S.model} anything. It runs on ${S.link ? S.link.name : "the Mac"}.` : "Ask anything.";
+      e.textContent = S.mode === "local"
+        ? `Ask ${S.model || "the model"} anything. It runs on this phone, without a network.`
+        : S.model ? `Ask ${S.model} anything. It runs on ${S.link ? S.link.name : "the Mac"}.` : "Ask anything.";
       log.append(e);
       return;
     }
@@ -376,6 +397,7 @@
     try {
       await api.chat(req, (e) => {
         if (e.kind === "delta") { bot.content += e.content || ""; bot.reasoning += e.reasoning || ""; paintLast(); }
+        else if (e.kind === "status") { bot.status = e.text; paintLast(); }
         else if (e.kind === "done") bot.stats = e;
         else if (e.kind === "error") bot.error = e.message;
       });
@@ -383,7 +405,8 @@
       bot.error = errText(e);
     }
     setBusy(false);
-    if (!bot.content && !bot.reasoning && !bot.error) bot.error = "The server sent no answer.";
+    delete bot.status;
+    if (!bot.content && !bot.reasoning && !bot.error) bot.error = S.mode === "local" ? "The model gave no answer." : "The server sent no answer.";
     persist();
     renderLog();
     scrollEnd(false);
@@ -427,6 +450,11 @@
   const fmt = (v, f) => (v == null || !Number.isFinite(v) ? "-" : f(v));
 
   function paintStatus() {
+    const isLocal = S.mode === "local";
+    $("#st-metrics").hidden = isLocal;
+    $("#st-local").hidden = !isLocal;
+    $("#st-base-label").textContent = isLocal ? "Runs on" : "Server";
+    if (isLocal) { paintLocalStatus(); return; }
     const m = S.metrics;
     $("#m-tps").textContent = fmt(m.tachyon_itl_ms > 0 ? 1000 / m.tachyon_itl_ms : null, (v) => v.toFixed(1));
     $("#m-ttft").textContent = fmt(m.tachyon_ttft_ms > 0 ? m.tachyon_ttft_ms : null, (v) => Math.round(v));
@@ -440,6 +468,9 @@
 
   const STATES = {
     ready: ["ok", "Ready", "Ready"],
+    idle: ["ok", "Ready", "Ready; the model loads with the first message"],
+    nomodel: ["err", "No model", "The model is not on the phone"],
+    busy: ["warn", "Working", "Answering"],
     loading: ["warn", "Loading", "Loading the model"],
     stopped: ["err", "Stopped", "The server is not running"],
     dead: ["err", "Engine down", "The engine stopped"],
@@ -459,6 +490,7 @@
 
   async function tick() {
     if (!S.link || document.hidden) return;
+    if (S.mode === "local") { await localTick(); return; }
     let h = "offline";
     try {
       const r = await api.get("/ready");
@@ -505,9 +537,17 @@
   $("#menu-btn").addEventListener("click", () => {
     $("#effort").value = S.prefs.effort;
     $("#keep").checked = S.prefs.keep;
-    $("#menu-server").textContent = S.link ? `${S.link.name} - ${S.link.base.replace(/^https?:\/\//, "")}` : "";
+    const isLocal = S.mode === "local";
+    $("#menu-server-title").textContent = isLocal ? "This phone" : "Server";
+    $("#menu-server").textContent = isLocal
+      ? localWhere()
+      : S.link ? `${S.link.name} - ${S.link.base.replace(/^https?:\/\//, "")}` : "";
     armed = false;
     $("#forget").textContent = "Disconnect";
+    $("#forget").hidden = isLocal;
+    const sw = $("#switch");
+    sw.hidden = !native || !(isLocal || (L.state && L.state.built));
+    sw.textContent = isLocal ? (L.remote ? `Use ${L.remote.name}` : "Connect to a Mac") : "Run on this phone";
     menu.showModal();
   });
   const savePrefs = () => store.set(PREFS, JSON.stringify(S.prefs));
@@ -517,6 +557,19 @@
     if (menu.returnValue === "clear" && !S.busy) { S.msgs = []; persist(); renderLog(); }
     menu.returnValue = "";
   });
+  $("#switch").addEventListener("click", async () => {
+    menu.close();
+    if (S.busy) return;
+    if (S.mode === "local") { await leaveLocal(); return; }
+    await localRefresh();
+    if (L.state && L.state.ready && !L.state.problem) { enterLocal(); return; }
+    L.remote = S.link;
+    clearTimeout(S.timer);
+    S.link = null;
+    S.msgs = [];
+    persist();
+    openConnect();
+  });
   $("#forget").addEventListener("click", async () => {
     if (!armed) { armed = true; $("#forget").textContent = "Tap again to disconnect"; return; }
     menu.close();
@@ -525,6 +578,149 @@
   });
 
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => show(t.dataset.view)));
+
+  /* ---- this phone ---- */
+
+  const L = { state: null, armed: false, remote: null };
+  const gb = (b) => (b / 1e9).toFixed(1);
+
+  function localError(text) {
+    const e = $("#local-error");
+    e.textContent = text || "";
+    e.hidden = !text;
+  }
+
+  function deviceLabel(name) {
+    if (!name || name === "auto") {
+      return L.state && L.state.devices.some((d) => d.kind !== "cpu") ? "Fastest: CPU answers, GPU reads long prompts" : "CPU";
+    }
+    if (name === "CPU") return "CPU";
+    const d = L.state && L.state.devices.find((x) => x.name === name);
+    return d ? `GPU - ${d.description}` : name;
+  }
+
+  function runsOn(st) {
+    if (!st.loaded) return deviceLabel(st.backend);
+    if (st.prefill) return "CPU, GPU for long prompts";
+    if (st.backend === "auto" && st.loaded === "CPU" && !st.prefill_problem) return "CPU (GPU still loading)";
+    return deviceLabel(st.loaded);
+  }
+
+  function localWhere() {
+    const st = L.state;
+    return st ? `${st.model} on ${runsOn(st)}` : "";
+  }
+
+  async function localRefresh() {
+    if (!native) return null;
+    try { L.state = await core.invoke("phone_local_state"); } catch { L.state = null; }
+    paintLocalCard();
+    return L.state;
+  }
+
+  function paintLocalCard() {
+    const st = L.state;
+    const card = $("#local-card");
+    card.hidden = !st || !st.built;
+    if (card.hidden) return;
+    $("#local-hint").textContent = st.problem
+      || `${st.model} answers on the phone's GPU or CPU, without a computer and, once downloaded, without a network. The model takes ${gb(st.bytes)} GB.`;
+    const sel = $("#local-backend");
+    const opts = ["auto", ...st.devices.map((d) => d.name)];
+    sel.innerHTML = opts.map((v) => `<option value="${esc(v)}">${esc(deviceLabel(v))}</option>`).join("");
+    sel.value = opts.includes(st.backend) ? st.backend : "auto";
+    $("#local-backend-row").hidden = !!st.problem || st.devices.length < 2;
+    const partial = st.have > 0 && !st.ready;
+    $("#local-progress").hidden = !(st.downloading || partial);
+    $("#local-bar").style.width = `${Math.min(100, (st.have / st.bytes) * 100).toFixed(1)}%`;
+    $("#local-note").textContent = st.ready ? "Downloaded"
+      : st.downloading ? `${gb(st.have)} of ${gb(st.bytes)} GB`
+      : partial ? `Paused at ${gb(st.have)} of ${gb(st.bytes)} GB` : "";
+    const go = $("#local-go");
+    go.disabled = !!st.problem;
+    go.textContent = st.ready ? "Start" : st.downloading ? "Pause" : partial ? "Resume" : "Download";
+    const del = $("#local-delete");
+    del.hidden = st.downloading || !(st.ready || partial);
+    if (del.hidden) L.armed = false;
+    del.textContent = L.armed ? "Tap again to delete" : "Delete";
+  }
+
+  $("#local-go").addEventListener("click", async () => {
+    const st = L.state;
+    if (!st) return;
+    if (st.ready) { enterLocal(); return; }
+    if (st.downloading) { await core.invoke("phone_local_cancel").catch(() => {}); return; }
+    localError("");
+    const ch = new core.Channel();
+    ch.onmessage = (p) => { if (L.state) { L.state.have = p.have; L.state.downloading = true; paintLocalCard(); } };
+    st.downloading = true;
+    paintLocalCard();
+    try { await core.invoke("phone_local_download", { onEvent: ch }); } catch (e) {
+      const t = errText(e);
+      if (!/paused/i.test(t)) localError(t);
+    }
+    await localRefresh();
+  });
+  $("#local-delete").addEventListener("click", async () => {
+    if (!L.armed) { L.armed = true; paintLocalCard(); return; }
+    L.armed = false;
+    try { await core.invoke("phone_local_delete"); } catch (e) { localError(errText(e)); }
+    await localRefresh();
+  });
+  $("#local-backend").addEventListener("change", async () => {
+    try { await core.invoke("phone_local_backend", { backend: $("#local-backend").value }); } catch (e) { localError(errText(e)); }
+    await localRefresh();
+  });
+
+  function enterLocal() {
+    clearTimeout(S.timer);
+    S.mode = "local";
+    S.prefs.mode = "local";
+    savePrefs();
+    api = local;
+    S.link = { name: "This phone", base: "local" };
+    S.model = L.state ? L.state.model : "";
+    S.metrics = {};
+    S.msgs = [];
+    persist();
+    enter();
+  }
+
+  async function leaveLocal() {
+    clearTimeout(S.timer);
+    S.mode = "remote";
+    S.prefs.mode = "";
+    savePrefs();
+    api = remote;
+    S.msgs = [];
+    S.model = "";
+    persist();
+    try { S.link = await remote.link(); } catch { S.link = null; }
+    L.remote = null;
+    if (S.link) enter(); else openConnect();
+  }
+
+  async function localTick() {
+    const st = await localRefresh();
+    if (!st || st.problem || !st.ready) setHealth("nomodel");
+    else if (S.busy) setHealth("busy");
+    else setHealth(st.loaded ? "ready" : "idle");
+    paintStatus();
+  }
+
+  function paintLocalStatus() {
+    const st = L.state;
+    const r = st && st.last;
+    $("#l-tps").textContent = fmt(r && r.decode_tps, (v) => v.toFixed(1));
+    $("#l-pps").textContent = fmt(r && r.prefill_tps, (v) => Math.round(v));
+    $("#l-pps-on").textContent = r && r.prompt_device ? `tokens/s on ${r.prompt_device === "CPU" ? "CPU" : "GPU"}` : "tokens/s";
+    $("#l-ttft").textContent = fmt(r && r.ttft_ms, (v) => Math.round(v));
+    $("#l-reused").textContent = fmt(r && r.prompt_tokens ? r.reused / r.prompt_tokens : null, (v) => `${Math.round(v * 100)}%`);
+    $("#l-ctx").textContent = fmt(r && r.context ? r.cached / r.context : null, (v) => `${Math.round(v * 100)}%`);
+    $("#l-load").textContent = fmt(st && st.load_ms, (v) => (v / 1000).toFixed(1));
+    $("#st-model").textContent = (st && st.model) || "-";
+    $("#st-base").textContent = st ? runsOn(st) : "-";
+  }
 
   /* ---- flow ---- */
 
@@ -561,6 +757,10 @@
   async function start() {
     if (!native) takeFragment();
     if (S.prefs.keep) { try { S.msgs = JSON.parse(store.get(CHAT) || "[]"); } catch { S.msgs = []; } }
+    if (native && S.prefs.mode === "local") {
+      const st = await localRefresh();
+      if (st && st.ready && !st.problem) { enterLocal(); return; }
+    }
     try { S.link = await api.link(); } catch { S.link = null; }
     if (!S.link) { openConnect(); return; }
     if (!native) {
