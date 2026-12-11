@@ -1,4 +1,4 @@
-# tachyon
+<h1><img src="docs/assets/banner.png" alt="tachyon: latency-first LLM inference for Apple Silicon" width="100%"></h1>
 
 [![ci](https://github.com/getjump/tachyon/actions/workflows/ci.yml/badge.svg)](https://github.com/getjump/tachyon/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/getjump/tachyon?include_prereleases&sort=semver)](https://github.com/getjump/tachyon/releases)
