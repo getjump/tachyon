@@ -206,6 +206,12 @@ impl Inner {
     }
 
     /// Stops the local generation of chat `id`, if that is what runs.
+    pub fn stop_all(&self) {
+        if let Some((_, stop)) = self.running.lock().unwrap().as_ref() {
+            stop.store(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn stop(&self, id: u64) {
         if let Some((running, stop)) = self.running.lock().unwrap().as_ref()
             && *running == id
@@ -533,7 +539,15 @@ fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Even
 }
 
 #[cfg(feature = "ondevice")]
-fn answer(local: &Local, path: PathBuf, backend: String, req: LocalChat, stop: Arc<AtomicI32>, send: &dyn Fn(Event)) -> Res<Run> {
+fn answer(
+    local: &Local,
+    path: PathBuf,
+    backend: String,
+    req: LocalChat,
+    stop: Arc<AtomicI32>,
+    send: &dyn Fn(Event),
+    progress: &crate::work::Progress,
+) -> Res<Run> {
     use tachyon_ggml::{Message, Sampling, Split, chatml};
     let mut slot = local.engine.lock().unwrap();
     if slot.is_none() {
@@ -565,8 +579,14 @@ fn answer(local: &Local, path: PathBuf, backend: String, req: LocalChat, stop: A
     };
     let max = req.max_tokens.filter(|m| *m > 0).map_or(if thinking { 4096 } else { 1024 }, |m| m as usize);
     engine.set_stopper(stop);
+    progress.place(match (loaded.backend.as_str(), engine.prefill_device()) {
+        ("CPU", Some(_)) => "CPU, GPU for long prompts",
+        ("CPU", None) => "CPU",
+        _ => "GPU",
+    });
     let mut split = Split::new(thinking);
     let result = engine.generate(&prompt, max, &sampling, |piece| {
+        progress.token();
         let (content, reasoning) = split.push(piece);
         if !content.is_empty() || !reasoning.is_empty() {
             send(Event::Delta { content, reasoning });
@@ -621,8 +641,15 @@ pub async fn phone_local_chat(local: State<'_, Local>, req: LocalChat, on_event:
         let local = local.inner().clone();
         let send = send.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let progress = crate::work::Progress::begin("Answering on this phone", true);
+            let send = |e: Event| {
+                if let Event::Status { text } = &e {
+                    progress.status(text);
+                }
+                send(e)
+            };
             let path = local.adopt(&send)?;
-            answer(&local, path, backend, req, stop, &send)
+            answer(&local, path, backend, req, stop, &send, &progress)
         })
             .await
             .map_err(|e| e.to_string())

@@ -19,6 +19,7 @@ mod connect;
 mod hf;
 mod local;
 mod mobile;
+mod work;
 #[cfg(desktop)]
 mod quick;
 #[cfg(desktop)]

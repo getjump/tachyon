@@ -41,6 +41,8 @@ A phone is a client of a tachyon server that runs on a Mac in the same network; 
 
 **Android app.** It looks for servers announced as `_tachyon._tcp` over mDNS (the app holds a Wi-Fi multicast lock while it is open) and lists them. Pair by scanning the QR code with the app, or enter the address and paste the token; a pasted link with `#token=` fills both. The app checks the pair against the server before it keeps it. The link is stored in the app's private storage (`phone.json`, mode 0600, excluded from Android backups), and the page never sees the token: the app adds it to every request. On an emulator mDNS does not cross the virtual network; enter `10.0.2.2:<port>`, which is the host machine.
 
+**Notification.** While an answer runs, from the Mac or from the model on the phone, the Android app shows an ongoing notification and runs as a foreground service, so the answer goes on with the app in the background. Collapsed, it shows tokens and speed; expanded, also the time to the first token and where the answer runs, and for a model on the phone the app's memory (in RAM and in swap), the phone's free memory, the app's share of the CPU and the phone's heat. **Stop** ends the answer, and so does swiping the app away from recent apps. On Android 13 and newer the app asks for the notification permission with the first answer; without it the answer still runs, with no notification in the shade.
+
 **iPhone, or any browser.** Point the Camera at the QR code and open the link in Safari, or type `http://<mac-ip>:<port>/` and paste the token. The share listener serves the page itself, so there is nothing to install. The page reads the token from the URL fragment, which a browser does not send to any server, keeps it in `localStorage`, and removes it from the address bar. The page talks to the same origin, so there is no CORS or mixed content. Notes: the page is plain `http` on the local network; Safari may clear site storage after a week without a visit, then scan the code again; a home-screen copy may keep its storage apart from Safari's, so paste the token once there.
 
 **What the share listener answers without a token:** `GET` and `HEAD` of `/`, `/mobile.css`, `/mobile.js`, `/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico`, which are fixed files built into the app (`src/web.rs`). Every other request needs the token, and the token is checked on every request (the proxy closes the connection after one answer). `docs/API.md` has the list.
@@ -120,7 +122,8 @@ cargo test
 | `src/local.rs` | the model on the phone: download, compute choice, loading and chat through `tachyon-ggml` (`ondevice` feature) |
 | `src/lib.rs` | app entry: the tray app on desktop, `mobile.rs` on Android (`src/main.rs` only calls it) |
 | `ui/` | the window: `tokens.css` (brand tokens), `app.css`, `app.js`; the phone page: `mobile.html`, `mobile.css`, `mobile.js` |
-| `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`) |
+| `src/work.rs` | the notification while the Android app answers: progress and load once a second, Stop |
+| `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`, the notification's foreground service in `WorkService.kt` and `WorkPlugin.kt`) |
 | `brand/` | logo sources; `brand/render.sh` renders `icons/` (needs `rsvg-convert`, and `iconutil` on macOS) |
 
 Config is stored in the OS config directory (`dev.tachyon.desktop/config.json`, mode 0600 on Unix); agent profiles that need a directory go in the app data directory.

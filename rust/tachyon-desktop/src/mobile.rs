@@ -214,10 +214,13 @@ pub async fn phone_chat(phone: State<'_, Phone>, req: ChatReq, on_event: Channel
             body["reasoning_effort"] = r.into();
         }
         let t0 = Instant::now();
+        let progress = crate::work::Progress::begin(format!("Answering on {}", link.name), false);
         let stats = chat::stream(&link.base, &link.token, body, &cancel, |c, r| {
+            progress.token();
             send(Event::Delta { content: c.into(), reasoning: r.into() })
         })
         .await?;
+        drop(progress);
         send(Event::Done {
             tokens: Some(stats.tokens()),
             ms: t0.elapsed().as_millis() as u64,
@@ -249,6 +252,19 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
+            #[cfg(target_os = "android")]
+            app.handle().plugin(crate::work::init())?;
+            let handle = app.handle().clone();
+            crate::work::on_stop(move || {
+                if let Some(phone) = handle.try_state::<Phone>() {
+                    for cancel in phone.chats.lock().unwrap().values() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                if let Some(local) = handle.try_state::<crate::local::Local>() {
+                    local.stop_all();
+                }
+            });
             let config = app.path().app_config_dir()?;
             app.manage(Phone::load(config.join("phone.json")));
             #[cfg(feature = "ondevice")]
