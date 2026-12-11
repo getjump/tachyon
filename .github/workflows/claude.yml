@@ -2,7 +2,10 @@
 # review or a new issue, or add the `claude` label to an issue.
 #
 # Only accounts with write access can start it (the action checks), and it
-# skips pull requests from forks. It needs one repository secret:
+# skips pull requests from forks. An issue starts it only when its author is a
+# maintainer, so a label never feeds an outsider's text to a job that can push;
+# on someone else's issue, a maintainer asks with an @claude comment instead.
+# id-token is what the action exchanges for its GitHub app token. It needs one repository secret:
 # CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or ANTHROPIC_API_KEY, and the
 # Claude GitHub app installed on the repository. Project rules come from
 # AGENTS.md through CLAUDE.md.
@@ -16,7 +19,7 @@ on:
   pull_request_review:
     types: [submitted]
   issues:
-    types: [opened, assigned, labeled]
+    types: [opened, labeled]
 
 permissions:
   contents: read
@@ -27,8 +30,10 @@ jobs:
       (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
       (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
-      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') ||
-        contains(github.event.issue.title, '@claude') || github.event.label.name == 'claude'))
+      (github.event_name == 'issues' &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association) &&
+        (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude') ||
+          github.event.label.name == 'claude'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
