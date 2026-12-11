@@ -280,13 +280,22 @@ fn serve() {
                 "tachyon serve: loading {} as {model_id} ...",
                 model_dir.display()
             );
-            let backend = EngineBackend::spawn_qwen4(
-                model_dir.clone(),
-                tokenizer,
-                model_id.clone(),
-                ablation.clone(),
-                ablation_default,
-            );
+            let zaya = tachyon_model::zaya::ZayaConfig::is_zaya_dir(&model_dir);
+            if zaya && ablation.is_some() {
+                fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
+            }
+            let backend = if zaya {
+                eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
+                EngineBackend::spawn_zaya(model_dir.clone(), tokenizer, model_id.clone())
+            } else {
+                EngineBackend::spawn_qwen4(
+                    model_dir.clone(),
+                    tokenizer,
+                    model_id.clone(),
+                    ablation.clone(),
+                    ablation_default,
+                )
+            };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
                 std::process::exit(1);

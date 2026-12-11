@@ -3,6 +3,7 @@
 
 #include "mlx/mlx.h"
 #include "mlx/compile.h"
+#include "mlx/compile_impl.h"
 #include "mlx/backend/cpu/encoder.h"
 #include "mlx/primitives.h"
 
@@ -13,6 +14,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <functional>
+#include <unordered_set>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -743,6 +746,38 @@ Status eval_arrays(rust::Slice<const MlxArray* const> arrays) {
   });
 }
 
+Status graph_primitives(rust::Slice<const MlxArray* const> arrays, rust::String& out) {
+  return guarded([&] {
+    std::unordered_set<std::uintptr_t> seen;
+    std::string names;
+    std::function<void(const mx::array&)> visit = [&](const mx::array& a) {
+      if (!a.has_primitive() || a.is_available()) {
+        return;
+      }
+      // By array, not primitive: mx::compile reuses one primitive for
+      // every call of a traced function.
+      if (!seen.insert(a.id()).second) {
+        return;
+      }
+      for (const auto& s : a.siblings()) {
+        seen.insert(s.id());
+      }
+      for (const auto& in : a.inputs()) {
+        visit(in);
+      }
+      names += a.primitive().name();
+      names += '\n';
+    };
+    for (const MlxArray* array : arrays) {
+      if (array == nullptr) {
+        throw std::invalid_argument("graph_primitives: null array");
+      }
+      visit(*array->array());
+    }
+    out = rust::String(names);
+  });
+}
+
 Status async_eval_arrays(rust::Slice<const MlxArray* const> arrays) {
   return guarded([&] {
     std::vector<mx::array> handles;
@@ -880,6 +915,29 @@ Status gather_qmm(
   });
 }
 
+Status gather_mm(
+    const MlxArray& a,
+    const MlxArray& b,
+    const MlxArray* lhs_indices,
+    const MlxArray* rhs_indices,
+    bool sorted_indices,
+    std::unique_ptr<MlxArray>& out) {
+  return guarded([&] {
+    std::optional<mx::array> lhs;
+    if (lhs_indices != nullptr) {
+      lhs = *lhs_indices->array();
+    }
+    std::optional<mx::array> rhs;
+    if (rhs_indices != nullptr) {
+      rhs = *rhs_indices->array();
+    }
+    set_array(
+        out,
+        mx::gather_mm(
+            get(a), get(b), lhs, rhs, sorted_indices, compute_device()));
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Graph ops
 // ---------------------------------------------------------------------------
@@ -897,6 +955,82 @@ Status array_argmax_axis(
   return guarded([&] {
     set_array(out, mx::argmax(get(a), axis));
   });
+}
+
+void MlxArrayList::push(std::shared_ptr<mx::array> array) {
+  arrays_.push_back(std::move(array));
+}
+
+void list_push(MlxArrayList& list, const MlxArray& a) {
+  list.push(std::make_shared<mx::array>(get(a)));
+}
+
+struct CompiledFn::Impl {
+  std::function<std::vector<mx::array>(const std::vector<mx::array>&)> fn;
+};
+
+CompiledFn::CompiledFn(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+const CompiledFn::Impl& CompiledFn::impl() const {
+  return *impl_;
+}
+
+Status compiled_new(uint64_t key, bool shapeless, std::unique_ptr<CompiledFn>& out) {
+  return guarded([&] {
+    auto trace = [key](const std::vector<mx::array>& in) {
+      std::vector<std::shared_ptr<mx::array>> ptrs;
+      ptrs.reserve(in.size());
+      for (const auto& a : in) {
+        ptrs.push_back(std::make_shared<mx::array>(a));
+      }
+      MlxArrayList inputs(std::move(ptrs));
+      MlxArrayList outputs({});
+      rust::String err = tachyon_compiled_trace(key, inputs, outputs);
+      if (!err.empty()) {
+        throw std::runtime_error(std::string(err));
+      }
+      std::vector<mx::array> result;
+      result.reserve(outputs.size());
+      for (const auto& p : outputs.arrays()) {
+        result.push_back(*p);
+      }
+      return result;
+    };
+    // The high bit keeps Rust keys apart from the function addresses MLX
+    // uses as ids for ordinary compiled functions.
+    auto fun_id = static_cast<std::uintptr_t>(key | (uint64_t{1} << 63));
+    auto impl = std::make_shared<CompiledFn::Impl>();
+    impl->fn = mx::detail::compile(trace, fun_id, shapeless, {});
+    out = std::make_unique<CompiledFn>(std::move(impl));
+  });
+}
+
+Status compiled_call(
+    const CompiledFn& fn,
+    rust::Slice<const MlxArray* const> inputs,
+    std::unique_ptr<MlxArrayList>& out) {
+  return guarded([&] {
+    std::vector<mx::array> ins;
+    ins.reserve(inputs.size());
+    for (const MlxArray* in : inputs) {
+      ins.push_back(get(*in));
+    }
+    auto result = fn.impl().fn(ins);
+    std::vector<std::shared_ptr<mx::array>> ptrs;
+    ptrs.reserve(result.size());
+    for (auto& a : result) {
+      ptrs.push_back(std::make_shared<mx::array>(std::move(a)));
+    }
+    out = std::make_unique<MlxArrayList>(std::move(ptrs));
+  });
+}
+
+void compile_set_enabled(bool enabled) {
+  if (enabled) {
+    mx::enable_compile();
+  } else {
+    mx::disable_compile();
+  }
 }
 
 namespace {
@@ -1078,6 +1212,9 @@ mx::array unary_op(
   if (name == "abs") return mx::abs(a, device);
   if (name == "sign") return mx::sign(a, device);
   if (name == "negative") return mx::negative(a, device);
+  if (name == "erf") return mx::erf(a, device);
+  if (name == "rsqrt") return mx::rsqrt(a, device);
+  if (name == "square") return mx::square(a, device);
   throw std::invalid_argument("unknown unary op: " + name);
 }
 

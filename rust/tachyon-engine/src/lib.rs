@@ -27,3 +27,5 @@ pub mod spec_sample;
 pub mod cache;
 
 pub mod worker;
+#[cfg(feature = "mlx")]
+pub mod zaya;

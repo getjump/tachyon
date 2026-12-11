@@ -26,6 +26,11 @@ pub const THINK_OPEN: &str = "\x3cthink\x3e";
 pub const THINK_CLOSE: &str = "\x3c/think\x3e";
 pub const TOOL_OPEN: &str = "<tool_call>";
 pub const TOOL_CLOSE: &str = "</tool_call>";
+/// ZAYA's call tags around the same `<function=...>` body.
+pub const ZAYA_TOOL_OPEN: &str = "<zyphra_tool_call>";
+pub const ZAYA_TOOL_CLOSE: &str = "</zyphra_tool_call>";
+/// Every recognised `(open, close)` call tag pair.
+const TOOL_TAGS: [(&str, &str); 2] = [(TOOL_OPEN, TOOL_CLOSE), (ZAYA_TOOL_OPEN, ZAYA_TOOL_CLOSE)];
 const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAM_OPEN: &str = "<parameter=";
@@ -84,6 +89,8 @@ pub struct OutputParser {
     value: String,
     params: usize,
     id_seed: u64,
+    /// The tag pair of the call being parsed (the first seen opener).
+    tags: (&'static str, &'static str),
 }
 
 impl OutputParser {
@@ -100,6 +107,7 @@ impl OutputParser {
             value: String::new(),
             params: 0,
             id_seed,
+            tags: TOOL_TAGS[0],
         }
     }
 
@@ -136,7 +144,7 @@ impl OutputParser {
                 match st {
                     CallSt::Open | CallSt::Name => {
                         // Never became a call: keep it as text.
-                        let mut text = String::from(TOOL_OPEN);
+                        let mut text = String::from(self.tags.0);
                         if st == CallSt::Name {
                             text.push_str(FUNCTION_OPEN);
                         }
@@ -214,16 +222,21 @@ impl OutputParser {
             }
             return false;
         }
-        if let Some(at) = self.buf.find(TOOL_OPEN) {
+        let found = TOOL_TAGS
+            .iter()
+            .filter_map(|&tags| self.buf.find(tags.0).map(|at| (at, tags)))
+            .min_by_key(|&(at, _)| at);
+        if let Some((at, tags)) = found {
+            self.tags = tags;
             let text: String = self.buf.drain(..at).collect();
-            self.buf.drain(..TOOL_OPEN.len());
+            self.buf.drain(..tags.0.len());
             if !text.trim().is_empty() {
                 out.push(OutEvent::Content(text));
             }
             self.mode = Mode::Call(CallSt::Open);
             return true;
         }
-        let keep = partial_suffix(&self.buf, &[TOOL_OPEN]);
+        let keep = partial_suffix(&self.buf, &[TOOL_OPEN, ZAYA_TOOL_OPEN]);
         let cut = self.buf.len() - keep;
         if cut > 0 {
             let text: String = self.buf.drain(..cut).collect();
@@ -249,7 +262,7 @@ impl OutputParser {
                 }
                 // Not our format: surface it as text.
                 let rest = std::mem::take(&mut self.buf);
-                out.push(OutEvent::Content(format!("{TOOL_OPEN}{rest}")));
+                out.push(OutEvent::Content(format!("{}{rest}", self.tags.0)));
                 self.mode = Mode::Content;
                 true
             }
@@ -286,8 +299,8 @@ impl OutputParser {
                     self.mode = Mode::Call(CallSt::Close);
                     return true;
                 }
-                if trimmed.starts_with(TOOL_CLOSE) {
-                    let skip = self.buf.len() - trimmed.len() + TOOL_CLOSE.len();
+                if trimmed.starts_with(self.tags.1) {
+                    let skip = self.buf.len() - trimmed.len() + self.tags.1.len();
                     self.buf.drain(..skip);
                     self.close_args(out);
                     self.mode = Mode::Content;
@@ -296,7 +309,7 @@ impl OutputParser {
                 if trimmed.is_empty()
                     || PARAM_OPEN.starts_with(trimmed)
                     || FUNCTION_CLOSE.starts_with(trimmed)
-                    || TOOL_CLOSE.starts_with(trimmed)
+                    || self.tags.1.starts_with(trimmed)
                 {
                     return false;
                 }
@@ -341,13 +354,13 @@ impl OutputParser {
             }
             CallSt::Close => {
                 let trimmed = self.buf.trim_start();
-                if trimmed.starts_with(TOOL_CLOSE) {
-                    let skip = self.buf.len() - trimmed.len() + TOOL_CLOSE.len();
+                if trimmed.starts_with(self.tags.1) {
+                    let skip = self.buf.len() - trimmed.len() + self.tags.1.len();
                     self.buf.drain(..skip);
                     self.mode = Mode::Content;
                     return true;
                 }
-                if trimmed.is_empty() || TOOL_CLOSE.starts_with(trimmed) {
+                if trimmed.is_empty() || self.tags.1.starts_with(trimmed) {
                     return false;
                 }
                 self.mode = Mode::Content;
@@ -504,6 +517,23 @@ mod tests {
             let args: Value = serde_json::from_str(&calls[0].1).unwrap();
             assert_eq!(args, json!({"city": "Paris", "days": 3}));
             assert_eq!(calls[1].1, "{}");
+        }
+    }
+
+    #[test]
+    fn zaya_tool_tags_parse_like_qwen_ones() {
+        let text = "Checking.<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</zyphra_tool_call>\n";
+        for step in [1usize, 5, text.len()] {
+            let chunks: Vec<&str> = text
+                .as_bytes()
+                .chunks(step)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect();
+            let (_, content, calls) = merge(&run(weather(), &chunks));
+            assert_eq!(content, "Checking.");
+            assert_eq!(calls.len(), 1);
+            let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+            assert_eq!(args, json!({"city": "Paris", "days": 3}));
         }
     }
 

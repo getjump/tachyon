@@ -439,9 +439,20 @@ impl Message {
     }
 }
 
+/// Which model family's chat shape [`ChatTemplate::render`] produces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TemplateFamily {
+    #[default]
+    Qwen,
+    /// ZAYA1 / ZAYA1.5 (`crate::zaya::template`).
+    Zaya,
+}
+
 /// The engine-authored Qwen template with its options.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatTemplate {
+    /// The chat shape; [`TemplateFamily::Qwen`] by default.
+    pub family: TemplateFamily,
     /// `enable_thinking`; `None` means "not specified".
     pub enable_thinking: Option<bool>,
     /// `reasoning_effort`; `None` means "not specified".
@@ -497,6 +508,9 @@ impl ChatTemplate {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<String, TemplateError> {
+        if self.family == TemplateFamily::Zaya {
+            return crate::zaya::template::render(self, messages, tools);
+        }
         let effort = self.effort()?;
         let preserve_thinking = self.preserve_thinking.unwrap_or(true);
         let last_user = if preserve_thinking {

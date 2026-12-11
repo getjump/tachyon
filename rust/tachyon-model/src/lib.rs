@@ -20,3 +20,4 @@ pub mod sampling;
 pub mod tokenizer;
 
 pub mod qwen4;
+pub mod zaya;

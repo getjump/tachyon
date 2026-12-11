@@ -128,6 +128,38 @@ pub trait Introspect {
 }
 
 #[cfg(feature = "mlx")]
+impl Introspect for tachyon_engine::zaya::ZayaGraph {
+    fn backend_name(&self) -> &'static str {
+        "mlx-zaya"
+    }
+
+    fn runtime(&self) -> Value {
+        let cfg = &self.model().cfg;
+        let memory = tachyon_mlx::memory();
+        json!({
+            "model": {
+                "family": "zaya",
+                "layers": cfg.n_layers,
+                "hidden": cfg.hidden,
+                "experts": cfg.n_experts,
+                "vocab": cfg.vocab_size,
+                "bits": self.model().opts.bits.map_or(16, u32::from),
+            },
+            "cache": {"tokens": self.cached_len()},
+            "memory": {
+                "active_bytes": memory.active,
+                "cache_bytes": memory.cache,
+                "peak_bytes": memory.peak,
+            },
+        })
+    }
+
+    fn cached_tokens(&self) -> u32 {
+        self.last_reused as u32
+    }
+}
+
+#[cfg(feature = "mlx")]
 impl Introspect for ModelGraph {
     fn backend_name(&self) -> &'static str {
         "mlx"

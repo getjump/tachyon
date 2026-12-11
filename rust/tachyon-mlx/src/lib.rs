@@ -50,6 +50,17 @@ mod ffi {
         dtype: String,
     }
 
+    extern "Rust" {
+        /// Trace callback of [`Compiled`]: runs the function registered under
+        /// `key` on `inputs` and appends its results to `outputs`; returns an
+        /// error message, empty on success.
+        fn tachyon_compiled_trace(
+            key: u64,
+            inputs: &MlxArrayList,
+            outputs: Pin<&mut MlxArrayList>,
+        ) -> String;
+    }
+
     unsafe extern "C++" {
         include!("bridge.h");
 
@@ -163,6 +174,7 @@ mod ffi {
 
         unsafe fn eval_arrays(arrays: &[*const MlxArray]) -> Status;
         unsafe fn async_eval_arrays(arrays: &[*const MlxArray]) -> Status;
+        unsafe fn graph_primitives(arrays: &[*const MlxArray], out: &mut String) -> Status;
 
         fn quantize(
             w: &MlxArray,
@@ -200,7 +212,26 @@ mod ffi {
             out: &mut UniquePtr<MlxArray>,
         ) -> Status;
 
+        unsafe fn gather_mm(
+            a: &MlxArray,
+            b: &MlxArray,
+            lhs_indices: *const MlxArray,
+            rhs_indices: *const MlxArray,
+            sorted_indices: bool,
+            out: &mut UniquePtr<MlxArray>,
+        ) -> Status;
+
         type MlxArrayList;
+        type CompiledFn;
+
+        fn list_push(list: Pin<&mut MlxArrayList>, a: &MlxArray);
+        fn compiled_new(key: u64, shapeless: bool, out: &mut UniquePtr<CompiledFn>) -> Status;
+        unsafe fn compiled_call(
+            f: &CompiledFn,
+            inputs: &[*const MlxArray],
+            out: &mut UniquePtr<MlxArrayList>,
+        ) -> Status;
+        fn compile_set_enabled(enabled: bool);
 
         fn array_zeros(shape: &[usize], dtype: &str, out: &mut UniquePtr<MlxArray>) -> Status;
         fn array_zeros_bool(shape: &[usize], out: &mut UniquePtr<MlxArray>) -> Status;
@@ -843,6 +874,113 @@ fn reduce(a: &MlxArray, op: &str, axes: &[i32], keepdims: bool) -> Result<MlxArr
     take(out)
 }
 
+fn list_arrays(list: &ffi::MlxArrayList) -> Result<Vec<MlxArray>> {
+    let mut parts = Vec::with_capacity(ffi::list_size(list));
+    for index in 0..ffi::list_size(list) {
+        let mut out = cxx::UniquePtr::null();
+        check(ffi::list_at(list, index, &mut out))?;
+        parts.push(take(out)?);
+    }
+    Ok(parts)
+}
+
+// ---------------------------------------------------------------------------
+// Compiled functions
+// ---------------------------------------------------------------------------
+
+type TraceFn = dyn Fn(&[MlxArray]) -> Result<Vec<MlxArray>>;
+
+thread_local! {
+    /// Rust functions behind live [`Compiled`] handles, by key. MLX's compile
+    /// cache is per thread too, and so are the handles.
+    static TRACES: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<TraceFn>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+static NEXT_COMPILED_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn tachyon_compiled_trace(
+    key: u64,
+    inputs: &ffi::MlxArrayList,
+    mut outputs: std::pin::Pin<&mut ffi::MlxArrayList>,
+) -> String {
+    let Some(f) = TRACES.with(|t| t.borrow().get(&key).cloned()) else {
+        return format!("compiled function {key} is not registered on this thread");
+    };
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ins = list_arrays(inputs)?;
+        f(&ins)
+    }));
+    match run {
+        Ok(Ok(outs)) => {
+            for o in &outs {
+                ffi::list_push(outputs.as_mut(), &o.inner);
+            }
+            String::new()
+        }
+        Ok(Err(e)) => format!("compiled function {key}: {e}"),
+        Err(_) => format!("compiled function {key} panicked while tracing"),
+    }
+}
+
+/// A Rust graph function compiled by MLX (`mx::compile`): the first call
+/// for a shape signature traces `f` (MLX fuses elementwise chains into one
+/// kernel each); later calls replay the tape without running `f`.
+///
+/// `f` must be a pure graph builder: no eval, no host reads, the same graph
+/// for the same input shapes. Arrays it does not receive as inputs are baked
+/// into the tape as constants, so pass anything that changes (weights of
+/// different layers included) as an input.
+pub struct Compiled {
+    inner: cxx::UniquePtr<ffi::CompiledFn>,
+    key: u64,
+    _thread_bound: PhantomData<*mut ()>,
+}
+
+impl Compiled {
+    /// `shapeless`: one trace for every input shape (only for graphs whose
+    /// ops all accept that; see MLX's `compile`).
+    pub fn new(
+        shapeless: bool,
+        f: impl Fn(&[MlxArray]) -> Result<Vec<MlxArray>> + 'static,
+    ) -> Result<Self> {
+        let key = NEXT_COMPILED_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TRACES.with(|t| t.borrow_mut().insert(key, std::rc::Rc::new(f)));
+        let mut out = cxx::UniquePtr::null();
+        if let Err(e) = check(ffi::compiled_new(key, shapeless, &mut out)) {
+            TRACES.with(|t| t.borrow_mut().remove(&key));
+            return Err(e);
+        }
+        Ok(Self {
+            inner: out,
+            key,
+            _thread_bound: PhantomData,
+        })
+    }
+
+    pub fn call(&self, inputs: &[&MlxArray]) -> Result<Vec<MlxArray>> {
+        let pointers: Vec<*const ffi::MlxArray> = inputs.iter().map(|a| a.inner.as_ptr()).collect();
+        let mut out = cxx::UniquePtr::null();
+        // SAFETY: every pointer comes from a live `MlxArray` held by the caller.
+        check(unsafe { ffi::compiled_call(&self.inner, &pointers, &mut out) })?;
+        take_list(out)
+    }
+}
+
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        let key = self.key;
+        // The thread may be tearing down its locals; nothing to do then.
+        let _ = TRACES.try_with(|t| t.borrow_mut().remove(&key));
+    }
+}
+
+/// Turn MLX compilation on or off for this process (off: [`Compiled`] runs
+/// its function eagerly on every call; for A/B and parity checks).
+pub fn set_compile_enabled(enabled: bool) {
+    ffi::compile_set_enabled(enabled);
+}
+
 fn take_list(list: cxx::UniquePtr<ffi::MlxArrayList>) -> Result<Vec<MlxArray>> {
     let list = list
         .as_ref()
@@ -1299,6 +1437,21 @@ impl MlxArray {
     }
 
     /// `mx::negative`.
+    /// `mx::erf(x)`.
+    pub fn erf(&self) -> Result<Self> {
+        unary(self, "erf")
+    }
+
+    /// `mx::rsqrt(x)`.
+    pub fn rsqrt(&self) -> Result<Self> {
+        unary(self, "rsqrt")
+    }
+
+    /// `mx::square(x)`.
+    pub fn square(&self) -> Result<Self> {
+        unary(self, "square")
+    }
+
     pub fn negative(&self) -> Result<Self> {
         unary(self, "negative")
     }
@@ -1480,6 +1633,16 @@ pub fn gpu_probe_ms() -> Option<f64> {
     (ms >= 0.0).then_some(ms)
 }
 
+/// Debug: names of the unevaluated primitives behind `arrays`, inputs
+/// first, one per node (views included; most others are one kernel each).
+pub fn graph_primitives(arrays: &[&MlxArray]) -> Result<Vec<String>> {
+    let pointers: Vec<*const ffi::MlxArray> = arrays.iter().map(|a| a.inner.as_ptr()).collect();
+    let mut out = String::new();
+    // SAFETY: every pointer comes from a live `MlxArray` held by the caller.
+    check(unsafe { ffi::graph_primitives(&pointers, &mut out) })?;
+    Ok(out.lines().map(str::to_string).collect())
+}
+
 /// Schedule the graph on the device and return without waiting for it.
 pub fn async_eval(arrays: &[&MlxArray]) -> Result<()> {
     let pointers: Vec<*const ffi::MlxArray> = arrays.iter().map(|a| a.inner.as_ptr()).collect();
@@ -1580,6 +1743,25 @@ pub fn gather_qmm(
             &mut out,
         )
     })?;
+    take(out)
+}
+
+/// Matmul with a per-row gather of the batch dimensions of `b` (and of
+/// `a`): `mx::gather_mm`. `b` is used as stored, `[..., K, N]`; pass a
+/// transposed view for `x @ w.T`. The MoE shape is 4-D `a` `[B, T, 1, K]`
+/// with `rhs_indices` `[B, T, topk]`.
+pub fn gather_mm(
+    a: &MlxArray,
+    b: &MlxArray,
+    lhs_indices: Option<&MlxArray>,
+    rhs_indices: Option<&MlxArray>,
+    sorted_indices: bool,
+) -> Result<MlxArray> {
+    let mut out = cxx::UniquePtr::null();
+    let lhs = lhs_indices.map_or(std::ptr::null(), |i| i.inner.as_ptr());
+    let rhs = rhs_indices.map_or(std::ptr::null(), |i| i.inner.as_ptr());
+    // SAFETY: null or a pointer to a live array held by the caller.
+    check(unsafe { ffi::gather_mm(&a.inner, &b.inner, lhs, rhs, sorted_indices, &mut out) })?;
     take(out)
 }
 

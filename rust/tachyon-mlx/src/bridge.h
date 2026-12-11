@@ -43,6 +43,8 @@ class MlxArrayList {
 
   const std::vector<std::shared_ptr<mlx::core::array>>& arrays() const;
 
+  void push(std::shared_ptr<mlx::core::array> array);
+
  private:
   std::vector<std::shared_ptr<mlx::core::array>> arrays_;
 };
@@ -70,6 +72,20 @@ class MetalKernel {
   struct Impl;
 
   explicit MetalKernel(std::shared_ptr<Impl> impl);
+
+  const Impl& impl() const;
+
+ private:
+  std::shared_ptr<Impl> impl_;
+};
+
+/// A function traced by `mx::compile`: the tape replays without calling
+/// back into Rust once a shape signature has been traced.
+class CompiledFn {
+ public:
+  struct Impl;
+
+  explicit CompiledFn(std::shared_ptr<Impl> impl);
 
   const Impl& impl() const;
 
@@ -214,6 +230,10 @@ Status array_item_i32(const MlxArray& a, int32_t& out);
 /// One `mx::eval` over the whole set (graph boundary).
 Status eval_arrays(rust::Slice<const MlxArray* const> arrays);
 
+/// Debug: the unevaluated primitives behind `arrays`, one name per node (a
+/// multi-output node once), inputs before users. Views count too.
+Status graph_primitives(rust::Slice<const MlxArray* const> arrays, rust::String& out);
+
 /// `mx::async_eval`: schedule the graph and return before the device is done.
 Status async_eval_arrays(rust::Slice<const MlxArray* const> arrays);
 
@@ -263,12 +283,41 @@ Status gather_qmm(
     bool sorted_indices,
     std::unique_ptr<MlxArray>& out);
 
+/// `mx::gather_mm(a, b, lhs_indices, rhs_indices, sorted_indices)`: `b` is
+/// used as stored (`[..., K, N]`), so a caller wanting `x @ w.T` passes a
+/// transposed view.
+Status gather_mm(
+    const MlxArray& a,
+    const MlxArray& b,
+    const MlxArray* lhs_indices,
+    const MlxArray* rhs_indices,
+    bool sorted_indices,
+    std::unique_ptr<MlxArray>& out);
+
 /// `mx::argmax(a)` over the flattened array.
 Status array_argmax(const MlxArray& a, std::unique_ptr<MlxArray>& out);
 Status array_argmax_axis(
     const MlxArray& a,
     int32_t axis,
     std::unique_ptr<MlxArray>& out);
+
+/// Append `a` to `list` (for the Rust trace callback's outputs).
+void list_push(MlxArrayList& list, const MlxArray& a);
+
+/// `mx::detail::compile` of the Rust function registered under `key`
+/// (`tachyon_compiled_trace`); `key` also names the tape in MLX's cache.
+Status compiled_new(uint64_t key, bool shapeless, std::unique_ptr<CompiledFn>& out);
+
+/// Run the compiled function: traces on a new shape signature, replays
+/// otherwise.
+Status compiled_call(
+    const CompiledFn& fn,
+    rust::Slice<const MlxArray* const> inputs,
+    std::unique_ptr<MlxArrayList>& out);
+
+/// `mx::enable_compile()` / `mx::disable_compile()` (disabled: every call
+/// runs the Rust function eagerly).
+void compile_set_enabled(bool enabled);
 
 /// Compile a fixed `x * 2 + 1` tape once; probe only.
 Status compile_test();

@@ -48,6 +48,20 @@ running server's `/mcp`; it never loads a model.
 | `TACHYON_PORTABLE_CHUNK` | `256` | prefill chunk in tokens; cancellation is checked between chunks |
 | `RAYON_NUM_THREADS` | all cores | worker threads |
 
+## ZAYA
+
+Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_ZAYA_DIR` | `~/.cache/zaya1.5-8b-diffusion` | checkpoint directory for tests and benches |
+| `TACHYON_ZAYA_BITS` | `8` | load precision: `16` (bf16), `8` or `4` (affine MLX quantization of linears, experts, embedding and head; 4 bits does not pass parity) |
+| `TACHYON_ZAYA_GROUP` | `64` | quantization group size |
+| `TACHYON_ZAYA_COMPILE` | `1` | `0` runs each layer op by op instead of through `mx::compile` |
+| `TACHYON_ZAYA_LOOKAHEAD` | `1` | `0` reads each token before submitting the next decode step |
+| `TACHYON_ZAYA_FUSED` | `1` | `0` replaces the fused CCA, router and residual-norm kernels with MLX ops for 1-32 rows |
+| `TACHYON_ZAYA_GATHER` | `1` | `0` turns off the small-row expert kernel (2-32 rows) |
+
 ## Memory
 
 | variable | default | meaning |
@@ -153,4 +167,5 @@ measured slower than plain decoding.
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_RUN_QWEN4` | unset | `1` runs the tests that load the 32 GB checkpoint |
+| `TACHYON_RUN_ZAYA` | unset | `1` runs the tests that load the ZAYA checkpoint |
 | `MLX_ROOT` | `.venv/.../site-packages/mlx` | MLX install the build links against (builds with the `mlx` feature) |

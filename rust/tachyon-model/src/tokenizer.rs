@@ -32,6 +32,17 @@ impl Tokenizer {
         Ok(Self { inner })
     }
 
+    /// Whether bytes outside the vocabulary are tokens of their own
+    /// (SentencePiece byte fallback). Such a tokenizer decodes an unfinished
+    /// k-byte character to k U+FFFD; byte-level BPE decodes it to one.
+    pub fn byte_fallback(&self) -> bool {
+        match self.inner.get_model() {
+            tokenizers::models::ModelWrapper::BPE(bpe) => bpe.byte_fallback,
+            tokenizers::models::ModelWrapper::Unigram(unigram) => unigram.byte_fallback(),
+            _ => false,
+        }
+    }
+
     /// Tokenize text without adding BOS/EOS. Special tokens in the text are
     /// kept as their single ids.
     pub fn encode(&self, text: &str) -> Vec<u32> {

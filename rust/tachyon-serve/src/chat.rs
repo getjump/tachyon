@@ -279,6 +279,7 @@ fn validate_chat(
     }
     if !tools.is_empty() && req.parallel_tool_calls == Some(false) {
         stop.push(TOOL_CLOSE.to_string());
+        stop.push(crate::output::ZAYA_TOOL_CLOSE.to_string());
     }
 
     let stream = req.stream.unwrap_or(false);
@@ -630,9 +631,12 @@ fn chat_thinking(
     enable: Option<bool>,
     budget: Option<u32>,
 ) -> Result<Option<Thinking>, ApiError> {
+    // `None` means the template default (thinking on); an explicit off must
+    // reach the template as a disabled `Thinking`.
     if enable == Some(false) {
-        return Ok(None);
+        return Ok(Some(Thinking::disabled()));
     }
+    let explicit = effort.is_some() || budget.is_some();
     let mut thinking = match effort {
         Some(raw) => thinking_from_effort(raw, "reasoning_effort")?,
         None => Thinking::disabled(),
@@ -647,7 +651,7 @@ fn chat_thinking(
         }
         thinking = Thinking::with_budget(budget);
     }
-    Ok(if thinking.enabled {
+    Ok(if thinking.enabled || explicit {
         Some(thinking)
     } else {
         None
@@ -1833,5 +1837,20 @@ mod prefix_use_tests {
         assert_eq!(prefix_use(&h), PrefixUse::Main);
         let h = headers(&[("x-tachyon-prefix", "bogus")]);
         assert_eq!(prefix_use(&h), PrefixUse::Auto);
+    }
+    #[test]
+    fn explicit_thinking_off_reaches_the_template() {
+        let off = chat_thinking(None, Some(false), None).unwrap();
+        assert_eq!(off.map(|t| t.enabled), Some(false));
+        assert!(
+            chat_thinking(None, None, None).unwrap().is_none(),
+            "no fields: template default"
+        );
+        assert!(
+            chat_thinking(Some("high"), None, None)
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
     }
 }

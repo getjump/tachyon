@@ -26,7 +26,7 @@ use tachyon_engine::sample::SampleParams;
 use tachyon_engine::worker::DecodeGraph;
 use tachyon_model::chat_template::{
     ChatTemplate, Message as TemplateMessage, ReasoningEffort as TemplateEffort,
-    Role as TemplateRole, ToolCall as TemplateCall, ToolSpec as TemplateTool,
+    Role as TemplateRole, TemplateFamily, ToolCall as TemplateCall, ToolSpec as TemplateTool,
 };
 use tachyon_model::probe::{CaptureSpec, Edit, EditKind};
 use tachyon_model::tokenizer::Tokenizer;
@@ -280,6 +280,22 @@ impl EngineBackend {
         )
     }
 
+    /// Spawn a ZAYA engine (`tachyon_engine::zaya`); weights quantize at load
+    /// per `TACHYON_ZAYA_BITS`.
+    #[cfg(feature = "mlx")]
+    pub fn spawn_zaya(
+        model_dir: impl Into<PathBuf>,
+        tokenizer_path: impl Into<PathBuf>,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let model_dir = model_dir.into();
+        let tokenizer_path = tokenizer_path.into();
+        Self::spawn(
+            move || load_zaya(&model_dir, &tokenizer_path),
+            vec![model_id.into()],
+        )
+    }
+
     /// Wait (blocking) for the loader to finish. Returns `false` on load
     /// failure or timeout. Intended for CLI startup, not the HTTP runtime.
     pub fn wait_ready(&self, timeout: std::time::Duration) -> bool {
@@ -405,6 +421,10 @@ pub struct GraphEngine<G> {
     vocab: Vocab,
     eos: Vec<u32>,
     think_close: Option<u32>,
+    /// The tokenizer decodes an unfinished character to several U+FFFD.
+    byte_fallback: bool,
+    /// The chat shape requests render to.
+    family: TemplateFamily,
     defaults: SamplerConfig,
     /// Defaults for chat requests with reasoning off; `None` uses `defaults`.
     defaults_off: Option<SamplerConfig>,
@@ -482,6 +502,32 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
     }
 }
 
+#[cfg(feature = "mlx")]
+/// A ZAYA engine: ZAYA chat shape, the checkpoint's end-of-turn ids, and the
+/// model card's sampling (temperature 0.6, top-p 0.95) unless
+/// `TACHYON_SAMPLING_DEFAULTS` says otherwise.
+pub fn load_zaya(
+    model_dir: &Path,
+    tokenizer_path: &Path,
+) -> Result<GraphEngine<tachyon_engine::zaya::ZayaGraph>, BackendError> {
+    let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(map_core)?;
+    let opts = tachyon_engine::zaya::load_options().map_err(map_core)?;
+    let graph = tachyon_engine::zaya::ZayaGraph::load(model_dir, &opts).map_err(map_core)?;
+    let eos = graph.eos_token_ids().to_vec();
+    let mut engine = GraphEngine::new(graph, tokenizer).with_chat_family(TemplateFamily::Zaya, eos);
+    let defaults = env_json(SAMPLING_DEFAULTS_ENV)?
+        .unwrap_or_else(|| json!({"temperature": 0.6, "top_p": 0.95}));
+    engine = engine
+        .with_sampling_defaults(&defaults)
+        .map_err(|e| BackendError::Internal(format!("{SAMPLING_DEFAULTS_ENV}: {e}")))?;
+    if let Some(value) = env_json(SAMPLING_DEFAULTS_OFF_ENV)? {
+        engine = engine
+            .with_sampling_defaults_off(&value)
+            .map_err(|e| BackendError::Internal(format!("{SAMPLING_DEFAULTS_OFF_ENV}: {e}")))?;
+    }
+    Ok(engine)
+}
+
 fn env_json(name: &str) -> Result<Option<Value>, BackendError> {
     match std::env::var(name) {
         Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
@@ -507,12 +553,15 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             .filter_map(|t| tokenizer.token_id(t))
             .collect();
         let think_close = tokenizer.token_id("\x3c/think\x3e");
+        let byte_fallback = tokenizer.byte_fallback();
         Self {
             graph,
             tokenizer,
             vocab,
             eos,
             think_close,
+            byte_fallback,
+            family: TemplateFamily::Qwen,
             defaults: SamplerConfig::default(),
             defaults_off: None,
             counters: Counters::default(),
@@ -526,6 +575,16 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
 
     pub fn graph(&self) -> &G {
         &self.graph
+    }
+
+    /// Render chats in `family`'s shape and stop on `eos` (the model's own
+    /// end-of-turn ids, replacing the Qwen defaults).
+    pub fn with_chat_family(mut self, family: TemplateFamily, eos: Vec<u32>) -> Self {
+        self.family = family;
+        if !eos.is_empty() {
+            self.eos = eos;
+        }
+        self
     }
 
     /// Abliteration for requests that name the base model id (the
@@ -584,7 +643,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                         parameters: t.parameters.clone(),
                     })
                     .collect();
-                template_for(req.thinking)
+                template_for(self.family, req.thinking)
                     .render(&messages, &tools)
                     .map_err(|e| BackendError::Internal(format!("chat template: {e}")))?
             }
@@ -918,7 +977,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 finish_reason = FinishReason::StopSequence;
                 break;
             }
-            let safe = safe_prefix(&text, emitted, stop_hold);
+            let safe = safe_prefix(&text, emitted, stop_hold, self.byte_fallback);
             if safe > emitted {
                 if !emit_text(&mut emit_t, &mut first_chunk, thinking_on, &text[emitted..safe]) {
                     cancelled = true;
@@ -1252,7 +1311,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             if args.get("raw").and_then(Value::as_bool).unwrap_or(false) {
                 self.tokenizer.encode(text)
             } else {
-                let rendered = template_for(Some(Thinking::disabled()))
+                let rendered = template_for(self.family, Some(Thinking::disabled()))
                     .render(&[TemplateMessage::new(TemplateRole::User, text)], &[])
                     .map_err(|e| e.to_string())?;
                 self.tokenizer.encode(&rendered)
@@ -1581,8 +1640,9 @@ fn template_effort(effort: ReasoningEffort) -> TemplateEffort {
     }
 }
 
-fn template_for(thinking: Option<Thinking>) -> ChatTemplate {
+fn template_for(family: TemplateFamily, thinking: Option<Thinking>) -> ChatTemplate {
     let mut template = ChatTemplate::qwen();
+    template.family = family;
     match thinking {
         None => {}
         Some(thinking) if !thinking.enabled => {
@@ -1676,10 +1736,17 @@ fn earliest_stop(text: &str, from: usize, stop: &[String]) -> Option<usize> {
 
 /// Emit point that leaves `hold` bytes (and the final character) unemitted, so
 /// a stop sequence or a multi-token character can still complete.
-fn safe_prefix(text: &str, emitted: usize, hold: usize) -> usize {
+///
+/// With `byte_fallback` a trailing run of U+FFFD is held whole: SentencePiece
+/// byte fallback (Gemma-style tokenizers) decodes an unfinished k-byte
+/// character to k replacement characters, not one as byte-level BPE does.
+fn safe_prefix(text: &str, emitted: usize, hold: usize, byte_fallback: bool) -> usize {
     let mut cut = text.len().saturating_sub(hold);
     if let Some((last, _)) = text.char_indices().next_back() {
         cut = cut.min(last);
+    }
+    if byte_fallback {
+        cut = cut.min(text.trim_end_matches('\u{FFFD}').len());
     }
     if cut <= emitted {
         return emitted;
@@ -1706,17 +1773,21 @@ mod tests {
 
     #[test]
     fn safe_prefix_holds_the_final_character() {
-        assert_eq!(safe_prefix("abc", 0, 0), 2);
-        assert_eq!(safe_prefix("abc", 2, 0), 2);
-        assert_eq!(safe_prefix("a", 0, 0), 0);
-        assert_eq!(safe_prefix("", 0, 0), 0);
+        assert_eq!(safe_prefix("abc", 0, 0, false), 2);
+        assert_eq!(safe_prefix("abc", 2, 0, false), 2);
+        assert_eq!(safe_prefix("a", 0, 0, false), 0);
+        // Byte fallback: two pending bytes of a 3-byte character.
+        assert_eq!(safe_prefix("Day\u{FFFD}\u{FFFD}", 0, 0, true), 3);
+        // Byte-level BPE: a lone U+FFFD is an invalid byte, emitted as is.
+        assert_eq!(safe_prefix("Day\u{FFFD}\u{FFFD}", 0, 0, false), 6);
+        assert_eq!(safe_prefix("", 0, 0, false), 0);
     }
 
     #[test]
     fn safe_prefix_holds_stop_bytes() {
         // "END" is 3 bytes; hold 2 keeps the final character plus two more.
-        assert_eq!(safe_prefix("helloEND", 0, 2), 6);
-        assert_eq!(safe_prefix("hello", 0, 2), 3);
+        assert_eq!(safe_prefix("helloEND", 0, 2, false), 6);
+        assert_eq!(safe_prefix("hello", 0, 2, false), 3);
     }
 
     #[test]

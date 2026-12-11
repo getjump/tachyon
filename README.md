@@ -8,7 +8,9 @@ Vulkan, ...) are built and checked against (`docs/BACKENDS.md`).
 
 Status: research-grade. One model family is supported end to end,
 Qwen4-35B-A3B (hybrid gated-delta attention + MoE, 4-bit MLX checkpoint), and
-the numbers below come from one machine, an M4 Pro with 48 GB. APIs, flags and
+the numbers below come from one machine, an M4 Pro with 48 GB. ZAYA1.5-8B
+also loads and serves, without prefix reuse or speculative decoding
+(`docs/ZAYA.md`). APIs, flags and
 on-disk formats can change without notice.
 
 ## What it does
@@ -148,6 +150,7 @@ docs/                user and contributor docs, ADRs
 | `docs/ARCHITECTURE.md` | request path, threading, prefix reuse, memory, crates |
 | `docs/ABLATION.md` | directional ablation sidecar: training and serving |
 | `docs/BACKENDS.md` | backends, build matrix, adding an accelerator |
+| `docs/ZAYA.md` | ZAYA1.5-8B: architecture as implemented, decode path, parity |
 | `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
 | `docs/adr/` | architecture decisions |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |
