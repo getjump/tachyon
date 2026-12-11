@@ -106,8 +106,11 @@ NVIDIA); the n-gram tables stay in the host mapping.
   verify passes: the head drafts `n` tokens, one pass takes the pending token
   and the drafts through the model, keeps the longest prefix the model agrees
   with plus its own next token, and rewinds the recurrent state to that point.
-  The pass is device ops only (on CUDA with the graph switch it replays as one
-  captured graph per `n`), so a round costs one host sync. A pass over
+  The pass is device ops only (on CUDA with `TACHYON_TORCH_GRAPH=1` it replays
+  as one captured graph per `n`), so a round costs one host sync; without the
+  graph the rows run eagerly and the speed-up is small. Two or three drafts per
+  pass is the useful range: the head's acceptance falls quickly with the
+  position and every extra row adds to the pass. A pass over
   several rows runs different kernels from the one-row step, so greedy tokens
   are the model's own choices up to the same rounding noise as the graph
   decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. Fewer than
