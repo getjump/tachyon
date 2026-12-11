@@ -105,6 +105,7 @@ fn main() {
             }
         }
     }
+    let cuda_runtime_dir = cuda_runtime.clone();
     if let Some(dir) = cuda_runtime {
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=dylib=cudart");
@@ -117,6 +118,17 @@ fn main() {
     // read the directory as DEP_TACHYON_TORCH_LIBDIR and add their own rpath.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
     println!("cargo::metadata=libdir={}", lib.display());
+    // Link arguments do not reach dependents, so they get what they need to
+    // repeat them: the GPU libraries the linker must keep, and the toolkit dir.
+    let gpu_libs = if torch.cuda && linux {
+        format!("{c10_gpu},{torch_gpu}")
+    } else {
+        String::new()
+    };
+    println!("cargo::metadata=gpu_libs={gpu_libs}");
+    if let Some(dir) = &cuda_runtime_dir {
+        println!("cargo::metadata=cuda_libdir={}", dir.display());
+    }
 }
 
 /// The CUDA toolkit (`include/cuda_runtime_api.h`, `lib64/libcudart`) that

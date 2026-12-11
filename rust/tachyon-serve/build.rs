@@ -10,12 +10,7 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
 
-    if let Some(dir) = std::env::var_os("DEP_TACHYON_TORCH_LIBDIR") {
-        println!(
-            "cargo:rustc-link-arg=-Wl,-rpath,{}",
-            PathBuf::from(dir).display()
-        );
-    }
+    link_torch();
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let mlx = std::env::var_os("MLX_ROOT")
@@ -44,4 +39,31 @@ fn default_mlx_root(manifest: &PathBuf) -> Option<PathBuf> {
         })
         .unwrap_or_else(|| site.join("python3.15"));
     Some(py.join("site-packages/mlx"))
+}
+
+/// The libtorch link settings of `tachyon-torch`, repeated for this target:
+/// link arguments do not propagate to dependents.
+fn link_torch() {
+    for key in ["DEP_TACHYON_TORCH_LIBDIR", "DEP_TACHYON_TORCH_CUDA_LIBDIR"] {
+        if let Some(dir) = std::env::var_os(key) {
+            println!(
+                "cargo:rustc-link-arg=-Wl,-rpath,{}",
+                PathBuf::from(dir).display()
+            );
+        }
+    }
+    if let Some(libs) = std::env::var_os("DEP_TACHYON_TORCH_GPU_LIBS") {
+        let flags: Vec<String> = libs
+            .to_string_lossy()
+            .split(',')
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("-l{l}"))
+            .collect();
+        if !flags.is_empty() {
+            println!(
+                "cargo:rustc-link-arg=-Wl,--no-as-needed,{},--as-needed",
+                flags.join(",")
+            );
+        }
+    }
 }
