@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
+#[cfg(feature = "mlx")]
 use tachyon_engine::decode::ModelGraph;
 use tachyon_engine::sample::SampleParams;
 use tachyon_engine::worker::DecodeGraph;
@@ -44,6 +45,7 @@ use crate::sampler::{Sampled, Sampler, SamplerConfig};
 /// Local wall-clock time, ISO 8601 with milliseconds and the UTC offset
 /// (`2026-01-15T14:03:22.123+00:00`), to line backend logs up with client
 /// session logs.
+#[cfg(unix)]
 fn local_timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -66,6 +68,40 @@ fn local_timestamp() -> String {
         now.subsec_millis(),
         off.abs() / 60,
         off.abs() % 60
+    )
+}
+
+/// UTC wall-clock time where `localtime_r` is absent.
+#[cfg(not(unix))]
+fn local_timestamp() -> String {
+    utc_timestamp(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
+
+/// ISO 8601 UTC with milliseconds (`2026-01-15T14:03:22.123Z`) for a time
+/// since the Unix epoch.
+#[cfg_attr(unix, allow(dead_code))]
+fn utc_timestamp(now: std::time::Duration) -> String {
+    let secs = now.as_secs();
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60,
+        now.subsec_millis()
     )
 }
 
@@ -197,6 +233,7 @@ impl EngineBackend {
 
     /// Spawn a Qwen4 engine on the MLX graph. Nothing loads until the worker
     /// thread starts.
+    #[cfg(feature = "mlx")]
     pub fn spawn_qwen4(
         model_dir: impl Into<PathBuf>,
         tokenizer_path: impl Into<PathBuf>,
@@ -221,6 +258,24 @@ impl EngineBackend {
                     ablation_default,
                 )
             },
+            models,
+        )
+    }
+
+    /// Spawn an engine over any [`DecodeGraph`]: `make_graph` and the
+    /// tokenizer load on the inference thread, so the graph need not be `Send`.
+    pub fn spawn_graph<G, F>(
+        make_graph: F,
+        tokenizer_path: impl Into<PathBuf>,
+        models: Vec<String>,
+    ) -> Self
+    where
+        G: DecodeGraph + Introspect + 'static,
+        F: FnOnce() -> Result<G, tachyon_core::Error> + Send + 'static,
+    {
+        let tokenizer_path = tokenizer_path.into();
+        Self::spawn(
+            move || GraphEngine::load_graph(&tokenizer_path, make_graph),
             models,
         )
     }
@@ -372,8 +427,10 @@ pub struct GraphEngine<G> {
 pub const ABLITERATED_SUFFIX: &str = "-abliterated";
 
 /// The Qwen4 engine on MLX.
+#[cfg(feature = "mlx")]
 pub type Qwen4Engine = GraphEngine<ModelGraph>;
 
+#[cfg(feature = "mlx")]
 impl GraphEngine<ModelGraph> {
     /// Load the tokenizer and then the checkpoint. The checkpoint is ~32 GB;
     /// call this only on the inference-owner thread.
@@ -389,10 +446,28 @@ impl GraphEngine<ModelGraph> {
         // A loaded sidecar is on unless the caller asked for a clean default.
         let default = ablation_default.unwrap_or(graph.ablation_enabled()) && graph.ablation_available();
         graph.set_ablation_enabled(default).map_err(map_core)?;
-        let engine = Self::new(graph, tokenizer).with_ablation_default(default);
-        // Clients that send no sampling (omp does not) otherwise decode greedily,
-        // and greedy reasoning loops: TACHYON_SAMPLING_DEFAULTS='{"temperature":1.0,...}'.
-        let mut engine = engine;
+        Self::new(graph, tokenizer)
+            .with_ablation_default(default)
+            .with_env_sampling_defaults()
+    }
+}
+
+impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
+    /// Load the tokenizer, then build the graph: any backend's loader. Call
+    /// it on the inference-owner thread (see [`EngineBackend::spawn_graph`]).
+    pub fn load_graph(
+        tokenizer_path: impl AsRef<Path>,
+        make_graph: impl FnOnce() -> Result<G, tachyon_core::Error>,
+    ) -> Result<Self, BackendError> {
+        let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(map_core)?;
+        let graph = make_graph().map_err(map_core)?;
+        Self::new(graph, tokenizer).with_env_sampling_defaults()
+    }
+
+    /// Clients that send no sampling (omp does not) otherwise decode greedily,
+    /// and greedy reasoning loops: TACHYON_SAMPLING_DEFAULTS='{"temperature":1.0,...}'.
+    fn with_env_sampling_defaults(self) -> Result<Self, BackendError> {
+        let mut engine = self;
         if let Some(value) = env_json(SAMPLING_DEFAULTS_ENV)? {
             engine = engine
                 .with_sampling_defaults(&value)
@@ -1610,6 +1685,15 @@ fn safe_prefix(text: &str, emitted: usize, hold: usize) -> usize {
 mod tests {
     use super::*;
     use crate::backend::{CancelToken, Sampling};
+
+    #[test]
+    fn utc_timestamp_is_iso_8601() {
+        let at = |s: u64, ms: u32| utc_timestamp(std::time::Duration::new(s, ms * 1_000_000));
+        assert_eq!(at(0, 0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(at(951_782_400, 0), "2000-02-29T00:00:00.000Z");
+        assert_eq!(at(1_765_456_789, 42), "2025-12-11T12:39:49.042Z");
+        assert_eq!(at(4_102_444_799, 0), "2099-12-31T23:59:59.000Z");
+    }
 
     #[test]
     fn safe_prefix_holds_the_final_character() {

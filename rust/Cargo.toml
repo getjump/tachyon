@@ -12,6 +12,7 @@ members = [
   "tachyon-formats",
   "tachyon-torch",
   "tachyon-io",
+  "tachyon-portable",
 ]
 resolver = "2"
 
@@ -23,9 +24,10 @@ license = "Apache-2.0"
 [workspace.dependencies]
 tachyon-core = { path = "tachyon-core" }
 tachyon-mlx = { path = "tachyon-mlx" }
-tachyon-model = { path = "tachyon-model" }
+tachyon-model = { path = "tachyon-model", default-features = false }
 tachyon-kernels = { path = "tachyon-kernels" }
-tachyon-engine = { path = "tachyon-engine" }
+tachyon-engine = { path = "tachyon-engine", default-features = false }
 tachyon-bench = { path = "tachyon-bench" }
-tachyon-serve = { path = "tachyon-serve" }
+tachyon-serve = { path = "tachyon-serve", default-features = false }
 tachyon-io = { path = "tachyon-io" }
+tachyon-portable = { path = "tachyon-portable" }

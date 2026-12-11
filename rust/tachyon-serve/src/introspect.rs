@@ -8,9 +8,12 @@
 //! [`DecodeGraph`]: tachyon_engine::worker::DecodeGraph
 
 use serde_json::{Value, json};
+#[cfg(feature = "mlx")]
 use tachyon_engine::decode::ModelGraph;
 use tachyon_engine::prefix_obs::PrefixReport;
-use tachyon_model::probe::{self, CaptureSpec, Edit, Record};
+#[cfg(feature = "mlx")]
+use tachyon_model::probe;
+use tachyon_model::probe::{CaptureSpec, Edit, Record};
 
 /// `TACHYON_IDLE_CLEAR_CACHE=1`: return MLX's cache of freed buffers to the
 /// system between requests (see [`clear_cache_when_idle`]). Read once.
@@ -23,6 +26,7 @@ pub fn idle_clear_cache_enabled() -> bool {
 /// `TACHYON_CACHE_LIMIT_MB`, and wired under a wired limit); returns the bytes
 /// released. Between requests, on the inference thread: the next request
 /// allocates its scratch again.
+#[cfg(feature = "mlx")]
 fn clear_cache_when_idle() -> usize {
     if !idle_clear_cache_enabled() {
         return 0;
@@ -121,7 +125,7 @@ pub trait Introspect {
     }
 }
 
-
+#[cfg(feature = "mlx")]
 impl Introspect for ModelGraph {
     fn backend_name(&self) -> &'static str {
         "mlx"
@@ -296,15 +300,18 @@ impl Introspect for ModelGraph {
     }
 }
 
+#[cfg(feature = "mlx")]
 thread_local! {
     static FUSED_DEFAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the model came up fused; recorded on the engine thread at load.
+#[cfg(feature = "mlx")]
 fn fused_default() -> bool {
     FUSED_DEFAULT.with(|c| c.get().unwrap_or(false))
 }
 
+#[cfg(feature = "mlx")]
 pub(crate) fn remember_fused_default(graph: &ModelGraph) {
     FUSED_DEFAULT.with(|c| {
         if c.get().is_none() {

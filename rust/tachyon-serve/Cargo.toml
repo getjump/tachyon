@@ -9,10 +9,10 @@ license.workspace = true
 axum = "0.8"
 tachyon-engine.workspace = true
 tachyon-model.workspace = true
-tachyon-mlx.workspace = true
+tachyon-mlx = { workspace = true, optional = true }
+tachyon-portable = { workspace = true, optional = true }
 tachyon-core.workspace = true
 futures-util = "0.3"
-libc = "0.2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -21,6 +21,14 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "net", "time", "io-std", "io-util"] }
 tokio-stream = "0.1"
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = ["mlx"]
+mlx = ["dep:tachyon-mlx", "tachyon-engine/mlx", "tachyon-model/mlx"]
+portable = ["dep:tachyon-portable"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

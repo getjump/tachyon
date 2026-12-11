@@ -13,17 +13,17 @@ notice.
 | `--tokenizer FILE` | `DIR/tokenizer.json` | tokenizer override |
 | `--model-id ID` | `qwen4-35b` | id served in `/v1/models` and expected in requests |
 | `--addr HOST:PORT` | `127.0.0.1:9000` | listen address |
-| `--backend mlx\|mock` | `$TACHYON_BACKEND`, else `mlx` | `mock` serves without a model (tests, client wiring) |
+| `--backend mlx\|cpu\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, or `cpu` without MLX | `cpu` is the portable backend (`docs/BACKENDS.md`); `mock` serves without a model (tests, client wiring) |
 | `--reasoning inline\|field\|hidden` | `inline` | Chat Completions reasoning: in `content` inside think tags, in `reasoning_content`, or dropped |
 | `--mcp` | off | MCP endpoint at `/mcp`, read-only tools |
 | `--mcp-control` | off | MCP tools that change sampling defaults, caches, switches and steering |
 | `--mcp-token TOKEN` | `$TACHYON_MCP_TOKEN` | bearer token required by `/mcp` |
 | `--mcp-host HOST` | | extra allowed `Host` for `/mcp` (repeatable) |
+| `--ablation FILE` | `$TACHYON_ABLATION` | directional ablation sidecar applied at runtime (`mlx` only) |
+| `--ablation-default on\|off` | `on` | whether the plain model id uses the sidecar |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
-| `--ablation FILE` | `$TACHYON_ABLATION` | directional ablation sidecar applied at runtime |
-| `--ablation-default on\|off` | `on` | whether the plain model id uses the sidecar |
 
 `tachyon-cli mcp [--url URL] [--token TOKEN]` bridges MCP over stdio to a
 running server's `/mcp`; it never loads a model.
@@ -39,6 +39,13 @@ running server's `/mcp`; it never loads a model.
 | `TACHYON_DENSE_LONG` | `0` | when QSA is off or unavailable, serve prompts past the indexer budget with dense attention: `1` unlimited, `N` up to N tokens, `0` refuse. Diverges from the reference above the budget |
 | `TACHYON_DEVICE_SAMPLING` | `1` | `0` moves plain sampling (no logprobs, no structured output) from the GPU to the host |
 | `TACHYON_ANE_PREFILL` | `0` | `1` splits prefill between the GPU and the Neural Engine (experimental; needs the Core ML models built by `tools/ane`) |
+
+## Portable backend
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_PORTABLE_CHUNK` | `256` | prefill chunk in tokens; cancellation is checked between chunks |
+| `RAYON_NUM_THREADS` | all cores | worker threads |
 
 ## Memory
 
@@ -122,4 +129,4 @@ measured slower than plain decoding.
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_RUN_QWEN4` | unset | `1` runs the tests that load the 32 GB checkpoint |
-| `MLX_ROOT` | `.venv/.../site-packages/mlx` | MLX install the build links against |
+| `MLX_ROOT` | `.venv/.../site-packages/mlx` | MLX install the build links against (builds with the `mlx` feature) |

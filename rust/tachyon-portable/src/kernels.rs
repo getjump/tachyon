@@ -1,0 +1,142 @@
+//! The kernel seam. The model forward in [`crate::model`] runs on host f32
+//! activations and calls a [`Kernels`] implementation for the three operations
+//! that dominate its time. Every method has a reference body in
+//! [`crate::reference`]; an accelerated kernel set overrides any subset and
+//! must match the reference within the tolerances in `docs/BACKENDS.md`.
+//!
+//! Shapes are row-major and written as `[a, b]`; "row" means one token.
+
+use tachyon_core::Error;
+
+use crate::reference;
+use crate::weights::{Bytes, Floats};
+
+/// Affine-quantized weights as the checkpoint stores them: `w = q * scale +
+/// bias` per `group` consecutive inputs. Value `j` of an output row sits at
+/// bits `[bits * j, bits * (j + 1))` of the row's little-endian bit stream.
+#[derive(Clone)]
+pub struct QuantWeights {
+    pub bits: u32,
+    pub group: usize,
+    /// `[rows, cols * bits / 8]` bytes.
+    pub packed: Bytes,
+    /// `[rows, cols / group]`.
+    pub scales: Floats,
+    /// `[rows, cols / group]`.
+    pub biases: Floats,
+}
+
+#[derive(Clone)]
+pub enum Weights {
+    Quantized(QuantWeights),
+    /// `[rows, cols]`.
+    Dense(Floats),
+}
+
+/// A linear layer `y = x W^T` with `W: [rows, cols]`, borrowed from the
+/// checkpoint mapping.
+#[derive(Clone)]
+pub struct Linear {
+    /// Dense id assigned at load, stable for the model's lifetime: an
+    /// accelerator keys its device copy of the weights on it.
+    pub id: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub weights: Weights,
+}
+
+/// Causal scaled dot-product attention with grouped KV heads.
+pub struct Attention<'a> {
+    /// `[rows, heads, head_dim]`, RoPE applied.
+    pub q: &'a [f32],
+    /// `[len, kv_heads, head_dim]`: the whole cache, `len >= offset + rows`.
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub rows: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    /// Absolute position of row 0; row `r` attends to positions `0..=offset + r`.
+    pub offset: usize,
+    pub scale: f32,
+}
+
+/// The gated delta rule over `tokens` steps. Per value head `h` with key head
+/// `h / (v_heads / k_heads)`, the state `S: [v_dim, k_dim]` evolves as
+/// `S <- decay * S`, `S <- S + beta * (v - S k) k^T`, and emits `y = S q`.
+pub struct Gdn<'a> {
+    /// `[v_heads, v_dim, k_dim]`, updated in place.
+    pub state: &'a mut [f32],
+    /// `[tokens, k_heads, k_dim]`, already normalized and scaled.
+    pub q: &'a [f32],
+    pub k: &'a [f32],
+    /// `[tokens, v_heads, v_dim]`.
+    pub v: &'a [f32],
+    /// `[tokens, v_heads]`.
+    pub decay: &'a [f32],
+    pub beta: &'a [f32],
+    /// `[tokens, v_heads, v_dim]`.
+    pub out: &'a mut [f32],
+    pub tokens: usize,
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub k_dim: usize,
+    pub v_dim: usize,
+}
+
+pub trait Kernels: Send + Sync {
+    /// The kernel set's name, as `--backend` takes it.
+    fn name(&self) -> &str;
+
+    /// What it runs on, for logs and the MCP `runtime_stats` tool.
+    fn device(&self) -> String {
+        format!("host, {} threads", rayon::current_num_threads())
+    }
+
+    /// Called once per linear layer at load, before any other call: upload or
+    /// repack the weights here.
+    fn prepare(&mut self, _w: &Linear) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// `y[r] = W x[r]` for `rows` rows: `x: [rows, w.cols]`, `y: [rows, w.rows]`.
+    fn linear(&self, w: &Linear, x: &[f32], rows: usize, y: &mut [f32]) -> Result<(), Error> {
+        reference::linear(w, x, rows, y);
+        Ok(())
+    }
+
+    /// `out: [rows, heads, head_dim]`.
+    fn attention(&self, a: &Attention<'_>, out: &mut [f32]) -> Result<(), Error> {
+        reference::attention(a, out);
+        Ok(())
+    }
+
+    fn gdn(&self, g: Gdn<'_>) -> Result<(), Error> {
+        reference::gdn(g);
+        Ok(())
+    }
+}
+
+/// The reference kernels on the host CPU.
+pub struct Cpu;
+
+impl Kernels for Cpu {
+    fn name(&self) -> &str {
+        "cpu"
+    }
+}
+
+/// Kernel sets compiled into this build.
+pub fn available() -> Vec<&'static str> {
+    vec!["cpu"]
+}
+
+pub fn create(name: &str) -> Result<Box<dyn Kernels>, Error> {
+    match name {
+        "cpu" => Ok(Box::new(Cpu)),
+        other => Err(Error::InvalidConfig(format!(
+            "kernel set {other:?} is not in this build (built: {})",
+            available().join(", ")
+        ))),
+    }
+}

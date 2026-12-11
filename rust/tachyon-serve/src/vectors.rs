@@ -233,6 +233,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_cannot_escape_the_data_dir() {
         let (base, dir) = layout("symlink");

@@ -12,6 +12,22 @@ cargo build --workspace --all-targets
 
 `build.rs` finds MLX in `.venv` at the repo root; `MLX_ROOT` overrides it.
 
+On any other platform, or to check that a change keeps the build portable,
+build without MLX: no Python, Metal or native library is involved.
+
+```bash
+cd rust
+cargo build -p tachyon-cli --no-default-features --features portable
+cargo test -p tachyon-portable -p tachyon-core
+cargo test --no-default-features -p tachyon-model -p tachyon-engine -p tachyon-serve
+```
+
+Cargo features: `mlx` (default in `tachyon-model`, `tachyon-engine`,
+`tachyon-serve` and `tachyon-cli`) links MLX; `portable` (default in
+`tachyon-cli`) adds the CPU backend. Code that calls MLX sits behind
+`#[cfg(feature = "mlx")]`. `docs/BACKENDS.md` describes how an accelerator
+backend plugs in and what its PR must show.
+
 ## Tests
 
 The default gate needs no model:

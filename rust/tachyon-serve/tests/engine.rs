@@ -308,6 +308,7 @@ async fn a_slow_consumer_does_not_stall_the_engine_and_cancel_still_stops_it() {
     wait_until(|| stopped.load(Ordering::SeqCst)).await;
 }
 
+#[cfg(feature = "mlx")]
 #[test]
 fn tokenizer_prompt_construction_needs_no_checkpoint() {
     let path = std::env::var_os("TACHYON_TOKENIZER")

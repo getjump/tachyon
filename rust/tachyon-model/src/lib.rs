@@ -7,6 +7,7 @@ pub fn default_checkpoint_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default()
         .join(".cache/qwen4-35b")

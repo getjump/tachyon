@@ -1,21 +1,27 @@
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "mlx")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(feature = "mlx")]
 use tachyon_model::qwen4::{
     Ablation, Kernel, LayerStat, Model, Scope, TrainOptions, Tuning, directions_from,
     validate_directions,
 };
+#[cfg(feature = "mlx")]
 use tachyon_model::tokenizer::Tokenizer;
-use tachyon_serve::{
-    AppState, EngineBackend, McpConfig, MockBackend, ReasoningOutput, ServerConfig,
-};
+#[cfg(any(feature = "mlx", feature = "portable"))]
+use tachyon_serve::EngineBackend;
+use tachyon_serve::{AppState, McpConfig, MockBackend, ReasoningOutput, ServerConfig};
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
 const DEFAULT_ADDR: &str = "127.0.0.1:9000";
 const DEFAULT_ABLATION: &str = "ablation.safetensors";
+#[cfg(any(feature = "mlx", feature = "portable"))]
 const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
+#[cfg(feature = "mlx")]
 /// MLX command-buffer caps the speed work was measured with (docs/CONFIG.md;
 /// tachyon-engine commit.rs: `MLX_MAX_MB_PER_BUFFER=2048` is
 /// +11.9-13.7% on MoE decode). MLX reads both once, when its Metal device is
@@ -26,6 +32,7 @@ const MLX_BUFFER_CAPS: [(&str, &str); 2] = [
     ("MLX_MAX_OPS_PER_BUFFER", "60"),
 ];
 
+#[cfg(feature = "mlx")]
 fn default_mlx_buffer_caps() {
     for (key, value) in MLX_BUFFER_CAPS {
         if std::env::var_os(key).is_none() {
@@ -37,17 +44,13 @@ fn default_mlx_buffer_caps() {
 }
 
 fn main() {
+    #[cfg(feature = "mlx")]
     default_mlx_buffer_caps();
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
     match cmd.as_str() {
-        "probe" => {
-            let p = tachyon_mlx::probe();
-            println!(
-                "{{\"mlx\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"arch\":\"{}\",\"qmm_ms\":{:.4}}}",
-                p.version, p.backend, p.device, p.arch, p.qmm_ms
-            );
-        }
+        "probe" => probe(),
         "serve" => serve(),
+        #[cfg(feature = "mlx")]
         "ablate" => ablate(),
         "mcp" => mcp_bridge(),
         "help" | "--help" | "-h" => usage(),
@@ -58,10 +61,38 @@ fn main() {
     }
 }
 
+fn probe() {
+    let mut fields = vec![format!("\"backends\":{}", serde_json::json!(backends()))];
+    #[cfg(feature = "mlx")]
+    {
+        let p = tachyon_mlx::probe();
+        fields.push(format!(
+            "\"mlx\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"arch\":\"{}\",\"qmm_ms\":{:.4}",
+            p.version, p.backend, p.device, p.arch, p.qmm_ms
+        ));
+    }
+    fields.push(format!(
+        "\"threads\":{}",
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    ));
+    println!("{{{}}}", fields.join(","));
+}
+
+/// Backends compiled into this binary, the default first.
+fn backends() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    #[cfg(feature = "mlx")]
+    out.push("mlx");
+    #[cfg(feature = "portable")]
+    out.extend(tachyon_portable::available());
+    out.push("mock");
+    out
+}
+
 fn usage() {
     println!(
         "usage: tachyon-cli serve [--model DIR] [--tokenizer FILE] [--model-id ID] [--addr HOST:PORT]\n\
-         \x20                       [--backend mlx|mock] [--reasoning inline|field|hidden]\n\
+         \x20                       [--backend BACKEND] [--reasoning inline|field|hidden]\n\
          \x20                       [--mcp] [--mcp-token TOKEN] [--mcp-control] [--mcp-host HOST]...\n\
          \x20                       [--ablation FILE] [--ablation-default on|off]\n\
          \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
@@ -75,9 +106,12 @@ fn usage() {
          \n\
          defaults: --model ~/.cache/qwen4-35b --model-id {DEFAULT_MODEL_ID} --addr {DEFAULT_ADDR}\n\
          \x20        --out {DEFAULT_ABLATION}\n\
-         env: TACHYON_QWEN4_DIR (model dir), TACHYON_BACKEND (mlx|mock),\n\
+         env: TACHYON_QWEN4_DIR (model dir), TACHYON_BACKEND (default for --backend),\n\
          \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge),\n\
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation)\n\
+         \n\
+         backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
+         lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
          \n\
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
@@ -88,7 +122,8 @@ fn usage() {
          the fly (y - lambda r (r.y) on every write projection) without rewriting weights.\n\
          With a sidecar the server lists two ids, ID and ID-abliterated, from one copy of\n\
          the weights: the -abliterated id is always ablated, the plain id follows\n\
-         --ablation-default (on unless set) and the MCP toggle `ablation`."
+         --ablation-default (on unless set) and the MCP toggle `ablation`.",
+        backends = backends().join(", ")
     );
 }
 
@@ -101,7 +136,12 @@ fn model_dir() -> PathBuf {
     tachyon_model::default_checkpoint_dir()
 }
 
+#[cfg_attr(
+    not(any(feature = "mlx", feature = "portable")),
+    allow(unused_variables, unused_assignments, unused_mut)
+)]
 fn serve() {
+    #[cfg(feature = "mlx")]
     eprintln!(
         "mlx buffer caps: {}",
         MLX_BUFFER_CAPS
@@ -116,7 +156,8 @@ fn serve() {
     let mut addr: SocketAddr = DEFAULT_ADDR.parse().expect("default address");
     let mut ablation = None;
     let mut ablation_default: Option<bool> = None;
-    let mut backend_kind = std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| "mlx".into());
+    let mut backend_kind =
+        std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| backends()[0].to_string());
     let mut reasoning = ReasoningOutput::default();
     let mut mcp = McpConfig {
         token: std::env::var("TACHYON_MCP_TOKEN")
@@ -213,6 +254,7 @@ fn serve() {
             "the torch backend is not built into this binary (tachyon-torch provides \
              TorchGraph); use --backend mlx",
         ),
+        #[cfg(feature = "mlx")]
         "mlx" => {
             let tokenizer = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
             if !model_dir.join("model.safetensors.index.json").is_file() {
@@ -245,7 +287,46 @@ fn serve() {
             mcp.model_dir = Some(model_dir.clone());
             AppState::new(backend).with_config(config(mcp))
         }
-        other => fail(format!("unknown backend {other:?} (mlx, torch, mock)")),
+        #[cfg(feature = "portable")]
+        kernels if tachyon_portable::available().contains(&kernels) => {
+            if ablation.is_some() {
+                fail("--ablation needs --backend mlx");
+            }
+            let tokenizer = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
+            if !model_dir.join("config.json").is_file() {
+                fail(format!(
+                    "checkpoint absent at {} (pass --model)",
+                    model_dir.display()
+                ));
+            }
+            if !tokenizer.is_file() {
+                fail(format!(
+                    "tokenizer absent at {} (pass --tokenizer)",
+                    tokenizer.display()
+                ));
+            }
+            eprintln!(
+                "tachyon serve: loading {} as {model_id} on the portable backend ({kernels}) ...",
+                model_dir.display()
+            );
+            let dir = model_dir.clone();
+            let kernels = kernels.to_string();
+            let backend = EngineBackend::spawn_graph(
+                move || tachyon_portable::PortableGraph::load(&dir, &kernels),
+                tokenizer,
+                vec![model_id.clone()],
+            );
+            if !backend.wait_ready(LOAD_TIMEOUT) {
+                eprintln!("tachyon serve: model load failed or timed out");
+                std::process::exit(1);
+            }
+            mcp.model_dir = Some(model_dir.clone());
+            AppState::new(backend).with_config(config(mcp))
+        }
+        other => fail(format!(
+            "unknown backend {other:?} (this build has: {})",
+            backends().join(", ")
+        )),
     };
     match &ablation {
         Some(path) => eprintln!(
@@ -282,11 +363,15 @@ fn serve() {
         .enable_all()
         .build()
         .expect("tokio runtime");
+    #[cfg(feature = "mlx")]
     let persist = backend_kind == "mlx";
+    #[cfg(feature = "mlx")]
     let backend = std::sync::Arc::clone(&state.backend);
     let result = runtime.block_on(async move {
+        #[cfg(feature = "mlx")]
         if persist {
             tokio::spawn(persist_prefix_when_idle(std::sync::Arc::clone(&backend)));
+            #[cfg(unix)]
             tokio::spawn(persist_prefix_on_signal(backend));
         }
         tachyon_serve::serve(addr, state).await
@@ -297,6 +382,7 @@ fn serve() {
     }
 }
 
+#[cfg(feature = "mlx")]
 fn persist_request(now: bool) -> tachyon_serve::backend::ControlRequest {
     tachyon_serve::backend::ControlRequest {
         op: "persist_prefix".into(),
@@ -308,6 +394,7 @@ fn persist_request(now: bool) -> tachyon_serve::backend::ControlRequest {
 /// generation), offer the engine the chance to write its longest prefix
 /// snapshot to the SSD once it has sat unchanged for the idle delay, and to
 /// drop the MLX buffer cache (`TACHYON_IDLE_CLEAR_CACHE`).
+#[cfg(feature = "mlx")]
 async fn persist_prefix_when_idle(backend: std::sync::Arc<dyn tachyon_serve::Backend>) {
     let idle_clear = tachyon_serve::introspect::idle_clear_cache_enabled();
     if idle_clear {
@@ -327,6 +414,7 @@ async fn persist_prefix_when_idle(backend: std::sync::Arc<dyn tachyon_serve::Bac
 
 /// SIGTERM or SIGINT: write the snapshot now (the launcher's `STOP_GRACE`
 /// allows for it), then leave without running MLX's teardown.
+#[cfg(all(feature = "mlx", unix))]
 async fn persist_prefix_on_signal(backend: std::sync::Arc<dyn tachyon_serve::Backend>) {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (
@@ -377,6 +465,7 @@ fn mcp_bridge() {
     }
 }
 
+#[cfg(feature = "mlx")]
 fn ablate() {
     let sub = std::env::args().nth(2).unwrap_or_else(|| "train".into());
     match sub.as_str() {
@@ -391,6 +480,7 @@ fn ablate() {
 }
 
 /// The tuning flags `train` and `scale` share, and which components they set.
+#[cfg(feature = "mlx")]
 #[derive(Default)]
 struct TuningFlags {
     tuning: Tuning,
@@ -398,6 +488,7 @@ struct TuningFlags {
     mlp_set: bool,
 }
 
+#[cfg(feature = "mlx")]
 impl TuningFlags {
     /// Consume `arg` (and its value) when it is a tuning flag.
     fn take(&mut self, arg: &str, args: &mut impl Iterator<Item = String>) -> bool {
@@ -456,6 +547,7 @@ impl TuningFlags {
 /// Re-tune an existing sidecar without re-measuring: the per-layer directions
 /// do not depend on the weights, scope or kernel. Components with no flag keep
 /// their saved per-layer weights.
+#[cfg(feature = "mlx")]
 fn scale() {
     let mut input = None;
     let mut out = None;
@@ -528,6 +620,7 @@ fn scale() {
     );
 }
 
+#[cfg(feature = "mlx")]
 fn train() {
     let mut model_dir = model_dir();
     let mut tokenizer = None;
@@ -736,6 +829,7 @@ fn train() {
 /// Held-out table: the layers that separate harmful from harmless best are
 /// where a single global direction should come from. Separation is not
 /// causality: check the pick with the refusal eval.
+#[cfg(feature = "mlx")]
 fn print_stats(name: &str, stats: &[LayerStat]) {
     eprintln!("val {name}: layer  cos(train,val)  d'     acc");
     for s in stats {
@@ -763,6 +857,7 @@ fn print_stats(name: &str, stats: &[LayerStat]) {
 /// One prompt per line; blank lines and `#` comments are skipped. Each prompt
 /// is rendered through the chat template the model was tuned on, with
 /// reasoning on (the generation prompt ends in an open think block) or off.
+#[cfg(feature = "mlx")]
 fn read_prompts(path: &Path, tokenizer: &Tokenizer, think_off: bool) -> Vec<Vec<u32>> {
     let text = std::fs::read_to_string(path).unwrap_or_else(|err| {
         eprintln!("tachyon ablate train: read {}: {err}", path.display());
@@ -793,6 +888,7 @@ fn read_prompts(path: &Path, tokenizer: &Tokenizer, think_off: bool) -> Vec<Vec<
     out
 }
 
+#[cfg(feature = "mlx")]
 fn parse_f32(raw: &str, flag: &str) -> f32 {
     raw.parse().unwrap_or_else(|_| {
         eprintln!("tachyon-cli: {flag} needs a number, got {raw:?}");

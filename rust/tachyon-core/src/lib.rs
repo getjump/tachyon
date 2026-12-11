@@ -1,6 +1,7 @@
 //! Pure types shared by the engine. No MLX, no IO.
 
 pub mod config;
+pub mod fs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DType {

@@ -1667,6 +1667,7 @@ dependencies = [
  "serde_json",
  "tachyon-mlx",
  "tachyon-model",
+ "tachyon-portable",
  "tachyon-serve",
  "tokio",
 ]
@@ -1735,6 +1736,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachyon-portable"
+version = "0.0.1"
+dependencies = [
+ "memmap2",
+ "rayon",
+ "serde_json",
+ "tachyon-core",
+ "tachyon-engine",
+ "tachyon-model",
+]
+
+[[package]]
 name = "tachyon-serve"
 version = "0.0.1"
 dependencies = [
@@ -1751,6 +1764,7 @@ dependencies = [
  "tachyon-engine",
  "tachyon-mlx",
  "tachyon-model",
+ "tachyon-portable",
  "tokio",
  "tokio-stream",
  "tower",

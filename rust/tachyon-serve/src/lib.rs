@@ -30,6 +30,8 @@ pub mod introspect;
 pub mod loop_guard;
 pub mod mcp;
 pub mod output;
+#[cfg(feature = "portable")]
+mod portable;
 mod proxy;
 pub mod responses;
 pub mod sampler;
@@ -44,7 +46,9 @@ pub use backend::{
     Health, Message, Metrics, MockBackend, ReasoningEffort, Role, Sampling, Script, Stats,
     Thinking, TokenLogprob, ToolCall, ToolSpec, TopLogprob, Usage,
 };
-pub use engine::{Engine, EngineBackend, EngineRequest, GraphEngine, Qwen4Engine};
+#[cfg(feature = "mlx")]
+pub use engine::Qwen4Engine;
+pub use engine::{Engine, EngineBackend, EngineRequest, GraphEngine};
 pub use introspect::Introspect;
 pub use error::ApiError;
 pub use server::{

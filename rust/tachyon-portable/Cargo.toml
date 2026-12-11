@@ -1,0 +1,16 @@
+[package]
+name = "tachyon-portable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Portable Qwen4 backend: pure Rust, any OS and CPU, with a kernel seam for accelerators"
+
+[dependencies]
+tachyon-core.workspace = true
+tachyon-engine.workspace = true
+tachyon-model.workspace = true
+memmap2 = "0.9"
+rayon = "1"
+
+[dev-dependencies]
+serde_json = "1"

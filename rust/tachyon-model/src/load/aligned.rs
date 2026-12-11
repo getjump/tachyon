@@ -17,8 +17,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use tachyon_core::fs::FileAt;
 
 use serde::{Deserialize, Serialize};
 

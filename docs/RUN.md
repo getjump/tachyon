@@ -27,8 +27,22 @@ cargo build --release -p tachyon-cli
 ./target/release/tachyon-cli probe
 ```
 
-`probe` prints the MLX version, the device and a small quantized-matmul
-timing; if it fails, the MLX install is the problem, not the model.
+`probe` prints the backends in the binary, the MLX version, the device and a
+small quantized-matmul timing; if it fails, the MLX install is the problem,
+not the model.
+
+Without Apple Silicon (Linux, Windows, Intel Macs) build without MLX; no
+Python is needed:
+
+```bash
+cd rust
+cargo build --release -p tachyon-cli --no-default-features --features portable
+./target/release/tachyon-cli serve --backend cpu
+```
+
+The `cpu` backend is the default in such a build. It is much slower than
+`mlx`, has no prefix snapshots, speculative decoding, probes or ablation, and
+attends densely at every length (`docs/BACKENDS.md`).
 
 ## Serve
 

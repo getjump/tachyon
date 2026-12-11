@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use tachyon_core::fs::FileAt;
 
 use serde_json::{Value, json};
 use tachyon_core::DType;

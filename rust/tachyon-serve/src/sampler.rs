@@ -413,6 +413,7 @@ mod tests {
     /// The device sampler draws from the same distribution as the host one:
     /// same support (masks from top-k, min-p, top-p in that order) and
     /// matching frequencies.
+    #[cfg(feature = "mlx")]
     #[test]
     fn device_sampler_matches_the_host_sampler() {
         use tachyon_engine::sample::{DeviceSampler, SampleParams};
@@ -483,6 +484,7 @@ mod tests {
 
     /// With `top_k = 1` both samplers are deterministic, so the penalised
     /// token sequences must agree step for step.
+    #[cfg(feature = "mlx")]
     #[test]
     fn device_penalties_pick_the_host_tokens() {
         use tachyon_engine::sample::{DeviceSampler, SampleParams};
@@ -539,6 +541,7 @@ mod tests {
 
     /// Two-step penalised sampling: the second draw's marginal and the
     /// repeat rate agree between the host and the device sampler.
+    #[cfg(feature = "mlx")]
     #[test]
     fn device_penalised_second_draw_matches_the_host() {
         use tachyon_engine::sample::{DeviceSampler, SampleParams};

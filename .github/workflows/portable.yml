@@ -1,0 +1,40 @@
+# Builds and tests tachyon without MLX on every OS and CPU the portable
+# backend targets. The MLX build needs Apple Silicon with Metal and runs
+# locally (CONTRIBUTING.md).
+name: portable
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: build the server without MLX
+        run: cargo build -p tachyon-cli --no-default-features --features portable
+      - name: no MLX crate in the build
+        shell: bash
+        run: |
+          ! cargo tree -p tachyon-cli --no-default-features --features portable --prefix none \
+            | grep -E '^tachyon-(mlx|kernels|io) '
+      - name: portable backend parity on the tiny fixture
+        run: cargo test -p tachyon-portable -p tachyon-core
+      - name: model, engine and server tests without MLX
+        run: cargo test --no-default-features -p tachyon-model -p tachyon-engine -p tachyon-serve
+      - name: backends in the binary
+        run: cargo run -q -p tachyon-cli --no-default-features --features portable -- probe

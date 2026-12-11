@@ -24,7 +24,9 @@
 //! a request drawn elsewhere ([`DeviceSampler::continued`]) adds the counts of
 //! those earlier tokens to every such build.
 
+#[cfg(feature = "mlx")]
 use tachyon_core::{DType, Error};
+#[cfg(feature = "mlx")]
 use tachyon_mlx::{MlxArray, random_categorical, random_key, random_split, where_scalar};
 
 /// Parameters of a sampled request. `temperature` must be positive; zero
@@ -56,6 +58,7 @@ pub struct SampleParams {
 
 /// A request's sampling state: parameters plus the PRNG key and the token
 /// counts, which advance lazily on the device with every penalised draw.
+#[cfg(feature = "mlx")]
 pub struct DeviceSampler {
     params: SampleParams,
     key: MlxArray,
@@ -72,6 +75,7 @@ pub struct DeviceSampler {
     seed_counts: Vec<(u32, f32)>,
 }
 
+#[cfg(feature = "mlx")]
 impl DeviceSampler {
     pub fn new(params: SampleParams) -> Result<Self, Error> {
         if !(params.temperature > 0.0) {
@@ -198,12 +202,14 @@ impl DeviceSampler {
 }
 
 /// `counts` with one more draw of the `i32` scalar `token` (lazy scatter).
+#[cfg(feature = "mlx")]
 fn bump(counts: MlxArray, token: &MlxArray) -> Result<MlxArray, Error> {
     let at = token.reshape(&[1])?;
     let bumped = counts.take(&at, 0)?.add_scalar(1.0)?;
     counts.put_along_axis(&at, &bumped, 0)
 }
 
+#[cfg(feature = "mlx")]
 pub(crate) fn fresh_seed() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -219,12 +225,14 @@ pub(crate) fn fresh_seed() -> u64 {
 
 /// One draw from a row of logits with `key` and no penalties; see the module
 /// docs.
+#[cfg(feature = "mlx")]
 pub fn sample_row(logits: &MlxArray, p: &SampleParams, key: &MlxArray) -> Result<MlxArray, Error> {
     sample_row_penalized(logits, p, key, None)
 }
 
 /// [`sample_row`] with the penalties of `p` applied from `counts` (an `f32`
 /// vector of per-token draw counts, one entry per candidate id).
+#[cfg(feature = "mlx")]
 pub fn sample_row_penalized(
     logits: &MlxArray,
     p: &SampleParams,
@@ -292,7 +300,7 @@ pub fn sample_row_penalized(
     ids.take(&pick, 0)?.astype(DType::I32)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mlx"))]
 mod tests {
     use super::*;
 

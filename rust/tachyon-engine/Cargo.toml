@@ -7,10 +7,14 @@ license.workspace = true
 
 [dependencies]
 tachyon-core.workspace = true
-tachyon-mlx.workspace = true
+tachyon-mlx = { workspace = true, optional = true }
 tachyon-model.workspace = true
-tachyon-kernels.workspace = true
-libc = "0.2"
+tachyon-kernels = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }
+
+[features]
+default = ["mlx"]
+mlx = ["dep:tachyon-mlx", "dep:tachyon-kernels", "dep:libc", "tachyon-model/mlx"]
 
 [dev-dependencies]
 serde_json = "1"

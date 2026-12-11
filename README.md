@@ -2,7 +2,9 @@
 
 A latency-first LLM inference engine and server for Apple Silicon. The host is
 Rust; the math runs in MLX (C++/Metal) through a thin `cxx` bridge. No Python
-at runtime.
+at runtime. A portable backend in plain Rust serves the same model on any OS
+and CPU, slower; it is the reference that accelerator backends (CUDA, ROCm,
+Vulkan, ...) are built and checked against (`docs/BACKENDS.md`).
 
 Status: research-grade. One model family is supported end to end,
 Qwen4-35B-A3B (hybrid gated-delta attention + MoE, 4-bit MLX checkpoint), and
@@ -29,6 +31,10 @@ on-disk formats can change without notice.
 - **Directional ablation.** An optional runtime sidecar that projects one
   direction out of the residual stream, e.g. to suppress refusals, without
   rewriting weights. Off by default; no sidecar ships (`docs/ABLATION.md`).
+- **Portable backend.** `--backend cpu`: the whole forward pass in plain
+  Rust with weights read in place from the mmapped checkpoint, behind a
+  kernel interface that GPU backends fill in one operation at a time
+  (`docs/BACKENDS.md`).
 - **Experimental.** A libtorch backend crate (library only, not wired into
   the CLI) and a GPU + ANE prefill split (`TACHYON_ANE_PREFILL`).
 
@@ -54,6 +60,9 @@ one process, token-hash parity, no swap.
 - macOS on Apple Silicon. 48 GB of unified memory for the 35B model (it is
   ~32 GB resident).
 - Rust (edition 2024) and Python 3 for the MLX library.
+- Elsewhere (Linux, Windows, Intel Macs): Rust only, and the portable
+  backend. It reads the weights through the page cache, so ~32 GB of free RAM
+  keeps them resident; with less it runs, reading from disk.
 - The 4-bit MLX checkpoint `mlx-community/Qwen4-35B-A3B-4bit` (affine, group
   64) in `~/.cache/qwen4-35b` or the directory named by `TACHYON_QWEN4_DIR`
   (`docs/RUN.md`).
@@ -75,6 +84,14 @@ package directory to use another install. Load takes ~10 s. Then:
 curl -s http://127.0.0.1:9000/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{"model":"qwen4-35b","messages":[{"role":"user","content":"Say hi in one word."}],"max_tokens":16}'
+```
+
+Without Apple Silicon, build without MLX and serve on the CPU:
+
+```bash
+cd rust
+cargo build --release -p tachyon-cli --no-default-features --features portable
+./target/release/tachyon-cli serve --backend cpu --addr 127.0.0.1:9000
 ```
 
 `docs/RUN.md` covers server flags, coding-agent setup and troubleshooting;
@@ -108,6 +125,7 @@ rust/
   tachyon-bench/     interleaved benchmark harness and probes
   tachyon-testkit/   unit, property, differential and chaos tests
   tachyon-formats/   GGUF parser and reference decoders
+  tachyon-portable/  portable backend: plain-Rust forward pass, kernel interface
   tachyon-torch/     libtorch backend (experimental, library only)
   tachyon-io/        file and SSD I/O helpers
   tachyon-desktop/   tray app: downloads, runs and configures the server (own workspace)
@@ -128,6 +146,7 @@ docs/                user and contributor docs, ADRs
 | `docs/MCP.md` | MCP tools, limits, intervention vectors |
 | `docs/ARCHITECTURE.md` | request path, threading, prefix reuse, memory, crates |
 | `docs/ABLATION.md` | directional ablation sidecar: training and serving |
+| `docs/BACKENDS.md` | backends, build matrix, adding an accelerator |
 | `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
 | `docs/adr/` | architecture decisions |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |
@@ -135,7 +154,7 @@ docs/                user and contributor docs, ADRs
 
 ## Non-goals
 
-Training, fine-tuning, mobile, Windows, a model hub.
+Training, fine-tuning, mobile, a model hub.
 
 ## License
 

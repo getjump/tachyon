@@ -14,7 +14,9 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "mlx")]
 use tachyon_core::{DType, Error};
+#[cfg(feature = "mlx")]
 use tachyon_mlx::MlxArray;
 
 /// Threads with an active capture or edit.
@@ -205,6 +207,7 @@ pub fn set_layer(layer: usize) {
     }
 }
 
+#[cfg(feature = "mlx")]
 fn wanted(spec: &CaptureSpec, point: &str, layer: usize) -> bool {
     (spec.points.is_empty() || spec.points.iter().any(|p| p == point))
         && spec.layers.as_ref().is_none_or(|l| l.contains(&layer))
@@ -213,12 +216,14 @@ fn wanted(spec: &CaptureSpec, point: &str, layer: usize) -> bool {
 /// Record `x` at `point` if a capture wants it. Errors are swallowed: a
 /// failed tap must not fail the forward pass.
 #[inline]
+#[cfg(feature = "mlx")]
 pub fn tap(point: &'static str, x: &MlxArray) {
     if armed() {
         let _ = tap_slow(point, x);
     }
 }
 
+#[cfg(feature = "mlx")]
 fn tap_slow(point: &'static str, x: &MlxArray) -> Result<(), Error> {
     let (spec, layer) = match STATE.with(|s| {
         let s = s.borrow();
@@ -257,12 +262,14 @@ fn tap_slow(point: &'static str, x: &MlxArray) -> Result<(), Error> {
 /// Record MoE routing from router logits `[.., n_experts]`: the top `k`
 /// experts the model routes to and their softmax weights over those `k`.
 #[inline]
+#[cfg(feature = "mlx")]
 pub fn tap_router(logits: &MlxArray, k: usize) {
     if armed() {
         let _ = tap_router_slow(logits, k);
     }
 }
 
+#[cfg(feature = "mlx")]
 fn tap_router_slow(logits: &MlxArray, k: usize) -> Result<(), Error> {
     let (spec, layer) = match STATE.with(|s| {
         let s = s.borrow();
@@ -322,6 +329,7 @@ fn tap_router_slow(logits: &MlxArray, k: usize) -> Result<(), Error> {
 
 /// Apply the interventions registered for `point` at the current layer.
 #[inline]
+#[cfg(feature = "mlx")]
 pub fn edit(point: &'static str, x: MlxArray) -> Result<MlxArray, Error> {
     if !armed() {
         return Ok(x);
@@ -348,6 +356,7 @@ pub fn edit(point: &'static str, x: MlxArray) -> Result<MlxArray, Error> {
     Ok(x)
 }
 
+#[cfg(feature = "mlx")]
 fn tiled(v: &[f32], d: usize) -> Result<Vec<f32>, Error> {
     if v.len() == d {
         return Ok(v.to_vec());
@@ -361,6 +370,7 @@ fn tiled(v: &[f32], d: usize) -> Result<Vec<f32>, Error> {
     Ok(v.iter().copied().cycle().take(d).collect())
 }
 
+#[cfg(feature = "mlx")]
 fn dtype_of(x: &MlxArray) -> DType {
     match x.dtype().as_str() {
         "float16" => DType::F16,
@@ -369,6 +379,7 @@ fn dtype_of(x: &MlxArray) -> DType {
     }
 }
 
+#[cfg(feature = "mlx")]
 fn apply(x: &MlxArray, kind: &EditKind) -> Result<MlxArray, Error> {
     let d = *x.shape().last().unwrap_or(&0);
     let dtype = dtype_of(x);
@@ -407,7 +418,7 @@ fn apply(x: &MlxArray, kind: &EditKind) -> Result<MlxArray, Error> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mlx"))]
 mod tests {
     use super::*;
 
