@@ -12,12 +12,13 @@ notice.
 | `--model DIR` | `$TACHYON_QWEN4_DIR`, else `~/.cache/qwen4-35b` | checkpoint directory |
 | `--tokenizer FILE` | `DIR/tokenizer.json` | tokenizer override |
 | `--model-id ID` | `qwen4-35b` | id served in `/v1/models` and expected in requests |
-| `--addr HOST:PORT` | `127.0.0.1:9000` | listen address |
+| `--addr HOST:PORT` | `127.0.0.1:9000` | listen address; any address but loopback needs `--api-token` |
+| `--api-token TOKEN` | `$TACHYON_API_TOKEN` | token every request must carry as `Authorization: Bearer` or `x-api-key`; `/health` and `/ready` stay open (`docs/API.md`, "Authentication"). Prefer the variable: a flag is visible in the process list |
 | `--backend mlx\|cpu\|neon-i8\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, or `cpu` without MLX | `cpu` is the portable backend (`docs/BACKENDS.md`); `neon-i8` is the same backend with int8 dot-product kernels, on aarch64 CPUs that have them; `mock` serves without a model (tests, client wiring) |
 | `--reasoning inline\|field\|hidden` | `inline` | Chat Completions reasoning: in `content` inside think tags, in `reasoning_content`, or dropped |
 | `--mcp` | off | MCP endpoint at `/mcp`, read-only tools |
 | `--mcp-control` | off | MCP tools that change sampling defaults, caches, switches and steering |
-| `--mcp-token TOKEN` | `$TACHYON_MCP_TOKEN` | bearer token required by `/mcp` |
+| `--mcp-token TOKEN` | `$TACHYON_MCP_TOKEN`, else the API token | bearer token required by `/mcp` |
 | `--mcp-host HOST` | | extra allowed `Host` for `/mcp` (repeatable) |
 | `--ablation FILE` | `$TACHYON_ABLATION` | directional ablation sidecar applied at runtime (`mlx` only) |
 | `--ablation-default on\|off` | `on` | whether the plain model id uses the sidecar |
@@ -31,7 +32,8 @@ MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
 
 `tachyon-cli mcp [--url URL] [--token TOKEN]` bridges MCP over stdio to a
-running server's `/mcp`; it never loads a model.
+running server's `/mcp`; it never loads a model. The token defaults to
+`$TACHYON_MCP_TOKEN`, else `$TACHYON_API_TOKEN`.
 
 ## Mesh
 

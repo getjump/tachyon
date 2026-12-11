@@ -8,7 +8,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
@@ -87,7 +87,8 @@ impl ReasoningOutput {
 #[derive(Clone, Debug, Default)]
 pub struct McpConfig {
     pub enabled: bool,
-    /// Required `Authorization: Bearer` token, when set.
+    /// Token `/mcp` requires, when set; unset, `/mcp` requires
+    /// [`ServerConfig::api_token`] if that is set.
     pub token: Option<String>,
     /// Expose the mutating tools (sampling defaults, cache, steering).
     pub allow_control: bool,
@@ -107,6 +108,9 @@ pub struct ServerConfig {
     pub upstreams: Vec<UpstreamConfig>,
     pub reasoning: ReasoningOutput,
     pub mcp: McpConfig,
+    /// Token every request must carry, as `Authorization: Bearer` or
+    /// `x-api-key`, when set. `/health` and `/ready` stay open.
+    pub api_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -118,6 +122,7 @@ impl Default for ServerConfig {
             upstreams: Vec::new(),
             reasoning: ReasoningOutput::default(),
             mcp: McpConfig::default(),
+            api_token: None,
         }
     }
 }
@@ -201,7 +206,8 @@ pub fn now_secs() -> u64 {
 /// the engine can serve a model right now.
 pub fn app(state: AppState) -> Router {
     let mcp = state.config.mcp.enabled.then(|| mcp_router(&state));
-    let router = Router::new()
+    let token: Option<Arc<str>> = state.config.api_token.as_deref().map(Arc::from);
+    let api = Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::create_completion))
         .route("/v1/responses", post(responses::create_response))
@@ -210,12 +216,23 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model_detail))
         .route("/metrics", get(metrics))
-        .route("/health", get(health))
-        .route("/ready", get(ready))
         .route("/nice", get(nice))
         .merge(crate::ollama::routes())
         .fallback(not_found)
-        .with_state(state);
+        .with_state(state.clone());
+    let api = match token {
+        Some(token) => api.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                require_token(token.clone(), req, next)
+            },
+        )),
+        None => api,
+    };
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .with_state(state)
+        .merge(api);
     let router = match mcp {
         Some(mcp) => router.merge(mcp),
         None => router,
@@ -223,30 +240,79 @@ pub fn app(state: AppState) -> Router {
     router.layer(axum::middleware::from_fn(crate::meter::client_layer))
 }
 
-/// `/mcp`, behind the bearer token when one is configured.
+/// API requests without the token get the error envelope of their protocol.
+async fn require_token(
+    expected: Arc<str>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if token_ok(req.headers(), &expected) {
+        return next.run(req).await;
+    }
+    let err = ApiError::unauthorized();
+    let path = req.uri().path();
+    let mut response = if path.starts_with("/v1/messages") {
+        err.anthropic_response()
+    } else if path.starts_with("/api/") {
+        crate::ollama::error(err)
+    } else {
+        err.into_response()
+    };
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+/// Whether `headers` carry `expected` as `Authorization: Bearer` or
+/// `x-api-key`. Both are compared, so the time does not tell which matched;
+/// an empty `expected` matches nothing.
+fn token_ok(headers: &HeaderMap, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.get(..7)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("bearer "))
+                .map(|_| v[7..].trim())
+        });
+    let key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let hit = |given: Option<&str>| {
+        given.is_some_and(|g| constant_time_eq(g.as_bytes(), expected.as_bytes()))
+    };
+    hit(bearer) | hit(key)
+}
+
+/// `/mcp`, behind its token, else the API token, when either is configured.
 fn mcp_router(state: &AppState) -> Router {
-    let token: Option<Arc<str>> = state.config.mcp.token.as_deref().map(Arc::from);
+    let config = &state.config;
+    let token: Option<Arc<str>> = config
+        .mcp
+        .token
+        .as_deref()
+        .or(config.api_token.as_deref())
+        .map(Arc::from);
     Router::new()
         .route_service("/mcp", crate::mcp::service(state))
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let token = token.clone();
                 async move {
-                    if let Some(expected) = token {
-                        let given = req
-                            .headers()
-                            .get(header::AUTHORIZATION)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.strip_prefix("Bearer "))
-                            .unwrap_or("");
-                        if !constant_time_eq(given.as_bytes(), expected.as_bytes()) {
-                            return (
-                                StatusCode::UNAUTHORIZED,
-                                [(header::WWW_AUTHENTICATE, "Bearer")],
-                                "missing or invalid bearer token",
-                            )
-                                .into_response();
-                        }
+                    if let Some(expected) = token
+                        && !token_ok(req.headers(), &expected)
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            [(header::WWW_AUTHENTICATE, "Bearer")],
+                            "missing or invalid bearer token",
+                        )
+                            .into_response();
                     }
                     next.run(req).await
                 }

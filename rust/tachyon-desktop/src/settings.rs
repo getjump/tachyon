@@ -64,7 +64,7 @@ const ON_OFF: &[&str] = &["on", "off"];
 
 pub static SCHEMA: &[Setting] = &[
     s("--addr", "Server", "Listen address", Ty::Text, DEFAULT_ADDR,
-      "HOST:PORT the server listens on. Use 0.0.0.0 only on a trusted network."),
+      "HOST:PORT on this computer (127.0.0.1) the server listens on. Other devices connect through Share on the network, with a token."),
     s("--model-id", "Server", "Model id", Ty::Text, DEFAULT_MODEL_ID,
       "Id served in /v1/models; clients must send exactly this id."),
     s("--backend", "Server", "Backend", Ty::Choice { options: &["mlx", "cpu", "mock"] }, DEFAULT_BACKEND,
@@ -300,9 +300,12 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
         Some(Ok(port)) if port > 0 => {}
         _ => out.push(issue("--addr", true, "must be HOST:PORT")),
     }
-    let mcp = switch_on(p, "--mcp") || switch_on(p, "--mcp-control");
-    if mcp && !is_loopback(&a) && value(p, "--mcp-token").is_none() {
-        out.push(issue("--mcp-token", true, "MCP on a non-loopback address needs a token"));
+    if !is_loopback(&a) {
+        out.push(issue(
+            "--addr",
+            true,
+            "must be on this computer (127.0.0.1); to reach the server from other devices turn on Share on the network",
+        ));
     }
     if value(p, "--ablation-default").is_some() && value(p, "--ablation").is_none() {
         out.push(issue("--ablation-default", true, "needs an ablation sidecar"));
@@ -543,7 +546,7 @@ mod tests {
             "TACHYON_PREFIX",
             "TACHYON_SAMPLING_DEFAULTS",
             "TACHYON_PREFIX_SLOTS",
-            "--mcp-token",
+            "--addr",
             "--ablation-default",
             "TACHYON_WIRED_MB",
         ] {

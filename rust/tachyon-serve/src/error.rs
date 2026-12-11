@@ -159,6 +159,16 @@ impl ApiError {
         )
     }
 
+    pub fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "Missing or invalid API token",
+            None::<String>,
+            Some("invalid_api_key"),
+        )
+    }
+
     pub fn not_found() -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
@@ -193,6 +203,7 @@ impl ApiError {
     /// Anthropic error type for this failure.
     fn anthropic_kind(&self) -> &'static str {
         match self.status.as_u16() {
+            401 => "authentication_error",
             404 => "not_found_error",
             429 => "rate_limit_error",
             529 | 503 => "overloaded_error",

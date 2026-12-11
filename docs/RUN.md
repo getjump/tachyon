@@ -54,6 +54,18 @@ cd rust
 Wait for `tachyon serve: ready on http://127.0.0.1:9000/v1`. Load takes about
 10 s. Run one model process at a time: two copies of the weights do not fit.
 
+To serve other machines, listen on their network with a token; clients send
+it as their API key:
+
+```bash
+TACHYON_API_TOKEN="$(openssl rand -hex 24)" ./target/release/tachyon-cli serve --addr 0.0.0.0:9000
+```
+
+Without a token `serve` refuses any address but loopback. The connection is
+plain `http`: over an untrusted network use a tunnel or a TLS proxy
+(`docs/API.md`, "Authentication"). The desktop app does this for you with
+Share on the network.
+
 Past the checkpoint's indexer budget (2048 tokens) the model switches to
 sparse (picked-key) attention, as the reference does; tachyon runs it on the
 GPU (`TACHYON_QSA`, on by default). Without the indexer weights or Metal it
@@ -124,6 +136,8 @@ after 15 idle minutes so the 32 GB are free the rest of the time.
   (`qwen4-35b` by default).
 - `address already in use`: another server holds the port; stop it rather
   than loading a second copy of the weights.
+- `is reachable from other machines`: a non-loopback `--addr` needs
+  `TACHYON_API_TOKEN` (or `--api-token`).
 - Empty or garbled output: check that the checkpoint directory has
   `tokenizer.json` and `chat_template.jinja`.
 - Heavy swapping during load: close large apps or set `TACHYON_MEM_BUDGET`.

@@ -147,6 +147,43 @@ async fn bearer_token_guards_the_endpoint() {
 }
 
 #[tokio::test]
+async fn the_api_token_guards_the_endpoint_without_its_own() {
+    let app = AppState::new(MockBackend::new())
+        .with_config(ServerConfig {
+            mcp: McpConfig {
+                enabled: true,
+                ..McpConfig::default()
+            },
+            api_token: Some("api-s3cret".into()),
+            ..ServerConfig::default()
+        })
+        .router();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    assert_eq!(rpc(&app, None, None, init).await.status, StatusCode::UNAUTHORIZED);
+    open(&app, Some("api-s3cret")).await;
+}
+
+#[tokio::test]
+async fn its_own_token_wins_over_the_api_token() {
+    let app = AppState::new(MockBackend::new())
+        .with_config(ServerConfig {
+            mcp: McpConfig {
+                enabled: true,
+                token: Some("mcp-s3cret".into()),
+                ..McpConfig::default()
+            },
+            api_token: Some("api-s3cret".into()),
+            ..ServerConfig::default()
+        })
+        .router();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    assert_eq!(rpc(&app, None, Some("api-s3cret"), init).await.status, StatusCode::UNAUTHORIZED);
+    open(&app, Some("mcp-s3cret")).await;
+}
+
+#[tokio::test]
 async fn read_only_mode_hides_and_refuses_control_tools() {
     let app = app(McpConfig {
         enabled: true,

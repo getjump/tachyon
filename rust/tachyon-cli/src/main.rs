@@ -99,7 +99,7 @@ fn backends() -> Vec<&'static str> {
 fn usage() {
     println!(
         "usage: tachyon-cli serve [--model DIR] [--tokenizer FILE] [--model-id ID] [--addr HOST:PORT]\n\
-         \x20                       [--backend BACKEND] [--reasoning inline|field|hidden]\n\
+         \x20                       [--backend BACKEND] [--reasoning inline|field|hidden] [--api-token TOKEN]\n\
          \x20                       [--mcp] [--mcp-token TOKEN] [--mcp-control] [--mcp-host HOST]...\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
@@ -118,7 +118,8 @@ fn usage() {
          defaults: --model ~/.cache/qwen4-35b --model-id {DEFAULT_MODEL_ID} --addr {DEFAULT_ADDR}\n\
          \x20        --out {DEFAULT_ABLATION}\n\
          env: TACHYON_QWEN4_DIR (model dir), TACHYON_BACKEND (default for --backend),\n\
-         \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge),\n\
+         \x20    TACHYON_API_TOKEN (token every serve request carries; required off loopback),\n\
+         \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge; default: the API token),\n\
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
          \x20    TACHYON_MESH_TOKEN (shared secret of a mesh head and its workers)\n\
          \n\
@@ -184,6 +185,9 @@ fn serve() {
     };
     let mut reasoning = ReasoningOutput::default();
     let mut nice = false;
+    let mut api_token = std::env::var("TACHYON_API_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
     let mut mcp = McpConfig {
         token: std::env::var("TACHYON_MCP_TOKEN")
             .ok()
@@ -221,6 +225,7 @@ fn serve() {
                     ))
                 });
             }
+            "--api-token" => api_token = Some(next_arg(&mut args, "--api-token")),
             "--mcp" => mcp.enabled = true,
             "--mcp-token" => mcp.token = Some(next_arg(&mut args, "--mcp-token")),
             "--mcp-control" => {
@@ -260,8 +265,14 @@ fn serve() {
             }
         }
     }
-    if mcp.enabled && mcp.token.is_none() && !addr.ip().is_loopback() {
-        fail("--mcp on a non-loopback address needs --mcp-token (or TACHYON_MCP_TOKEN)");
+    if api_token.as_deref() == Some("") {
+        fail("--api-token must not be empty");
+    }
+    if api_token.is_none() && !addr.ip().is_loopback() {
+        fail(format!(
+            "{addr} is reachable from other machines: pass --api-token (or set TACHYON_API_TOKEN), \
+             or listen on 127.0.0.1"
+        ));
     }
     if !mcp.allowed_hosts.is_empty() {
         mcp.allowed_hosts
@@ -271,6 +282,7 @@ fn serve() {
     let config = |mcp: McpConfig| ServerConfig {
         reasoning,
         mcp,
+        api_token: api_token.clone(),
         ..ServerConfig::default()
     };
 
@@ -427,11 +439,17 @@ fn serve() {
             } else {
                 "read-only"
             },
-            if state.config.mcp.token.is_some() {
+            if state.config.mcp.token.is_some() || state.config.api_token.is_some() {
                 ", bearer token"
             } else {
                 ""
             }
+        );
+    }
+    if state.config.api_token.is_some() {
+        eprintln!(
+            "tachyon serve: requests need the API token (Authorization: Bearer or x-api-key); \
+             /health and /ready stay open"
         );
     }
 
@@ -518,9 +536,9 @@ async fn persist_prefix_on_signal(backend: std::sync::Arc<dyn tachyon_serve::Bac
 
 fn mcp_bridge() {
     let mut url = format!("http://{DEFAULT_ADDR}/mcp");
-    let mut token = std::env::var("TACHYON_MCP_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty());
+    let mut token = ["TACHYON_MCP_TOKEN", "TACHYON_API_TOKEN"]
+        .into_iter()
+        .find_map(|var| std::env::var(var).ok().filter(|t| !t.is_empty()));
     let mut args = std::env::args().skip(2);
     while let Some(arg) = args.next() {
         match arg.as_str() {

@@ -21,6 +21,21 @@ one listener (default `http://127.0.0.1:9000`).
 `POST /v1/embeddings` exists for API completeness; the local chat model has no
 embedding head and answers with an error.
 
+## Authentication
+
+On loopback the API is open by default. With `--api-token TOKEN` (or
+`TACHYON_API_TOKEN`) every request needs the token, as
+`Authorization: Bearer TOKEN` (the API key of OpenAI and Ollama clients) or
+`x-api-key: TOKEN` (Anthropic clients); `/health` and `/ready` stay open for
+probes. A request without it gets 401 with `WWW-Authenticate: Bearer` and the
+error envelope of its protocol: OpenAI `code: "invalid_api_key"`, Anthropic
+`authentication_error`, Ollama `{"error": ...}`. `/mcp` takes its own
+`--mcp-token`, else this token.
+
+`serve` refuses to listen on any address but loopback without a token. The
+listener speaks plain `http`, so the token crosses the network in clear text:
+on a network you do not trust, put a tunnel or a TLS proxy in front.
+
 ## Models
 
 The server lists the id given by `--model-id` (`qwen4-35b` by default) and
@@ -101,7 +116,8 @@ work against the same model:
 `serve --mcp` exposes read-only tools: engine state, caches, weights and
 activations, all with bounded output. `--mcp-control` adds tools that change
 sampling defaults, caches, runtime switches and steering. Protect the
-endpoint with `--mcp-token` when it is reachable by anything but you.
+endpoint with `--mcp-token` (or the API token) when it is reachable by
+anything but you.
 `tachyon-cli mcp --url http://127.0.0.1:9000/mcp` bridges it to stdio for
 clients that only speak MCP over stdio. Tool reference, limits and the
 intervention vector rules: `docs/MCP.md`.

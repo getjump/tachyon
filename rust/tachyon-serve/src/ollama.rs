@@ -45,7 +45,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Ollama's error body: `{"error": "..."}`.
-fn error(err: ApiError) -> Response {
+pub(crate) fn error(err: ApiError) -> Response {
     (err.status, Json(json!({ "error": err.message }))).into_response()
 }
 
