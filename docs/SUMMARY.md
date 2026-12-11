@@ -22,3 +22,4 @@
 # Project
 
 - [Roadmap](ROADMAP.md)
+- [Brand and design system](BRAND.md)

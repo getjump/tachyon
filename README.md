@@ -162,6 +162,7 @@ docs/                user and contributor docs, ADRs
 | `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
 | `docs/adr/` | architecture decisions |
 | `docs/ROADMAP.md` | where the project is going |
+| `docs/BRAND.md` | mark, wordmark, colour and type tokens, voice, images |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |
 | `AGENTS.md` | the same rules, written for coding agents |
 | `SECURITY.md` | network exposure, MCP control, reporting issues |
