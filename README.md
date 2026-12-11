@@ -1,5 +1,9 @@
 # tachyon
 
+[![ci](https://github.com/getjump/tachyon/actions/workflows/ci.yml/badge.svg)](https://github.com/getjump/tachyon/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/getjump/tachyon?include_prereleases&sort=semver)](https://github.com/getjump/tachyon/releases)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 A latency-first LLM inference engine and server for Apple Silicon. The host is
 Rust; the math runs in MLX (C++/Metal) through a thin `cxx` bridge. No Python
 at runtime. A portable backend in plain Rust serves the same model on any OS
@@ -66,6 +70,14 @@ one process, token-hash parity, no swap.
 - The 4-bit MLX checkpoint `mlx-community/Qwen4-35B-A3B-4bit` (affine, group
   64) in `~/.cache/qwen4-35b` or the directory named by `TACHYON_QWEN4_DIR`
   (`docs/RUN.md`).
+
+## Install
+
+Each [release](https://github.com/getjump/tachyon/releases) carries archives
+for Apple Silicon (MLX and CPU backends, MLX bundled in `lib/`) and for Linux,
+Windows and Intel Macs (CPU backend), with `SHA256SUMS` and build provenance
+(`gh attestation verify <archive> --repo getjump/tachyon`). Unpack and run
+`bin/tachyon-cli serve`. To build from source instead:
 
 ## Build and run
 
@@ -149,8 +161,13 @@ docs/                user and contributor docs, ADRs
 | `docs/BACKENDS.md` | backends, build matrix, adding an accelerator |
 | `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
 | `docs/adr/` | architecture decisions |
+| `docs/ROADMAP.md` | where the project is going |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |
+| `AGENTS.md` | the same rules, written for coding agents |
 | `SECURITY.md` | network exposure, MCP control, reporting issues |
+
+The docs are also published as a site, built from `docs/` with mdBook
+(`mdbook serve docs` previews it locally).
 
 ## Non-goals
 

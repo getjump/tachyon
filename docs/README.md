@@ -1,0 +1,35 @@
+# tachyon documentation
+
+tachyon is a latency-first LLM inference engine and server for Apple Silicon.
+The host is Rust; the math runs in MLX (C++/Metal). A portable backend in
+plain Rust serves the same model on any OS and CPU, slower.
+
+It serves OpenAI and Anthropic compatible APIs on `127.0.0.1:9000`, reuses
+prompt prefixes across requests, decodes speculatively with exact greedy
+output, and keeps to a hard memory budget instead of swapping.
+
+Status: research-grade. One model family is supported end to end,
+Qwen4-35B-A3B in the MLX 4-bit format. APIs, flags and on-disk formats can
+change between releases.
+
+## Start here
+
+- [Running](RUN.md): get the model, build or download a release, serve, point a
+  client at it.
+- [Configuration](CONFIG.md): every flag and environment variable.
+- [HTTP API](API.md): endpoints and request fields.
+
+## Going deeper
+
+- [Architecture](ARCHITECTURE.md): request path, threading, prefix reuse,
+  memory.
+- [Backends](BACKENDS.md): the build matrix and how an accelerator backend
+  plugs in.
+- [Decision records](adr/README.md).
+
+## Project
+
+- [Roadmap](ROADMAP.md)
+- Source, issues and releases: <https://github.com/getjump/tachyon>
+- Contributing, exactness and benchmark rules: `CONTRIBUTING.md` in the
+  repository root.

@@ -1,0 +1,180 @@
+# Builds release archives for a version tag and drafts a GitHub release.
+#
+# Push a tag that matches the workspace version (rust/Cargo.toml,
+# [workspace.package] version), e.g. v0.1.0. The workflow builds every
+# target, checks that each packaged binary starts, attaches the archives with
+# SHA256SUMS and build-provenance attestations, and leaves the release as a
+# draft: a maintainer reviews the notes and publishes it.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MLX_VERSION: "0.32.5"
+
+jobs:
+  version:
+    name: tag matches the workspace version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          crate=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' rust/Cargo.toml)
+          if [ "$version" != "$crate" ]; then
+            echo "::error::tag $TAG does not match the workspace version $crate"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build / ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            mlx: true
+          - target: x86_64-apple-darwin
+            os: macos-15
+            cross: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      MLX: ${{ matrix.mlx && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.mlx
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: MLX into .venv
+        if: matrix.mlx
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check "mlx==$MLX_VERSION"
+          xcrun -sdk macosx metal --version \
+            || { xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal --version; }
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: build
+        shell: bash
+        working-directory: rust
+        run: |
+          features=(--no-default-features --features portable)
+          [ "$MLX" = true ] && features=()
+          cargo build --locked --release -p tachyon-cli --target "$TARGET" "${features[@]}"
+      - name: package
+        shell: bash
+        run: |
+          ext=""
+          case "$TARGET" in *windows*) ext=.exe ;; esac
+          args=(--target "$TARGET" --version "$VERSION" --out dist
+                --bin "rust/target/$TARGET/release/tachyon-cli$ext")
+          if [ "$MLX" = true ]; then
+            args+=(--mlx-lib "$(echo .venv/lib/python3*/site-packages/mlx/lib)")
+          fi
+          tools/release/package.sh "${args[@]}"
+      - name: the packaged binary starts without the build tree
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          ext=""
+          case "$TARGET" in *windows*) ext=.exe ;; esac
+          # MLX must come from the archive's lib/, not from the build venv.
+          [ "$MLX" = true ] && mv .venv .venv.off
+          out=$("dist/tachyon-$VERSION-$TARGET/bin/tachyon-cli$ext" --version)
+          echo "$out"
+          [ "$out" = "tachyon-cli $VERSION" ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: draft the release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: release notes from the commit subjects since the previous tag
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)
+          {
+            if [ -n "$prev" ]; then
+              echo "Changes since $prev:"
+              echo
+              git log --no-merges --format='- %s' "$prev..$TAG"
+            else
+              echo "First release."
+            fi
+            echo
+            echo "Archives: aarch64-apple-darwin bundles MLX $MLX_VERSION and runs the mlx and cpu backends;"
+            echo "the other targets carry the portable cpu backend. Verify with SHA256SUMS or"
+            echo "\`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`."
+          } > notes.md
+          cat notes.md
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=()
+          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* --draft --verify-tag \
+            --title "tachyon $VERSION" --notes-file notes.md "${pre[@]}"

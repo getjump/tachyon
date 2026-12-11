@@ -1,0 +1,18 @@
+# mdBook site for docs/: `mdbook build docs` writes target/book,
+# `mdbook serve docs` previews it. CI publishes it to GitHub Pages.
+[book]
+title = "tachyon"
+description = "A latency-first LLM inference engine and server for Apple Silicon"
+authors = ["The tachyon Authors"]
+language = "en"
+src = "."
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/getjump/tachyon"
+edit-url-template = "https://github.com/getjump/tachyon/edit/main/docs/{path}"
+site-url = "/"
+no-section-label = true
