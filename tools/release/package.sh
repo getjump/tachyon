@@ -56,6 +56,46 @@ if [ -n "$mlx_lib" ]; then
   done
 fi
 
+# macOS: the archive must run on its own and wherever the desktop app installs.
+# Every Mach-O loads only system libraries and files in lib/, through rpaths
+# relative to itself; the newest minimum macOS among them (MLX wheels set it)
+# may not exceed bundle.macOS.minimumSystemVersion of the desktop app, which
+# downloads this archive.
+case "$target" in
+  *apple-darwin)
+    conf="$root/rust/tachyon-desktop/tauri.conf.json"
+    floor=$(plutil -extract bundle.macOS.minimumSystemVersion raw -o - "$conf" 2>/dev/null) \
+      || { echo "package: no bundle.macOS.minimumSystemVersion in $conf" >&2; exit 1; }
+    machos=()
+    while IFS= read -r -d '' f; do
+      case "$(file -b "$f")" in Mach-O*) machos+=("$f") ;; esac
+    done < <(find "$stage" -type f -print0)
+    need=0
+    for f in "${machos[@]}"; do
+      rel=${f#"$stage"/}
+      for rp in $(otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}'); do
+        case "$rp" in @*) ;; *) echo "package: $rel has rpath $rp outside the archive" >&2; exit 1 ;; esac
+      done
+      while read -r dep _; do
+        case "$dep" in
+          /System/Library/* | /usr/lib/*) ;;
+          @rpath/* | @executable_path/* | @loader_path/*)
+            [ -f "$stage/lib/${dep##*/}" ] || { echo "package: $rel needs $dep, not in lib/" >&2; exit 1; } ;;
+          *) echo "package: $rel links $dep outside the archive" >&2; exit 1 ;;
+        esac
+      done < <(otool -L "$f" | tail -n +2)
+      v=$(otool -l "$f" | awk '/cmd LC_BUILD_VERSION/{b=1} b && $1=="minos"{print $2; exit}
+                               /cmd LC_VERSION_MIN_MACOSX/{m=1} m && $1=="version"{print $2; exit}')
+      [ -n "$v" ] && need=$(printf '%s\n%s\n' "$need" "$v" | sort -V | tail -1)
+    done
+    if [ "$(printf '%s\n%s\n' "$need" "$floor" | sort -V | tail -1)" != "$floor" ]; then
+      echo "package: $name needs macOS $need, the desktop app declares $floor (tauri.conf.json)" >&2
+      exit 1
+    fi
+    echo "package: $name runs on macOS $need or newer (app minimum $floor)" >&2
+    ;;
+esac
+
 case "$target" in
   *windows*)
     archive="$out/$name.zip"

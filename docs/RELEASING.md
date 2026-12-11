@@ -63,3 +63,11 @@ script and Homebrew download with curl, which sets no quarantine flag, so
 macOS runs the engine and the app without asking. A `.dmg` downloaded in a
 browser opens after System Settings, Privacy & Security, Open Anyway. The
 in-app updater downloads in-process, without the flag.
+
+The oldest macOS a release supports is `bundle.macOS.minimumSystemVersion`
+in `rust/tachyon-desktop/tauri.conf.json`. MLX ships a wheel per macOS
+version and its libraries require that version, so `package.sh` refuses a
+macOS engine archive whose binaries need a newer macOS than the app declares,
+and one whose binaries load a library from outside the archive or keep an
+rpath into the build machine. Raise the minimum when the release runner moves
+to a newer macOS.
