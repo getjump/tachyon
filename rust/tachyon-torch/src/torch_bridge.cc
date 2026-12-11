@@ -598,6 +598,8 @@ struct State::Impl {
   std::unique_ptr<GraphRun> graph;
   std::unordered_map<int64_t, std::unique_ptr<SpecRun>> spec;
   LayerState head;  // the MTP head layer's attention cache
+  // Positions the head's cache is valid for (-1: not prepared by spec_prefill).
+  int64_t head_len = -1;
   int64_t len = 0;
   // Set while a forward runs: an error mid-way leaves the caches inconsistent.
   bool poisoned = false;
@@ -607,6 +609,7 @@ struct State::Impl {
     graph.reset();
     spec.clear();
     head = LayerState{};
+    head_len = -1;
     layers.assign(m.n_layers, LayerState{});
     len = 0;
     poisoned = false;
@@ -1790,6 +1793,9 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
     }
   }
   st.len += accepted + 1;
+  if (m.mtp.ok) {
+    st.head_len = st.len;
+  }
   const std::vector<int64_t> used(ids.begin(), ids.begin() + accepted + 1);
   for (int64_t i = 0; i < m.n_layers; ++i) {
     if (m.layers[i].ple) {
@@ -1818,6 +1824,9 @@ Status spec_verify(
     }
     if (st.len == 0) {
       fail("verify before prefill");
+    }
+    if (m.mtp.ok && st.head_len != st.len) {
+      fail("the MTP head is not at this position: prefill with spec_prefill and keep to verify passes");
     }
     const int64_t K = 1 + static_cast<int64_t>(drafts.size());
     if (K < 2 || K >= kMinChunkedTokens) {
@@ -1892,6 +1901,7 @@ Status spec_prefill(
     auto x = gated_residual(m, m.mixer, h.narrow(0, S - 1, 1)).first;
     const int64_t first = m.lm_head(x).to(at::kFloat).reshape({-1}).argmax().item<int64_t>();
     st.len = S;
+    st.head_len = m.mtp.ok ? S : -1;
     out.tokens.clear();
     out.tokens.push_back(static_cast<uint32_t>(first));
     out.accepted = 0;
