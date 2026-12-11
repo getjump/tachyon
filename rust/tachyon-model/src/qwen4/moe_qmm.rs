@@ -12,7 +12,6 @@
 //! schedule are MLX's own. A check on first use compares the kernel with MLX
 //! on the model's shapes and turns this path off if the linked MLX rounds
 //! differently (its NAX kernels on newer GPUs, for example).
-//! `TACHYON_MOE_SHORT_TILE=0` turns it off as well.
 
 use std::cell::OnceCell;
 
@@ -477,9 +476,7 @@ pub(super) fn bits_equal(a: &MlxArray, b: &MlxArray) -> R<bool> {
 }
 
 fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     super::fused::enabled()
-        && *ON.get_or_init(|| std::env::var("TACHYON_MOE_SHORT_TILE").map_or(true, |v| v != "0"))
 }
 
 thread_local! {
@@ -761,9 +758,6 @@ mod tests {
         use super::super::layers::{SwitchGlu, SwitchLinear};
         use super::super::moe::{RouterPolicy, sort_routed_rows};
         use super::super::ops::reshape;
-        if std::env::var("TACHYON_SORTED_QMM").is_ok_and(|v| v == "0") {
-            return;
-        }
         let (e, d, h, top_k, s) = (16usize, 2048usize, 512usize, 8usize, 24usize);
         let mut seed = 0x0123_4567_89ab_cdefu64;
         let mut lin = |n, k| SwitchLinear {

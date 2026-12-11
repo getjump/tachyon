@@ -5,6 +5,17 @@ variable read once at startup. Unset means the default in the table. Variables
 not listed here are experiment switches: they can change or disappear without
 notice.
 
+`tachyon-cli knobs` lists every `TACHYON_*` variable the build reads, the
+experimental ones included, with its kind, default, current value, whether it
+can change output bits and the MCP toggle that changes it live. `--json`
+prints the same for tools (`{"schema": 1, "knobs": [...]}`; a secret shows
+only `"value": "set"`). `--check` reports variables in the environment that
+are unknown, no longer read (with the one that took over) or malformed, and
+exits 1 if there are any; `serve`, `worker`, `ablate` and `probe` print that
+report on stderr at start. The registry is `rust/tachyon-core/src/knobs.json`;
+`cargo test -p tachyon-core` fails when it and the sources or these docs
+disagree.
+
 ## `serve` flags
 
 | flag | default | meaning |
@@ -63,6 +74,7 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
 | `TACHYON_QSA` | `1` | sparse (picked-key) attention past the indexer budget, as in the reference; `0` turns it off. Needs Metal and the checkpoint's indexer weights |
 | `TACHYON_DENSE_LONG` | `0` | when QSA is off or unavailable, serve prompts past the indexer budget with dense attention: `1` unlimited, `N` up to N tokens, `0` refuse. Diverges from the reference above the budget |
+| `TACHYON_FUSED` | `1` | `0` runs every model op by op instead of on the fused Metal kernels and traced layers: the reference path for A/B and bug reports (Qwen4 decode and prefill, the expert cache's one-position steps, ZAYA). Always off without Metal |
 | `TACHYON_DEVICE_SAMPLING` | `1` | `0` moves plain sampling (no logprobs, no structured output) from the GPU to the host |
 | `TACHYON_ANE_PREFILL` | `0` | `1` splits prefill between the GPU and the Neural Engine (experimental; needs the Core ML models built by `tools/ane`) |
 
@@ -85,10 +97,7 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 | `TACHYON_ZAYA_GROUP` | `64` | quantization group size |
 | `TACHYON_ZAYA_HEAD_BITS` | unset | LM head at `4`, `5`, `6` or `8` bits as its own copy (the embedding lookup keeps `TACHYON_ZAYA_BITS`); `6` and `5` stay within the 8-bit parity bounds (teacher-forced greedy 63/64 and 60/64), `4` at group 64 does not |
 | `TACHYON_ZAYA_EXPERT_BITS` | unset | experts at `4` or `8` bits independently of `TACHYON_ZAYA_BITS`; `4` stays within the 8-bit parity bounds with a larger worst top-64 logit difference (about 8 against 1.6) |
-| `TACHYON_ZAYA_COMPILE` | `1` | `0` runs each layer op by op instead of through `mx::compile` |
-| `TACHYON_ZAYA_LOOKAHEAD` | `1` | `0` reads each token before submitting the next decode step |
-| `TACHYON_ZAYA_FUSED` | `1` | `0` replaces the fused CCA, router and residual-norm kernels with MLX ops for 1-32 rows |
-| `TACHYON_ZAYA_GATHER` | `1` | `0` turns off the small-row expert kernel (2-32 rows) |
+
 
 ## Memory
 
@@ -112,10 +121,11 @@ bit for bit; these knobs change only speed and what the cache keeps.
 
 | variable | default | meaning |
 |---|---|---|
+| `TACHYON_IO_THREADS` | `8` | reader threads for expert reads from disk |
 | `TACHYON_MOE_SIDE` | `expert` | `expert` loads an expert's scales and biases with its weights; `layer` keeps every layer's scales and biases resident |
 | `TACHYON_MOE_POLICY` | `lru` | eviction inside a layer: `lru` or `lfu` (decayed use count, ties by recency) |
 | `TACHYON_MOE_HALF_LIFE` | `512` | LFU half-life, in positions of that layer |
-| `TACHYON_MOE_FUSED` | `1` | `0` runs one-position steps through the gathered-expert stack instead of the fused decode kernels over the cache |
+
 | `TACHYON_MOE_SPECULATE` | `auto` | decode maps expert ids to cache slots on the GPU and checks the ids afterwards: `auto` per layer while its miss rate stays low, `1` always, `0` never (read the ids first) |
 | `TACHYON_MOE_SPEC_MISS` | `0.8` | miss-rate threshold for `auto` (moving average of a layer's step misses) |
 | `TACHYON_MOE_SPEC_LAG` | `1` | layers between a mapped step and the check of its ids |

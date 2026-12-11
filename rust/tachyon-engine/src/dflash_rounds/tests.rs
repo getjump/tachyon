@@ -420,10 +420,9 @@ fn switches_parse_from_a_lookup() {
         Some(
             match k {
                 "TACHYON_DFLASH_ADAPTIVE" => "1",
-                "TACHYON_DFLASH_CONF" => "0.35",
+                "TACHYON_DFLASH_CONF_CUM" => "0.35",
                 "TACHYON_DFLASH_GIVEUP" => "12",
                 "TACHYON_DFLASH_GIVEUP_RATIO" => "1.3",
-                "TACHYON_DFLASH_NGRAM" => "3",
                 "TACHYON_DFLASH_COST" => "1.2,1.4;0.5",
                 _ => return None,
             }
@@ -433,10 +432,9 @@ fn switches_parse_from_a_lookup() {
     let cfg = PolicyConfig::from_lookup(&env, 6);
     assert_eq!(cfg.width, 6);
     assert!(cfg.adaptive);
-    assert_eq!(cfg.conf, Some(0.35));
+    assert_eq!(cfg.conf_cum, Some(0.35));
     let g = cfg.giveup.unwrap();
     assert_eq!((g.zero_rounds, g.loss_ratio), (12, 1.3));
-    assert_eq!(cfg.copy.unwrap().order, 3);
     assert_eq!(cfg.cost.draft, 0.5);
     let off = PolicyConfig::from_lookup(
         &|k| (k == "TACHYON_DFLASH_GIVEUP_RATIO").then(|| "0".to_string()),

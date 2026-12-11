@@ -108,15 +108,9 @@ pub struct RoundTiming {
     pub commit: Duration,
 }
 
-/// The backend this process verifies on: `TACHYON_SPEC_BACKEND` if set, else
-/// Metal when MLX has it, else CUDA when an NVIDIA driver is present.
+/// The backend this process verifies on: Metal when MLX has it, else CUDA
+/// when an NVIDIA driver is present.
 pub fn detect_backend() -> SpecBackend {
-    if let Some(b) = std::env::var("TACHYON_SPEC_BACKEND")
-        .ok()
-        .and_then(|v| SpecBackend::parse(&v))
-    {
-        return b;
-    }
     if tachyon_mlx::metal_available() {
         SpecBackend::Metal
     } else if std::path::Path::new("/proc/driver/nvidia/version").exists() {

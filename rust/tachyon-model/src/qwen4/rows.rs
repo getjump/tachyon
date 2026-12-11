@@ -230,7 +230,7 @@ impl Model {
                     && g.wy
                 {
                     return Err(Error::InvalidConfig(
-                        "K-row verification cannot roll back the WY substitute (unset TACHYON_WY)"
+                        "K-row verification cannot roll back the WY substitute (wy_probe::set_wy)"
                             .into(),
                     ));
                 }

@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod fs;
+pub mod knobs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DType {

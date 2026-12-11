@@ -1269,8 +1269,7 @@ pub fn moe_prefill_parts(model: &Model, s: usize, reps: usize) -> R<Vec<Row>> {
     } else {
         x5.try_clone()?
     };
-    let sorted_qmm =
-        policy.sort_rows && std::env::var("TACHYON_SORTED_QMM").map_or(true, |v| v != "0");
+    let sorted_qmm = policy.sort_rows;
     let hidden = m0.switch.gate.w.weight.shape()[1];
     let act = random(&[1, s, k, 1, hidden], 42, DType::BF16)?;
     let down = random(&[1, s, k, d], 43, DType::BF16)?;

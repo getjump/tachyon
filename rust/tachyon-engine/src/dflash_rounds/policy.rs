@@ -11,9 +11,14 @@
 //! | `TACHYON_DFLASH_WIDTH` | verification width (`next` plus proposals) | oMLX `speculative/dflash/__init__.py` |
 //! | `TACHYON_DFLASH_ADAPTIVE=1`, `TACHYON_DFLASH_COST` | width per round from m(W) and the running per-position acceptance | oMLX `depth.py` |
 //! | `TACHYON_DFLASH_CONF_CUM=<p>` | cut the block before the first proposal whose cumulative pick probability is below `p` | this project: the path probability of a drafted chain |
-//! | `TACHYON_DFLASH_CONF=<p>` | cut the block at the first proposal the draft holds below `p` | Strata `--draft-conf` |
+
 //! | `TACHYON_DFLASH_GIVEUP=<n>` | plain steps after `n` zero-accept rounds or a per-token cost above plain's, with re-probes | dmlx `engine_loop.zig` give-up |
-//! | `TACHYON_DFLASH_NGRAM=<order>` | verify a copied continuation instead of drafting | dmlx copy chain, Splash LookupIndex |
+//!
+//! [`PolicyConfig::conf`] (cut at the first proposal the draft holds below
+//! `p`, Strata `--draft-conf`) and [`PolicyConfig::copy`] (verify a copied
+//! continuation instead of drafting, dmlx copy chain, Splash LookupIndex) have
+//! no switch: the cumulative cut covers the per-token one, and the copy chain
+//! was neutral at order 4 and slower at order 3 than plain DFlash rounds.
 //!
 //! Written from the projects' public descriptions, not from their code.
 
@@ -107,9 +112,6 @@ impl PolicyConfig {
         if let Some(cost) = get("TACHYON_DFLASH_COST").and_then(|v| CostModel::parse(&v)) {
             cfg.cost = cost;
         }
-        cfg.conf = num("TACHYON_DFLASH_CONF")
-            .filter(|p| *p > 0.0)
-            .map(|p| p as f32);
         cfg.conf_cum = num("TACHYON_DFLASH_CONF_CUM")
             .filter(|p| *p > 0.0)
             .map(|p| p as f32);
@@ -126,13 +128,6 @@ impl PolicyConfig {
                 g.calibrate = 0;
             }
             cfg.giveup = Some(g);
-        }
-        if let Some(order) = num("TACHYON_DFLASH_NGRAM").filter(|n| *n >= 1.0) {
-            cfg.copy = Some(CopyConfig {
-                order: order as usize,
-                min_len: num("TACHYON_DFLASH_NGRAM_MIN").map_or(3, |v| v.max(1.0) as usize),
-                cooldown: num("TACHYON_DFLASH_NGRAM_COOLDOWN").map_or(8, |v| v as usize),
-            });
         }
         cfg
     }

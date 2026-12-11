@@ -3,8 +3,7 @@
 //! Plain autoregressive decoding with host logits, or with the token picked
 //! on the device (argmax or a [`DeviceSampler`] draw) one step ahead: the
 //! step that consumes a token is submitted before the token is read, so the
-//! CPU builds step t+1 while the GPU runs step t (`TACHYON_ZAYA_LOOKAHEAD=0`
-//! turns that off).
+//! CPU builds step t+1 while the GPU runs step t.
 //!
 //! Prefix reuse keeps two points: the whole cache (prompt + generated
 //! tokens) and the end of the last prompt (a [`CacheMark`]). A prompt that
@@ -66,7 +65,7 @@ impl ZayaGraph {
             cancel: None,
             last_reused: 0,
             ahead: None,
-            lookahead: std::env::var("TACHYON_ZAYA_LOOKAHEAD").map_or(true, |v| v != "0"),
+            lookahead: true,
             sampler: None,
         };
         // Pay the Metal JIT at load, not on the first request.

@@ -36,7 +36,6 @@ pub(crate) struct Fused {
     gdn_proj: FusedKernel,
     gdn_pre: FusedKernel,
     gdn_pre_rows: FusedKernel,
-    gdn_decode: FusedKernel,
     moe_route: FusedKernel,
     moe_topk: FusedKernel,
     moe_gate_up: FusedKernel,
@@ -82,25 +81,12 @@ pub(crate) const GATE_UP_ROWS: usize = 2;
 /// The key head width the q/k norm kernel is built for.
 const QK_HEAD_DIM: usize = 128;
 
-/// Simdgroups of one `tachyon_gdn_decode` threadgroup (`TQ_GDN_DECODE_SG`).
-const GDN_DECODE_SIMDGROUPS: usize = 16;
-
 /// The four input projections of one position, before any activation.
 pub(crate) struct GdnProj {
     pub qkv: MlxArray,
     pub z: MlxArray,
     pub b: MlxArray,
     pub a: MlxArray,
-}
-
-/// One decode position of a GDN layer after its projections.
-pub(crate) struct GdnStep {
-    /// The gated out-norm, `[1, 1, value_dim]`: the input of `out_proj`.
-    pub out: MlxArray,
-    /// The next conv state, `[1, kernel - 1, conv_dim]`.
-    pub conv: MlxArray,
-    /// The next recurrent state, `[1, n_v, dv, dk]` f32.
-    pub state: MlxArray,
 }
 
 /// What `tachyon_gdn_pre` produces from the projections.
@@ -208,80 +194,6 @@ pub(crate) fn gdn_supported(g: &GatedDeltaNet) -> bool {
         && affine4_rows(&g.in_proj_z, g.value_dim, hidden)
         && affine4_rows(&g.in_proj_b, g.n_v, hidden)
         && affine4_rows(&g.in_proj_a, g.n_v, hidden)
-}
-
-/// Whether [`Fused::gdn_decode`] reproduces a layer that [`gdn_supported`]
-/// accepts: the recurrence's key heads must divide its value heads.
-pub(crate) fn gdn_decode_supported(g: &GatedDeltaNet) -> bool {
-    g.dk == QK_HEAD_DIM && g.dv == g.dk && g.n_k > 0 && g.n_v % g.n_k == 0
-}
-
-/// Whether one-position GDN steps take [`Fused::gdn_decode`] instead of the
-/// three-dispatch chain: opt-in with `TACHYON_GDN_DECODE_FUSED=1`. Same bits
-/// either way. On an M4 Pro (20 GPU cores), with each layer's state cold in
-/// DRAM, the single dispatch saved ~7.5 us of host time per layer but cost
-/// 2-5 us of device time, likely because 32 head-sized threadgroups stream
-/// the 4 MB of state slower than the packed kernel's 256; see
-/// `gdn_decode_latency`. Never with MLX's own recurrence
-/// (`TACHYON_GDN_CORE=1`), whose bits differ.
-pub(crate) fn gdn_decode_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("TACHYON_GDN_DECODE_FUSED").is_ok_and(|v| v == "1")
-            && super::gdn::metal_recurrence()
-    })
-}
-
-/// Launches a `tachyon_gdn_decode` build whose threadgroup holds `simdgroups`
-/// simdgroups (its `TQ_GDN_DECODE_SG`).
-fn gdn_decode_launch(
-    kernel: &FusedKernel,
-    simdgroups: usize,
-    params: &[u8],
-    g: &GatedDeltaNet,
-    proj: &GdnProj,
-    conv_state: &MlxArray,
-    state: &MlxArray,
-) -> R<GdnStep> {
-    if !gdn_decode_supported(g) {
-        return Err(Error::InvalidConfig(format!(
-            "gdn_decode needs {QK_HEAD_DIM}-wide heads and n_v % n_k == 0, got dk {} dv {} n_k {} n_v {}",
-            g.dk, g.dv, g.n_k, g.n_v
-        )));
-    }
-    let threads = (32 * simdgroups) as u32;
-    let mut out = kernel.launch(
-        &[
-            &proj.qkv,
-            &proj.z,
-            &proj.b,
-            &proj.a,
-            conv_state,
-            &g.conv,
-            &g.dt_bias,
-            &g.exp_a,
-            state,
-            &g.norm.weight,
-        ],
-        &[
-            bf16(vec![1, 1, g.value_dim]),
-            bf16(vec![1, g.conv_kernel - 1, g.conv_dim]),
-            MetalOutput {
-                shape: vec![1, g.n_v, g.dv, g.dk],
-                dtype: DType::F32,
-            },
-        ],
-        params,
-        [threads * g.n_v as u32, 1, 1],
-        [threads, 1, 1],
-    )?;
-    let state = out.remove(2);
-    let conv = out.remove(1);
-    Ok(GdnStep {
-        out: out.remove(0),
-        conv,
-        state,
-    })
 }
 
 /// `tachyon_moe_route` built with `rows` router rows a simdgroup
@@ -505,7 +417,6 @@ impl Fused {
             gdn_proj: kernel("tachyon_gdn_proj")?,
             gdn_pre: kernel("tachyon_gdn_pre")?,
             gdn_pre_rows: kernel("tachyon_gdn_pre_rows")?,
-            gdn_decode: kernel("tachyon_gdn_decode")?,
             moe_route: kernel("tachyon_moe_route")?,
             moe_topk: kernel("tachyon_moe_topk")?,
             moe_gate_up: kernel("tachyon_moe_gate_up")?,
@@ -664,27 +575,6 @@ impl Fused {
             beta,
             g: g_out,
         })
-    }
-
-    /// [`Self::gdn_pre`], the recurrence and [`Self::gdn_out`] for one
-    /// position as one dispatch, with their bits. `state` is the f32
-    /// recurrent state `[1, n_v, dv, dk]`; needs [`gdn_decode_supported`].
-    pub fn gdn_decode(
-        &self,
-        g: &GatedDeltaNet,
-        proj: &GdnProj,
-        conv_state: &MlxArray,
-        state: &MlxArray,
-    ) -> R<GdnStep> {
-        gdn_decode_launch(
-            &self.gdn_decode,
-            GDN_DECODE_SIMDGROUPS,
-            &self.gdn_params(g),
-            g,
-            proj,
-            conv_state,
-            state,
-        )
     }
 
     /// `RmsNormGated::forward(y, z)` flattened to `[1, positions, value_dim]`.
@@ -1322,9 +1212,7 @@ thread_local! {
 /// every op-by-op path. The fused kernels are Metal: off on CUDA and CPU.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("TACHYON_FUSED").map_or(true, |v| v != "0") && tachyon_mlx::metal_available()
-    })
+    *ON.get_or_init(|| crate::fused_enabled() && tachyon_mlx::metal_available())
 }
 
 /// One compiled library per thread, shared by every layer.
@@ -1605,22 +1493,12 @@ pub(crate) mod tests {
                 let spread = [1.0f32, 0.05, 6.0][trial];
                 let mut want_state = GdnState::default();
                 let mut state = GdnState::default();
-                let mut one_state = GdnState::default();
                 for step in 0..5 {
                     let x = rand_bf16(&[1, 1, 2048], &mut rng, -spread, spread);
                     let want = layer.forward_cached(&x, 1, 1, &mut want_state)?;
-                    let got = layer.forward_fused_with(fused, &x, &mut state, false)?;
-                    let one = layer.forward_fused_with(fused, &x, &mut one_state, true)?;
+                    let got = layer.forward_fused(fused, &x, &mut state)?;
                     let at = format!("trial {trial} step {step}");
                     assert_eq!(mismatches(&got, &want), 0, "output, {at}");
-                    assert_eq!(mismatches(&one, &want), 0, "one-dispatch output, {at}");
-                    for (got, want, what) in [
-                        (&one_state.conv, &want_state.conv, "conv"),
-                        (&one_state.recurrent, &want_state.recurrent, "recurrent"),
-                    ] {
-                        let (got, want) = (got.as_ref().unwrap(), want.as_ref().unwrap());
-                        assert_eq!(mismatches(got, want), 0, "one-dispatch {what} state, {at}");
-                    }
                     assert_eq!(
                         mismatches(
                             state.conv.as_ref().unwrap(),
@@ -1663,446 +1541,6 @@ pub(crate) mod tests {
             MathMode::Safe,
         )
         .unwrap()
-    }
-
-    /// A `tachyon_gdn_decode` build with `simdgroups` simdgroups per
-    /// threadgroup instead of `TQ_GDN_DECODE_SG`.
-    fn gdn_decode_variant(simdgroups: usize) -> FusedKernel {
-        kernel_variant(
-            "tachyon_gdn_decode",
-            &[(
-                &format!("TQ_GDN_DECODE_SG = {GDN_DECODE_SIMDGROUPS};"),
-                format!("TQ_GDN_DECODE_SG = {simdgroups};"),
-            )],
-        )
-    }
-
-    /// The three-dispatch chain `gdn_decode` replaces: `(out, conv, state)`.
-    fn gdn_chain(
-        fused: &Fused,
-        g: &GatedDeltaNet,
-        proj: &GdnProj,
-        conv: &MlxArray,
-        state: &MlxArray,
-    ) -> R<GdnStep> {
-        let pre = fused.gdn_pre(g, proj, conv)?;
-        let (y, state) = crate::qwen4::gdn::with_shared(|k| {
-            k.forward(
-                &pre.q, &pre.k, &pre.v, &pre.g, &pre.beta, state, 1, 1, g.n_k, g.n_v, g.dk, g.dv,
-            )
-        })?;
-        Ok(GdnStep {
-            out: fused.gdn_out(g, &y, &proj.z)?,
-            conv: pre.conv,
-            state,
-        })
-    }
-
-    /// `gdn_decode` against the chain it replaces (`gdn_pre`, the shared
-    /// recurrence kernel, `gdn_out`): output, conv state and recurrent state
-    /// bit for bit over chained steps, for every threadgroup size the kernel
-    /// builds with and for 1, 2 and 4 value heads per key head.
-    #[test]
-    fn fused_gdn_decode_matches_chain() {
-        if crate::qwen4::skip_without_metal() {
-            return;
-        }
-        let mut rng = Rng(43);
-        let variants: Vec<(usize, FusedKernel)> = [8usize, 4]
-            .iter()
-            .map(|&n| (n, gdn_decode_variant(n)))
-            .collect();
-        with_shared(|fused| {
-            let cases = [
-                (16usize, 32usize, OutputGate::Silu, 1.0f32, true),
-                (16, 32, OutputGate::Sigmoid, 0.05, true),
-                (16, 32, OutputGate::Silu, 6.0, false),
-                (16, 32, OutputGate::Sigmoid, 40.0, true),
-                (16, 32, OutputGate::Sigmoid, 0.0, true),
-                (8, 32, OutputGate::Silu, 1.0, true),
-                (32, 32, OutputGate::Sigmoid, 3.0, true),
-            ];
-            let mut compared = 0usize;
-            for (case, &(n_k, n_v, gate, spread, warm)) in cases.iter().enumerate() {
-                let layer = gdn_layer_heads(&mut rng, gate, n_k, n_v);
-                assert!(layer.fused && gdn_decode_supported(&layer));
-                let conv_shape = [1, layer.conv_kernel - 1, layer.conv_dim];
-                let state_shape = [1, n_v, layer.dv, layer.dk];
-                let (mut conv, mut state) = if warm {
-                    let wide = spread.max(1.0);
-                    (
-                        rand_bf16(&conv_shape, &mut rng, -wide, wide),
-                        rand_bf16(&state_shape, &mut rng, -0.5, 0.5).astype(DType::F32)?,
-                    )
-                } else {
-                    (
-                        MlxArray::zeros(&conv_shape, DType::BF16)?,
-                        MlxArray::zeros(&state_shape, DType::F32)?,
-                    )
-                };
-                for step in 0..4 {
-                    let x = rand_bf16(&[1, 1, 2048], &mut rng, -spread, spread);
-                    let proj = fused.gdn_proj(&layer, &x)?;
-                    let want = gdn_chain(fused, &layer, &proj, &conv, &state)?;
-                    let at = format!("case {case} step {step}");
-                    let out = want.out.astype(DType::F32)?.to_vec_f32()?;
-                    assert!(
-                        spread == 0.0 || out.iter().any(|v| v.is_finite() && *v != 0.0),
-                        "degenerate output, {at}"
-                    );
-                    let mut builds = vec![(
-                        GDN_DECODE_SIMDGROUPS,
-                        fused.gdn_decode(&layer, &proj, &conv, &state)?,
-                    )];
-                    for (n, kernel) in &variants {
-                        let params = fused.gdn_params(&layer);
-                        builds.push((
-                            *n,
-                            gdn_decode_launch(kernel, *n, &params, &layer, &proj, &conv, &state)?,
-                        ));
-                    }
-                    for (n, got) in &builds {
-                        assert_eq!(mismatches(&got.out, &want.out), 0, "output sg{n}, {at}");
-                        assert_eq!(mismatches(&got.conv, &want.conv), 0, "conv sg{n}, {at}");
-                        assert_eq!(mismatches(&got.state, &want.state), 0, "state sg{n}, {at}");
-                        compared += 1;
-                    }
-                    conv = want.conv;
-                    state = want.state;
-                }
-            }
-            eprintln!("gdn_decode: {compared} bit-exact steps against the chain");
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    /// One GDN layer's decode step on 30 synthetic layers at the real shapes
-    /// (reads no weights): the three-dispatch chain against `gdn_decode` at
-    /// each threadgroup size, as device time per layer and as the wall time
-    /// of building and evaluating the 30 layers. Run with the production
-    /// buffer caps:
-    /// `MLX_MAX_MB_PER_BUFFER=2048 MLX_MAX_OPS_PER_BUFFER=60 cargo test
-    /// --release -p tachyon-model gdn_decode_latency -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn gdn_decode_latency() {
-        if crate::qwen4::skip_without_metal() {
-            return;
-        }
-        use std::time::Instant;
-        let mut rng = Rng(47);
-        let hot = Hot::new();
-        let n = 30usize;
-        let layers: Vec<GatedDeltaNet> = (0..n)
-            .map(|_| gdn_layer(&mut rng, OutputGate::Silu))
-            .collect();
-        for l in &layers {
-            for q in [
-                &l.in_proj_qkv,
-                &l.in_proj_z,
-                &l.in_proj_b,
-                &l.in_proj_a,
-                &l.out_proj,
-            ] {
-                eval_linear(q);
-            }
-            tachyon_mlx::eval(&[
-                l.conv.try_clone().unwrap(),
-                l.dt_bias.try_clone().unwrap(),
-                l.exp_a.try_clone().unwrap(),
-                l.norm.weight.try_clone().unwrap(),
-            ])
-            .unwrap();
-        }
-        let convs: Vec<MlxArray> = (0..n)
-            .map(|_| rand_bf16(&[1, 3, 8192], &mut rng, -1.0, 1.0))
-            .collect();
-        let states: Vec<MlxArray> = (0..n)
-            .map(|_| {
-                rand_bf16(&[1, 32, 128, 128], &mut rng, -0.5, 0.5)
-                    .astype(DType::F32)
-                    .unwrap()
-            })
-            .collect();
-        let x = rand_bf16(&[1, 1, 2048], &mut rng, -1.0, 1.0);
-        let mut ready: Vec<MlxArray> = convs.iter().map(|a| a.try_clone().unwrap()).collect();
-        ready.extend(states.iter().map(|a| a.try_clone().unwrap()));
-        ready.push(x.try_clone().unwrap());
-        tachyon_mlx::eval(&ready).unwrap();
-        let variants: Vec<(usize, FusedKernel)> = [8usize, 4]
-            .iter()
-            .map(|&k| (k, gdn_decode_variant(k)))
-            .collect();
-        let reps: usize = std::env::var("TQ_REPEATS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
-        with_shared(|fused| {
-            type Chain<'a> = Box<dyn Fn(MlxArray) -> R<Vec<MlxArray>> + 'a>;
-            let mut chains: Vec<(String, Chain)> = Vec::new();
-            chains.push((
-                "proj + out_proj only (2 dispatches)".into(),
-                Box::new(|start: MlxArray| {
-                    let mut cur = start;
-                    for l in &layers {
-                        let proj = fused.gdn_proj(l, &cur)?;
-                        cur = l.out_proj.forward(&proj.z.reshape(&[1, 1, 4096])?)?;
-                    }
-                    Ok(vec![cur])
-                }),
-            ));
-            chains.push((
-                "chain: proj, pre, rec, out, out_proj (5)".into(),
-                Box::new(|start: MlxArray| {
-                    let mut cur = start;
-                    let mut outs = Vec::new();
-                    for (i, l) in layers.iter().enumerate() {
-                        let proj = fused.gdn_proj(l, &cur)?;
-                        let step = gdn_chain(fused, l, &proj, &convs[i], &states[i])?;
-                        cur = l.out_proj.forward(&step.out)?;
-                        outs.push(step.conv);
-                        outs.push(step.state);
-                    }
-                    outs.push(cur);
-                    Ok(outs)
-                }),
-            ));
-            let mut kernels: Vec<(usize, &FusedKernel)> =
-                vec![(GDN_DECODE_SIMDGROUPS, &fused.gdn_decode)];
-            kernels.extend(variants.iter().map(|(k, v)| (*k, v)));
-            for (sg, kernel) in kernels {
-                let (layers, convs, states) = (&layers, &convs, &states);
-                chains.push((
-                    format!("fused sg{sg}: proj, decode, out_proj (3)"),
-                    Box::new(move |start: MlxArray| {
-                        let mut cur = start;
-                        let mut outs = Vec::new();
-                        for (i, l) in layers.iter().enumerate() {
-                            let proj = fused.gdn_proj(l, &cur)?;
-                            let params = fused.gdn_params(l);
-                            let step = gdn_decode_launch(
-                                kernel, sg, &params, l, &proj, &convs[i], &states[i],
-                            )?;
-                            cur = l.out_proj.forward(&step.out)?;
-                            outs.push(step.conv);
-                            outs.push(step.state);
-                        }
-                        outs.push(cur);
-                        Ok(outs)
-                    }),
-                ));
-            }
-            let wall = |chain: &Chain| -> f64 {
-                let mut runs = Vec::new();
-                for i in 0..25 {
-                    let t = Instant::now();
-                    let outs = chain(x.try_clone().unwrap()).unwrap();
-                    tachyon_mlx::eval(&outs).unwrap();
-                    if i >= 4 {
-                        runs.push(t.elapsed().as_secs_f64() * 1e6);
-                    }
-                }
-                runs.sort_by(f64::total_cmp);
-                runs[runs.len() / 2]
-            };
-            let mut device = vec![Vec::new(); chains.len()];
-            let mut walls = vec![Vec::new(); chains.len()];
-            for rep in 0..reps {
-                println!("-- repeat {rep}");
-                for (c, (name, chain)) in chains.iter().enumerate() {
-                    device[c].push(hot.per_link(name, &x, n, chain));
-                    walls[c].push(wall(chain) / n as f64);
-                }
-            }
-            let stats = |v: &[f64]| -> (f64, f64, f64) {
-                let mut v = v.to_vec();
-                v.sort_by(f64::total_cmp);
-                (v[v.len() / 2], v[0], v[v.len() - 1])
-            };
-            println!(
-                "\n{:<44} {:>22} {:>22}",
-                format!("per GDN layer, {reps} repeats"),
-                "device us med [min,max]",
-                "wall us med [min,max]"
-            );
-            for (c, (name, _)) in chains.iter().enumerate() {
-                let (dm, dlo, dhi) = stats(&device[c]);
-                let (wm, wlo, whi) = stats(&walls[c]);
-                println!(
-                    "{name:<44} {dm:>7.2} [{dlo:>6.2},{dhi:>6.2}] {wm:>7.2} [{wlo:>6.2},{whi:>6.2}]"
-                );
-            }
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    /// Each GDN decode phase alone, chained through its own carried state
-    /// (conv state, recurrent state, z) so every link waits for the last:
-    /// device time per link. Synthetic; reads no weights. `--ignored`.
-    #[test]
-    #[ignore]
-    fn gdn_decode_parts_latency() {
-        if crate::qwen4::skip_without_metal() {
-            return;
-        }
-        let mut rng = Rng(53);
-        let hot = Hot::new();
-        let n = 30usize;
-        let layers: Vec<GatedDeltaNet> = (0..n)
-            .map(|_| gdn_layer(&mut rng, OutputGate::Silu))
-            .collect();
-        let x = rand_bf16(&[1, 1, 2048], &mut rng, -1.0, 1.0);
-        with_shared(|fused| {
-            let mut keep = vec![x.try_clone()?];
-            let mut projs = Vec::new();
-            let mut pres = Vec::new();
-            let mut ys = Vec::new();
-            let conv0 = rand_bf16(&[1, 3, 8192], &mut rng, -1.0, 1.0);
-            let state0 = rand_bf16(&[1, 32, 128, 128], &mut rng, -0.5, 0.5).astype(DType::F32)?;
-            for l in &layers {
-                let proj = fused.gdn_proj(l, &x)?;
-                let pre = fused.gdn_pre(l, &proj, &conv0)?;
-                let (y, _) = crate::qwen4::gdn::with_shared(|k| {
-                    k.forward(
-                        &pre.q, &pre.k, &pre.v, &pre.g, &pre.beta, &state0, 1, 1, 16, 32, 128, 128,
-                    )
-                })?;
-                for a in [
-                    &proj.qkv, &proj.z, &proj.b, &proj.a, &pre.q, &pre.k, &pre.v, &pre.g,
-                    &pre.beta, &y,
-                ] {
-                    keep.push(a.try_clone()?);
-                }
-                projs.push(proj);
-                pres.push(pre);
-                ys.push(y);
-            }
-            keep.push(conv0.try_clone()?);
-            keep.push(state0.try_clone()?);
-            let states: Vec<MlxArray> = (0..n)
-                .map(|_| {
-                    rand_bf16(&[1, 32, 128, 128], &mut rng, -0.5, 0.5)
-                        .astype(DType::F32)
-                        .unwrap()
-                })
-                .collect();
-            keep.extend(states.iter().map(|a| a.try_clone().unwrap()));
-            tachyon_mlx::eval(&keep)?;
-            let reps = 5;
-            for rep in 0..reps {
-                println!("-- repeat {rep}");
-                hot.per_link("gdn_pre alone (conv chained)", &conv0, n, |start| {
-                    let mut conv = start;
-                    for (i, l) in layers.iter().enumerate() {
-                        conv = fused.gdn_pre(l, &projs[i], &conv)?.conv;
-                    }
-                    Ok(vec![conv])
-                });
-                hot.per_link("recurrence alone (state chained)", &state0, n, |start| {
-                    let mut st = start;
-                    let mut outs = Vec::new();
-                    for p in &pres {
-                        let (y, next) = crate::qwen4::gdn::with_shared(|k| {
-                            k.forward(&p.q, &p.k, &p.v, &p.g, &p.beta, &st, 1, 1, 16, 32, 128, 128)
-                        })?;
-                        outs.push(y);
-                        st = next;
-                    }
-                    outs.push(st);
-                    Ok(outs)
-                });
-                hot.per_link(
-                    "recurrence alone (cold states, v <- y)",
-                    &pres[0].v,
-                    n,
-                    |start| {
-                        let mut v = start;
-                        let mut outs = Vec::new();
-                        for (i, p) in pres.iter().enumerate() {
-                            let (y, next) = crate::qwen4::gdn::with_shared(|k| {
-                                k.forward(
-                                    &p.q, &p.k, &v, &p.g, &p.beta, &states[i], 1, 1, 16, 32, 128,
-                                    128,
-                                )
-                            })?;
-                            outs.push(next);
-                            v = y;
-                        }
-                        outs.push(v);
-                        Ok(outs)
-                    },
-                );
-                hot.per_link("gdn_out alone (z chained)", &projs[0].z, n, |start| {
-                    let mut z = start;
-                    for (i, l) in layers.iter().enumerate() {
-                        z = fused.gdn_out(l, &ys[i], &z)?.reshape(&[1, 1, 32, 128])?;
-                    }
-                    Ok(vec![z])
-                });
-                hot.per_link(
-                    "gdn_decode alone (cold states, z <- out)",
-                    &projs[0].z,
-                    n,
-                    |start| {
-                        let mut z = start;
-                        let mut outs = Vec::new();
-                        for (i, l) in layers.iter().enumerate() {
-                            let proj = GdnProj {
-                                qkv: projs[i].qkv.try_clone()?,
-                                z,
-                                b: projs[i].b.try_clone()?,
-                                a: projs[i].a.try_clone()?,
-                            };
-                            let step = fused.gdn_decode(l, &proj, &conv0, &states[i])?;
-                            outs.push(step.conv);
-                            outs.push(step.state);
-                            z = step.out.reshape(&[1, 1, 32, 128])?;
-                        }
-                        outs.push(z);
-                        Ok(outs)
-                    },
-                );
-                hot.per_link(
-                    "chain pre+rec+out (cold states, z <- out)",
-                    &projs[0].z,
-                    n,
-                    |start| {
-                        let mut z = start;
-                        let mut outs = Vec::new();
-                        for (i, l) in layers.iter().enumerate() {
-                            let proj = GdnProj {
-                                qkv: projs[i].qkv.try_clone()?,
-                                z,
-                                b: projs[i].b.try_clone()?,
-                                a: projs[i].a.try_clone()?,
-                            };
-                            let step = gdn_chain(fused, l, &proj, &conv0, &states[i])?;
-                            outs.push(step.conv);
-                            outs.push(step.state);
-                            z = step.out.reshape(&[1, 1, 32, 128])?;
-                        }
-                        outs.push(z);
-                        Ok(outs)
-                    },
-                );
-                hot.per_link("gdn_decode alone (state chained)", &state0, n, |start| {
-                    let mut st = start;
-                    let mut outs = Vec::new();
-                    for (i, l) in layers.iter().enumerate() {
-                        let step = fused.gdn_decode(l, &projs[i], &conv0, &st)?;
-                        outs.push(step.out);
-                        outs.push(step.conv);
-                        st = step.state;
-                    }
-                    outs.push(st);
-                    Ok(outs)
-                });
-            }
-            Ok(())
-        })
-        .unwrap();
     }
 
     #[test]

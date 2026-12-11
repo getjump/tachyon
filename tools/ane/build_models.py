@@ -9,8 +9,8 @@ computes the ANE share of the output columns, [n_gpu, N) of the projection, from
 columns [0, n_gpu) on the 4-bit kernel. Split rule n_gpu = round(ratio * N / 64) * 64 (recorded in the manifest, which the
 engine trusts over its own arithmetic). Models are compiled (.mlmodelc) here so the engine only loads.
 
-Output dir: ROOT/<ident>-r<pct>-s<S..>/ with manifest.json; ident = ckpt.identity (FNV-1a 64 of the weight index and shard
-sizes), the engine recomputes it and refuses a dir that does not match.
+Output dir: ROOT/<ident>-r<pct>-s<S..>/ with manifest.json and a copy of the bridge library the engine loads; ident =
+ckpt.identity (FNV-1a 64 of the weight index and shard sizes), the engine recomputes it and refuses a dir that does not match.
 """
 import argparse, ctypes, json, os, shutil, sys, time
 from concurrent.futures import ProcessPoolExecutor
@@ -131,6 +131,7 @@ def main():
                split_rule="n_gpu=round(ratio*N/64)*64; ANE columns [n_gpu,N); outputs of one model are the ANE blocks of each tensor in order",
                models=entries)
     json.dump(man, open(os.path.join(root, "manifest.json"), "w"), indent=1)
+    shutil.copy2(a.lib, os.path.join(root, "libane_bridge.dylib"))
     print(f"done {len(entries)} models in {time.time() - t0:.0f}s: {root}")
 
 

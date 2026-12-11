@@ -84,7 +84,7 @@ impl Model {
                 "verification needs the fused decode path".into(),
             ));
         }
-        let auto = path == VerifyPath::Auto && verify_rows();
+        let auto = path == VerifyPath::Auto;
         if k == 2 && (auto || path == VerifyPath::Pair) {
             return self.verify_pair(cache, ids[0], StepToken::Host(&ids[1..]));
         }
@@ -343,11 +343,14 @@ impl Mtp {
         attn.indexer = None;
         Ok(Self {
             norm_embedding: RmsNorm::load(&l, "mtp.pre_fc_norm_embedding", cfg.eps, None)?,
+            // One norm per stream: on the golden prompt drafts are accepted
+            // more often with the bf16 head than with one norm over all
+            // streams, 0.890 against 0.858.
             norm_hidden: RmsNorm::load(
                 &l,
                 "mtp.pre_fc_norm_hidden",
                 cfg.eps,
-                mtp_norm_group(cfg.hidden),
+                Some(cfg.hidden),
             )?,
             fc_embedding: l.linear("mtp.fc_embedding", &cfg.quant)?,
             fc_hidden: l.linear("mtp.fc_hidden", &cfg.quant)?,
@@ -455,22 +458,6 @@ impl Mtp {
     }
 }
 
-/// The hidden norm runs per stream (`TACHYON_MTP_NORM=full` for one norm over
-/// all streams): on the golden prompt per-stream drafts are accepted more
-/// often with the bf16 head, 0.890 against 0.858.
-fn mtp_norm_group(hidden: usize) -> Option<usize> {
-    match std::env::var("TACHYON_MTP_NORM").as_deref() {
-        Ok("full") => None,
-        _ => Some(hidden),
-    }
-}
-
-/// `TACHYON_VERIFY_ROWS=0` verifies one position at a time through the decode
-/// step (the reference for the pairwise kernels).
-fn verify_rows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TACHYON_VERIFY_ROWS").map_or(true, |v| v != "0"))
-}
 
 /// Timing-only ablation of the pair path: bit 1 MoE, 2 mixer, 4 PLE, 8 head,
 /// 16 GDN, 32 attention compute the first row only and repeat it; 64 runs MoE

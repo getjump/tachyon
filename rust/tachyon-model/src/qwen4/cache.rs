@@ -465,12 +465,8 @@ impl Cache {
 
     /// Reserve KV capacity for `total` positions in every full-attention
     /// layer ([`KvCache::reserve`]); call once before a prefill with the
-    /// prompt length plus [`KV_DECODE_HEADROOM`]. `TACHYON_KV_RESERVE=0` turns
-    /// it off.
+    /// prompt length plus [`KV_DECODE_HEADROOM`].
     pub fn reserve(&mut self, total: usize) {
-        if std::env::var("TACHYON_KV_RESERVE").is_ok_and(|v| v == "0") {
-            return;
-        }
         for layer in &mut self.layers {
             if let Some(kv) = &mut layer.kv {
                 kv.reserve(total);

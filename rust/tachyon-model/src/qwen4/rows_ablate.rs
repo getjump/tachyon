@@ -1,5 +1,5 @@
 //! Diagnostic, off by default: timing-only ablation of the fused prefill rows
-//! path. `TACHYON_ROWS_ABLATE=<mask>` (or [`set_rows_ablation`])
+//! path, set by a probe with [`set_rows_ablation`]. A bit of the mask
 //! replaces one part of the S-row prefill graph by a same-shape stand-in that
 //! does no work: an existing input, or a cached constant of the right shape.
 //! Anything the stand-in drops stays in the graph through `mx::depends`, so
@@ -9,7 +9,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tachyon_core::{DType, Error};
@@ -51,24 +50,15 @@ pub const MOE_GU: u32 = 65536;
 pub const MOE_DOWN: u32 = 131072;
 
 static MASK: AtomicU32 = AtomicU32::new(0);
-static INIT: Once = Once::new();
 
-/// The process-wide mask, read from `TACHYON_ROWS_ABLATE` on first use.
+/// The process-wide mask.
 #[inline]
 pub fn rows_ablation() -> u32 {
-    INIT.call_once(|| {
-        let v = std::env::var("TACHYON_ROWS_ABLATE")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        MASK.store(v, Ordering::Relaxed);
-    });
     MASK.load(Ordering::Relaxed)
 }
 
 /// Set the mask (the probe changes it between graph builds).
 pub fn set_rows_ablation(mask: u32) {
-    INIT.call_once(|| {});
     MASK.store(mask, Ordering::Relaxed);
 }
 

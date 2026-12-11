@@ -251,37 +251,6 @@ fn read_flight(flight: &Flight) -> Result<[u32; 3], Error> {
     Ok([all[0] as u32, all[1] as u32, all[2] as u32])
 }
 
-/// A precomputed prefix: the cache after the first `tokens.len()` prompt
-/// tokens. Cloning shares the arrays; the live cache never mutates them in
-/// place, so the snapshot stays valid.
-/// How [`ModelGraph`] evaluates a multi-chunk prefill.
-///
-/// Measured at 50k tokens (interleaved A/B): the
-/// whole-prompt graph holds ~6.4 GB of intermediate attention-buffer copies
-/// until it finishes (peak 30.0 GB against 23.6 GB of live arrays); per-chunk
-/// evaluation peaks at 24.7 GB. Cold prefill 171/196 s whole against 176/223 s
-/// async, within the run-to-run drift. The 5 GB decide it on a 48 GB machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrefillEval {
-    /// Submit each chunk once the previous one finished, building the next
-    /// chunk's graph meanwhile (default).
-    Async,
-    /// Evaluate each chunk before building the next.
-    Sync,
-    /// Build the whole prompt as one graph, evaluated when the logits are read.
-    Whole,
-}
-
-impl PrefillEval {
-    fn from_env() -> Self {
-        match std::env::var("TACHYON_PREFILL_EVAL").as_deref() {
-            Ok("sync") => Self::Sync,
-            Ok("whole") | Ok("0") => Self::Whole,
-            _ => Self::Async,
-        }
-    }
-}
-
 /// What [`ModelGraph::persist_prefix`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefixPersist {
@@ -300,6 +269,9 @@ pub enum PrefixPersist {
     Failed,
 }
 
+/// A precomputed prefix: the cache after the first `tokens.len()` prompt
+/// tokens. Cloning shares the arrays; the live cache never mutates them in
+/// place, so the snapshot stays valid.
 struct PrefixSnapshot<C = Cache> {
     tokens: Vec<u32>,
     /// The split points below the end of `tokens` in the plan that computed
@@ -395,8 +367,7 @@ pub struct ModelGraph {
     /// Upper bound on the summed token length of the stored snapshots (a
     /// proxy for their bytes); the newest snapshot is always kept.
     prefix_budget: usize,
-    /// How a prefill evaluates its chunks (`TACHYON_PREFILL_EVAL`).
-    prefill_eval: PrefillEval,
+
     /// Prompt tokens the last prefill took from a prefix snapshot.
     prefix_hit: usize,
     /// SSD copy of the longest snapshot (`TACHYON_PREFIX_DISK=0` turns it off);
@@ -418,11 +389,10 @@ pub struct ModelGraph {
 
 impl ModelGraph {
     /// Wrap an already loaded model. Greedy decoding runs one step ahead when
-    /// the model supports it; `TACHYON_LOOKAHEAD=0` turns that off.
+    /// the model supports it.
     pub fn new(model: Model) -> Self {
         let cache = model.new_cache();
-        let lookahead = model.device_step_supported()
-            && std::env::var("TACHYON_LOOKAHEAD").map_or(true, |v| v != "0");
+        let lookahead = model.device_step_supported();
         let prefix_enabled = std::env::var("TACHYON_PREFIX").map_or(true, |v| v != "0");
         // A fat-free plan picked these to fit its budget (an explicit env
         // value was already part of it).
@@ -442,7 +412,7 @@ impl ModelGraph {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(131_072);
-        let prefill_eval = PrefillEval::from_env();
+
         Self {
             model,
             cache,
@@ -462,7 +432,7 @@ impl ModelGraph {
             prefill_chunk,
             prefix_every,
             prefix_budget,
-            prefill_eval,
+
             prefix_hit: 0,
             prefix_disk: None,
             ablation: None,
@@ -483,8 +453,8 @@ impl ModelGraph {
     }
 
     /// Draft with `mtp`, `gamma` tokens per step. On the fused path γ = 1
-    /// keeps the pipelined pair verification (`TACHYON_MTP_ROUNDS=1` forces
-    /// rounds); everything else runs [`MtpRounds`], adaptive in depth with
+    /// keeps the pipelined pair verification; everything else runs
+    /// [`MtpRounds`], adaptive in depth with
     /// `TACHYON_MTP_ADAPTIVE=1` up to `TACHYON_MTP_MAX_GAMMA` (default 4).
     /// Takes effect at the next prefill.
     pub fn set_mtp(&mut self, mtp: Mtp, gamma: usize) {
@@ -492,8 +462,7 @@ impl ModelGraph {
         self.spec = None;
         self.rounds = None;
         let gamma = gamma.max(1);
-        let rounds_forced = std::env::var("TACHYON_MTP_ROUNDS").is_ok_and(|v| v == "1");
-        if self.model.verify_supported() && gamma == 1 && !rounds_forced {
+        if self.model.verify_supported() && gamma == 1 {
             let cache = mtp.new_cache();
             self.spec = Some(Spec {
                 mtp,
@@ -530,10 +499,10 @@ impl ModelGraph {
     /// Draft with the DFlash 2 block draft in `dir` (`TACHYON_DFLASH=dir` at
     /// [`Self::load`]). The draft's context comes from captures of the target's
     /// mixer inputs, recorded by the fused kernels as well as the op-by-op
-    /// layers, so a fused model stays fused; `TACHYON_DFLASH_OPPATH=1` switches
-    /// it to the op path (`set_fused(false)`), as does `TACHYON_ROWS_PAD > 0` (the pad
-    /// changes a decode step's single-row products, which the fused K-row
-    /// verification does not reproduce). Replaces MTP and lookahead;
+    /// layers, so a fused model stays fused; `TACHYON_ROWS_PAD > 0` switches it
+    /// to the op path (`set_fused(false)`): the pad changes a decode step's
+    /// single-row products, which the fused K-row verification does not
+    /// reproduce. Replaces MTP and lookahead;
     /// takes effect at the next prefill.
     pub fn enable_dflash(&mut self, dir: impl AsRef<Path>) -> Result<(), Error> {
         let rounds = DflashRounds::load(dir, &self.model)?;
@@ -551,9 +520,7 @@ impl ModelGraph {
     pub fn set_dflash(&mut self, rounds: DflashRounds) {
         self.settle();
         self.spec = None;
-        if std::env::var("TACHYON_DFLASH_OPPATH").is_ok_and(|v| v == "1")
-            || tachyon_model::qwen4::rows::rows_pad() > 0
-        {
+        if tachyon_model::qwen4::rows::rows_pad() > 0 {
             self.model.set_fused(false);
         }
         self.drop_prefixes(Cause::Cleared);
@@ -568,7 +535,7 @@ impl ModelGraph {
     }
 
     /// Stop DFlash drafting and hand the draft back. The model keeps the path
-    /// it has (after `TACHYON_DFLASH_OPPATH=1`, `model_mut().set_fused(true)`
+    /// it has (after `TACHYON_ROWS_PAD`, `model_mut().set_fused(true)`
     /// restores the fused kernels).
     pub fn take_dflash(&mut self) -> Option<tachyon_model::qwen4::Dflash> {
         self.settle();
@@ -600,8 +567,7 @@ impl ModelGraph {
             (None, Some(rounds)) => rounds.inner.into_mtp(),
             (None, None) => None,
         };
-        self.lookahead = self.model.device_step_supported()
-            && std::env::var("TACHYON_LOOKAHEAD").map_or(true, |v| v != "0");
+        self.lookahead = self.model.device_step_supported();
         mtp
     }
 
@@ -1239,7 +1205,6 @@ impl ModelGraph {
                 if self.cancelled() {
                     return self.abort_prefill(pending);
                 }
-                let chunk_t0 = Instant::now();
                 let t0 = traced.map(|_| Instant::now());
                 let end = chunk.end;
                 let row = self
@@ -1249,59 +1214,36 @@ impl ModelGraph {
                 // Start reading the next chunk's (or the last token's) now,
                 // so they arrive while the GPU runs this one. Issued after
                 // the build, not before: a read of the next chunk racing this
-                // chunk's own misses would only slow the critical path. A
-                // whole-prompt graph builds the next chunk at once, so a
-                // prefetch there would just read the same rows twice.
-                if !matches!(self.prefill_eval, PrefillEval::Whole) {
-                    let next = plan.next_chunk(end).map_or(head + 1, |c| c.end);
-                    if let Err(e) = self.model.prefetch_ple(tokens, end, next) {
-                        // Only a warm-up: the chunk's own gather reads any row
-                        // the prefetch missed, and reports a real error.
-                        eprintln!("tachyon: PLE prefetch failed: {e}");
+                // chunk's own misses would only slow the critical path.
+                let next = plan.next_chunk(end).map_or(head + 1, |c| c.end);
+                if let Err(e) = self.model.prefetch_ple(tokens, end, next) {
+                    // Only a warm-up: the chunk's own gather reads any row
+                    // the prefetch missed, and reports a real error.
+                    eprintln!("tachyon: PLE prefetch failed: {e}");
+                }
+                // This chunk's graph was built while the previous one ran.
+                // Wait for that one before submitting: an in-flight chunk
+                // still holds the attention buffers, and the update would
+                // copy them instead of writing in place. Per-chunk evaluation
+                // also bounds the peak: at 50k tokens (interleaved A/B) a
+                // whole-prompt graph peaks at 30.0 GB against 24.7 GB, at the
+                // same prefill time within run-to-run drift.
+                if let Some(prev) = pending.take() {
+                    prev.eval()?;
+                    if let Some(t) = submitted {
+                        crate::nice::prefill_chunk(t.elapsed());
                     }
                 }
-                match self.prefill_eval {
-                    // One graph for the whole prompt, evaluated by the caller
-                    // (a traced prefill waits for each chunk).
-                    PrefillEval::Whole => {
-                        if t0.is_some() {
-                            row.eval()?;
-                        }
-                        drop(row)
-                    }
-                    PrefillEval::Sync => {
-                        let state = self
-                            .cache
-                            .arrays()
-                            .into_iter()
-                            .map(MlxArray::try_clone)
-                            .collect::<Result<Vec<_>, _>>()?;
-                        tachyon_mlx::eval(&state)?;
-                        crate::nice::prefill_chunk(chunk_t0.elapsed());
-                    }
-                    // This chunk's graph was built while the previous one ran.
-                    // Wait for that one before submitting: an in-flight chunk
-                    // still holds the attention buffers, and the update would
-                    // copy them instead of writing in place.
-                    PrefillEval::Async => {
-                        if let Some(prev) = pending.take() {
-                            prev.eval()?;
-                            if let Some(t) = submitted {
-                                crate::nice::prefill_chunk(t.elapsed());
-                            }
-                        }
-                        let mut refs = self.cache.arrays();
-                        refs.push(&row);
-                        tachyon_mlx::async_eval(&refs)?;
-                        submitted = Some(Instant::now());
-                        drop(refs);
-                        // A traced prefill times each chunk to its end.
-                        if t0.is_some() {
-                            row.eval()?;
-                        }
-                        pending = Some(row);
-                    }
+                let mut refs = self.cache.arrays();
+                refs.push(&row);
+                tachyon_mlx::async_eval(&refs)?;
+                submitted = Some(Instant::now());
+                drop(refs);
+                // A traced prefill times each chunk to its end.
+                if t0.is_some() {
+                    row.eval()?;
                 }
+                pending = Some(row);
                 at = end;
                 // The last split point (a chat prompt's generation header) is
                 // where the next turn continues, the tail-grid boundary where

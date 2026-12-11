@@ -67,7 +67,7 @@ pub fn is_enabled() -> bool {
 static EVENT_HANDOFF: AtomicBool = AtomicBool::new(false);
 
 /// Handoff between the GPU stream and the Core ML worker: `false` (default) drains the GPU to produce the ANE input, `true`
-/// uses `mx::Event`s so neither the model thread nor the GPU waits (`TACHYON_ANE_HANDOFF=event`). Fixed per process.
+/// uses `mx::Event`s so neither the model thread nor the GPU waits. Fixed per process.
 pub fn set_event_handoff(on: bool) {
     EVENT_HANDOFF.store(on, Ordering::Relaxed);
 }
@@ -526,12 +526,13 @@ fn model_dir(ckpt: &Path, ident: u64) -> R<PathBuf> {
     Ok(home().join(".cache/tachyon/ane").join(format!("{ident:016x}-r{pct:03}-s{}", ss.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("_"))))
 }
 
-fn lib_path() -> R<PathBuf> {
-    if let Some(p) = std::env::var_os("TACHYON_ANE_LIB").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(p));
-    }
-    let p = home().join(".cache/tachyon/ane/libane_bridge.dylib");
-    if p.exists() { Ok(p) } else { Err(err("set TACHYON_ANE_LIB to libane_bridge.dylib (tools/ane/build_bridge.sh)")) }
+/// The bridge library next to the models (`tools/ane/build_models.py` copies it there), else in `~/.cache/tachyon/ane`.
+fn lib_path(dir: &Path) -> R<PathBuf> {
+    let name = "libane_bridge.dylib";
+    let candidates = [dir.join(name), home().join(".cache/tachyon/ane").join(name)];
+    candidates.iter().find(|p| p.exists()).cloned().ok_or_else(|| {
+        err(format!("no {name} in {} (tools/ane/build_bridge.sh, then tools/ane/build_models.py)", dir.display()))
+    })
 }
 
 // ------------------------------------------------------------------ attach
@@ -580,8 +581,7 @@ impl Model {
         if man.ident != format!("{ident:016x}") {
             return Err(err(format!("{} was built for checkpoint {} but {} is {ident:016x}", dir.display(), man.ident, ckpt.display())));
         }
-        set_event_handoff(matches!(std::env::var("TACHYON_ANE_HANDOFF").as_deref(), Ok("event")));
-        let lib = load_lib(&lib_path()?)?;
+        let lib = load_lib(&lib_path(&dir)?)?;
         let rt = runtime(lib);
         let _ = rt.lib;
         let cfg: &Qwen4Config = &self.cfg;
@@ -701,7 +701,6 @@ fn scalar(a: &MlxArray) -> R<f64> {
 /// Smoke test of one compiled model against the GPU kernel without a `Model`: `lins` are the projections the model covers (in
 /// manifest order). Returns the worst relative rms error; errors as `attach_ane` would.
 pub fn smoke_group(lib: &Path, model: &Path, s: usize, k: usize, n: &[usize], n_gpu: &[usize], lins: &[&QuantLinear]) -> R<f64> {
-    set_event_handoff(matches!(std::env::var("TACHYON_ANE_HANDOFF").as_deref(), Ok("event")));
     let lib = load_lib(lib)?;
     let rt = runtime(lib);
     let entry = Entry { layer: 0, op: String::new(), s, file: String::new(), k, n: n.to_vec(), n_gpu: n_gpu.to_vec(), ane_rows: n.iter().zip(n_gpu).map(|(a, b)| a - b).sum() };

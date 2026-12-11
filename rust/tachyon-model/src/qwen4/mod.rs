@@ -22,8 +22,6 @@ mod fused;
 #[cfg(feature = "mlx")]
 mod gdn;
 #[cfg(feature = "mlx")]
-pub mod gdn_chunked;
-#[cfg(feature = "mlx")]
 pub mod layers;
 #[cfg(feature = "mlx")]
 pub mod model;

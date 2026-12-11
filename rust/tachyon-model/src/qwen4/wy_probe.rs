@@ -88,15 +88,10 @@ pub fn take() -> Vec<Capture> {
     PROBE.with(|p| std::mem::take(&mut p.borrow_mut().captures))
 }
 
-/// Runtime switch for the WY substitute; the bench flips it between the
+/// Runtime switch for the WY substitute; a probe flips it between the
 /// baseline and WY greedy runs.
 pub fn wy_enabled() -> bool {
-    static ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("TACHYON_WY")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-    });
-    PROBE.with(|p| p.borrow().wy_on) || *ENV
+    PROBE.with(|p| p.borrow().wy_on)
 }
 
 pub fn set_wy(on: bool) {

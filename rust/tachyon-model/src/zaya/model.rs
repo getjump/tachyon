@@ -49,7 +49,7 @@ pub struct ZayaLoad {
     /// Load `draft-heads.safetensors` (self-speculative decoding).
     pub draft_heads: bool,
     /// Trace each layer's two halves with `mx::compile` (fused elementwise
-    /// kernels); `TACHYON_ZAYA_COMPILE=0` runs op by op.
+    /// kernels); `TACHYON_FUSED=0` runs op by op.
     pub compile: bool,
 }
 
@@ -85,7 +85,7 @@ impl ZayaLoad {
                 .parse()
                 .map_err(|_| Error::InvalidConfig(format!("TACHYON_ZAYA_GROUP={v}")))?,
         };
-        let compile = std::env::var("TACHYON_ZAYA_COMPILE").map_or(true, |v| v != "0");
+        let compile = crate::fused_enabled();
         let part_bits = |name: &str, allowed: &[u8]| -> R<Option<u8>> {
             match std::env::var(name).ok().as_deref() {
                 None | Some("") => Ok(None),
@@ -1235,7 +1235,7 @@ impl Layer {
     }
 }
 
-/// The two traced halves of one layer (`TACHYON_ZAYA_COMPILE=0` turns them
+/// The two traced halves of one layer (`TACHYON_FUSED=0` turns them
 /// off). Each closure holds its layer, so the weights are tape constants.
 pub(crate) struct LayerCompiled {
     pre: Compiled,
@@ -1292,7 +1292,7 @@ pub struct Model {
     /// Traced layer halves, one pair per layer; `None` runs op by op.
     compiled: Option<Vec<LayerCompiled>>,
     /// Fused kernels for passes of up to `fused::MAX_ROWS` rows (`None`:
-    /// off by `TACHYON_ZAYA_FUSED=0` or an unsupported shape).
+    /// off by `TACHYON_FUSED=0` or an unsupported shape).
     fused: Option<fused::Kernels>,
     /// Use `fused` when present (A/B tests turn it off).
     pub use_fused: bool,

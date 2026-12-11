@@ -50,8 +50,14 @@ fn main() {
     #[cfg(feature = "mlx")]
     default_mlx_buffer_caps();
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
+    if matches!(cmd.as_str(), "probe" | "serve" | "ablate" | "worker") {
+        for problem in tachyon_core::knobs::problems(std::env::vars()) {
+            eprintln!("tachyon: {problem}");
+        }
+    }
     match cmd.as_str() {
         "probe" => probe(),
+        "knobs" => knobs(),
         "serve" => serve(),
         #[cfg(feature = "mlx")]
         "ablate" => ablate(),
@@ -62,7 +68,51 @@ fn main() {
         "mcp" => mcp_bridge(),
         "help" | "--help" | "-h" => usage(),
         other => {
-            eprintln!("usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp] (got {other})");
+            eprintln!("usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp|knobs] (got {other})");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn knobs() {
+    use tachyon_core::knobs::{Numerics, Stability, all, problems, report};
+    let vars = || std::env::vars().filter(|(k, _)| k.starts_with("TACHYON_"));
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {
+            let set: std::collections::HashMap<String, String> = vars().collect();
+            for k in all() {
+                let value = match (set.get(&k.name), k.role) {
+                    (Some(_), tachyon_core::knobs::Role::Secret) => "set".to_string(),
+                    (Some(v), _) => format!("= {v}"),
+                    (None, _) => format!("default {}", k.default.as_deref().unwrap_or("unset")),
+                };
+                let mut tags = vec![format!("{:?}", k.kind), format!("{:?}", k.role)];
+                if k.stability == Stability::Experimental {
+                    tags.push("experimental".into());
+                }
+                if k.numerics == Numerics::Changes {
+                    tags.push("changes bits".into());
+                }
+                if let Some(live) = &k.live {
+                    tags.push(format!("live: {live}"));
+                }
+                println!("{} {value} [{}]\n    {}", k.name, tags.join(", ").to_lowercase(), k.summary);
+            }
+        }
+        ["--json"] => println!(
+            "{}",
+            serde_json::to_string_pretty(&report(vars())).expect("report serializes")
+        ),
+        ["--check"] => {
+            let found = problems(vars());
+            for problem in &found {
+                println!("{problem}");
+            }
+            std::process::exit(if found.is_empty() { 0 } else { 1 });
+        }
+        _ => {
+            eprintln!("usage: tachyon-cli knobs [--json | --check]");
             std::process::exit(2);
         }
     }
@@ -107,6 +157,7 @@ fn usage() {
          \x20      tachyon-cli worker [--listen HOST:PORT] [--model DIR] [--layers A..B] [--mem-gb N]\n\
          \x20      tachyon-cli mesh-ping HOST:PORT [--bytes N] [--count N]\n\
          \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
+         \x20      tachyon-cli knobs [--json | --check]\n\
          \x20      tachyon-cli ablate train --harmless FILE --harmful FILE [--model DIR]\n\
          \x20      [--val NAME=HARMLESS,HARMFUL]... [--tokenizer FILE] [--out FILE]\n\
          \x20      [--think on|off] [--winsorize Q] [--no-orthogonalize]\n\
@@ -129,6 +180,11 @@ fn usage() {
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
          bridges MCP stdio to that endpoint; it never loads a model.\n\
+         \n\
+         knobs lists every TACHYON_* variable with its kind, default and current value\n\
+         (--json for tools: schema 1, secrets shown only as set); --check reports unknown,\n\
+         moved and malformed TACHYON_* variables in this environment and exits 1 if any.\n\
+         serve, worker, ablate and probe print the same report on stderr at start.\n\
          \n\
          serve --mesh splits the model's layers between this machine (the first span) and\n\
          the workers listed, in order (`tachyon-cli worker --help` covers the worker side).\n\

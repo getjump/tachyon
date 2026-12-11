@@ -12,9 +12,8 @@
 //!
 //! The image starts on a [`DATA_ALIGN`] (16 KiB) boundary and keeps every
 //! tensor's data on one too (format 3), so a restore maps the file and hands
-//! each tensor to MLX as a no-copy view of its pages (`TACHYON_PREFIX_DISK_MAP`,
-//! default on): only the headers are parsed on the CPU and the checksum is the
-//! one pass over the data. Files of format 2 and older, whose tensors sit at
+//! each tensor to MLX as a no-copy view of its pages: only the headers are
+//! parsed on the CPU and the checksum is the one pass over the data. Files of format 2 and older, whose tensors sit at
 //! arbitrary offsets, are refused like any other version mismatch (their keys
 //! also differ, since the format is part of the identity) and age out of the
 //! store. A mapping that cannot be served in place falls back to reading the
@@ -74,16 +73,8 @@ const MAX_TOKENS: u64 = 1 << 26;
 const NUMERICS_ENV: &[&str] = &[
     "TACHYON_QSA",
     "TACHYON_DENSE_LONG",
-    "TACHYON_SORTED_QMM",
-    "TACHYON_SORT_ROWS",
     "TACHYON_FUSED",
-    "TACHYON_WY",
-    "TACHYON_WY_CHUNK",
-    "TACHYON_GDN_CORE",
     "TACHYON_PLE_HOST",
-    "TACHYON_MOE_SHORT_TILE",
-    "TACHYON_MTP_NORM",
-    "TACHYON_VERIFY_ROWS",
     "TACHYON_PREFILL_CHUNK",
     "TACHYON_PREFIX_DISK_SALT",
 ];
@@ -788,7 +779,7 @@ pub struct PrefixDisk {
     restored: u64,
     rejected: u64,
     last_restore: (usize, u64),
-    /// Restore through a file mapping (`TACHYON_PREFIX_DISK_MAP`, default on).
+    /// Restore through a file mapping (default) or by reading the file.
     mapped: bool,
 }
 
@@ -906,7 +897,7 @@ impl PrefixDisk {
             restored: 0,
             rejected: 0,
             last_restore: (0, 0),
-            mapped: !std::env::var("TACHYON_PREFIX_DISK_MAP").is_ok_and(|v| v == "0"),
+            mapped: true,
         })
     }
 

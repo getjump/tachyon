@@ -11,11 +11,10 @@
 //!
 //! A decode step (`S == 1`) picks its blocks with one Metal kernel
 //! (`qsa_select.metal`) after the scores instead of the reference's
-//! `argpartition` chain; the picks keep the chain's bits and order.
-//! `TACHYON_QSA_FUSED_SELECT=0` keeps the chain. Its sparse attention copies
-//! the picked key and value rows out of the cache views with one more kernel
-//! instead of two `take_along_axis` (same elements, same bits);
-//! `TACHYON_QSA_ROW_GATHER=0` keeps the latter.
+//! `argpartition` chain; the picks keep the chain's bits and order. Its sparse
+//! attention copies the picked key and value rows out of the cache views with
+//! one more kernel instead of two `take_along_axis` (same elements, same
+//! bits). Without Metal, or past a kernel's limits, the chains run.
 //!
 //! The one structural difference from the reference is the indexer cache
 //! layout (see [`IndexerCache`]): it keeps only the rows the reference reads
@@ -488,19 +487,15 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// `TACHYON_QSA_FUSED_SELECT` (default on): the decode step picks its
-/// blocks with `tachyon_qsa_decode_select` instead of the argpartition
-/// chain; `0` keeps the chain for A/B. Both give the same bits.
+/// On Metal the decode step picks its blocks with
+/// `tachyon_qsa_decode_select` instead of the argpartition chain. Both give
+/// the same bits.
 pub(crate) fn fused_select_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = FUSED_SELECT.with(|c| c.get()) {
         return on && tachyon_mlx::metal_available();
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("TACHYON_QSA_FUSED_SELECT").map_or(true, |v| v != "0")
-            && tachyon_mlx::metal_available()
-    })
+    tachyon_mlx::metal_available()
 }
 
 /// Whether the kernel takes `n` block scores and `k` picks; past that the
@@ -540,15 +535,11 @@ thread_local! {
     static SCORES_KERNEL: RefCell<Option<FusedKernel>> = const { RefCell::new(None) };
 }
 
-/// `TACHYON_QSA_FUSED_SCORES` (default on): the decode step scores the block
-/// keys with one kernel (`qsa_scores.metal`) instead of the cast, matmul and
-/// three elementwise ops; `0` keeps the chain. Both give the same bits.
+/// On Metal the decode step scores the block keys with one kernel
+/// (`qsa_scores.metal`) instead of the cast, matmul and three elementwise
+/// ops. Both give the same bits.
 pub(crate) fn fused_scores_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("TACHYON_QSA_FUSED_SCORES").map_or(true, |v| v != "0")
-            && tachyon_mlx::metal_available()
-    }) && !probe(PROBE_NO_FUSED_SCORES)
+    tachyon_mlx::metal_available() && !probe(PROBE_NO_FUSED_SCORES)
 }
 
 /// [`block_scores`] for a one-position fp32 `q` `[B, 4, 1, 128]` over all of
@@ -787,15 +778,11 @@ thread_local! {
     static GATHER_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
 }
 
-/// `TACHYON_QSA_ROW_GATHER` (default on): the decode step gathers the picked
-/// key and value rows with one kernel over the cache views instead of two
-/// `take_along_axis`; `0` keeps the latter. Both give the same bits.
+/// On Metal the decode step gathers the picked key and value rows with one
+/// kernel over the cache views instead of two `take_along_axis`. Both give
+/// the same bits.
 pub(crate) fn row_gather_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("TACHYON_QSA_ROW_GATHER").map_or(true, |v| v != "0")
-            && tachyon_mlx::metal_available()
-    })
+    tachyon_mlx::metal_available()
 }
 
 /// The picked rows `tok` (`[B, 1, picks]`, int32) of `keys` and `values`

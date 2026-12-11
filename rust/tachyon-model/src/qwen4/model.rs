@@ -41,7 +41,7 @@ pub struct Model {
     /// Decode and prefill run the fused kernels and the short-tile qmm
     /// (`TACHYON_FUSED=0` keeps the op-by-op path).
     pub(crate) fused: bool,
-    /// `TACHYON_MOE_CACHE=1`: the routed experts live here, not in the layers.
+    /// `TACHYON_MEM_BUDGET`: the routed experts live here, not in the layers.
     pub(crate) moe_cache: Option<Rc<RefCell<ExpertCache>>>,
     /// `TACHYON_MEM_BUDGET`: the request and how it was split.
     pub(crate) fat_free: Option<(BudgetRequest, Plan)>,
@@ -55,8 +55,8 @@ impl Model {
     }
 
     /// [`Self::load_dir`] with the routed-expert hot-set cache forced on or
-    /// off, independent of `TACHYON_MOE_CACHE` (the bench uses this to compare
-    /// the resident and cached model in one process).
+    /// off (the bench uses this to compare the resident and cached model in
+    /// one process).
     /// `TACHYON_MEM_BUDGET` applies only when the cache is on.
     pub fn load_dir_with_moe_cache(dir: impl AsRef<Path>, enabled: bool) -> Result<Self, Error> {
         let budget = if enabled { BudgetRequest::from_env()? } else { None };
@@ -79,7 +79,7 @@ impl Model {
         }
         if span != (0..cfg.n_layers) {
             let refused = [
-                ("TACHYON_MOE_CACHE", ExpertCache::enabled_from_env()),
+
                 ("TACHYON_MEM_BUDGET", BudgetRequest::from_env()?.is_some()),
                 ("TACHYON_ANE_PREFILL", super::ane::flag_from_env()),
                 ("TACHYON_ABLATION", env_ablation().is_some()),
@@ -107,7 +107,7 @@ impl Model {
     /// `TACHYON_MEM_BUDGET` implies the expert cache.
     fn load_dir_env_cache(dir: &Path, ablation: Option<&Path>) -> Result<Self, Error> {
         let budget = BudgetRequest::from_env()?;
-        let cached = ExpertCache::enabled_from_env() || budget.is_some();
+        let cached = budget.is_some();
         Self::load_dir_impl(dir, cached, budget, ablation, None)
     }
 
@@ -347,7 +347,7 @@ impl Model {
         if self.moe_cache.is_some() {
             return Err(Error::InvalidConfig(
                 "requantize is not supported with the expert cache: the routed experts \
-                 are not resident (unset TACHYON_MOE_CACHE)"
+                 are not resident (unset TACHYON_MEM_BUDGET)"
                     .into(),
             ));
         }

@@ -38,16 +38,6 @@ pub const REPEATS: u8 = 2;
 
 /// `TACHYON_LOOP_GUARD=0` turns the guard off (default on).
 pub const ENV: &str = "TACHYON_LOOP_GUARD";
-/// Override of [`THRESHOLD`], in (0, 1].
-pub const THRESHOLD_ENV: &str = "TACHYON_LOOP_GUARD_THRESHOLD";
-/// Override of [`WINDOW`], in [`NGRAM`]..=[`MAX_WINDOW`].
-pub const WINDOW_ENV: &str = "TACHYON_LOOP_GUARD_WINDOW";
-/// Largest accepted window override.
-pub const MAX_WINDOW: usize = 1 << 16;
-/// Override of [`MIN_TOKENS`], in 1..=[`MAX_MIN_TOKENS`].
-pub const MIN_TOKENS_ENV: &str = "TACHYON_LOOP_GUARD_MIN_TOKENS";
-/// Largest accepted minimum override.
-pub const MAX_MIN_TOKENS: u32 = 1 << 20;
 /// `TACHYON_LOOP_ESCALATE='{"presence_penalty":1.5}'`: the penalties a
 /// detected loop switches the request to before reasoning is closed. Keys
 /// `presence_penalty` and `frequency_penalty`, each in [-2, 2], one nonzero.
@@ -135,33 +125,6 @@ impl LoopGuardConfig {
         let mut cfg = Self::default();
         if get(ENV).is_some_and(|v| v.trim() == "0") {
             cfg.enabled = false;
-        }
-        if let Some(raw) = get(THRESHOLD_ENV) {
-            match raw.trim().parse::<f64>() {
-                Ok(t) if t > 0.0 && t <= 1.0 => cfg.threshold = t,
-                _ => eprintln!(
-                    "tachyon: {THRESHOLD_ENV}={raw:?} is not in (0, 1], keeping {}",
-                    cfg.threshold
-                ),
-            }
-        }
-        if let Some(raw) = get(WINDOW_ENV) {
-            match raw.trim().parse::<usize>() {
-                Ok(w) if (cfg.ngram..=MAX_WINDOW).contains(&w) => cfg.window = w,
-                _ => eprintln!(
-                    "tachyon: {WINDOW_ENV}={raw:?} is not in {}..={MAX_WINDOW}, keeping {}",
-                    cfg.ngram, cfg.window
-                ),
-            }
-        }
-        if let Some(raw) = get(MIN_TOKENS_ENV) {
-            match raw.trim().parse::<u32>() {
-                Ok(m) if (1..=MAX_MIN_TOKENS).contains(&m) => cfg.min_tokens = m,
-                _ => eprintln!(
-                    "tachyon: {MIN_TOKENS_ENV}={raw:?} is not in 1..={MAX_MIN_TOKENS}, keeping {}",
-                    cfg.min_tokens
-                ),
-            }
         }
         if let Some(raw) = get(ESCALATE_ENV).filter(|v| !v.trim().is_empty()) {
             match Escalation::parse(&raw) {
@@ -452,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_switches_and_overrides() {
+    fn environment_switches() {
         let vars = |pairs: &'static [(&'static str, &'static str)]| {
             move |k: &str| {
                 pairs
@@ -468,18 +431,7 @@ mod tests {
         assert!(LoopGuardConfig::from_vars(vars(&[])).enabled);
         assert!(!LoopGuardConfig::from_vars(vars(&[(ENV, "0")])).enabled);
         assert!(LoopGuardConfig::from_vars(vars(&[(ENV, "1")])).enabled);
-        let cfg = LoopGuardConfig::from_vars(vars(&[(THRESHOLD_ENV, "0.75"), (WINDOW_ENV, "512")]));
-        assert_eq!((cfg.threshold, cfg.window), (0.75, 512));
-        let cfg = LoopGuardConfig::from_vars(vars(&[(THRESHOLD_ENV, "1.5"), (WINDOW_ENV, "4")]));
-        assert_eq!((cfg.threshold, cfg.window), (THRESHOLD, WINDOW));
-        let cfg = LoopGuardConfig::from_vars(vars(&[(MIN_TOKENS_ENV, " 1024 ")]));
-        assert_eq!(cfg.min_tokens, 1024);
-        assert_eq!(cfg.json()["min_tokens"], 1024);
-        for bad in ["0", "-5", "1.5", "lots", "", "1048577"] {
-            let get = move |k: &str| (k == MIN_TOKENS_ENV).then(|| bad.to_string());
-            let cfg = LoopGuardConfig::from_vars(get);
-            assert_eq!(cfg.min_tokens, MIN_TOKENS, "{bad:?}");
-        }
+        assert_eq!(LoopGuardConfig::default().json()["min_tokens"], MIN_TOKENS);
     }
 
     /// Offline check over real reasoning: `TACHYON_LOOP_GUARD_SCAN=FILE`

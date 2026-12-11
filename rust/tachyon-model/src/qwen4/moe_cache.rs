@@ -35,9 +35,9 @@
 //! when layer `l + depth` arrives, a miss that is still queued is promoted.
 //!
 //! The default path never touches this module: [`SwitchGlu`] holds a resident
-//! [`QuantLinear`] and only stores `cache: None`. `TACHYON_MOE_CACHE=1` (or a
-//! `TACHYON_MEM_BUDGET`, see [`super::budget`]) swaps the switch to a
-//! zero-expert placeholder and routes through the cache.
+//! [`QuantLinear`] and only stores `cache: None`. `TACHYON_MEM_BUDGET` (see
+//! [`super::budget`]) swaps the switch to a zero-expert placeholder and routes
+//! through the cache.
 //!
 //! [`SwitchGlu`]: super::layers::SwitchGlu
 //! [`QuantLinear`]: super::weights::QuantLinear
@@ -67,7 +67,7 @@ pub const PROJ_UP: usize = 1;
 pub const PROJ_DOWN: usize = 2;
 const PROJS: [usize; 3] = [PROJ_GATE, PROJ_UP, PROJ_DOWN];
 
-/// Bytes one expert cache may hold when `TACHYON_MOE_CACHE_GB` is unset.
+/// Bytes one expert cache holds until [`ExpertCache::set_budget`] sizes it.
 ///
 /// 8.6 GB leaves ~1.6 GB for the dense weights under the 16 GB profile's
 /// ~10.5 GB working set.
@@ -1048,7 +1048,7 @@ pub struct ExpertCache {
     policy: Policy,
     speculate: Speculate,
     /// One-position steps read the arena through the fused kernels
-    /// (`TACHYON_MOE_FUSED=0` keeps them on the union stack).
+    /// (`TACHYON_FUSED=0` keeps them on the union stack).
     fused: bool,
     spec_miss: f32,
     spec_lag: usize,
@@ -1078,28 +1078,11 @@ pub const TRACE_FORCED: u32 = 1 << 31;
 const SETTLE: Duration = Duration::from_millis(5);
 
 impl ExpertCache {
-    /// Cache budget in bytes from `TACHYON_MOE_CACHE_GB` (GB = 1e9), or
-    /// [`DEFAULT_CACHE_BYTES`].
-    pub fn budget_from_env() -> usize {
-        std::env::var("TACHYON_MOE_CACHE_GB")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|g| *g > 0.0)
-            .map(|g| (g * 1e9) as usize)
-            .unwrap_or(DEFAULT_CACHE_BYTES)
-    }
-
-    /// Whether `TACHYON_MOE_CACHE=1` asked for the cached expert path.
-    pub fn enabled_from_env() -> bool {
-        std::env::var("TACHYON_MOE_CACHE")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-    }
-
-    /// Build the cache over the real checkpoint. Every routed expert tensor is
-    /// validated and split into per-expert views; no expert byte is read.
+    /// Build the cache over the real checkpoint with [`DEFAULT_CACHE_BYTES`].
+    /// Every routed expert tensor is validated and split into per-expert
+    /// views; no expert byte is read.
     pub fn from_store(store: &Store, map: &WeightMap, cfg: &Qwen4Config) -> R<Self> {
-        Self::from_store_with_budget(store, map, cfg, Self::budget_from_env())
+        Self::from_store_with_budget(store, map, cfg, DEFAULT_CACHE_BYTES)
     }
 
     pub fn from_store_with_budget(
@@ -1112,15 +1095,11 @@ impl ExpertCache {
         Self::from_layout(layout, budget, SideMode::from_env().unwrap_or(SideMode::Expert))
     }
 
-    /// `TACHYON_MOE_READ_THREADS` / `TACHYON_IO_THREADS` readers (default 8),
+    /// `TACHYON_IO_THREADS` readers (default 8),
     /// `TACHYON_IO_DIRECT=0` for buffered reads, `TACHYON_MOE_PREFETCH_MB`
     /// prefetch cap, plus the policy and speculation knobs.
     pub fn from_layout(layout: ExpertLayout, budget: usize, side_mode: SideMode) -> R<Self> {
-        let threads = std::env::var("TACHYON_MOE_READ_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(IoPool::threads_from_env);
+        let threads = IoPool::threads_from_env();
         let pool = layout.open_pool(CacheMode::from_env(), threads)?;
         let prefetch_cap = std::env::var("TACHYON_MOE_PREFETCH_MB")
             .ok()
@@ -1137,7 +1116,7 @@ impl ExpertCache {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(DEFAULT_SPEC_MISS);
-        let fused = std::env::var("TACHYON_MOE_FUSED").map_or(true, |v| v != "0");
+        let fused = super::fused::enabled();
         let spec_lag = std::env::var("TACHYON_MOE_SPEC_LAG")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -1874,13 +1853,9 @@ impl ExpertCache {
             let m = tachyon_mlx::memory();
             let held = m.active + m.cache + self.prefetch_held();
             // On macOS the process footprint holds MLX's buffers too; it is
-            // the number the kernel pages against. `TACHYON_MEM_GUARD=mlx`
-            // checks MLX bytes only (the footprint still runs 1.5-2.3 GB
-            // above them during a cached prefill).
-            let footprint_guard = std::env::var("TACHYON_MEM_GUARD").map_or(true, |v| v != "mlx");
-            if let Some(footprint) = super::budget::process_footprint()
-                .filter(|&f| footprint_guard && f > limit)
-            {
+            // the number the kernel pages against (it runs 1.5-2.3 GB above
+            // MLX's bytes during a cached prefill).
+            if let Some(footprint) = super::budget::process_footprint().filter(|&f| f > limit) {
                 return Err(Error::InvalidConfig(format!(
                     "fat-free budget exceeded at layer {layer}: process footprint {:.2} GB > {:.2} GB \
                      (MLX active {:.2} + cache {:.2}); lower TACHYON_MAX_CONTEXT / TACHYON_PREFILL_CHUNK \

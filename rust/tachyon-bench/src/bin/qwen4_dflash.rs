@@ -32,9 +32,8 @@
 //! * `--arm NAME:KEY=VAL,KEY=VAL` (repeatable): another DFlash variant per
 //!   prompt, run in the same process right after the plain runs (arm `base`
 //!   is the process environment; `--no-base` drops it). Keys are the round
-//!   policy switches (`TACHYON_DFLASH_WIDTH`, `_ADAPTIVE`, `_COST`, `_CONF`,
-//!   `_GIVEUP`, `_NGRAM`, ...) and the draft's load (`TACHYON_DFLASH_QBITS`,
-//!   `TACHYON_DFLASH_MASK_ROW`). The summary has one line per arm and set.
+//!   policy switches (`TACHYON_DFLASH_WIDTH`, `_ADAPTIVE`, `_COST`,
+//!   `_CONF_CUM`, `_GIVEUP`, ...). The summary has one line per arm and set.
 //! * `TACHYON_PROMPTS_FILE=prompts.json`: more prompts, in
 //!   sets (`--prompts 0` skips the built-in ones); `TACHYON_PROMPTS_FILTER=a,b`
 //!   keeps the file prompts whose name contains one of the substrings.
@@ -51,7 +50,7 @@
 //! (`~/.cache/qwen4-35b-dflash2`), `TACHYON_TOKENS` (192), `TACHYON_ROWS_PAD`
 //! (0; 8 only for the op path: it pads the fused path's
 //! single-row products, so fused verification stops matching a decode step), `TACHYON_DFLASH_WIDTH` (the
-//! draft's block, 8), `TACHYON_DFLASH_PATH` (`walk` | `dp`),
+//! draft's block, 8),
 //! `TACHYON_PREFILL_CHUNK` (256), `TACHYON_SPEC_PLAIN_REPS` (1),
 //! `TACHYON_COST_REPS` (10), `TACHYON_COST_MAX_K` (16),
 //! `TACHYON_BENCH_WIDTHS` (4,8; at most the draft's block), `TACHYON_BENCH_PATHS`
@@ -855,7 +854,7 @@ impl Arm {
     }
 
     fn load(&self) -> DflashLoad {
-        DflashLoad::from_lookup(&|k| self.get(k))
+        DflashLoad::default()
     }
 }
 
@@ -1292,11 +1291,10 @@ fn main() {
     let chunk = env_usize("TACHYON_PREFILL_CHUNK", 256).max(1);
     preflight(&model_dir, &draft_dir);
     println!(
-        "rows_pad={} verify_exact={} width={} path={} arms={:?}",
+        "rows_pad={} verify_exact={} width={} arms={:?}",
         tachyon_model::qwen4::rows::rows_pad(),
         tachyon_model::qwen4::rows::verify_exact(),
         env_usize("TACHYON_DFLASH_WIDTH", 8),
-        std::env::var("TACHYON_DFLASH_PATH").unwrap_or_else(|_| "walk".into()),
         arms.iter().map(|a| a.name.as_str()).collect::<Vec<_>>()
     );
 

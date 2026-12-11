@@ -361,12 +361,8 @@ Status array_from_bytes(
     // MLX's allocator memory (Metal buffers, counted by the wired limit's
     // residency set). A `malloc` buffer wrapped without a copy is ordinary
     // pageable memory: under pressure the OS compresses the weights and the
-    // GPU waits on page-ins. `TACHYON_WEIGHTS_MALLOC=1` keeps the old path.
-    static const bool use_malloc = [] {
-      const char* v = std::getenv("TACHYON_WEIGHTS_MALLOC");
-      return v != nullptr && std::string(v) != "0";
-    }();
-    if (!use_malloc && !bytes.empty()) {
+    // GPU waits on page-ins.
+    if (!bytes.empty()) {
       auto data = mx::allocator::malloc(bytes.size());
       std::memcpy(data.buffer().raw_ptr(), bytes.data(), bytes.size());
       maybe_lock(data.buffer().raw_ptr(), bytes.size());

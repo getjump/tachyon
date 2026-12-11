@@ -74,43 +74,21 @@ const SOURCE: &str = r#"
         }
 "#;
 
-/// Software-pipelined prefill kernel (8 lanes per value row, 12-token blocks),
-/// generated from oMLX's `gated_delta_pipelined` (Apache-2.0,
-/// `omlx/custom_kernels/attention/gated_delta.py`). Same recurrence, different
-/// fp32 summation order of the two 128-wide dots, so not bit-identical to
-/// [`SOURCE`]; opt-in via `TACHYON_GDN_PIPE=1`.
-const PIPE_SOURCE: &str = include_str!("gdn_pipelined.metal");
-const PIPE_HEADER: &str = "#include <metal_stdlib>\nusing namespace metal;\n";
-const PIPE_DB: usize = 16;
-/// Below this many tokens the launch is decode-like; keep the generic kernel.
-const PIPE_MIN_T: usize = 16;
-
 /// Packed kernel (4 lanes per value row), see `gdn_packed.metal`. Bit-exactness
-/// vs [`SOURCE`] is checked by `packed_vs_generic_bit_exact`.
+/// vs [`SOURCE`] is checked by `packed_vs_generic_bit_exact`; the generic
+/// kernel runs the shapes the packed one does not take.
 const PACKED_SOURCE: &str = include_str!("gdn_packed.metal");
 const PACKED_ROWS: usize = 8;
 
-/// The packed kernel is bit-exact with the generic one and on by default;
-/// `TACHYON_GDN_PACKED=0` falls back to the generic kernel.
-fn use_packed() -> bool {
-    !std::env::var("TACHYON_GDN_PACKED").is_ok_and(|v| v == "0")
-}
-
-fn use_pipe() -> bool {
-    std::env::var("TACHYON_GDN_PIPE").is_ok_and(|v| v == "1")
-}
-
 /// The Metal kernel on Metal; elsewhere (CUDA, CPU) MLX's own
-/// `fast::gated_delta_update`, which has a CUDA kernel. `TACHYON_GDN_CORE=1`
-/// selects the MLX op on Metal too, for A/B and parity.
+/// `fast::gated_delta_update`, which has a CUDA kernel.
 pub(crate) struct GdnKernel {
     kernel: Option<MetalKernel>,
-    pipe: Option<MetalKernel>,
     packed: Option<MetalKernel>,
 }
 
 fn use_core_op() -> bool {
-    !tachyon_mlx::metal_available() || std::env::var("TACHYON_GDN_CORE").is_ok_and(|v| v == "1")
+    !tachyon_mlx::metal_available()
 }
 
 /// Whether the recurrence runs the Metal kernels (generic or packed, one set
@@ -121,14 +99,10 @@ pub(crate) fn metal_recurrence() -> bool {
 
 impl GdnKernel {
     pub fn new() -> Result<Self, Error> {
-        Self::build_with(use_pipe(), use_packed())
+        Self::build_with(true)
     }
 
-    fn build(pipelined: bool) -> Result<Self, Error> {
-        Self::build_with(pipelined, false)
-    }
-
-    fn build_with(pipelined: bool, packed: bool) -> Result<Self, Error> {
+    fn build_with(packed: bool) -> Result<Self, Error> {
         let kernel = if use_core_op() {
             None
         } else {
@@ -143,22 +117,6 @@ impl GdnKernel {
                 SOURCE,
                 &options,
             )?)
-        };
-        let pipe = if kernel.is_some() && pipelined {
-            let options = MetalKernelOptions {
-                header: PIPE_HEADER.to_owned(),
-                math_mode: MathMode::Fast,
-                ..MetalKernelOptions::default()
-            };
-            Some(tachyon_mlx::metal_kernel(
-                "gated_delta_pipelined",
-                &["q", "k", "v", "g", "beta", "state_in", "T"],
-                &["y", "state_out"],
-                PIPE_SOURCE,
-                &options,
-            )?)
-        } else {
-            None
         };
         let packed = if kernel.is_some() && packed {
             let options = MetalKernelOptions {
@@ -175,7 +133,7 @@ impl GdnKernel {
         } else {
             None
         };
-        let this = Self { kernel, pipe, packed };
+        let this = Self { kernel, packed };
         this.warm()?;
         Ok(this)
     }
@@ -192,17 +150,6 @@ impl GdnKernel {
         let state = MlxArray::zeros(&[b, hv, dv, dk], DType::F32)?;
         let (y, st) = self.forward(&q, &k, &v, &g, &beta, &state, b, s, hk, hv, dk, dv)?;
         tachyon_mlx::eval(&[y, st])?;
-        if self.pipe.is_some() {
-            let (b, s) = (1, PIPE_MIN_T);
-            let q = MlxArray::zeros(&[b, s, hk, dk], DType::BF16)?;
-            let k = MlxArray::zeros(&[b, s, hk, dk], DType::BF16)?;
-            let v = MlxArray::zeros(&[b, s, hv, dv], DType::BF16)?;
-            let g = MlxArray::zeros(&[b, s, hv], DType::F32)?;
-            let beta = MlxArray::zeros(&[b, s, hv], DType::BF16)?;
-            let state = MlxArray::zeros(&[b, hv, dv, dk], DType::F32)?;
-            let (y, st) = self.forward(&q, &k, &v, &g, &beta, &state, b, s, hk, hv, dk, dv)?;
-            tachyon_mlx::eval(&[y, st])?;
-        }
         Ok(())
     }
 
@@ -228,43 +175,6 @@ impl GdnKernel {
         };
         let t = MlxArray::from_bytes(&[], DType::I32, &(s as i32).to_le_bytes())?;
         let dtype = dtype_of_name(&q.dtype())?;
-        if let Some(pipe) = &self.pipe
-            && s >= PIPE_MIN_T
-            && dk == 128
-            && dv % PIPE_DB == 0
-            && hk > 0
-            && hv % hk == 0
-            && k.dtype() == q.dtype()
-            && v.dtype() == q.dtype()
-        {
-            let outputs = [
-                MetalOutput {
-                    shape: vec![b, s, hv, dv],
-                    dtype,
-                },
-                MetalOutput {
-                    shape: vec![b, hv, dv, dk],
-                    dtype: DType::F32,
-                },
-            ];
-            let template = [
-                ("InT", TemplateArg::DType(dtype)),
-                ("Dk", TemplateArg::Int(dk as i32)),
-                ("Dv", TemplateArg::Int(dv as i32)),
-                ("Hk", TemplateArg::Int(hk as i32)),
-                ("Hv", TemplateArg::Int(hv as i32)),
-            ];
-            let out = pipe.apply(
-                &[q, k, v, g, beta, state, &t],
-                &outputs,
-                [(8 * dv) as i32, hv as i32, b as i32],
-                [(8 * PIPE_DB) as i32, 1, 1],
-                &template,
-                None,
-                false,
-            )?;
-            return Ok((out[0].try_clone()?, out[1].try_clone()?));
-        }
         if let Some(packed) = &self.packed
             && dk == 128
             && dv % PACKED_ROWS == 0
@@ -400,37 +310,12 @@ mod tests {
         (abs, rel, exact)
     }
 
-    /// Old generic kernel vs the pipelined one on the real shapes and dtypes.
-    /// Reports max abs/rel diff and whether y and state_out are bit-identical.
-    #[test]
-    fn pipelined_vs_generic_numerics() {
-        let old = GdnKernel::build(false).unwrap();
-        let new = GdnKernel::build(true).unwrap();
-        let (hk, hv, dk, dv) = (16, 32, 128, 128);
-        for t in [1usize, 2, 255, 256, 1024, 2048] {
-            let (q, k, v, g, beta, state) = real_inputs(t, 100 + t as u32);
-            let (y0, s0) = old
-                .forward(&q, &k, &v, &g, &beta, &state, 1, t, hk, hv, dk, dv)
-                .unwrap();
-            let (y1, s1) = new
-                .forward(&q, &k, &v, &g, &beta, &state, 1, t, hk, hv, dk, dv)
-                .unwrap();
-            let (ya, yr, ye) = diff(&y0, &y1);
-            let (sa, sr, se) = diff(&s0, &s1);
-            eprintln!(
-                "T={t}: y abs {ya:e} rel {yr:e} exact {ye}; state abs {sa:e} rel {sr:e} exact {se}"
-            );
-            // Not bit-identical by construction (summation order). Bound it.
-            assert!(sa < 1e-3 && ya < 1e-2, "T={t} y {ya} state {sa}");
-        }
-    }
-
     /// The mlx-lm packed layout with explicit fma against the generic kernel:
     /// y and state_out must be bit-identical.
     #[test]
     fn packed_vs_generic_bit_exact() {
-        let old = GdnKernel::build_with(false, false).unwrap();
-        let new = GdnKernel::build_with(false, true).unwrap();
+        let old = GdnKernel::build_with(false).unwrap();
+        let new = GdnKernel::build_with(true).unwrap();
         let (hk, hv, dk, dv) = (16, 32, 128, 128);
         for t in [1usize, 7, 64, 257, 2048] {
             let (q, k, v, g, beta, state) = real_inputs(t, 300 + t as u32);
@@ -452,14 +337,13 @@ mod tests {
     #[test]
     #[ignore]
     fn gdn_kernel_bench() {
-        let generic = GdnKernel::build_with(false, false).unwrap();
-        let packed = GdnKernel::build_with(false, true).unwrap();
-        let pipe = GdnKernel::build_with(true, false).unwrap();
+        let generic = GdnKernel::build_with(false).unwrap();
+        let packed = GdnKernel::build_with(true).unwrap();
         let (hk, hv, dk, dv) = (16, 32, 128, 128);
         for t in [1usize, 256, 1024, 2048] {
             let (q, k, v, g, beta, state) = real_inputs(t, 7);
             let mut res = Vec::new();
-            for kern in [&generic, &packed, &pipe] {
+            for kern in [&generic, &packed] {
                 let run = |n: usize| {
                     let t0 = std::time::Instant::now();
                     for _ in 0..n {
@@ -478,8 +362,8 @@ mod tests {
                 res.push(best);
             }
             eprintln!(
-                "BENCH T={t}: generic {:.3} ms, packed {:.3} ms ({:.2}x), pipelined {:.3} ms ({:.2}x)",
-                res[0], res[1], res[0] / res[1], res[2], res[0] / res[2]
+                "BENCH T={t}: generic {:.3} ms, packed {:.3} ms ({:.2}x)",
+                res[0], res[1], res[0] / res[1]
             );
         }
     }

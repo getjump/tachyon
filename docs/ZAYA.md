@@ -89,12 +89,12 @@ fewer kernels.
 
   The kernels round to bf16 where the MLX graph does and follow MLX 0.32.5's
   RMSNorm, softmax and RoPE arithmetic. The compiled decode step goes from 106
-  to 23 primitives per layer. `TACHYON_ZAYA_FUSED=0` keeps the MLX ops.
+  to 23 primitives per layer. `TACHYON_FUSED=0` keeps the MLX ops.
   `fused::Kernels::new` returns `None` for any other shape, and that model
   runs on MLX ops.
 - For 2 to 32 rows, the routed experts run on a kernel that reads each
-  expert's weights once for all rows routed to it (`TACHYON_ZAYA_GATHER=0`
-  turns it off). Its output bits equal MLX `gather_qmm`; it is checked against
+  expert's weights once for all rows routed to it (`TACHYON_FUSED=0` turns
+  it off). Its output bits equal MLX `gather_qmm`; it is checked against
   MLX on first use and turns itself off on a mismatch. Past 32 rows (from 16
   with the kernel off), MLX runs the experts on rows sorted by expert.
 

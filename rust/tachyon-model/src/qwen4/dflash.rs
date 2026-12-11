@@ -340,7 +340,7 @@ pub fn capture_aux<T>(layers: &[usize], f: impl FnOnce() -> R<T>) -> R<(T, MlxAr
 // ---------------------------------------------------------------------------
 // Weights.
 
-/// A bf16 projection, or its 4-bit affine copy (`TACHYON_DFLASH_BITS=4`).
+/// A bf16 projection, or its affine copy ([`DflashLoad::bits`]).
 enum Lin {
     /// `W.T` as a view: `x @ W.T`.
     Dense(MlxArray),
@@ -742,7 +742,7 @@ pub struct Dflash {
     norm: MlxArray,
     selector: Selector,
     /// The mask token's input row `[1, 1, hidden]` in place of the target's
-    /// token table row (`TACHYON_DFLASH_MASK_ROW`).
+    /// token table row ([`DflashLoad::mask_row`]).
     mask_row: Option<MlxArray>,
 }
 
@@ -756,35 +756,11 @@ pub struct DflashLoad {
     pub mask_row: Option<std::path::PathBuf>,
 }
 
-impl DflashLoad {
-    /// `TACHYON_DFLASH_QBITS` (else `TACHYON_DFLASH_BITS`), below 16, and
-    /// `TACHYON_DFLASH_MASK_ROW`.
-    pub fn from_env() -> Self {
-        Self::from_lookup(&|k| std::env::var(k).ok())
-    }
-
-    /// [`Self::from_env`] over a lookup, so a bench can load variants in one
-    /// process.
-    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
-        let bits = get("TACHYON_DFLASH_QBITS")
-            .or_else(|| get("TACHYON_DFLASH_BITS"))
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .filter(|&b| b < 16);
-        let mask_row = get("TACHYON_DFLASH_MASK_ROW")
-            .filter(|v| !v.trim().is_empty())
-            .map(std::path::PathBuf::from);
-        Self { bits, mask_row }
-    }
-}
-
 impl Dflash {
     /// Load the draft in `dir` (`config.json` + `model.safetensors`) for
-    /// `target`, as [`DflashLoad::from_env`] says: `TACHYON_DFLASH_QBITS=8`
-    /// or `4` quantizes its projections to affine groups of 64 (the
-    /// codebooks stay bf16), `TACHYON_DFLASH_MASK_ROW=<file>` replaces the
-    /// mask token's row.
+    /// `target` in bf16 with the table's mask row.
     pub fn load(dir: impl AsRef<Path>, target: impl Into<TargetDims>) -> R<Self> {
-        Self::load_with(dir, target, &DflashLoad::from_env())
+        Self::load_with(dir, target, &DflashLoad::default())
     }
 
     /// [`Self::load`] with explicit options.
@@ -1005,10 +981,7 @@ impl Dflash {
         let candidates: Vec<Vec<u32>> = (0..slots)
             .map(|e| ids[e * k..(e + 1) * k].iter().map(|&v| v as u32).collect())
             .collect();
-        let picks = match path_mode() {
-            PathMode::Walk => walk_path(&scores, slots, k),
-            PathMode::Dp => dp_path(&scores, slots, k),
-        };
+        let picks = walk_path(&scores, slots, k);
         let tokens = picks
             .iter()
             .enumerate()
@@ -1035,8 +1008,8 @@ impl Dflash {
 
 /// Per slot, the softmax probability of the picked candidate among the slot's
 /// top-k candidates, given the previous slot's pick: `scores` is
-/// `[slots][k (previous pick)][k]` as in [`walk_path`]. A confidence cut
-/// (`TACHYON_DFLASH_CONF`, Strata `--draft-conf`) reads it.
+/// `[slots][k (previous pick)][k]` as in [`walk_path`]. The confidence cuts
+/// of the DFlash round policy read it.
 pub fn pick_confidence(scores: &[f32], picks: &[usize], slots: usize, k: usize) -> Vec<f32> {
     let mut prev = 0usize;
     (0..slots)
@@ -1067,23 +1040,6 @@ fn read_mask_row(path: &Path, hidden: usize) -> R<MlxArray> {
 }
 
 /// How the proposal path is chosen from the transition scores.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathMode {
-    /// SGLang's greedy walk: the first slot's best candidate, then each
-    /// slot's best successor of the previous pick (A4 below).
-    Walk,
-    /// The path of the largest total score (Viterbi), `TACHYON_DFLASH_PATH=dp`.
-    Dp,
-}
-
-fn path_mode() -> PathMode {
-    static MODE: std::sync::OnceLock<PathMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("TACHYON_DFLASH_PATH").as_deref() {
-        Ok("dp") => PathMode::Dp,
-        _ => PathMode::Walk,
-    })
-}
-
 fn argmax_f32(row: &[f32]) -> usize {
     let mut best = 0;
     for (i, &v) in row.iter().enumerate() {

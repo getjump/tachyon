@@ -187,19 +187,6 @@ impl GatedDeltaNet {
         x: &MlxArray,
         st: &mut GdnState,
     ) -> R<MlxArray> {
-        self.forward_fused_with(fused, x, st, super::fused::gdn_decode_enabled())
-    }
-
-    /// [`Self::forward_fused`] with the conv, recurrence and out-norm as one
-    /// dispatch ([`Fused::gdn_decode`]) when `one_dispatch` and the layer
-    /// allows it, else as three; the bits are the same.
-    pub(crate) fn forward_fused_with(
-        &self,
-        fused: &Fused,
-        x: &MlxArray,
-        st: &mut GdnState,
-        one_dispatch: bool,
-    ) -> R<MlxArray> {
         let conv_state = match st.conv.take() {
             Some(state) => state,
             None => MlxArray::zeros(&[1, self.conv_kernel - 1, self.conv_dim], dtype_of(x)?)?,
@@ -209,12 +196,6 @@ impl GatedDeltaNet {
             None => MlxArray::zeros(&[1, self.n_v, self.dv, self.dk], DType::F32)?,
         };
         let proj = fused.gdn_proj(self, x)?;
-        if one_dispatch && super::fused::gdn_decode_supported(self) && state.dtype() == "float32" {
-            let step = fused.gdn_decode(self, &proj, &conv_state, &state)?;
-            st.conv = Some(step.conv);
-            st.recurrent = Some(step.state);
-            return self.out_proj.forward(&step.out);
-        }
         let pre = fused.gdn_pre(self, &proj, &conv_state)?;
         st.conv = Some(pre.conv);
         let (out, state) = super::gdn::with_shared(|kernel| {
@@ -440,15 +421,9 @@ impl GatedDeltaNet {
     }
 }
 
-/// Chunk size for the `TACHYON_WY` substitute (default 32).
+/// Chunk size of the WY substitute.
 fn wy_chunk() -> usize {
-    static C: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("TACHYON_WY_CHUNK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(32)
-    });
-    *C
+    32
 }
 
 /// `compute_g` = `exp(-exp(A_log) * softplus(a + dt_bias))`.
@@ -835,7 +810,7 @@ pub struct SwitchGlu {
     pub down: SwitchLinear,
     /// Lazily concatenated gate/up weights for [`super::moe::GateUpFusion::Fused`].
     pub(crate) fused: OnceCell<super::moe::FusedGateUp>,
-    /// `TACHYON_MOE_CACHE=1`: `gate`/`up`/`down` are zero-expert placeholders
+    /// `TACHYON_MEM_BUDGET`: `gate`/`up`/`down` are zero-expert placeholders
     /// and every routed gather goes through this hot-set cache.
     pub(crate) cache: Option<CachedExperts>,
 }
@@ -949,9 +924,9 @@ impl SwitchGlu {
         }
         // The reference passes `sorted_indices=True` whenever it sorts; that
         // selects MLX's MMA gather (`gather_qmm_rhs`) above 4 * experts rows.
-        // `TACHYON_SORTED_QMM=0` restores the per-row gather.
+
         let sorted_qmm =
-            sorted.is_some() && std::env::var("TACHYON_SORTED_QMM").map_or(true, |v| v != "0");
+            sorted.is_some();
         let down = if let Some(cached) = &self.cache {
             // One host read of the router ids per layer; the union of experts
             // that run is stacked and the resident kernels run over it
@@ -1006,8 +981,7 @@ pub struct Moe {
     pub switch: SwitchGlu,
     pub shared: Mlp,
     pub shared_gate: QuantLinear,
-    /// Routing flags: the reference rule (sort at 64 routed rows) unless
-    /// `TACHYON_SORT_ROWS=0`.
+    /// Routing flags: the reference rule (sort at 64 routed rows).
     pub cfg: MoeConfig,
 }
 
@@ -1025,13 +999,11 @@ impl Moe {
             cfg: {
                 // mlx_lm sorts routed rows by expert at `indices.size >= 64`;
                 // matching it is both the long-prompt reference and 4.8x
-                // faster MoE prefill at 1024 rows. `TACHYON_SORT_ROWS=0`
-                // keeps the unsorted path.
-                let mut cfg = MoeConfig::default();
-                if std::env::var("TACHYON_SORT_ROWS").map_or(true, |v| v != "0") {
-                    cfg.sort_policy = SortPolicy::WhenBatchAtLeast64;
+                // faster MoE prefill at 1024 rows.
+                MoeConfig {
+                    sort_policy: SortPolicy::WhenBatchAtLeast64,
+                    ..MoeConfig::default()
                 }
-                cfg
             },
         })
     }

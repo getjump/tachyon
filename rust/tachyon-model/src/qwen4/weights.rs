@@ -27,7 +27,7 @@ pub type R<T> = Result<T, Error>;
 pub struct Loader<'a> {
     store: &'a Store,
     map: &'a WeightMap,
-    /// `TACHYON_MOE_CACHE=1`: routed experts live in the cache, not here.
+    /// `TACHYON_MEM_BUDGET`: routed experts live in the cache, not here.
     moe_cache: Option<Rc<RefCell<ExpertCache>>>,
     /// Serve large tensors as no-copy views over the shard mappings.
     mmap: bool,

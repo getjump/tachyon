@@ -19,7 +19,7 @@
 //! kernels, erf as MLX's). Matvec and reduction orders differ from MLX's, so
 //! f32 sums can differ in the last bit and an occasional bf16 value by one
 //! unit; `fused_matches_reference_path` measures it and the torch parity
-//! test is the arbiter. `TACHYON_ZAYA_FUSED=0` keeps the MLX path.
+//! test is the arbiter. `TACHYON_FUSED=0` keeps the MLX path.
 //!
 //! Inputs must be row-contiguous, and a lazy array's layout is only known
 //! once it is evaluated (the launch check sees unevaluated flags). So the
@@ -621,11 +621,11 @@ fn params(words: &[[u8; 4]]) -> Vec<u8> {
 }
 
 impl Kernels {
-    /// `None` when `TACHYON_ZAYA_FUSED=0` or the shape is not one these
+    /// `None` when `TACHYON_FUSED=0` or the shape is not one these
     /// kernels take (they assume the shipped layout: head = conv group,
     /// value halves of one head each, router hidden 256).
     pub fn new(cfg: &ZayaConfig) -> R<Option<Self>> {
-        if std::env::var("TACHYON_ZAYA_FUSED").is_ok_and(|v| v == "0") {
+        if !crate::fused_enabled() {
             return Ok(None);
         }
         let (h, kv, d) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);

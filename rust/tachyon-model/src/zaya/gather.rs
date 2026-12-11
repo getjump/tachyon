@@ -14,7 +14,7 @@
 //! the block stays in L1, and each output element is the same chain of
 //! `qdot` partials and the same `simd_sum` as MLX's, so the bits match
 //! (checked against MLX on first use; a mismatch turns the path off).
-//! `TACHYON_ZAYA_GATHER=0` turns it off as well.
+//! `TACHYON_FUSED=0` turns it off as well.
 
 use std::cell::{Cell, OnceCell};
 
@@ -225,7 +225,7 @@ pub fn available() -> bool {
     }
     KERNELS.with(|cell| {
         cell.get_or_init(|| {
-            if std::env::var("TACHYON_ZAYA_GATHER").is_ok_and(|v| v == "0") {
+            if !crate::fused_enabled() {
                 return None;
             }
             let kernels = compile().ok()?;
@@ -352,9 +352,6 @@ mod tests {
     /// at the model's own shapes.
     #[test]
     fn matches_mlx_gather_bits_at_model_shapes() {
-        if std::env::var("TACHYON_ZAYA_GATHER").is_ok_and(|v| v == "0") {
-            return;
-        }
         let kernels = compile().unwrap();
         let (e, k) = (16usize, 2048usize);
         for &(n, bits) in &[(4096usize, 8), (2048, 8), (4096, 4)] {

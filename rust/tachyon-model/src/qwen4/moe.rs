@@ -600,13 +600,12 @@ mod tests {
             unsorted.to_vec_f32().expect("unsorted"),
             sorted.to_vec_f32().expect("sorted"),
         );
-        // With the sorted gather on (the default, `TACHYON_SORTED_QMM`), MLX may
-        // switch to its MMA kernel, whose summation order differs; a row put
-        // back in the wrong place would differ by the whole activation, so a
-        // bound far below the output scale still checks the permutation.
-        let exact = std::env::var("TACHYON_SORTED_QMM").is_ok_and(|v| v == "0");
+        // The sorted gather lets MLX switch to its MMA kernel, whose summation
+        // order differs; a row put back in the wrong place would differ by the
+        // whole activation, so a bound far below the output scale still
+        // checks the permutation.
         let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let bound = if exact { 0.0 } else { 1e-3 * scale };
+        let bound = 1e-3 * scale;
         let diff = max_abs_diff(&want, &got);
         assert!(diff <= bound, "sorted rows are put back: {diff} > {bound}");
 
