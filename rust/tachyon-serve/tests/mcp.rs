@@ -320,7 +320,14 @@ fn safetensors(path: &PathBuf, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
 }
 
 fn checkpoint() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tachyon-mcp-ckpt-{}", std::process::id()));
+    // One directory per call: the tests run on parallel threads of one process,
+    // and a shared file could be read while another test rewrites it.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "tachyon-mcp-ckpt-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let pack = |q: [u32; 8]| {
         q.iter()
