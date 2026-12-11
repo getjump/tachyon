@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use tachyon_core::Error;
 
 use crate::device::{Act, ConvShape, ExpertBank};
-use crate::kernels::{Attention, Gdn, Linear, QuantWeights, Weights};
+use crate::kernels::{Attention, Gdn, Linear, LinearJob, QuantWeights, Weights};
 use crate::weights::load_f32;
 
 const SERIAL_WORK: usize = 1 << 15;
@@ -23,14 +23,6 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         }
     }
     acc.iter().sum::<f32>() + tail
-}
-
-fn chunk_len(items: usize, work: usize) -> usize {
-    if work < SERIAL_WORK {
-        return items.max(1);
-    }
-    let threads = rayon::current_num_threads().max(1);
-    (items / (threads * 4)).max(8)
 }
 
 #[inline]
@@ -92,48 +84,109 @@ fn q4_row_dot(q: &QuantWeights, k: usize, n: usize, x: &[f32], xsum: &[f32]) -> 
 
 /// `y[r] = W x[r]`: `x: [rows, w.cols]`, `y: [rows, w.rows]`.
 pub fn linear(w: &Linear, x: &[f32], rows: usize, y: &mut [f32]) {
-    let (n, k) = (w.rows, w.cols);
-    assert_eq!(x.len(), rows * k, "linear input");
-    assert_eq!(y.len(), rows * n, "linear output");
-    let chunk = chunk_len(n, n * k * rows);
+    linears(&mut [LinearJob { w, x, rows, y }]);
+}
 
-    if rows == 1
-        && let Weights::Quantized(q) = &w.weights
-        && q.bits == 4
-        && q.group.is_multiple_of(8)
-    {
-        let xsum: Vec<f32> = x.chunks_exact(q.group).map(|g| g.iter().sum()).collect();
-        let run = |(ci, out): (usize, &mut [f32])| {
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = q4_row_dot(q, k, ci * chunk + i, x, &xsum);
-            }
-        };
-        if chunk >= n {
-            run((0, y));
-        } else {
-            y.par_chunks_mut(chunk).enumerate().for_each(run);
+/// Independent linears in one parallel region (see [`schedule`]); each
+/// output is computed exactly as [`linear`] computes it alone.
+pub fn linears(jobs: &mut [LinearJob<'_>]) {
+    schedule(jobs, q4_sums, |w, x, rows, sums, first, out| {
+        weight_rows(w, x, rows, sums.as_deref(), first, out)
+    });
+}
+
+/// Group sums of a one-row input to a 4-bit linear, for [`q4_row_dot`].
+fn q4_sums(w: &Linear, x: &[f32], rows: usize) -> Option<Vec<f32>> {
+    match &w.weights {
+        Weights::Quantized(q) if rows == 1 && q.bits == 4 && q.group.is_multiple_of(8) => {
+            Some(x.chunks_exact(q.group).map(|g| g.iter().sum()).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Outputs of weight rows `first..` for every input row, transposed:
+/// `out: [n, rows]`.
+pub(crate) fn weight_rows(
+    w: &Linear,
+    x: &[f32],
+    rows: usize,
+    sums: Option<&[f32]>,
+    first: usize,
+    out: &mut [f32],
+) {
+    let k = w.cols;
+    if let (Some(xsum), Weights::Quantized(q)) = (sums, &w.weights) {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = q4_row_dot(q, k, first + i, x, xsum);
         }
         return;
     }
-
-    let mut yt = vec![0f32; n * rows];
-    let run = |(ci, out): (usize, &mut [f32])| {
-        let mut wrow = vec![0f32; k];
-        for (i, o) in out.chunks_mut(rows).enumerate() {
-            dequant_row(w, ci * chunk + i, &mut wrow);
-            for (r, v) in o.iter_mut().enumerate() {
-                *v = dot(&wrow, &x[r * k..(r + 1) * k]);
-            }
+    let mut wrow = vec![0f32; k];
+    for (i, o) in out.chunks_mut(rows).enumerate() {
+        dequant_row(w, first + i, &mut wrow);
+        for (r, v) in o.iter_mut().enumerate() {
+            *v = dot(&wrow, &x[r * k..(r + 1) * k]);
         }
-    };
-    if chunk >= n {
-        run((0, &mut yt));
-    } else {
-        yt.par_chunks_mut(chunk * rows).enumerate().for_each(run);
     }
-    for (i, col) in yt.chunks_exact(rows).enumerate() {
-        for (r, v) in col.iter().enumerate() {
-            y[r * n + i] = *v;
+}
+
+/// Run `jobs` as one parallel region: the output rows of every job are cut
+/// into chunks and all chunks go to rayon together, so the many small linears
+/// of a MoE step pay for one fork-join, not one each. `prep` runs once per
+/// job (to sum or quantize its input); `fill(w, x, rows, prep, first, out)`
+/// writes the outputs of weight rows `first..` transposed, `out: [n, rows]`.
+pub fn schedule<P: Sync>(
+    jobs: &mut [LinearJob<'_>],
+    prep: impl Fn(&Linear, &[f32], usize) -> P + Sync,
+    fill: impl Fn(&Linear, &[f32], usize, &P, usize, &mut [f32]) + Sync,
+) {
+    for j in jobs.iter() {
+        assert_eq!(j.x.len(), j.rows * j.w.cols, "linear input");
+        assert_eq!(j.y.len(), j.rows * j.w.rows, "linear output");
+    }
+    let meta: Vec<(&Linear, &[f32], usize)> = jobs.iter().map(|j| (j.w, j.x, j.rows)).collect();
+    let preps: Vec<P> = meta.iter().map(|&(w, x, rows)| prep(w, x, rows)).collect();
+    let work: usize = meta.iter().map(|(w, _, rows)| w.rows * w.cols * rows).sum();
+    let threads = rayon::current_num_threads().max(1);
+    let target = (work / (threads * 4)).max(SERIAL_WORK);
+    let mut temps: Vec<Vec<f32>> = meta
+        .iter()
+        .map(|(w, _, rows)| {
+            if *rows > 1 {
+                vec![0f32; rows * w.rows]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut items: Vec<(usize, usize, &mut [f32])> = Vec::new();
+    for (ji, (job, temp)) in jobs.iter_mut().zip(temps.iter_mut()).enumerate() {
+        let (w, _, rows) = meta[ji];
+        let out: &mut [f32] = if rows > 1 { temp } else { &mut *job.y };
+        let per_row = (w.cols * rows).max(1);
+        let chunk = (target / per_row).clamp(8, w.rows.max(8));
+        for (ci, c) in out.chunks_mut(chunk * rows).enumerate() {
+            items.push((ji, ci * chunk, c));
+        }
+    }
+    let run = |(ji, first, out): (usize, usize, &mut [f32])| {
+        let (w, x, rows) = meta[ji];
+        fill(w, x, rows, &preps[ji], first, out);
+    };
+    if work < SERIAL_WORK || items.len() == 1 {
+        items.into_iter().for_each(run);
+    } else {
+        items.into_par_iter().for_each(run);
+    }
+    for (job, temp) in jobs.iter_mut().zip(&temps) {
+        if job.rows > 1 {
+            let n = job.w.rows;
+            for (i, col) in temp.chunks_exact(job.rows).enumerate() {
+                for (r, v) in col.iter().enumerate() {
+                    job.y[r * n + i] = *v;
+                }
+            }
         }
     }
 }
@@ -511,24 +564,34 @@ pub fn ple_gate(
 }
 
 /// The routed experts (see [`crate::Device::moe`]): routing on the host,
-/// then each chosen expert once over the rows that chose it, through
-/// `linear`.
+/// then each chosen expert once over the rows that chose it. The gate and up
+/// linears of all chosen experts go to `linears` as one batch, then their
+/// down linears as another.
 pub fn moe(
     bank: &ExpertBank,
     x: &[f32],
     rows: usize,
-    linear: impl Fn(&Linear, &[f32], usize) -> Result<Vec<f32>, Error>,
+    linears: impl Fn(&mut [LinearJob<'_>]) -> Result<(), Error>,
 ) -> Result<Vec<f32>, Error> {
     let (ne, d, top) = (bank.experts(), bank.hidden(), bank.top_k);
     assert_eq!(x.len(), rows * d, "moe input");
+    let mut logits = vec![0f32; rows * ne];
+    let route = |(i, l): (usize, &mut f32)| {
+        let (r, e) = (i / ne, i % ne);
+        *l = dot(&bank.router[e * d..(e + 1) * d], &x[r * d..(r + 1) * d]);
+    };
+    if rows * ne * d < SERIAL_WORK {
+        logits.iter_mut().enumerate().for_each(route);
+    } else {
+        logits
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(16)
+            .for_each(route);
+    }
     let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
-    let mut logits = vec![0f32; ne];
     let mut order: Vec<usize> = (0..ne).collect();
-    for r in 0..rows {
-        let xr = &x[r * d..(r + 1) * d];
-        for (e, l) in logits.iter_mut().enumerate() {
-            *l = dot(&bank.router[e * d..(e + 1) * d], xr);
-        }
+    for (r, logits) in logits.chunks_exact(ne).enumerate() {
         order.sort_by(|&i, &j| logits[j].total_cmp(&logits[i]).then(i.cmp(&j)));
         let max = logits[order[0]];
         let sum: f32 = order[..top].iter().map(|&e| (logits[e] - max).exp()).sum();
@@ -536,20 +599,68 @@ pub fn moe(
             groups[e].push((r, (logits[e] - max).exp() / sum));
         }
     }
+    let active: Vec<(usize, &[(usize, f32)])> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(e, m)| (e, m.as_slice()))
+        .collect();
+    let inputs: Vec<Vec<f32>> = active
+        .iter()
+        .map(|(_, members)| {
+            let mut xe = Vec::with_capacity(members.len() * d);
+            for &(r, _) in *members {
+                xe.extend_from_slice(&x[r * d..(r + 1) * d]);
+            }
+            xe
+        })
+        .collect();
+    let shape = |w: &[Linear], (e, m): &(usize, &[(usize, f32)])| vec![0f32; m.len() * w[*e].rows];
+    let mut gates: Vec<Vec<f32>> = active.iter().map(|a| shape(&bank.gate, a)).collect();
+    let mut mids: Vec<Vec<f32>> = active.iter().map(|a| shape(&bank.up, a)).collect();
+    let mut jobs = Vec::with_capacity(2 * active.len());
+    for (((e, m), xe), (g, u)) in active
+        .iter()
+        .zip(&inputs)
+        .zip(gates.iter_mut().zip(mids.iter_mut()))
+    {
+        jobs.push(LinearJob {
+            w: &bank.gate[*e],
+            x: xe,
+            rows: m.len(),
+            y: g,
+        });
+        jobs.push(LinearJob {
+            w: &bank.up[*e],
+            x: xe,
+            rows: m.len(),
+            y: u,
+        });
+    }
+    linears(&mut jobs)?;
+    drop(jobs);
+    for (mid, gate) in mids.iter_mut().zip(&gates) {
+        mul_act(mid, gate, Act::Silu);
+    }
+    let mut outs: Vec<Vec<f32>> = active
+        .iter()
+        .map(|(_, m)| vec![0f32; m.len() * d])
+        .collect();
+    let mut jobs: Vec<LinearJob<'_>> = active
+        .iter()
+        .zip(&mids)
+        .zip(outs.iter_mut())
+        .map(|(((e, m), mid), y)| LinearJob {
+            w: &bank.down[*e],
+            x: mid,
+            rows: m.len(),
+            y,
+        })
+        .collect();
+    linears(&mut jobs)?;
+    drop(jobs);
     let mut acc = vec![0f32; rows * d];
-    for (e, members) in groups.iter().enumerate() {
-        if members.is_empty() {
-            continue;
-        }
-        let n = members.len();
-        let mut xe = Vec::with_capacity(n * d);
-        for &(r, _) in members {
-            xe.extend_from_slice(&x[r * d..(r + 1) * d]);
-        }
-        let gate = linear(&bank.gate[e], &xe, n)?;
-        let mut mid = linear(&bank.up[e], &xe, n)?;
-        mul_act(&mut mid, &gate, Act::Silu);
-        let ye = linear(&bank.down[e], &mid, n)?;
+    for ((_, members), ye) in active.iter().zip(&outs) {
         for (i, &(r, w)) in members.iter().enumerate() {
             for (o, v) in acc[r * d..(r + 1) * d]
                 .iter_mut()

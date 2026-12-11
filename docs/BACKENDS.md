@@ -11,7 +11,7 @@ sampling, stop sequences and cancellation.
 |---|---|---|---|
 | Graph | `tachyon_engine::worker::DecodeGraph` (+ `tachyon_serve::Introspect`) | `mlx` (`ModelGraph`), `torch` (`TorchGraph`), `portable` (`PortableGraph`) | on the device |
 | Device | `tachyon_portable::Device` | `Host` (the CPU); GPU backends | on the device; the logits are read back once per step |
-| Kernel | `tachyon_portable::Kernels` | `cpu` (reference); CPU kernel sets | on the host |
+| Kernel | `tachyon_portable::Kernels` | `cpu` (reference), `neon-i8` (aarch64); CPU kernel sets | on the host |
 
 A graph backend owns the whole forward pass: prefill and decode in, logits or
 a token out. `mlx` and `torch` are graph backends with forwards of their own.
@@ -29,8 +29,8 @@ replace one of them and leave the rest to the reference.
 
 | Target | Command (in `rust/`) | Backends in the binary |
 |---|---|---|
-| macOS, Apple silicon | `cargo build --release -p tachyon-cli` | `mlx` (default), `cpu`, `mock` |
-| Linux, Windows, any CPU | `cargo build --release -p tachyon-cli --no-default-features --features portable` | `cpu` (default), `mock` |
+| macOS, Apple silicon | `cargo build --release -p tachyon-cli` | `mlx` (default), `cpu`, `neon-i8`, `mock` |
+| Linux, Windows, any CPU | `cargo build --release -p tachyon-cli --no-default-features --features portable` | `cpu` (default), `neon-i8` on aarch64 CPUs with the dot-product instructions, `mock` |
 | HTTP layer only | `cargo build -p tachyon-cli --no-default-features` | `mock` |
 
 The `mlx` feature links MLX (`MLX_ROOT`, see `RUN.md`). Without it no crate in
@@ -66,6 +66,30 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
   that resends the history) continues from the resident state; any other
   prompt starts over. There is no snapshot store and no radix cache.
 - **Threads**: `RAYON_NUM_THREADS` (default: all cores).
+- **Experts in one batch**: a step submits the gate and up projections of
+  every selected expert as one parallel batch, then their down projections,
+  so the 8 experts of a token share two thread-pool rounds instead of 24.
+
+### `neon-i8`: int8 dot products on aarch64
+
+`--backend neon-i8` runs the 4-bit linears on the `SDOT` instructions of
+ARMv8.2+ CPUs (Apple silicon, Cortex-A76 and later; the set is listed only
+when the CPU has `dotprod`). Each input row is quantized once per linear in
+blocks of 32 values to two int8 levels, `x ~ u * (254 * hi + lo)` with one f32
+unit `u` per block: about 15 bits, finer than bf16. The weight group's affine
+bias uses the exact f32 sum of the input group. Linears with other bit widths
+or group sizes off a multiple of 32, attention and the GatedDeltaNet recurrence
+run the reference.
+
+- **Numerics**: within 5.5e-4 of the f32 truth on the tiny fixture, same
+  greedy tokens (bound 2e-3 in `tests/parity_tiny.rs`).
+- **Speed** (`tachyon-portable-run` on the 35B checkpoint, Apple silicon CPU,
+  all cores, prompts of 8 and 128 tokens, 32 decode tokens, two interleaved
+  rounds): decode 125-158 ms a token on `cpu`, 69-83 ms on `neon-i8`; prefill
+  13-25 tok/s and 23-31 tok/s.
+- **Android**: some phones run a process started from `adb shell` at
+  background clocks, and CPU-bound decode then varies several times between
+  runs; measure from a foreground app.
 
 Not supported: probes, steering, ablation, device sampling, speculative
 decoding. Those stay with `mlx`.

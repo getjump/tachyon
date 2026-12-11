@@ -13,7 +13,7 @@ notice.
 | `--tokenizer FILE` | `DIR/tokenizer.json` | tokenizer override |
 | `--model-id ID` | `qwen4-35b` | id served in `/v1/models` and expected in requests |
 | `--addr HOST:PORT` | `127.0.0.1:9000` | listen address |
-| `--backend mlx\|cpu\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, or `cpu` without MLX | `cpu` is the portable backend (`docs/BACKENDS.md`); `mock` serves without a model (tests, client wiring) |
+| `--backend mlx\|cpu\|neon-i8\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, or `cpu` without MLX | `cpu` is the portable backend (`docs/BACKENDS.md`); `neon-i8` is the same backend with int8 dot-product kernels, on aarch64 CPUs that have them; `mock` serves without a model (tests, client wiring) |
 | `--reasoning inline\|field\|hidden` | `inline` | Chat Completions reasoning: in `content` inside think tags, in `reasoning_content`, or dropped |
 | `--mcp` | off | MCP endpoint at `/mcp`, read-only tools |
 | `--mcp-control` | off | MCP tools that change sampling defaults, caches, switches and steering |

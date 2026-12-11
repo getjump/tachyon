@@ -7,6 +7,8 @@
 //! only the summation order differs. `reference_logits.f32` is mlx_lm with
 //! bf16 activations; it fixes the greedy tokens and reaches 0.129 from the f32
 //! truth, so a set with bf16 or f16 activations gets 1.5 times that.
+//! `neon-i8` carries activations as two int8 levels per value (about 15
+//! bits) and stays within 5.5e-4 of the truth; its bound is 2e-3.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,10 +21,12 @@ use tachyon_portable::{Device, PortableGraph, reference};
 
 const MAX_ABS_VS_TRUTH: f32 = 1e-4;
 const MAX_ABS_VS_TRUTH_HALF: f32 = 0.19;
+const MAX_ABS_VS_TRUTH_I8: f32 = 2e-3;
 
 fn bound(kernels: &str) -> f32 {
     match kernels {
         "cpu" => MAX_ABS_VS_TRUTH,
+        "neon-i8" => MAX_ABS_VS_TRUTH_I8,
         _ => MAX_ABS_VS_TRUTH_HALF,
     }
 }
@@ -219,7 +223,11 @@ impl Device for Minimal {
     }
 
     fn moe(&self, e: &ExpertBank, x: &Opaque, rows: usize) -> Result<Opaque, Error> {
-        reference::moe(e, &x.0, rows, host_linear).map(Opaque)
+        reference::moe(e, &x.0, rows, |jobs| {
+            reference::linears(jobs);
+            Ok(())
+        })
+        .map(Opaque)
     }
 }
 

@@ -47,6 +47,15 @@ pub struct Linear {
     pub weights: Weights,
 }
 
+/// One linear of a batch handed to [`Kernels::linears`]: `y = x W^T` with
+/// `x: [rows, w.cols]`, `y: [rows, w.rows]`.
+pub struct LinearJob<'a> {
+    pub w: &'a Linear,
+    pub x: &'a [f32],
+    pub rows: usize,
+    pub y: &'a mut [f32],
+}
+
 /// Causal scaled dot-product attention with grouped KV heads.
 pub struct Attention<'a> {
     /// `[rows, heads, head_dim]`, RoPE applied.
@@ -107,6 +116,14 @@ pub trait Kernels: Send + Sync {
         Ok(())
     }
 
+    /// Independent linears, as a MoE step issues them (the gate and up of
+    /// every chosen expert, then their downs): a kernel set may run them as
+    /// one parallel region instead of one per linear.
+    fn linears(&self, jobs: &mut [LinearJob<'_>]) -> Result<(), Error> {
+        reference::linears(jobs);
+        Ok(())
+    }
+
     /// `out: [rows, heads, head_dim]`.
     fn attention(&self, a: &Attention<'_>, out: &mut [f32]) -> Result<(), Error> {
         reference::attention(a, out);
@@ -130,12 +147,19 @@ impl Kernels for Cpu {
 
 /// Kernel sets compiled into this build.
 pub fn available() -> Vec<&'static str> {
-    vec!["cpu"]
+    let mut sets = vec!["cpu"];
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon::supported() {
+        sets.push("neon-i8");
+    }
+    sets
 }
 
 pub fn create(name: &str) -> Result<Box<dyn Kernels>, Error> {
     match name {
         "cpu" => Ok(Box::new(Cpu)),
+        #[cfg(target_arch = "aarch64")]
+        "neon-i8" => Ok(Box::new(crate::neon::NeonI8::new()?)),
         other => Err(Error::InvalidConfig(format!(
             "kernel set {other:?} is not in this build (built: {})",
             available().join(", ")

@@ -483,7 +483,7 @@ impl Device for Host {
     }
 
     fn moe(&self, e: &ExpertBank, x: &Vec<f32>, rows: usize) -> Result<Vec<f32>, Error> {
-        reference::moe(e, x, rows, |w, x, n| self.run(w, x, n))
+        reference::moe(e, x, rows, |jobs| self.kernels.linears(jobs))
     }
 
     fn rms_norm(

@@ -34,7 +34,8 @@ on-disk formats can change without notice.
 - **Portable backend.** `--backend cpu`: the whole forward pass in plain
   Rust with weights read in place from the mmapped checkpoint, behind a
   kernel interface that GPU backends fill in one operation at a time
-  (`docs/BACKENDS.md`).
+  (`docs/BACKENDS.md`). `--backend neon-i8` runs its 4-bit linears on int8
+  dot products on aarch64 CPUs (phones, Apple silicon), about twice as fast.
 - **Experimental.** A libtorch backend crate (library only, not wired into
   the CLI) and a GPU + ANE prefill split (`TACHYON_ANE_PREFILL`).
 
