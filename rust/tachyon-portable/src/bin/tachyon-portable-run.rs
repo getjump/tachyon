@@ -5,7 +5,7 @@
 //!   cargo run --release -p tachyon-portable --bin tachyon-portable-run -- cpu
 //! ```
 //!
-//! The argument is the kernel set (default `cpu`). Env: `TACHYON_QWEN4_DIR`
+//! The argument is the backend (default `cpu`). Env: `TACHYON_QWEN4_DIR`
 //! (checkpoint, default `~/.cache/qwen4-35b`), `TACHYON_PROMPT_LEN` (default
 //! 128; a comma list runs each length on the one loaded model),
 //! `TACHYON_TOKENS` (decode steps, default 16), `TACHYON_PROMPT_IDS`
@@ -60,12 +60,12 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let kernels = std::env::args().nth(1).unwrap_or_else(|| "cpu".into());
+    let backend = std::env::args().nth(1).unwrap_or_else(|| "cpu".into());
     let dir = tachyon_model::default_checkpoint_dir();
     let tokens = env_usize("TACHYON_TOKENS", 16);
-    eprintln!("loading {} with kernels {kernels}", dir.display());
+    eprintln!("loading {} on {backend}", dir.display());
     let t0 = Instant::now();
-    let mut graph = PortableGraph::load(&dir, &kernels)?;
+    let mut graph = PortableGraph::load(&dir, &backend)?;
     let load_s = t0.elapsed().as_secs_f64();
     eprintln!("loaded in {load_s:.2} s: {}", graph.summary());
     let vocab = graph.config().vocab;
@@ -102,9 +102,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         sorted.sort_by(f64::total_cmp);
         let p50 = percentile(&sorted, 0.5);
         println!(
-            "{{\"backend\":\"portable\",\"kernels\":\"{}\",\"device\":\"{}\",\"load_s\":{load_s:.3},\"prompt\":{},\"ttft_ms\":{ttft_ms:.1},\"prefill_tok_s\":{:.2},\"decode_tokens\":{tokens},\"decode_ms_p50\":{p50:.1},\"decode_ms_p90\":{:.1},\"decode_tok_s_p50\":{:.2},\"tokens\":{:?}}}",
-            graph.kernels().name(),
-            graph.kernels().device(),
+            "{{\"backend\":\"{}\",\"device\":\"{}\",\"load_s\":{load_s:.3},\"prompt\":{},\"ttft_ms\":{ttft_ms:.1},\"prefill_tok_s\":{:.2},\"decode_tokens\":{tokens},\"decode_ms_p50\":{p50:.1},\"decode_ms_p90\":{:.1},\"decode_tok_s_p50\":{:.2},\"tokens\":{:?}}}",
+            graph.backend(),
+            graph.device(),
             prompt.len(),
             prompt.len() as f64 / (ttft_ms / 1e3),
             percentile(&sorted, 0.9),

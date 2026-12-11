@@ -37,8 +37,10 @@ pub enum Weights {
 /// checkpoint mapping.
 #[derive(Clone)]
 pub struct Linear {
-    /// Dense id assigned at load, stable for the model's lifetime: an
-    /// accelerator keys its device copy of the weights on it.
+    /// Dense id in `0..n` over the weights handed to a device or kernel set,
+    /// in load order, stable for the model's lifetime: an accelerator keys
+    /// its device copy of the weights on it. Weights read only on the host
+    /// (the token embedding, the n-gram tables) carry `usize::MAX`.
     pub id: usize,
     pub rows: usize,
     pub cols: usize,

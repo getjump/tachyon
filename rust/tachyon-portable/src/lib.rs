@@ -2,10 +2,12 @@
 //! checkpoint, for any OS and CPU, with no native dependencies.
 //!
 //! It is the floor every platform gets and the numeric reference for the
-//! accelerated backends. Speed comes from kernel sets behind [`Kernels`]:
-//! one may override a single operation (the quantized linear is most of a
-//! decode step) and keep the rest of the forward. See `docs/BACKENDS.md`.
+//! accelerated backends. The forward is written once against [`Device`]:
+//! a GPU implements that trait and keeps every activation and state on the
+//! device; [`Host`] runs it on the CPU, where a [`Kernels`] set may replace
+//! the quantized linear, attention or the delta rule. See `docs/BACKENDS.md`.
 
+pub mod device;
 pub mod kernels;
 mod model;
 pub mod reference;
@@ -19,10 +21,71 @@ use tachyon_core::Error;
 use tachyon_engine::worker::DecodeGraph;
 use tachyon_model::qwen4::config::Qwen4Config;
 
-pub use kernels::{Kernels, available, create};
+pub use device::{Device, Host};
+pub use kernels::Kernels;
 
 use model::{Model, State};
 use weights::Checkpoint;
+
+/// Backends compiled into this build, as `--backend` takes them: the host
+/// kernel sets, then the devices.
+pub fn available() -> Vec<&'static str> {
+    kernels::available()
+}
+
+/// A loaded model and its sequence state on one device.
+trait Run: Send {
+    fn forward(&mut self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, Error>;
+    fn reset(&mut self);
+    fn state_bytes(&self) -> usize;
+    fn config(&self) -> &Qwen4Config;
+    fn linears(&self) -> usize;
+    fn backend(&self) -> &str;
+    fn device(&self) -> String;
+}
+
+struct Runner<D: Device> {
+    dev: D,
+    model: Model<D>,
+    /// Allocated by the first forward after load or a reset.
+    state: Option<State<D::Buf>>,
+}
+
+impl<D: Device> Run for Runner<D> {
+    fn forward(&mut self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, Error> {
+        let state = match &mut self.state {
+            Some(s) => s,
+            None => self.state.insert(self.model.new_state(&self.dev)?),
+        };
+        self.model.forward(&self.dev, state, ids, want_logits)
+    }
+
+    fn reset(&mut self) {
+        self.state = None;
+    }
+
+    fn state_bytes(&self) -> usize {
+        self.state
+            .as_ref()
+            .map_or(0, |s| s.bytes(|b| self.dev.len(b)))
+    }
+
+    fn config(&self) -> &Qwen4Config {
+        &self.model.cfg
+    }
+
+    fn linears(&self) -> usize {
+        self.model.linears
+    }
+
+    fn backend(&self) -> &str {
+        self.dev.name()
+    }
+
+    fn device(&self) -> String {
+        self.dev.device()
+    }
+}
 
 /// Prompt tokens per forward call during prefill (`TACHYON_PORTABLE_CHUNK`).
 pub const DEFAULT_PREFILL_CHUNK: usize = 256;
@@ -32,9 +95,7 @@ pub const DEFAULT_PREFILL_CHUNK: usize = 256;
 /// `prefill` continues the current sequence when the prompt extends it (a
 /// chat turn that resends the history), and otherwise starts over.
 pub struct PortableGraph {
-    kernels: Box<dyn Kernels>,
-    model: Model,
-    state: State,
+    run: Box<dyn Run>,
     checkpoint: Checkpoint,
     seen: Vec<u32>,
     last: Vec<f32>,
@@ -45,29 +106,45 @@ pub struct PortableGraph {
 }
 
 impl PortableGraph {
-    /// Loads `dir` with the kernel set `kernels` (see [`available`]).
-    pub fn load(dir: impl AsRef<Path>, kernels: &str) -> Result<Self, Error> {
-        Self::with_kernels(dir, create(kernels)?)
+    /// Loads `dir` on the backend `name` (see [`available`]).
+    pub fn load(dir: impl AsRef<Path>, name: &str) -> Result<Self, Error> {
+        match name {
+            // A device backend adds its arm here, behind its cargo feature,
+            // and its name to `available`.
+            _ if kernels::available().contains(&name) => {
+                Self::with_kernels(dir, kernels::create(name)?)
+            }
+            other => Err(Error::InvalidConfig(format!(
+                "portable backend {other:?} is not in this build (built: {})",
+                available().join(", ")
+            ))),
+        }
     }
 
-    pub fn with_kernels(
+    /// Loads `dir` on the host with the kernel set `kernels`.
+    pub fn with_kernels(dir: impl AsRef<Path>, kernels: Box<dyn Kernels>) -> Result<Self, Error> {
+        Self::with_device(dir, Host::new(kernels))
+    }
+
+    pub fn with_device<D: Device + 'static>(
         dir: impl AsRef<Path>,
-        mut kernels: Box<dyn Kernels>,
+        mut dev: D,
     ) -> Result<Self, Error> {
         let dir = dir.as_ref();
         let cfg = Qwen4Config::from_dir(dir)?;
         let checkpoint = Checkpoint::open(dir)?;
-        let model = Model::load(&checkpoint, cfg, kernels.as_mut())?;
-        let state = model.new_state();
+        let model = Model::load(&checkpoint, cfg, &mut dev)?;
         let chunk = std::env::var("TACHYON_PORTABLE_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| n > 0)
             .unwrap_or(DEFAULT_PREFILL_CHUNK);
         Ok(Self {
-            kernels,
-            model,
-            state,
+            run: Box::new(Runner {
+                dev,
+                model,
+                state: None,
+            }),
             checkpoint,
             seen: Vec::new(),
             last: Vec::new(),
@@ -79,11 +156,17 @@ impl PortableGraph {
     }
 
     pub fn config(&self) -> &Qwen4Config {
-        &self.model.cfg
+        self.run.config()
     }
 
-    pub fn kernels(&self) -> &dyn Kernels {
-        self.kernels.as_ref()
+    /// The backend name, as `--backend` takes it.
+    pub fn backend(&self) -> &str {
+        self.run.backend()
+    }
+
+    /// What the backend runs on.
+    pub fn device(&self) -> String {
+        self.run.device()
     }
 
     /// Prefill chunk in tokens (`TACHYON_PORTABLE_CHUNK` at load); 0 is 1.
@@ -101,24 +184,25 @@ impl PortableGraph {
         self.reused
     }
 
-    /// Bytes held by the KV cache and the recurrent states.
+    /// Bytes held by the KV cache and the recurrent states; 0 while no
+    /// sequence is resident (after load or a reset).
     pub fn state_bytes(&self) -> usize {
-        self.state.kv_bytes()
+        self.run.state_bytes()
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "kernels={} device=[{}] layers={} linears={} mapped_mb={}",
-            self.kernels.name(),
-            self.kernels.device(),
-            self.model.cfg.n_layers,
-            self.model.linears,
+            "backend={} device=[{}] layers={} linears={} mapped_mb={}",
+            self.run.backend(),
+            self.run.device(),
+            self.run.config().n_layers,
+            self.run.linears(),
             self.checkpoint.mapped_bytes() >> 20
         )
     }
 
     pub fn reset(&mut self) {
-        self.state = self.model.new_state();
+        self.run.reset();
         self.seen.clear();
         self.last.clear();
         self.reused = 0;
@@ -126,16 +210,14 @@ impl PortableGraph {
     }
 
     fn extend(&mut self, tokens: &[u32], want_logits: bool) -> Result<(), Error> {
-        let vocab = self.model.cfg.vocab;
+        let vocab = self.run.config().vocab;
         if let Some(t) = tokens.iter().find(|&&t| t as usize >= vocab) {
             return Err(Error::InvalidConfig(format!(
                 "token {t} is outside the vocabulary of {vocab}"
             )));
         }
         self.poisoned = true;
-        let logits =
-            self.model
-                .forward(self.kernels.as_ref(), &mut self.state, tokens, want_logits)?;
+        let logits = self.run.forward(tokens, want_logits)?;
         self.seen.extend_from_slice(tokens);
         self.last = logits.unwrap_or_default();
         self.poisoned = false;

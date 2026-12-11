@@ -295,7 +295,7 @@ fn serve() {
             AppState::new(backend).with_config(config(mcp))
         }
         #[cfg(feature = "portable")]
-        kernels if tachyon_portable::available().contains(&kernels) => {
+        name if tachyon_portable::available().contains(&name) => {
             if ablation.is_some() {
                 fail("--ablation needs --backend mlx");
             }
@@ -313,13 +313,13 @@ fn serve() {
                 ));
             }
             eprintln!(
-                "tachyon serve: loading {} as {model_id} on the portable backend ({kernels}) ...",
+                "tachyon serve: loading {} as {model_id} on the portable backend ({name}) ...",
                 model_dir.display()
             );
             let dir = model_dir.clone();
-            let kernels = kernels.to_string();
+            let name = name.to_string();
             let backend = EngineBackend::spawn_graph(
-                move || tachyon_portable::PortableGraph::load(&dir, &kernels),
+                move || tachyon_portable::PortableGraph::load(&dir, &name),
                 tokenizer,
                 vec![model_id.clone()],
             );

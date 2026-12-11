@@ -1,193 +1,140 @@
-//! Qwen4 (qwen4_exp) text forward on host f32 activations, single sequence.
+//! Qwen4 (qwen4_exp) text forward over a [`Device`], single sequence.
 //! Follows the reference op for op: hyper-connection streams with gated
 //! residuals, GatedDeltaNet, gated full attention with partial RoPE, top-k
 //! MoE with a gated shared expert, and the n-gram PLE site. QSA sparse
 //! attention is not ported: attention is dense at every length.
+//!
+//! The token embedding and the n-gram tables stay in the host mapping: a step
+//! gathers its rows there and uploads them. Everything else lives on the
+//! device, and a step reads back only the logits.
 
 use tachyon_core::Error;
 use tachyon_core::config::LayerType;
 use tachyon_model::qwen4::config::{OutputGate, PleConfig, Qwen4Config};
 
-use crate::kernels::{Attention, Gdn, Kernels, Linear, QuantWeights, Weights};
-use crate::reference::{dequant_row, dot};
+use crate::device::{Act, AttnShape, ConvShape, Device, ExpertBank, GdnShape};
+use crate::kernels::{Linear, QuantWeights, Weights};
+
+/// The id of a weight read only on the host (the token embedding, the n-gram
+/// tables): it never reaches a device or kernel set.
+const HOST_ONLY: usize = usize::MAX;
+use crate::reference::dequant_row;
 use crate::weights::{Checkpoint, Tensor};
 
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + (-x.abs()).exp().ln_1p()
-}
-
-fn sign(x: f32) -> f32 {
-    if x > 0.0 {
-        1.0
-    } else if x < 0.0 {
-        -1.0
-    } else {
-        0.0
-    }
-}
-
-fn rms_factor(x: &[f32], eps: f32) -> f32 {
-    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-    1.0 / (ms + eps).sqrt()
-}
-
-/// `x <- rms_norm(x) * w` over every `group`-wide slice of `x`; `w` spans a
-/// whole number of groups and repeats along `x`.
-fn rms_norm(x: &mut [f32], w: &[f32], group: usize, eps: f32) {
-    let per = w.len() / group;
-    for (i, g) in x.chunks_exact_mut(group).enumerate() {
-        let f = rms_factor(g, eps);
-        let j = i % per;
-        let wg = &w[j * group..(j + 1) * group];
-        for (v, wv) in g.iter_mut().zip(wg) {
-            *v = *v * f * wv;
-        }
-    }
-}
-
-/// `x / sqrt(sum(x^2) + 1e-6) * scale` per `group`-wide slice.
-fn l2_norm(x: &mut [f32], group: usize, scale: f32) {
-    for g in x.chunks_exact_mut(group) {
-        let f = scale / (g.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
-        for v in g.iter_mut() {
-            *v *= f;
-        }
-    }
-}
-
-fn run(k: &dyn Kernels, w: &Linear, x: &[f32], rows: usize) -> Result<Vec<f32>, Error> {
-    let mut y = vec![0f32; rows * w.rows];
-    k.linear(w, x, rows, &mut y)?;
-    Ok(y)
-}
-
-/// Depthwise causal conv: `input: [len, channels]`, `w: [channels, taps]`,
-/// output row `t` reads input rows `t + j * dilation`.
-fn depthwise(
-    input: &[f32],
-    w: &[f32],
-    channels: usize,
-    taps: usize,
-    dilation: usize,
+/// A device weight with its shape.
+struct Lin<W> {
     rows: usize,
-) -> Vec<f32> {
-    let mut out = vec![0f32; rows * channels];
-    for t in 0..rows {
-        let o = &mut out[t * channels..(t + 1) * channels];
-        for j in 0..taps {
-            let src = &input[(t + j * dilation) * channels..(t + j * dilation + 1) * channels];
-            for c in 0..channels {
-                o[c] += src[c] * w[c * taps + j];
-            }
-        }
-    }
-    out
+    cols: usize,
+    w: W,
 }
 
-struct GatedRes {
-    norm: Vec<f32>,
-    down: Linear,
-    up: Linear,
+struct GatedRes<D: Device> {
+    norm: D::Buf,
+    down: Lin<D::Weight>,
+    up: Lin<D::Weight>,
     combine: bool,
 }
 
-struct Attn {
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
+struct Attn<D: Device> {
+    q: Lin<D::Weight>,
+    k: Lin<D::Weight>,
+    v: Lin<D::Weight>,
+    o: Lin<D::Weight>,
+    q_norm: D::Buf,
+    k_norm: D::Buf,
 }
 
-struct DeltaNet {
-    qkv: Linear,
-    z: Linear,
-    b: Linear,
-    a: Linear,
-    out: Linear,
-    conv: Vec<f32>,
-    a_log: Vec<f32>,
-    dt_bias: Vec<f32>,
-    norm: Vec<f32>,
+struct DeltaNet<D: Device> {
+    qkv: Lin<D::Weight>,
+    z: Lin<D::Weight>,
+    b: Lin<D::Weight>,
+    a: Lin<D::Weight>,
+    out: Lin<D::Weight>,
+    conv: D::Buf,
+    a_log: D::Buf,
+    dt_bias: D::Buf,
+    norm: D::Buf,
 }
 
-enum Mixer {
-    Attn(Attn),
-    DeltaNet(DeltaNet),
+enum Mixer<D: Device> {
+    Attn(Attn<D>),
+    DeltaNet(DeltaNet<D>),
 }
 
-struct Moe {
-    router: Vec<f32>,
-    gate: Vec<Linear>,
-    up: Vec<Linear>,
-    down: Vec<Linear>,
-    sh_gate: Linear,
-    sh_up: Linear,
-    sh_down: Linear,
-    sh_g: Linear,
+struct Moe<D: Device> {
+    experts: D::Experts,
+    sh_gate: Lin<D::Weight>,
+    sh_up: Lin<D::Weight>,
+    sh_down: Lin<D::Weight>,
+    sh_g: Lin<D::Weight>,
 }
 
-struct Ple {
+struct Ple<D: Device> {
     cfg: PleConfig,
+    /// Host tables: a step reads a few rows of each.
     tables: Vec<Linear>,
-    key: Linear,
-    value: Linear,
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
-    conv: Vec<f32>,
+    key: Lin<D::Weight>,
+    value: Lin<D::Weight>,
+    norm_key: D::Buf,
+    norm_query: D::Buf,
+    norm_conv: D::Buf,
+    conv: D::Buf,
 }
 
-struct Layer {
-    mixer: Mixer,
-    moe: Moe,
-    attn_hc: GatedRes,
-    mlp_hc: GatedRes,
-    ple: Option<Ple>,
+struct Layer<D: Device> {
+    mixer: Mixer<D>,
+    moe: Moe<D>,
+    attn_hc: GatedRes<D>,
+    mlp_hc: GatedRes<D>,
+    ple: Option<Ple<D>>,
 }
 
-#[derive(Default)]
-pub(crate) struct LayerState {
-    k: Vec<f32>,
-    v: Vec<f32>,
-    conv: Vec<f32>,
-    rec: Vec<f32>,
-    ple_conv: Vec<f32>,
-    ple_prev: Vec<u32>,
+enum MixerState<B> {
+    Attn { k: B, v: B },
+    DeltaNet { conv: B, rec: B },
 }
 
-pub(crate) struct State {
-    layers: Vec<LayerState>,
+struct PleState<B> {
+    conv: B,
+    prev: Vec<u32>,
+}
+
+struct LayerState<B> {
+    mixer: MixerState<B>,
+    ple: Option<PleState<B>>,
+}
+
+/// One sequence's KV cache and recurrent states, on the device.
+pub(crate) struct State<B> {
+    layers: Vec<LayerState<B>>,
     pub(crate) len: usize,
 }
 
-impl State {
-    pub(crate) fn kv_bytes(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|l| (l.k.len() + l.v.len() + l.conv.len() + l.rec.len() + l.ple_conv.len()) * 4)
-            .sum()
+impl<B> State<B> {
+    /// Bytes the device holds for this sequence, at 4 bytes a value.
+    pub(crate) fn bytes(&self, len: impl Fn(&B) -> usize) -> usize {
+        let mut values = 0;
+        for l in &self.layers {
+            values += match &l.mixer {
+                MixerState::Attn { k, v } => len(k) + len(v),
+                MixerState::DeltaNet { conv, rec } => len(conv) + len(rec),
+            };
+            if let Some(p) = &l.ple {
+                values += len(&p.conv);
+            }
+        }
+        values * 4
     }
 }
 
-struct Loader<'a> {
+struct Loader<'a, D: Device> {
     ck: &'a Checkpoint,
-    kernels: &'a mut dyn Kernels,
+    dev: &'a mut D,
     group: usize,
     next_id: usize,
-    linears: usize,
 }
 
-impl Loader<'_> {
+impl<D: Device> Loader<'_, D> {
     fn quantized(&mut self, w: &Tensor, s: &Tensor, b: &Tensor) -> Result<Linear, Error> {
         let bad = |what: String| Error::InvalidConfig(format!("{}: {what}", w.name));
         if w.shape.len() != 2
@@ -209,7 +156,7 @@ impl Loader<'_> {
                 self.group
             )));
         }
-        self.finish(
+        Ok(self.describe(
             rows,
             cols,
             Weights::Quantized(QuantWeights {
@@ -219,23 +166,25 @@ impl Loader<'_> {
                 scales: s.floats()?,
                 biases: b.floats()?,
             }),
-        )
+        ))
     }
 
-    fn finish(&mut self, rows: usize, cols: usize, weights: Weights) -> Result<Linear, Error> {
-        let linear = Linear {
-            id: self.next_id,
+    fn describe(&mut self, rows: usize, cols: usize, weights: Weights) -> Linear {
+        Linear {
+            id: HOST_ONLY,
             rows,
             cols,
             weights,
-        };
-        self.next_id += 1;
-        self.linears += 1;
-        self.kernels.prepare(&linear)?;
-        Ok(linear)
+        }
     }
 
-    fn linear(&mut self, prefix: &str) -> Result<Linear, Error> {
+    fn next_id(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    /// A linear layer as the checkpoint maps it, for host use.
+    fn host(&mut self, prefix: &str) -> Result<Linear, Error> {
         let w = self.ck.get(&format!("{prefix}.weight"))?;
         if self.ck.has(&format!("{prefix}.scales")) {
             let s = self.ck.get(&format!("{prefix}.scales"))?;
@@ -249,7 +198,21 @@ impl Loader<'_> {
             )));
         }
         let floats = w.floats()?;
-        self.finish(w.shape[0], w.shape[1], Weights::Dense(floats))
+        Ok(self.describe(w.shape[0], w.shape[1], Weights::Dense(floats)))
+    }
+
+    fn prepare(&mut self, mut l: Linear) -> Result<Lin<D::Weight>, Error> {
+        l.id = self.next_id();
+        Ok(Lin {
+            rows: l.rows,
+            cols: l.cols,
+            w: self.dev.weight(l)?,
+        })
+    }
+
+    fn linear(&mut self, prefix: &str) -> Result<Lin<D::Weight>, Error> {
+        let l = self.host(prefix)?;
+        self.prepare(l)
     }
 
     fn experts(&mut self, prefix: &str, n: usize) -> Result<Vec<Linear>, Error> {
@@ -267,11 +230,12 @@ impl Loader<'_> {
             .collect()
     }
 
-    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
-        self.ck.get(name)?.to_f32()
+    fn vector(&mut self, name: &str) -> Result<D::Buf, Error> {
+        let v = self.ck.get(name)?.to_f32()?;
+        self.dev.upload(&v)
     }
 
-    fn conv(&self, name: &str, channels: usize, taps: usize) -> Result<Vec<f32>, Error> {
+    fn conv(&mut self, name: &str, channels: usize, taps: usize) -> Result<D::Buf, Error> {
         let t = self.ck.get(name)?;
         if t.numel() != channels * taps || t.shape.first() != Some(&channels) {
             return Err(Error::InvalidConfig(format!(
@@ -279,12 +243,17 @@ impl Loader<'_> {
                 t.shape
             )));
         }
-        t.to_f32()
+        self.dev.upload(&t.to_f32()?)
     }
 
-    fn gated(&mut self, prefix: &str, combine: bool, c: &Qwen4Config) -> Result<GatedRes, Error> {
+    fn gated(
+        &mut self,
+        prefix: &str,
+        combine: bool,
+        c: &Qwen4Config,
+    ) -> Result<GatedRes<D>, Error> {
         let g = GatedRes {
-            norm: self.floats(&format!("{prefix}.hc_norm.weight"))?,
+            norm: self.vector(&format!("{prefix}.hc_norm.weight"))?,
             down: self.linear(&format!("{prefix}.input_mix_weight_down"))?,
             up: self.linear(&format!("{prefix}.input_mix_weight_up"))?,
             combine,
@@ -298,24 +267,62 @@ impl Loader<'_> {
         }
         Ok(g)
     }
+
+    fn moe(&mut self, m: &str, c: &Qwen4Config) -> Result<Moe<D>, Error> {
+        let router = self.ck.get(&format!("{m}.gate.weight"))?.to_f32()?;
+        if router.len() != c.n_experts * c.hidden {
+            return Err(Error::InvalidConfig(format!(
+                "{m}.gate.weight: {} values for {} experts x {}",
+                router.len(),
+                c.n_experts,
+                c.hidden
+            )));
+        }
+        let mut bank = ExpertBank {
+            router,
+            gate: self.experts(&format!("{m}.switch_mlp.gate_proj"), c.n_experts)?,
+            up: self.experts(&format!("{m}.switch_mlp.up_proj"), c.n_experts)?,
+            down: self.experts(&format!("{m}.switch_mlp.down_proj"), c.n_experts)?,
+            top_k: c.top_k,
+        };
+        for w in bank
+            .gate
+            .iter_mut()
+            .chain(&mut bank.up)
+            .chain(&mut bank.down)
+        {
+            w.id = self.next_id();
+        }
+        Ok(Moe {
+            experts: self.dev.experts(bank)?,
+            sh_gate: self.linear(&format!("{m}.shared_expert.gate_proj"))?,
+            sh_up: self.linear(&format!("{m}.shared_expert.up_proj"))?,
+            sh_down: self.linear(&format!("{m}.shared_expert.down_proj"))?,
+            sh_g: self.linear(&format!("{m}.shared_expert_gate"))?,
+        })
+    }
 }
 
-pub(crate) struct Model {
+fn parts<B, const N: usize>(v: Vec<B>) -> Result<[B; N], Error> {
+    v.try_into().map_err(|v: Vec<B>| {
+        Error::InvalidConfig(format!("device split returned {} parts, not {N}", v.len()))
+    })
+}
+
+pub(crate) struct Model<D: Device> {
     pub(crate) cfg: Qwen4Config,
+    /// Host table: a step reads one row per token.
     embed: Linear,
-    lm_head: Linear,
-    mixer: GatedRes,
-    layers: Vec<Layer>,
-    inv_freq: Vec<f32>,
+    lm_head: Lin<D::Weight>,
+    mixer: GatedRes<D>,
+    layers: Vec<Layer<D>>,
+    inv_freq: D::Buf,
+    /// Linear layers on the device, experts counted one by one.
     pub(crate) linears: usize,
 }
 
-impl Model {
-    pub(crate) fn load(
-        ck: &Checkpoint,
-        cfg: Qwen4Config,
-        kernels: &mut dyn Kernels,
-    ) -> Result<Self, Error> {
+impl<D: Device> Model<D> {
+    pub(crate) fn load(ck: &Checkpoint, cfg: Qwen4Config, dev: &mut D) -> Result<Self, Error> {
         let c = &cfg;
         if c.quant.mode != "affine" {
             return Err(Error::InvalidConfig(format!(
@@ -333,16 +340,15 @@ impl Model {
         }
         let mut ld = Loader {
             ck,
-            kernels,
+            dev,
             group: c.quant.group_size,
             next_id: 0,
-            linears: 0,
         };
-        let embed = ld.linear("model.embed_tokens")?;
+        let embed = ld.host("model.embed_tokens")?;
         let lm_head = if ck.has("lm_head.weight") {
             ld.linear("lm_head")?
         } else if c.tie_word_embeddings {
-            embed.clone()
+            ld.prepare(embed.clone())?
         } else {
             return Err(Error::InvalidConfig("checkpoint has no lm_head".into()));
         };
@@ -362,8 +368,8 @@ impl Model {
                         k: ld.linear(&format!("{a}.k_proj"))?,
                         v: ld.linear(&format!("{a}.v_proj"))?,
                         o: ld.linear(&format!("{a}.o_proj"))?,
-                        q_norm: ld.floats(&format!("{a}.q_norm.weight"))?,
-                        k_norm: ld.floats(&format!("{a}.k_norm.weight"))?,
+                        q_norm: ld.vector(&format!("{a}.q_norm.weight"))?,
+                        k_norm: ld.vector(&format!("{a}.k_norm.weight"))?,
                     })
                 }
                 LayerType::LinearAttention => {
@@ -379,31 +385,13 @@ impl Model {
                             conv_dim,
                             lin.conv_kernel_dim,
                         )?,
-                        a_log: ld.floats(&format!("{a}.A_log"))?,
-                        dt_bias: ld.floats(&format!("{a}.dt_bias"))?,
-                        norm: ld.floats(&format!("{a}.norm.weight"))?,
+                        a_log: ld.vector(&format!("{a}.A_log"))?,
+                        dt_bias: ld.vector(&format!("{a}.dt_bias"))?,
+                        norm: ld.vector(&format!("{a}.norm.weight"))?,
                     })
                 }
             };
-            let m = format!("{p}.mlp");
-            let moe = Moe {
-                router: ld.floats(&format!("{m}.gate.weight"))?,
-                gate: ld.experts(&format!("{m}.switch_mlp.gate_proj"), c.n_experts)?,
-                up: ld.experts(&format!("{m}.switch_mlp.up_proj"), c.n_experts)?,
-                down: ld.experts(&format!("{m}.switch_mlp.down_proj"), c.n_experts)?,
-                sh_gate: ld.linear(&format!("{m}.shared_expert.gate_proj"))?,
-                sh_up: ld.linear(&format!("{m}.shared_expert.up_proj"))?,
-                sh_down: ld.linear(&format!("{m}.shared_expert.down_proj"))?,
-                sh_g: ld.linear(&format!("{m}.shared_expert_gate"))?,
-            };
-            if moe.router.len() != c.n_experts * c.hidden {
-                return Err(Error::InvalidConfig(format!(
-                    "{m}.gate.weight: {} values for {} experts x {}",
-                    moe.router.len(),
-                    c.n_experts,
-                    c.hidden
-                )));
-            }
+            let moe = ld.moe(&format!("{p}.mlp"), c)?;
             let ple = match c.ple.iter().find(|s| s.layer == i) {
                 Some(site) => Some(load_ple(&mut ld, &p, site, c)?),
                 None => None,
@@ -418,10 +406,11 @@ impl Model {
         }
 
         let half = c.rope_dim / 2;
-        let inv_freq = (0..half)
+        let inv_freq: Vec<f32> = (0..half)
             .map(|i| (c.rope_theta as f64).powf(-2.0 * i as f64 / c.rope_dim as f64) as f32)
             .collect();
-        let linears = ld.linears;
+        let inv_freq = ld.dev.upload(&inv_freq)?;
+        let linears = ld.next_id;
         Ok(Self {
             cfg,
             embed,
@@ -433,87 +422,102 @@ impl Model {
         })
     }
 
-    pub(crate) fn new_state(&self) -> State {
+    pub(crate) fn new_state(&self, dev: &D) -> Result<State<D::Buf>, Error> {
         let c = &self.cfg;
         let lin = &c.linear;
         let conv_dim =
             2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim;
-        let layers = self
-            .layers
-            .iter()
-            .map(|l| {
-                let mut s = LayerState::default();
-                if let Mixer::DeltaNet(_) = l.mixer {
-                    s.conv = vec![0.0; (lin.conv_kernel_dim - 1) * conv_dim];
-                    s.rec = vec![0.0; lin.num_value_heads * lin.value_head_dim * lin.key_head_dim];
-                }
-                if let Some(p) = &l.ple {
-                    s.ple_conv = vec![0.0; p.cfg.state_len * c.hc * c.hidden];
-                    s.ple_prev = vec![p.cfg.ngram.eos; p.cfg.ngram.size - 1];
-                }
-                s
-            })
-            .collect();
-        State { layers, len: 0 }
+        let zeros = |n: usize| dev.upload(&vec![0.0; n]);
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let mixer = match l.mixer {
+                Mixer::Attn(_) => MixerState::Attn {
+                    k: zeros(0)?,
+                    v: zeros(0)?,
+                },
+                Mixer::DeltaNet(_) => MixerState::DeltaNet {
+                    conv: zeros((lin.conv_kernel_dim - 1) * conv_dim)?,
+                    rec: zeros(lin.num_value_heads * lin.value_head_dim * lin.key_head_dim)?,
+                },
+            };
+            let ple = match &l.ple {
+                Some(p) => Some(PleState {
+                    conv: zeros(p.cfg.state_len * c.hc * c.hidden)?,
+                    prev: vec![p.cfg.ngram.eos; p.cfg.ngram.size - 1],
+                }),
+                None => None,
+            };
+            layers.push(LayerState { mixer, ple });
+        }
+        Ok(State { layers, len: 0 })
     }
 
     /// Runs `ids` after the state's tokens; returns the next-token logits of
     /// the last row when `want_logits`.
     pub(crate) fn forward(
         &self,
-        k: &dyn Kernels,
-        st: &mut State,
+        dev: &D,
+        st: &mut State<D::Buf>,
         ids: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, Error> {
         let c = &self.cfg;
         let (d, hc, rows) = (c.hidden, c.hc, ids.len());
         let width = hc * d;
-        let mut h = vec![0f32; rows * width];
+        let mut streams = vec![0f32; rows * width];
         let mut row = vec![0f32; d];
         for (s, &t) in ids.iter().enumerate() {
             dequant_row(&self.embed, t as usize, &mut row);
             for j in 0..hc {
-                h[s * width + j * d..s * width + (j + 1) * d].copy_from_slice(&row);
+                streams[s * width + j * d..s * width + (j + 1) * d].copy_from_slice(&row);
             }
         }
+        let mut h = dev.upload(&streams)?;
         let offset = st.len;
         for (layer, ls) in self.layers.iter().zip(st.layers.iter_mut()) {
-            self.layer(k, layer, ls, &mut h, ids, offset)?;
+            self.layer(dev, layer, ls, &mut h, ids, offset)?;
         }
         st.len += rows;
         if !want_logits {
+            dev.sync()?;
             return Ok(None);
         }
-        let (x, _) = self.gated_residual(k, &self.mixer, &h[(rows - 1) * width..], 1)?;
-        Ok(Some(run(k, &self.lm_head, &x, 1)?))
+        let last = dev.slice(&h, (rows - 1) * width, width)?;
+        let (x, _) = self.gated_residual(dev, &self.mixer, &last, 1)?;
+        let logits = dev.linear(&self.lm_head.w, &x, 1)?;
+        Ok(Some(dev.download(&logits)?))
     }
 
     fn layer(
         &self,
-        k: &dyn Kernels,
-        layer: &Layer,
-        ls: &mut LayerState,
-        h: &mut [f32],
+        dev: &D,
+        layer: &Layer<D>,
+        ls: &mut LayerState<D::Buf>,
+        h: &mut D::Buf,
         ids: &[u32],
         offset: usize,
     ) -> Result<(), Error> {
-        let rows = ids.len();
-        if let Some(p) = &layer.ple {
-            let add = self.ple(k, p, ls, h, ids)?;
-            for (a, b) in h.iter_mut().zip(&add) {
-                *a += b;
-            }
+        let (rows, hc, d) = (ids.len(), self.cfg.hc, self.cfg.hidden);
+        if let (Some(p), Some(ps)) = (&layer.ple, ls.ple.as_mut()) {
+            let add = self.ple(dev, p, ps, h, ids)?;
+            dev.add(h, &add)?;
         }
-        let (x, inject) = self.gated_residual(k, &layer.attn_hc, h, rows)?;
-        let y = match &layer.mixer {
-            Mixer::Attn(a) => self.attention(k, a, ls, &x, rows, offset)?,
-            Mixer::DeltaNet(g) => self.delta_net(k, g, ls, &x, rows)?,
+        let (x, inject) = self.gated_residual(dev, &layer.attn_hc, h, rows)?;
+        let y = match (&layer.mixer, &mut ls.mixer) {
+            (Mixer::Attn(a), MixerState::Attn { k, v }) => {
+                self.attention(dev, a, k, v, &x, rows, offset)?
+            }
+            (Mixer::DeltaNet(g), MixerState::DeltaNet { conv, rec }) => {
+                self.delta_net(dev, g, conv, rec, &x, rows)?
+            }
+            _ => return Err(Error::InvalidConfig("layer state of another kind".into())),
         };
-        self.inject_add(h, &y, &inject, rows);
-        let (x, inject) = self.gated_residual(k, &layer.mlp_hc, h, rows)?;
-        let y = self.moe(k, &layer.moe, &x, rows)?;
-        self.inject_add(h, &y, &inject, rows);
+        let inject = inject.expect("layer hyper-connections combine");
+        dev.hc_inject(h, &y, &inject, rows, hc, d)?;
+        let (x, inject) = self.gated_residual(dev, &layer.mlp_hc, h, rows)?;
+        let y = self.moe(dev, &layer.moe, &x, rows)?;
+        let inject = inject.expect("layer hyper-connections combine");
+        dev.hc_inject(h, &y, &inject, rows, hc, d)?;
         Ok(())
     }
 
@@ -521,262 +525,115 @@ impl Model {
     /// for a combining site the per-stream injection weights `[rows, hc]`.
     fn gated_residual(
         &self,
-        k: &dyn Kernels,
-        g: &GatedRes,
-        hyper: &[f32],
+        dev: &D,
+        g: &GatedRes<D>,
+        hyper: &D::Buf,
         rows: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>), Error> {
+    ) -> Result<(D::Buf, Option<D::Buf>), Error> {
         let c = &self.cfg;
-        let (d, hc, lr) = (c.hidden, c.hc, c.lowrank);
-        let width = hc * d;
-        let mut normed = hyper.to_vec();
-        rms_norm(&mut normed, &g.norm, d, c.eps);
-        let down = run(k, &g.down, &normed, rows)?;
-        let dn = g.down.rows;
-        let mut low = vec![0f32; rows * lr];
-        for r in 0..rows {
-            for j in 0..lr {
-                low[r * lr + j] = silu(down[r * dn + j] / hc as f32);
-            }
-        }
-        let up = run(k, &g.up, &low, rows)?;
-        let mut mixed = vec![0f32; rows * d];
-        for r in 0..rows {
-            for s in 0..hc {
-                let base = r * width + s * d;
-                for i in 0..d {
-                    mixed[r * d + i] += sigmoid(up[base + i]) * normed[base + i];
-                }
-            }
-            for v in &mut mixed[r * d..(r + 1) * d] {
-                *v /= hc as f32;
-            }
-        }
-        let mut inject = Vec::new();
-        if g.combine {
-            inject = vec![0f32; rows * hc];
-            for r in 0..rows {
-                for s in 0..hc {
-                    inject[r * hc + s] = 2.0 * sigmoid(down[r * dn + lr + s] / hc as f32);
-                }
-            }
-        }
+        let normed = dev.rms_norm(hyper, &g.norm, c.hidden, c.eps)?;
+        let down = dev.linear(&g.down.w, &normed, rows)?;
+        let (low, inject) = dev.hc_gates(&down, rows, c.lowrank, c.hc, g.combine)?;
+        let up = dev.linear(&g.up.w, &low, rows)?;
+        let mixed = dev.hc_mix(&up, &normed, rows, c.hc, c.hidden)?;
         Ok((mixed, inject))
     }
 
-    fn inject_add(&self, h: &mut [f32], x: &[f32], inject: &[f32], rows: usize) {
-        let (d, hc) = (self.cfg.hidden, self.cfg.hc);
-        for r in 0..rows {
-            for s in 0..hc {
-                let w = inject[r * hc + s];
-                let dst = &mut h[(r * hc + s) * d..(r * hc + s + 1) * d];
-                for (o, v) in dst.iter_mut().zip(&x[r * d..(r + 1) * d]) {
-                    *o += v * w;
-                }
-            }
-        }
-    }
-
-    /// Non-traditional RoPE on the first `rope_dim` lanes of each head.
-    fn rope(&self, x: &mut [f32], rows: usize, heads: usize, offset: usize) {
-        let (hd, half) = (self.cfg.head_dim, self.cfg.rope_dim / 2);
-        for r in 0..rows {
-            let pos = (offset + r) as f32;
-            for (i, f) in self.inv_freq.iter().enumerate() {
-                let (s, co) = (pos * f).sin_cos();
-                for h in 0..heads {
-                    let base = (r * heads + h) * hd;
-                    let (x1, x2) = (x[base + i], x[base + half + i]);
-                    x[base + i] = x1 * co - x2 * s;
-                    x[base + half + i] = x1 * s + x2 * co;
-                }
-            }
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
-        k: &dyn Kernels,
-        a: &Attn,
-        ls: &mut LayerState,
-        x: &[f32],
+        dev: &D,
+        a: &Attn<D>,
+        k_cache: &mut D::Buf,
+        v_cache: &mut D::Buf,
+        x: &D::Buf,
         rows: usize,
         offset: usize,
-    ) -> Result<Vec<f32>, Error> {
+    ) -> Result<D::Buf, Error> {
         let c = &self.cfg;
         let (heads, kvh, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
-        let qg = run(k, &a.q, x, rows)?;
-        let mut q = vec![0f32; rows * heads * hd];
-        let mut gate = vec![0f32; rows * heads * hd];
-        for r in 0..rows {
-            for h in 0..heads {
-                let src = (r * heads + h) * 2 * hd;
-                let dst = (r * heads + h) * hd;
-                q[dst..dst + hd].copy_from_slice(&qg[src..src + hd]);
-                gate[dst..dst + hd].copy_from_slice(&qg[src + hd..src + 2 * hd]);
-            }
-        }
-        rms_norm(&mut q, &a.q_norm, hd, c.eps);
-        let mut kk = run(k, &a.k, x, rows)?;
-        rms_norm(&mut kk, &a.k_norm, hd, c.eps);
-        let v = run(k, &a.v, x, rows)?;
-        self.rope(&mut q, rows, heads, offset);
-        self.rope(&mut kk, rows, kvh, offset);
-        ls.k.extend_from_slice(&kk);
-        ls.v.extend_from_slice(&v);
-        let mut out = vec![0f32; rows * heads * hd];
-        k.attention(
-            &Attention {
-                q: &q,
-                k: &ls.k,
-                v: &ls.v,
-                rows,
-                heads,
-                kv_heads: kvh,
-                head_dim: hd,
-                offset,
-                scale: 1.0 / (hd as f32).sqrt(),
-            },
-            &mut out,
-        )?;
-        for (o, g) in out.iter_mut().zip(&gate) {
-            *o *= sigmoid(*g);
-        }
-        run(k, &a.o, &out, rows)
+        let qg = dev.linear(&a.q.w, x, rows)?;
+        let [q, gate] = parts(dev.split(&qg, rows * heads, &[hd, hd])?)?;
+        let mut q = dev.rms_norm(&q, &a.q_norm, hd, c.eps)?;
+        let k = dev.linear(&a.k.w, x, rows)?;
+        let mut k = dev.rms_norm(&k, &a.k_norm, hd, c.eps)?;
+        let v = dev.linear(&a.v.w, x, rows)?;
+        dev.rope(&mut q, &self.inv_freq, rows, heads, hd, offset)?;
+        dev.rope(&mut k, &self.inv_freq, rows, kvh, hd, offset)?;
+        dev.append(k_cache, &k)?;
+        dev.append(v_cache, &v)?;
+        let shape = AttnShape {
+            rows,
+            heads,
+            kv_heads: kvh,
+            head_dim: hd,
+            offset,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
+        let mut out = dev.attention(&q, k_cache, v_cache, &shape)?;
+        dev.mul_act(&mut out, &gate, Act::Sigmoid)?;
+        dev.linear(&a.o.w, &out, rows)
     }
 
     fn delta_net(
         &self,
-        k: &dyn Kernels,
-        g: &DeltaNet,
-        ls: &mut LayerState,
-        x: &[f32],
+        dev: &D,
+        g: &DeltaNet<D>,
+        conv: &mut D::Buf,
+        rec: &mut D::Buf,
+        x: &D::Buf,
         rows: usize,
-    ) -> Result<Vec<f32>, Error> {
+    ) -> Result<D::Buf, Error> {
         let c = &self.cfg;
         let lin = &c.linear;
-        let (nk, nv, dk, dv, taps) = (
+        let (nk, nv, dk, dv) = (
             lin.num_key_heads,
             lin.num_value_heads,
             lin.key_head_dim,
             lin.value_head_dim,
-            lin.conv_kernel_dim,
         );
         let (key_dim, value_dim) = (nk * dk, nv * dv);
-        let ch = 2 * key_dim + value_dim;
-        let mixed = run(k, &g.qkv, x, rows)?;
-        let z = run(k, &g.z, x, rows)?;
-        let b = run(k, &g.b, x, rows)?;
-        let a = run(k, &g.a, x, rows)?;
-
-        let mut buf = std::mem::take(&mut ls.conv);
-        buf.extend_from_slice(&mixed);
-        let mut co = depthwise(&buf, &g.conv, ch, taps, 1, rows);
-        for v in &mut co {
-            *v = silu(*v);
-        }
-        ls.conv = buf.split_off(rows * ch);
-
-        let mut q = vec![0f32; rows * key_dim];
-        let mut kk = vec![0f32; rows * key_dim];
-        let mut v = vec![0f32; rows * value_dim];
-        for r in 0..rows {
-            let src = &co[r * ch..(r + 1) * ch];
-            q[r * key_dim..(r + 1) * key_dim].copy_from_slice(&src[..key_dim]);
-            kk[r * key_dim..(r + 1) * key_dim].copy_from_slice(&src[key_dim..2 * key_dim]);
-            v[r * value_dim..(r + 1) * value_dim].copy_from_slice(&src[2 * key_dim..]);
-        }
-        l2_norm(&mut q, dk, 1.0 / (dk as f32).sqrt());
-        l2_norm(&mut kk, dk, 1.0);
-
-        let mut beta = vec![0f32; rows * nv];
-        let mut decay = vec![0f32; rows * nv];
-        for r in 0..rows {
-            for h in 0..nv {
-                let i = r * nv + h;
-                beta[i] = sigmoid(b[i]);
-                decay[i] = (-g.a_log[h].exp() * softplus(a[i] + g.dt_bias[h])).exp();
-            }
-        }
-        let mut y = vec![0f32; rows * value_dim];
-        k.gdn(Gdn {
-            state: &mut ls.rec,
-            q: &q,
-            k: &kk,
-            v: &v,
-            decay: &decay,
-            beta: &beta,
-            out: &mut y,
+        let mixed = dev.linear(&g.qkv.w, x, rows)?;
+        let z = dev.linear(&g.z.w, x, rows)?;
+        let b = dev.linear(&g.b.w, x, rows)?;
+        let a = dev.linear(&g.a.w, x, rows)?;
+        let shape = ConvShape {
+            rows,
+            channels: 2 * key_dim + value_dim,
+            taps: lin.conv_kernel_dim,
+            dilation: 1,
+        };
+        let co = dev.conv_silu(conv, &mixed, &g.conv, &shape)?;
+        let [mut q, mut k, v] = parts(dev.split(&co, rows, &[key_dim, key_dim, value_dim])?)?;
+        dev.l2_norm(&mut q, dk, 1.0 / (dk as f32).sqrt())?;
+        dev.l2_norm(&mut k, dk, 1.0)?;
+        let (beta, decay) = dev.gdn_gates(&b, &a, &g.a_log, &g.dt_bias, rows, nv)?;
+        let shape = GdnShape {
             tokens: rows,
             k_heads: nk,
             v_heads: nv,
             k_dim: dk,
             v_dim: dv,
-        })?;
-        rms_norm(&mut y, &g.norm, dv, c.eps);
-        let silu_gate = c.output_gate == OutputGate::Silu;
-        for (o, zv) in y.iter_mut().zip(&z) {
-            *o *= if silu_gate { silu(*zv) } else { sigmoid(*zv) };
-        }
-        run(k, &g.out, &y, rows)
+        };
+        let y = dev.gdn(rec, &q, &k, &v, &decay, &beta, &shape)?;
+        let mut y = dev.rms_norm(&y, &g.norm, dv, c.eps)?;
+        let act = if c.output_gate == OutputGate::Silu {
+            Act::Silu
+        } else {
+            Act::Sigmoid
+        };
+        dev.mul_act(&mut y, &z, act)?;
+        dev.linear(&g.out.w, &y, rows)
     }
 
-    fn moe(&self, k: &dyn Kernels, m: &Moe, x: &[f32], rows: usize) -> Result<Vec<f32>, Error> {
-        let c = &self.cfg;
-        let (d, ne, top) = (c.hidden, c.n_experts, c.top_k);
-        let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
-        let mut logits = vec![0f32; ne];
-        let mut order: Vec<usize> = (0..ne).collect();
-        for r in 0..rows {
-            let xr = &x[r * d..(r + 1) * d];
-            for (e, l) in logits.iter_mut().enumerate() {
-                *l = dot(&m.router[e * d..(e + 1) * d], xr);
-            }
-            order.sort_by(|&i, &j| logits[j].total_cmp(&logits[i]).then(i.cmp(&j)));
-            let max = logits[order[0]];
-            let sum: f32 = order[..top].iter().map(|&e| (logits[e] - max).exp()).sum();
-            for &e in &order[..top] {
-                groups[e].push((r, (logits[e] - max).exp() / sum));
-            }
-        }
-        let mut acc = vec![0f32; rows * d];
-        for (e, members) in groups.iter().enumerate() {
-            if members.is_empty() {
-                continue;
-            }
-            let n = members.len();
-            let mut xe = Vec::with_capacity(n * d);
-            for &(r, _) in members {
-                xe.extend_from_slice(&x[r * d..(r + 1) * d]);
-            }
-            let gate = run(k, &m.gate[e], &xe, n)?;
-            let mut mid = run(k, &m.up[e], &xe, n)?;
-            for (u, g) in mid.iter_mut().zip(&gate) {
-                *u *= silu(*g);
-            }
-            let ye = run(k, &m.down[e], &mid, n)?;
-            for (i, &(r, w)) in members.iter().enumerate() {
-                for (o, v) in acc[r * d..(r + 1) * d]
-                    .iter_mut()
-                    .zip(&ye[i * d..(i + 1) * d])
-                {
-                    *o += w * v;
-                }
-            }
-        }
-        let sg = run(k, &m.sh_gate, x, rows)?;
-        let mut mid = run(k, &m.sh_up, x, rows)?;
-        for (u, g) in mid.iter_mut().zip(&sg) {
-            *u *= silu(*g);
-        }
-        let shared = run(k, &m.sh_down, &mid, rows)?;
-        let gate = run(k, &m.sh_g, x, rows)?;
-        for r in 0..rows {
-            let w = sigmoid(gate[r]);
-            for i in 0..d {
-                acc[r * d + i] += w * shared[r * d + i];
-            }
-        }
+    fn moe(&self, dev: &D, m: &Moe<D>, x: &D::Buf, rows: usize) -> Result<D::Buf, Error> {
+        let mut acc = dev.moe(&m.experts, x, rows)?;
+        let sg = dev.linear(&m.sh_gate.w, x, rows)?;
+        let mut mid = dev.linear(&m.sh_up.w, x, rows)?;
+        dev.mul_act(&mut mid, &sg, Act::Silu)?;
+        let shared = dev.linear(&m.sh_down.w, &mid, rows)?;
+        let gate = dev.linear(&m.sh_g.w, x, rows)?;
+        dev.gated_add(&mut acc, &shared, &gate, rows, self.cfg.hidden)?;
         Ok(acc)
     }
 
@@ -784,21 +641,20 @@ impl Model {
     /// the residual to add out.
     fn ple(
         &self,
-        k: &dyn Kernels,
-        p: &Ple,
-        ls: &mut LayerState,
-        hidden: &[f32],
+        dev: &D,
+        p: &Ple<D>,
+        ps: &mut PleState<D::Buf>,
+        hidden: &D::Buf,
         ids: &[u32],
-    ) -> Result<Vec<f32>, Error> {
+    ) -> Result<D::Buf, Error> {
         let c = &self.cfg;
         let (d, hc, rows) = (c.hidden, c.hc, ids.len());
-        let width = hc * d;
         let ng = &p.cfg.ngram;
         let (n, hpn, hd) = (ng.size, ng.heads_per_ngram, ng.head_dim);
         let heads = (n - 1) * hpn;
         let eos = ng.eos as i64;
 
-        let mut hist: Vec<i64> = ls.ple_prev.iter().map(|&t| t as i64).collect();
+        let mut hist: Vec<i64> = ps.prev.iter().map(|&t| t as i64).collect();
         hist.extend(ids.iter().map(|&t| t as i64));
         let mut emb = vec![0f32; rows * heads * hd];
         let mut toks = vec![0i64; n];
@@ -825,42 +681,36 @@ impl Model {
                 }
             }
         }
-        ls.ple_prev = hist[hist.len() - (n - 1)..]
+        ps.prev = hist[hist.len() - (n - 1)..]
             .iter()
             .map(|&t| t as u32)
             .collect();
 
-        let mut key = run(k, &p.key, &emb, rows)?;
-        rms_norm(&mut key, &p.norm_key, d, c.eps);
-        let value = run(k, &p.value, &emb, rows)?;
-        let mut query = hidden.to_vec();
-        rms_norm(&mut query, &p.norm_query, d, c.eps);
-        let mut gated = vec![0f32; rows * width];
-        let inv = 1.0 / (d as f32).sqrt();
-        for r in 0..rows {
-            for s in 0..hc {
-                let base = r * width + s * d;
-                let g = dot(&key[base..base + d], &query[base..base + d]) * inv;
-                let g = sigmoid(g.abs().max(1e-6).sqrt() * sign(g));
-                for i in 0..d {
-                    gated[base + i] = g * value[r * d + i];
-                }
-            }
-        }
-        let mut normed = gated.clone();
-        rms_norm(&mut normed, &p.norm_conv, d, c.eps);
-        let mut full = std::mem::take(&mut ls.ple_conv);
-        full.extend_from_slice(&normed);
-        let conv = depthwise(&full, &p.conv, width, p.cfg.conv_kernel, n, rows);
-        ls.ple_conv = full.split_off(full.len() - p.cfg.state_len * width);
-        for (o, cv) in gated.iter_mut().zip(&conv) {
-            *o += silu(*cv);
-        }
+        let emb = dev.upload(&emb)?;
+        let key = dev.linear(&p.key.w, &emb, rows)?;
+        let key = dev.rms_norm(&key, &p.norm_key, d, c.eps)?;
+        let value = dev.linear(&p.value.w, &emb, rows)?;
+        let query = dev.rms_norm(hidden, &p.norm_query, d, c.eps)?;
+        let mut gated = dev.ple_gate(&key, &query, &value, rows, hc, d)?;
+        let normed = dev.rms_norm(&gated, &p.norm_conv, d, c.eps)?;
+        let shape = ConvShape {
+            rows,
+            channels: hc * d,
+            taps: p.cfg.conv_kernel,
+            dilation: n,
+        };
+        let conv = dev.conv_silu(&mut ps.conv, &normed, &p.conv, &shape)?;
+        dev.add(&mut gated, &conv)?;
         Ok(gated)
     }
 }
 
-fn load_ple(ld: &mut Loader<'_>, p: &str, site: &PleConfig, c: &Qwen4Config) -> Result<Ple, Error> {
+fn load_ple<D: Device>(
+    ld: &mut Loader<'_, D>,
+    p: &str,
+    site: &PleConfig,
+    c: &Qwen4Config,
+) -> Result<Ple<D>, Error> {
     let ng = &site.ngram;
     let heads = (ng.size - 1) * ng.heads_per_ngram;
     if ng.size < 2
@@ -876,7 +726,7 @@ fn load_ple(ld: &mut Loader<'_>, p: &str, site: &PleConfig, c: &Qwen4Config) -> 
     let base = format!("{p}.ple");
     let mut tables = Vec::with_capacity(heads);
     for h in 0..heads {
-        let t = ld.linear(&format!("{base}.ple_embedding.ngram_embedding.{h}"))?;
+        let t = ld.host(&format!("{base}.ple_embedding.ngram_embedding.{h}"))?;
         if t.rows != ng.vocab_sizes[h] || t.cols != ng.head_dim {
             return Err(Error::InvalidConfig(format!(
                 "{base} table {h}: [{}, {}], the config gives [{}, {}]",
@@ -891,9 +741,9 @@ fn load_ple(ld: &mut Loader<'_>, p: &str, site: &PleConfig, c: &Qwen4Config) -> 
         tables,
         key: ld.linear(&format!("{base}.key_proj"))?,
         value: ld.linear(&format!("{base}.value_proj"))?,
-        norm_key: ld.floats(&format!("{base}.norm_key.weight"))?,
-        norm_query: ld.floats(&format!("{base}.norm_query.weight"))?,
-        norm_conv: ld.floats(&format!("{base}.norm_conv.weight"))?,
+        norm_key: ld.vector(&format!("{base}.norm_key.weight"))?,
+        norm_query: ld.vector(&format!("{base}.norm_query.weight"))?,
+        norm_conv: ld.vector(&format!("{base}.norm_conv.weight"))?,
         conv: ld.conv(&format!("{base}.conv1d.weight"), width, site.conv_kernel)?,
     })
 }

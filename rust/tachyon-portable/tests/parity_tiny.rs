@@ -9,9 +9,13 @@
 //! truth, so a set with bf16 or f16 activations gets 1.5 times that.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use tachyon_core::Error;
 use tachyon_engine::worker::DecodeGraph;
-use tachyon_portable::PortableGraph;
+use tachyon_portable::device::ExpertBank;
+use tachyon_portable::kernels::{Kernels, Linear};
+use tachyon_portable::{Device, PortableGraph, reference};
 
 const MAX_ABS_VS_TRUTH: f32 = 1e-4;
 const MAX_ABS_VS_TRUTH_HALF: f32 = 0.19;
@@ -162,6 +166,105 @@ fn resumed_prefill_matches_fresh() {
     let want = fresh.prefill(&turn).unwrap();
     assert!(max_abs(&got, &want) <= 1e-4, "{}", max_abs(&got, &want));
     assert_eq!(resumed.prefill(&turn).unwrap(), got);
+}
+
+/// A device with only the methods the trait requires and opaque buffers, so
+/// every other operation runs its default body through the host. A new
+/// device starts here; it must agree with `cpu` bit for bit.
+struct Minimal;
+
+struct Opaque(Vec<f32>);
+
+fn host_linear(w: &Linear, x: &[f32], rows: usize) -> Result<Vec<f32>, Error> {
+    let mut y = vec![0f32; rows * w.rows];
+    reference::linear(w, x, rows, &mut y);
+    Ok(y)
+}
+
+impl Device for Minimal {
+    type Buf = Opaque;
+    type Weight = Linear;
+    type Experts = ExpertBank;
+
+    fn name(&self) -> &str {
+        "minimal"
+    }
+
+    fn device(&self) -> String {
+        "host, through the trait defaults".into()
+    }
+
+    fn upload(&self, data: &[f32]) -> Result<Opaque, Error> {
+        Ok(Opaque(data.to_vec()))
+    }
+
+    fn download(&self, buf: &Opaque) -> Result<Vec<f32>, Error> {
+        Ok(buf.0.clone())
+    }
+
+    fn len(&self, buf: &Opaque) -> usize {
+        buf.0.len()
+    }
+
+    fn weight(&mut self, w: Linear) -> Result<Linear, Error> {
+        Ok(w)
+    }
+
+    fn experts(&mut self, bank: ExpertBank) -> Result<ExpertBank, Error> {
+        Ok(bank)
+    }
+
+    fn linear(&self, w: &Linear, x: &Opaque, rows: usize) -> Result<Opaque, Error> {
+        host_linear(w, &x.0, rows).map(Opaque)
+    }
+
+    fn moe(&self, e: &ExpertBank, x: &Opaque, rows: usize) -> Result<Opaque, Error> {
+        reference::moe(e, &x.0, rows, host_linear).map(Opaque)
+    }
+}
+
+#[test]
+fn device_defaults_match_host_exactly() {
+    let r = reference();
+    let mut host = PortableGraph::load(fixture(), "cpu").unwrap();
+    let mut minimal = PortableGraph::with_device(fixture(), Minimal).unwrap();
+    assert_eq!(minimal.backend(), "minimal");
+    for chunk in [256, 3] {
+        host.reset();
+        minimal.reset();
+        host.set_prefill_chunk(chunk);
+        minimal.set_prefill_chunk(chunk);
+        let (want, got) = (steps(&mut host, &r), steps(&mut minimal, &r));
+        for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+            let same = w.iter().zip(g).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "chunk {chunk} step {i}: {:.2e}", max_abs(w, g));
+        }
+        assert_eq!(minimal.state_bytes(), host.state_bytes());
+    }
+}
+
+/// The reference kernels, recording the ids `prepare` sees.
+struct Recorder(Arc<Mutex<Vec<usize>>>);
+
+impl Kernels for Recorder {
+    fn name(&self) -> &str {
+        "recorder"
+    }
+
+    fn prepare(&mut self, w: &Linear) -> Result<(), Error> {
+        self.0.lock().unwrap().push(w.id);
+        Ok(())
+    }
+}
+
+#[test]
+fn kernel_sets_see_dense_ids_once_each() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    PortableGraph::with_kernels(fixture(), Box::new(Recorder(seen.clone()))).unwrap();
+    let mut ids = seen.lock().unwrap().clone();
+    ids.sort_unstable();
+    assert!(!ids.is_empty());
+    assert_eq!(ids, (0..ids.len()).collect::<Vec<_>>());
 }
 
 #[test]

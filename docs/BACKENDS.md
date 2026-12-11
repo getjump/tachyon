@@ -5,20 +5,25 @@ through interchangeable backends. Everything above the backend is shared:
 HTTP and MCP surfaces, chat templates, tool calls, structured output, host
 sampling, stop sequences and cancellation.
 
-## Two seams
+## Three seams
 
 | Seam | Trait | Who implements it | Activations live |
 |---|---|---|---|
 | Graph | `tachyon_engine::worker::DecodeGraph` (+ `tachyon_serve::Introspect`) | `mlx` (`ModelGraph`), `torch` (`TorchGraph`), `portable` (`PortableGraph`) | on the device |
-| Kernel | `tachyon_portable::Kernels` | `cpu` (reference); accelerators | on the host, per call |
+| Device | `tachyon_portable::Device` | `Host` (the CPU); GPU backends | on the device; the logits are read back once per step |
+| Kernel | `tachyon_portable::Kernels` | `cpu` (reference); CPU kernel sets | on the host |
 
 A graph backend owns the whole forward pass: prefill and decode in, logits or
-a token out. It is the end state for a fast platform.
+a token out. `mlx` and `torch` are graph backends with forwards of their own.
 
-The kernel seam lives inside the portable backend. Its forward pass is written
-once in plain Rust and calls a kernel set for the three operations that
-dominate its time. An accelerator can override one operation, measure the
-gain, and leave the rest to the reference.
+The portable backend writes its forward pass once, against `Device`: weights,
+activations, the KV cache and the recurrent states are device buffers, and a
+step reads back only the logits. A GPU backend implements `Device` and gets
+that forward, the sequence handling and the parity tests for free.
+
+`Host` is the `Device` on the CPU. It hands the quantized linear, attention and
+the delta rule to a kernel set, so a CPU kernel set (SIMD, AMX, ...) can
+replace one of them and leave the rest to the reference.
 
 ## Build matrix
 
@@ -49,8 +54,12 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
   tokens).
 - **Forward**: hyper-connection streams, GatedDeltaNet (recurrent form), gated
   full attention with partial RoPE, top-k MoE with the gated shared expert,
-  and the n-gram PLE site. Attention is dense at every length: QSA sparse
-  attention is not ported, as in the torch backend.
+  and the n-gram PLE site, over `Device` operations. Attention is dense at
+  every length: QSA sparse attention is not ported, as in the torch backend.
+- **Host tables**: the token embedding and the n-gram tables (11.8 GB of the
+  32 GB 35B checkpoint) stay in the host mapping on every device. A step
+  gathers the rows it needs there and uploads them: 40 KB per token on the
+  35B checkpoint.
 - **Prefill** runs in chunks (`TACHYON_PORTABLE_CHUNK`, default 256 tokens)
   and stops at a chunk boundary on cancellation.
 - **Sequence reuse**: a prompt that extends the previous sequence (a chat turn
@@ -63,38 +72,60 @@ decoding. Those stay with `mlx`.
 
 ## Adding an accelerator
 
-1. **A kernel set.** Implement `Kernels` in a module of `tachyon-portable`
-   behind a cargo feature named after it (`cuda`, `rocm`, `vulkan`, `metal`,
-   ...), and register it in `kernels::available()` and `kernels::create()`.
-   The default build keeps zero native dependencies.
-2. **Start with `linear`.** The quantized matmul is most of a decode step.
-   `prepare` is called once per weight at load: upload or repack there, keyed
-   by `Linear::id`. Activations arrive as host slices, so each call copies `x`
-   in and `y` out: a few KB per token at batch 1.
-3. **Then `attention` and `gdn`.** Both are sequence-level: `gdn` receives all
-   tokens of a prefill chunk, so a chunked (WY) form fits behind it.
-4. **Then a graph backend.** When host round trips dominate, move the whole
-   forward to the device behind `DecodeGraph`, as `mlx` and `torch` do, and
-   keep the portable backend as its numeric reference.
+Each backend lives in a module of `tachyon-portable` behind a cargo feature
+named after it (`cuda`, `rocm`, `vulkan`, `wgpu`, `metal`, ...), registered in
+`available()` and `PortableGraph::load`. The default build keeps zero native
+dependencies.
 
-Operations not on the trait (norms, RoPE, convolutions, routing) are cheap at
-batch 1. A PR that moves one onto the trait states the measured share of step
-time it removes.
+### A GPU: implement `Device`
 
-## Acceptance for a kernel-set PR
+1. **Transfers and weights.** `upload`, `download`, `len`. `weight` is called
+   once per linear layer at load with a view of the mapped checkpoint (2-, 4-
+   or 8-bit affine, or dense); `experts` once per MoE layer with all of its
+   experts, to upload as one tensor. On the 35B checkpoint the device holds
+   about 19.5 GB of weights; the host tables above never reach it.
+2. **`linear` and `moe`.** These have no default. `moe` takes the router
+   input and returns the weighted sum of the chosen experts, so routing stays
+   on the device. `reference::moe` defines it.
+3. **Everything else has a default** that downloads its inputs, runs the
+   reference and uploads the result. With the first two steps done the whole
+   model runs and must match the reference; the test device `Minimal` in
+   `tests/parity_tiny.rs` is that starting point. Each default costs a round
+   trip per call, and a decode step on the 35B checkpoint makes over 700 of
+   those calls, so move operations onto the device in order of their share
+   of the step. A decode step is device-resident when its only download is
+   the logits.
+
+The KV cache grows through `append`; a device that preallocates it does so
+behind that call, and `len` reports the logical length. The `append` and
+`attention` defaults move the whole cache on every call, so they come off the
+defaults early. A device that queues work waits in `sync`, which runs after
+every prefill chunk without logits, so errors and cancellation land on the
+chunk that caused them. Buffers are f32 as far as the trait sees; a device
+that stores another precision claims the matching parity bound.
+
+### A CPU kernel set: implement `Kernels`
+
+For CPU instruction sets. `Host` calls it for `linear`, `attention` and `gdn`
+with host slices; `prepare` sees every weight once at load, keyed by
+`Linear::id`. A GPU behind this trait pays a host round trip on every call,
+so GPUs go behind `Device`.
+
+## Acceptance for a backend PR
 
 - **Parity.** `cargo test -p tachyon-portable --features NAME` runs the
-  end-to-end test on the tiny fixture for every kernel set in the build: the
+  end-to-end test on the tiny fixture for every backend in the build: the
   same greedy token as the reference on every step, and max |logits - f32
-  truth| within the set's bound in `tests/parity_tiny.rs`. `cpu` holds 1e-4;
-  any other set defaults to 0.19, 1.5 times the distance of mlx_lm with bf16
-  activations on the same fixture. A set that accumulates in f32 claims the
-  tight bound there.
+  truth| within the backend's bound in `tests/parity_tiny.rs`. `cpu` holds
+  1e-4; any other backend defaults to 0.19, 1.5 times the distance of mlx_lm
+  with bf16 activations on the same fixture. A backend that accumulates in
+  f32 claims the tight bound there.
 - **Speed.** Before and after numbers from `tachyon-portable-run` on the real
   checkpoint, same machine, same prompt lengths: decode tok/s and prefill
-  tok/s, with the device and driver versions.
-- **Fallback.** A set whose device is absent at runtime fails in `create` with
-  a message that names the device; it never falls back silently.
+  tok/s, with the device and driver versions. A device PR also lists the
+  `Device` defaults it still uses.
+- **Fallback.** A backend whose device is absent at runtime fails at load
+  with a message that names the device; it never falls back silently.
 
 The tiny fixture is `rust/tachyon-torch/fixtures/tiny`: a 4-layer, 3.9 MB
 checkpoint with the full architecture, made by

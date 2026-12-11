@@ -15,9 +15,9 @@ impl Introspect for PortableGraph {
         let c = self.config();
         json!({
             "backend": "portable",
-            "kernels": self.kernels().name(),
-            "device": self.kernels().device(),
-            "kernel_sets": tachyon_portable::available(),
+            "portable_backend": self.backend(),
+            "device": self.device(),
+            "portable_backends": tachyon_portable::available(),
             "model": {
                 "layers": c.n_layers,
                 "hidden": c.hidden,
