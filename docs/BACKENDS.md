@@ -31,6 +31,7 @@ replace one of them and leave the rest to the reference.
 |---|---|---|
 | macOS, Apple silicon | `cargo build --release -p tachyon-cli` | `mlx` (default), `cpu`, `mock` |
 | Linux, Windows, any CPU | `cargo build --release -p tachyon-cli --no-default-features --features portable` | `cpu` (default), `mock` |
+| Linux with libtorch (CUDA, ROCm) | `cargo build --release -p tachyon-cli --no-default-features --features torch,portable` | `torch` (default), `cpu`, `mock` |
 | HTTP layer only | `cargo build -p tachyon-cli --no-default-features` | `mock` |
 
 The `mlx` feature links MLX (`MLX_ROOT`, see `RUN.md`). Without it no crate in
@@ -69,6 +70,24 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
 
 Not supported: probes, steering, ablation, device sampling, speculative
 decoding. Those stay with `mlx`.
+
+## The torch backend
+
+`rust/tachyon-torch`. The forward pass is C++ ATen over libtorch, on CUDA,
+ROCm or CPU, reading the same 4-bit affine checkpoint. Quantized linears run on
+torch's int4 pack (`_weight_int4pack_mm`, compute capability 8.0 or newer on
+NVIDIA); the n-gram tables stay in the host mapping.
+
+- Build with `--features torch`; libtorch comes from `TORCH_ROOT` or the
+  Python in `TACHYON_TORCH_PYTHON` (`RUN.md`). Without it the crate builds a
+  stub and the backend is absent from `probe`.
+- `TACHYON_TORCH_DEVICE` picks `cpu`, `cuda[:N]` or `mps`.
+- One sequence at a time; every prefill starts over. Not supported: prefix
+  snapshots, device sampling, speculative decoding, probes, steering,
+  ablation, QSA sparse attention.
+- Decode issues one launch per ATen op (about 2.5k per token) and reads the
+  expert ids back once per layer, so it is launch-bound until the step is
+  captured in a graph.
 
 ## Adding an accelerator
 

@@ -1,6 +1,12 @@
 use std::path::PathBuf;
 
 fn main() {
+    if let Some(dir) = std::env::var_os("DEP_TACHYON_TORCH_LIBDIR") {
+        println!(
+            "cargo:rustc-link-arg=-Wl,-rpath,{}",
+            PathBuf::from(dir).display()
+        );
+    }
     if std::env::var_os("CARGO_FEATURE_MLX").is_none() {
         return;
     }

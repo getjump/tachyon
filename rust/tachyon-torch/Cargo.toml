@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 build = "build.rs"
+links = "tachyon_torch"
 
 [dependencies]
 cxx = "1"

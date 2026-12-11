@@ -1,4 +1,5 @@
-//! Embed an rpath to the MLX dylib for this package's test binaries.
+//! Embed an rpath to the MLX dylib (and libtorch, with the `torch` feature) for
+//! this package's test binaries.
 //!
 //! `tachyon-mlx` sets the rpath only on its own targets, and `cargo:rustc-link-arg`
 //! does not propagate to dependents. Without this, `cargo test -p tachyon-serve`
@@ -8,6 +9,13 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
+
+    if let Some(dir) = std::env::var_os("DEP_TACHYON_TORCH_LIBDIR") {
+        println!(
+            "cargo:rustc-link-arg=-Wl,-rpath,{}",
+            PathBuf::from(dir).display()
+        );
+    }
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let mlx = std::env::var_os("MLX_ROOT")

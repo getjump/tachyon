@@ -88,9 +88,10 @@ fn main() {
     if linux {
         println!("cargo:rustc-link-lib=dylib=dl");
     }
-    // Own tests and binaries find libtorch without a loader path; dependents
-    // need DYLD_LIBRARY_PATH / LD_LIBRARY_PATH or their own rpath.
+    // Own tests and binaries find libtorch without a loader path. Dependents
+    // read the directory as DEP_TACHYON_TORCH_LIBDIR and add their own rpath.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    println!("cargo::metadata=libdir={}", lib.display());
 }
 
 /// The MLX rpath for this package's tests and binaries: `tachyon-mlx` records
