@@ -306,6 +306,20 @@ struct Layer {
   std::optional<PleW> ple;
 };
 
+/// The multi-token-prediction head: one full decoder layer fed the main
+/// model's streams of the previous position and the embedding of the token at
+/// this one; its output goes through the main model's lm_head and drafts the
+/// token after.
+struct MtpHead {
+  bool ok = false;
+  Tensor norm_emb;  // [d]
+  Tensor norm_hid;  // [hc * d]
+  QLinear fc_emb;
+  QLinear fc_hid;
+  Layer layer;
+  GatedRes mixer;
+};
+
 } // namespace
 
 struct Model::Impl {
@@ -329,6 +343,7 @@ struct Model::Impl {
   QLinear lm_head;
   GatedRes mixer;
   std::vector<Layer> layers;
+  MtpHead mtp;
   Tensor inv_freq;
   uint64_t device_bytes = 0;
   uint64_t host_bytes = 0;
@@ -421,6 +436,41 @@ struct Model::Impl {
     return t;
   }
 
+  void load_layer(Layer& L, const std::string& p, bool is_full) {
+    L.full = is_full;
+    if (L.full) {
+      const std::string a = p + ".self_attn";
+      L.q = linear(a + ".q_proj");
+      L.k = linear(a + ".k_proj");
+      L.v = linear(a + ".v_proj");
+      L.o = linear(a + ".o_proj");
+      L.q_norm = dev(a + ".q_norm.weight", at::kBFloat16);
+      L.k_norm = dev(a + ".k_norm.weight", at::kBFloat16);
+    } else {
+      const std::string a = p + ".linear_attn";
+      L.qkv = linear(a + ".in_proj_qkv");
+      L.z = linear(a + ".in_proj_z");
+      L.b = linear(a + ".in_proj_b");
+      L.a = linear(a + ".in_proj_a");
+      L.out = linear(a + ".out_proj");
+      L.conv = conv_weight(a + ".conv1d.weight");
+      L.a_log = dev(a + ".A_log", at::kFloat);
+      L.dt_bias = dev(a + ".dt_bias", at::kBFloat16);
+      L.gdn_norm = dev(a + ".norm.weight", at::kBFloat16);
+    }
+    const std::string m = p + ".mlp";
+    L.router = dev(m + ".gate.weight", at::kFloat);
+    L.gate = experts(m + ".switch_mlp.gate_proj", L.gate_st);
+    L.up = experts(m + ".switch_mlp.up_proj", L.up_st);
+    L.down = experts(m + ".switch_mlp.down_proj", L.down_st);
+    L.sh_gate = linear(m + ".shared_expert.gate_proj");
+    L.sh_up = linear(m + ".shared_expert.up_proj");
+    L.sh_down = linear(m + ".shared_expert.down_proj");
+    L.sh_g = linear(m + ".shared_expert_gate");
+    L.attn_hc = gated(p + ".attn_hyper_connection", true);
+    L.mlp_hc = gated(p + ".mlp_hyper_connection", true);
+  }
+
   void build() {
     if (n_heads % n_kv != 0 || n_v % n_k != 0) {
       fail("head counts do not divide");
@@ -440,40 +490,7 @@ struct Model::Impl {
 
     layers.resize(n_layers);
     for (int64_t i = 0; i < n_layers; ++i) {
-      Layer& L = layers[i];
-      const std::string p = "model.layers." + std::to_string(i);
-      L.full = full[i];
-      if (L.full) {
-        const std::string a = p + ".self_attn";
-        L.q = linear(a + ".q_proj");
-        L.k = linear(a + ".k_proj");
-        L.v = linear(a + ".v_proj");
-        L.o = linear(a + ".o_proj");
-        L.q_norm = dev(a + ".q_norm.weight", at::kBFloat16);
-        L.k_norm = dev(a + ".k_norm.weight", at::kBFloat16);
-      } else {
-        const std::string a = p + ".linear_attn";
-        L.qkv = linear(a + ".in_proj_qkv");
-        L.z = linear(a + ".in_proj_z");
-        L.b = linear(a + ".in_proj_b");
-        L.a = linear(a + ".in_proj_a");
-        L.out = linear(a + ".out_proj");
-        L.conv = conv_weight(a + ".conv1d.weight");
-        L.a_log = dev(a + ".A_log", at::kFloat);
-        L.dt_bias = dev(a + ".dt_bias", at::kBFloat16);
-        L.gdn_norm = dev(a + ".norm.weight", at::kBFloat16);
-      }
-      const std::string m = p + ".mlp";
-      L.router = dev(m + ".gate.weight", at::kFloat);
-      L.gate = experts(m + ".switch_mlp.gate_proj", L.gate_st);
-      L.up = experts(m + ".switch_mlp.up_proj", L.up_st);
-      L.down = experts(m + ".switch_mlp.down_proj", L.down_st);
-      L.sh_gate = linear(m + ".shared_expert.gate_proj");
-      L.sh_up = linear(m + ".shared_expert.up_proj");
-      L.sh_down = linear(m + ".shared_expert.down_proj");
-      L.sh_g = linear(m + ".shared_expert_gate");
-      L.attn_hc = gated(p + ".attn_hyper_connection", true);
-      L.mlp_hc = gated(p + ".mlp_hyper_connection", true);
+      load_layer(layers[i], "model.layers." + std::to_string(i), full[i]);
     }
 
     for (const PleCfg& c : ple_cfg) {
@@ -499,6 +516,16 @@ struct Model::Impl {
       w.norm_conv = dev(p + ".norm_conv.weight", at::kBFloat16);
       w.conv = conv_weight(p + ".conv1d.weight");
       L.ple = std::move(w);
+    }
+
+    if (has("mtp.fc_embedding.weight")) {
+      mtp.norm_emb = dev("mtp.pre_fc_norm_embedding.weight", at::kBFloat16);
+      mtp.norm_hid = dev("mtp.pre_fc_norm_hidden.weight", at::kBFloat16);
+      mtp.fc_emb = linear("mtp.fc_embedding");
+      mtp.fc_hid = linear("mtp.fc_hidden");
+      load_layer(mtp.layer, "mtp.layer", true);
+      mtp.mixer = gated("mtp.hyper_connection_mixer", false);
+      mtp.ok = true;
     }
   }
 };
@@ -548,11 +575,12 @@ struct SpecRun {
   bool warmed = false;
   bool captured = false;
   int64_t cap = 0;
+  int64_t head_cap = 0;
   std::vector<const void*> kv_ptrs;
   Tensor toks;  // [K] long: the pending token, then the drafts
   Tensor pos;   // [1] long: the position of the pending token
   Tensor ple;   // flat bf16, K rows per PLE site
-  Tensor out;   // [1 + K] long: accepted drafts, then each row's greedy token
+  Tensor out;   // [1 + K (+ K - 1)] long: accepted drafts, each row's greedy token, the next drafts
 };
 
 /// What a deltanet layer needs to rewind to the state after any of the K rows.
@@ -569,6 +597,7 @@ struct State::Impl {
   std::vector<LayerState> layers;
   std::unique_ptr<GraphRun> graph;
   std::unordered_map<int64_t, std::unique_ptr<SpecRun>> spec;
+  LayerState head;  // the MTP head layer's attention cache
   int64_t len = 0;
   // Set while a forward runs: an error mid-way leaves the caches inconsistent.
   bool poisoned = false;
@@ -577,6 +606,7 @@ struct State::Impl {
     model = &m;
     graph.reset();
     spec.clear();
+    head = LayerState{};
     layers.assign(m.n_layers, LayerState{});
     len = 0;
     poisoned = false;
@@ -1222,6 +1252,78 @@ Tensor moe_rows(const MI& m, const Layer& L, const Tensor& x) {
   return out + at::sigmoid(L.sh_g(x)) * shared;
 }
 
+// The head's input mix: the streams of the previous positions and the tokens at
+// these ones become the streams the head layer starts from.
+Tensor mtp_inputs(const MI& m, const Tensor& hidden, const Tensor& ids) {
+  const int64_t R = ids.size(0);
+  const MtpHead& H = m.mtp;
+  auto emb = dequant(
+                 m.embed_q.index_select(0, ids),
+                 m.embed_s.index_select(0, ids),
+                 m.embed_b.index_select(0, ids),
+                 m.group)
+                 .to(at::kBFloat16);
+  auto e = H.fc_emb(rms_w(emb, H.norm_emb, m.eps));
+  auto hn = rms_group(hidden, H.norm_hid, m.d, m.eps);
+  auto hh = H.fc_hid(hn.reshape({R * m.hc, m.d})).view({R, m.hc, m.d});
+  return (hh + e.view({R, 1, m.d})).reshape({R, m.hc * m.d});
+}
+
+// The head layer over R rows at the device positions `posv`, attending to its
+// own cache under `bias` ([R, cap]); returns the output streams [R, hc * d].
+Tensor mtp_streams(
+    const MI& m,
+    LayerState& hs,
+    const Tensor& hidden,
+    const Tensor& ids,
+    const Tensor& posv,
+    const Tensor& pos_f,
+    const Tensor& bias) {
+  const Layer& L = m.mtp.layer;
+  auto h = mtp_inputs(m, hidden, ids);
+  auto [x, inject] = gated_residual(m, L.attn_hc, h);
+  h = inject_add(m, h, attention_rows(m, L, hs, x, posv, pos_f, bias), inject);
+  auto [y, inject2] = gated_residual(m, L.mlp_hc, h);
+  return inject_add(m, h, moe_rows(m, L, y), inject2);
+}
+
+// Greedy draft from head streams: the main model's output head over the mixed
+// streams' rows `rows` ([n] long).
+Tensor mtp_draft(const MI& m, const Tensor& streams, const Tensor& rows) {
+  auto mixed = gated_residual(m, m.mtp.mixer, streams.index_select(0, rows)).first;
+  return m.lm_head(mixed).to(at::kFloat).argmax(-1);
+}
+
+// The causal bias of R query rows at positions `posv` over a cache of `cap`.
+Tensor causal_bias(const MI& m, const Tensor& posv, int64_t cap) {
+  auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+  return at::zeros({posv.size(0), cap}, at::TensorOptions().dtype(at::kFloat).device(m.device))
+      .masked_fill_(at::arange(cap, lopts).unsqueeze(0) > posv.unsqueeze(1), -INFINITY);
+}
+
+// `gamma` chained drafts after head streams `stream` ([1, hc * d]) whose first
+// draft is `draft` ([1] long); the head rows go to positions first_pos, +1, ...
+// (device scalars, [1] long). Returns all gamma drafts, [gamma] long.
+Tensor mtp_chain(
+    const MI& m,
+    LayerState& hs,
+    Tensor stream,
+    Tensor draft,
+    const Tensor& first_pos,
+    int64_t gamma,
+    int64_t cap) {
+  std::vector<Tensor> drafts{draft};
+  for (int64_t j = 1; j < gamma; ++j) {
+    auto posv = first_pos + (j - 1);
+    auto streams = mtp_streams(
+        m, hs, stream, draft, posv, posv.to(at::kFloat), causal_bias(m, posv, cap));
+    draft = mtp_draft(m, streams, at::zeros({1}, posv.options()));
+    stream = streams;
+    drafts.push_back(draft);
+  }
+  return at::cat(drafts, 0);
+}
+
 // The verify pass as device ops only: K tokens from g.toks starting at g.pos,
 // the PLE rows from g.ple; the accepted draft count and each row's greedy
 // token land in g.out, and every recurrent state is left as it is after the
@@ -1231,8 +1333,7 @@ void verify_body(const MI& m, State::Impl& st, SpecRun& g) {
   auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
   auto posv = g.pos + at::arange(K, lopts);
   auto pos_f = posv.to(at::kFloat);
-  auto bias = at::zeros({K, g.cap}, at::TensorOptions().dtype(at::kFloat).device(m.device))
-                  .masked_fill_(at::arange(g.cap, lopts).unsqueeze(0) > posv.unsqueeze(1), -INFINITY);
+  auto bias = causal_bias(m, posv, g.cap);
   auto h = dequant(
                m.embed_q.index_select(0, g.toks),
                m.embed_s.index_select(0, g.toks),
@@ -1277,7 +1378,18 @@ void verify_body(const MI& m, State::Impl& st, SpecRun& g) {
       ls.ple_conv.copy_(ple_full[i].index_select(0, rows));
     }
   }
-  g.out.copy_(at::cat({accepted, ys}, 0));
+  std::vector<Tensor> out{accepted, ys};
+  if (m.mtp.ok) {
+    // The head takes the K rows with the main model's own streams and tokens
+    // (rows past the accepted one are scratch the next pass overwrites), then
+    // drafts from the accepted row and chains on from its own streams.
+    auto streams = mtp_streams(m, st.head, h, ys, posv, pos_f, causal_bias(m, posv, g.head_cap));
+    auto draft = mtp_draft(m, streams, accepted);
+    out.push_back(mtp_chain(
+        m, st.head, streams.index_select(0, accepted), draft, g.pos + accepted + 1, K - 1,
+        g.head_cap));
+  }
+  g.out.copy_(at::cat(out, 0));
 }
 
 Tensor layer_forward(
@@ -1419,10 +1531,17 @@ Status model_finalize(Model& model) {
     if (graph_env != nullptr && std::string(graph_env) == "1" && m.device.is_cuda()) {
 #if defined(TACHYON_TORCH_CUDA_GRAPH)
       bool ok = true;
+      std::vector<const Layer*> moe_layers;
       for (const Layer& L : m.layers) {
-        ok = ok && L.gate_st.w.defined() && L.up_st.w.defined() && L.down_st.w.defined() &&
-            L.gate.front().npad == L.gate.front().n && L.up.front().npad == L.up.front().n &&
-            L.down.front().npad == L.down.front().n;
+        moe_layers.push_back(&L);
+      }
+      if (m.mtp.ok) {
+        moe_layers.push_back(&m.mtp.layer);
+      }
+      for (const Layer* L : moe_layers) {
+        ok = ok && L->gate_st.w.defined() && L->up_st.w.defined() && L->down_st.w.defined() &&
+            L->gate.front().npad == L->gate.front().n && L->up.front().npad == L->up.front().n &&
+            L->down.front().npad == L->down.front().n;
       }
       if (!ok) {
         fail("TACHYON_TORCH_GRAPH=1 needs int4 experts on the device (TACHYON_TORCH_INT4=1)");
@@ -1455,7 +1574,7 @@ rust::String model_summary(const Model& model) {
   s << "device=" << m.device.str() << " torch=" << TORCH_VERSION << " layers=" << m.n_layers
     << " int4_linears=" << m.n_int4 << " dense_linears=" << m.n_dense
     << " device_mb=" << (m.device_bytes >> 20) << " host_ple_mb=" << (m.host_bytes >> 20)
-    << " checkpoint_tensors=" << m.unused;
+    << " checkpoint_tensors=" << m.unused << " mtp=" << (m.mtp.ok ? 1 : 0);
   return rust::String(s.str());
 }
 
@@ -1590,7 +1709,7 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
     g->toks = at::zeros({K}, lopts);
     g->pos = at::zeros({1}, lopts);
     g->ple = at::zeros({ple_total}, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
-    g->out = at::zeros({1 + K}, lopts);
+    g->out = at::zeros({1 + K + (m.mtp.ok ? K - 1 : 0)}, lopts);
     slot = std::move(g);
   }
   SpecRun& g = *slot;
@@ -1605,6 +1724,14 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
       ptrs.push_back(ls.k.data_ptr());
       ptrs.push_back(ls.v.data_ptr());
     }
+  }
+  if (m.mtp.ok) {
+    // The head's valid rows are the positions before this pass; it writes up
+    // to K rows of its own and K - 2 chained ones past them.
+    kv_reserve(m, st.head, offset, 2 * K, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
+    g.head_cap = st.head.cap;
+    ptrs.push_back(st.head.k.data_ptr());
+    ptrs.push_back(st.head.v.data_ptr());
   }
   auto host = at::empty({g.ple.numel()}, at::TensorOptions().dtype(at::kBFloat16));
   int64_t at_ = 0;
@@ -1656,6 +1783,12 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
   for (int64_t j = 0; j <= accepted; ++j) {
     out.tokens.push_back(static_cast<uint32_t>(o[1 + j]));
   }
+  out.drafts.clear();
+  if (m.mtp.ok) {
+    for (int64_t j = 0; j < K - 1; ++j) {
+      out.drafts.push_back(static_cast<uint32_t>(o[1 + K + j]));
+    }
+  }
   st.len += accepted + 1;
   const std::vector<int64_t> used(ids.begin(), ids.begin() + accepted + 1);
   for (int64_t i = 0; i < m.n_layers; ++i) {
@@ -1705,6 +1838,86 @@ Status spec_verify(
   });
 }
 
+// The final streams [S, hc * d] of `ids` run after `offset` tokens.
+Tensor forward_streams(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, int64_t offset) {
+  auto ids_t = at::tensor(ids, at::kLong).to(m.device);
+  auto h = dequant(
+               m.embed_q.index_select(0, ids_t),
+               m.embed_s.index_select(0, ids_t),
+               m.embed_b.index_select(0, ids_t),
+               m.group)
+               .to(at::kBFloat16);
+  h = h.repeat({1, m.hc});
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    h = layer_forward(m, m.layers[i], st.layers[i], h, ids, offset);
+  }
+  return h;
+}
+
+// Resets the state, runs the prompt and, with an MTP head, feeds the head
+// every position and drafts `gamma` tokens after the first generated one.
+Status spec_prefill(
+    const Model& model,
+    State& state,
+    rust::Slice<const uint32_t> tokens,
+    uint32_t gamma,
+    SpecOut& out) {
+  return guarded([&] {
+    const auto& m = model.impl();
+    auto& st = state.impl();
+    if (!m.finalized) {
+      fail("model not finalized");
+    }
+    if (st.model != &m) {
+      fail("state belongs to another model");
+    }
+    if (tokens.empty()) {
+      fail("prefill needs at least one token");
+    }
+    if (gamma < 1 || static_cast<int64_t>(gamma) >= kMinChunkedTokens - 1) {
+      fail("a verify pass takes 1 to " + std::to_string(kMinChunkedTokens - 2) + " drafts");
+    }
+    std::vector<int64_t> ids;
+    ids.reserve(tokens.size());
+    for (uint32_t t : tokens) {
+      if (static_cast<int64_t>(t) >= m.vocab) {
+        fail("token " + std::to_string(t) + " is outside the vocabulary");
+      }
+      ids.push_back(t);
+    }
+    st.reset(m);
+    st.poisoned = true;
+    const int64_t S = static_cast<int64_t>(ids.size());
+    auto h = forward_streams(m, st, ids, 0);
+    auto x = gated_residual(m, m.mixer, h.narrow(0, S - 1, 1)).first;
+    const int64_t first = m.lm_head(x).to(at::kFloat).reshape({-1}).argmax().item<int64_t>();
+    st.len = S;
+    out.tokens.clear();
+    out.tokens.push_back(static_cast<uint32_t>(first));
+    out.accepted = 0;
+    out.drafts.clear();
+    if (m.mtp.ok) {
+      // Row j of the head: the streams of position j and the token at j + 1.
+      auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+      std::vector<int64_t> next(ids.begin() + 1, ids.end());
+      next.push_back(first);
+      auto next_t = at::tensor(next, at::kLong).to(m.device);
+      auto hs = layer_forward(
+          m, m.mtp.layer, st.head, mtp_inputs(m, h, next_t), next, 0);
+      kv_reserve(m, st.head, S, gamma + 1, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
+      auto draft = mtp_draft(m, hs, at::full({1}, S - 1, lopts));
+      auto chained = mtp_chain(
+          m, st.head, hs.narrow(0, S - 1, 1), draft, at::full({1}, S, lopts), gamma,
+          st.head.cap);
+      auto host = chained.to(at::kCPU).contiguous();
+      for (int64_t j = 0; j < static_cast<int64_t>(gamma); ++j) {
+        out.drafts.push_back(static_cast<uint32_t>(host.data_ptr<int64_t>()[j]));
+      }
+    }
+    st.poisoned = false;
+  });
+}
+
 Status forward(
     const Model& model,
     State& state,
@@ -1744,17 +1957,7 @@ Status forward(
       return;
     }
     const int64_t offset = st.len;
-    auto ids_t = at::tensor(ids, at::kLong).to(m.device);
-    auto h = dequant(
-                 m.embed_q.index_select(0, ids_t),
-                 m.embed_s.index_select(0, ids_t),
-                 m.embed_b.index_select(0, ids_t),
-                 m.group)
-                 .to(at::kBFloat16);
-    h = h.repeat({1, m.hc});
-    for (int64_t i = 0; i < m.n_layers; ++i) {
-      h = layer_forward(m, m.layers[i], st.layers[i], h, ids, offset);
-    }
+    auto h = forward_streams(m, st, ids, offset);
     auto x = gated_residual(m, m.mixer, h.narrow(0, S - 1, 1)).first;
     auto lg = m.lm_head(x).to(at::kFloat).reshape({-1});
     argmax = static_cast<uint32_t>(lg.argmax().item<int64_t>());

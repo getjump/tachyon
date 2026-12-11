@@ -84,8 +84,8 @@ NVIDIA); the n-gram tables stay in the host mapping.
   stub and the backend is absent from `probe`.
 - `TACHYON_TORCH_DEVICE` picks `cpu`, `cuda[:N]` or `mps`.
 - One sequence at a time; every prefill starts over. Not supported: prefix
-  snapshots, device sampling, speculative decoding, probes, steering,
-  ablation, QSA sparse attention.
+  snapshots, device sampling, probes, steering, ablation, QSA sparse
+  attention. Speculative decoding exists for greedy decode only (below).
 - On CUDA, `TACHYON_TORCH_GRAPH=1` captures a single-token decode step in a
   CUDA graph (the build needs the CUDA toolkit: `CUDA_HOME`, else
   `/usr/local/cuda`; without it the switch fails with a message). The step keeps no shape or host value that changes per token:
@@ -100,6 +100,18 @@ NVIDIA); the n-gram tables stay in the host mapping.
   launch per ATen op (about 2.5k per token) and reads the expert ids back once
   per layer. Prefill sorts the token-expert pairs on the device and reads only
   the per-expert counts back.
+- `TACHYON_TORCH_MTP=<dir>` loads the converted multi-token-prediction head
+  (`model.safetensors` and `MTP.json`) and `TACHYON_TORCH_SPEC=<n>` (1 to 6)
+  makes greedy decode (`decode_token`; sampled decode is unchanged) run
+  verify passes: the head drafts `n` tokens, one pass takes the pending token
+  and the drafts through the model, keeps the longest prefix the model agrees
+  with plus its own next token, and rewinds the recurrent state to that point.
+  The pass is device ops only (on CUDA with the graph switch it replays as one
+  captured graph per `n`), so a round costs one host sync. A pass over
+  several rows runs different kernels from the one-row step, so greedy tokens
+  are the model's own choices up to the same rounding noise as the graph
+  decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. Fewer than
+  eight rows per pass (`n` at most 6) keep the deltanet on its recurrence.
 
 ## Adding an accelerator
 

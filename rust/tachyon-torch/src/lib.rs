@@ -207,6 +207,8 @@ pub struct TorchQwen4 {
     // Dropped after `model`: the PLE tables borrow these mappings.
     #[cfg(tachyon_torch)]
     _checkpoint: weights::Checkpoint,
+    #[cfg(tachyon_torch)]
+    _mtp: Option<weights::Checkpoint>,
     config: Qwen4Config,
     device: Device,
 }
@@ -217,6 +219,20 @@ impl TorchQwen4 {
     /// `TACHYON_TORCH_INT4=0` keeps every linear as dequantized bf16 instead
     /// of the int4 pack (4x the weight memory; for debugging).
     pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
+        #[cfg(tachyon_torch)]
+        let mtp = mtp_dir();
+        #[cfg(not(tachyon_torch))]
+        let mtp: Option<std::path::PathBuf> = None;
+        Self::load_with(dir, device, mtp.as_deref())
+    }
+
+    /// [`Self::load`] with an explicit MTP head directory (`None`: no head)
+    /// instead of `TACHYON_TORCH_MTP`.
+    pub fn load_with(
+        dir: impl AsRef<Path>,
+        device: Device,
+        mtp: Option<&Path>,
+    ) -> Result<Self, Error> {
         let dir = dir.as_ref();
         let config = Qwen4Config::from_dir(dir)?;
         if config.tie_word_embeddings {
@@ -257,17 +273,22 @@ impl TorchQwen4 {
                     )
                 })?;
             }
+            let mtp = match mtp {
+                Some(mtp_dir) => Some(add_mtp(&mut model, mtp_dir)?),
+                None => None,
+            };
             check(bridge::model_finalize(model.pin_mut()))?;
             Ok(Self {
                 model,
                 _checkpoint: checkpoint,
+                _mtp: mtp,
                 config,
                 device,
             })
         }
         #[cfg(not(tachyon_torch))]
         {
-            let _ = (config, device);
+            let _ = (config, device, mtp);
             Err(not_linked())
         }
     }
@@ -315,6 +336,51 @@ impl TorchQwen4 {
             String::new()
         }
     }
+}
+
+/// `TACHYON_TORCH_MTP`: the converted MTP head (`model.safetensors` and
+/// `MTP.json` naming the layer slot it is stored under); unset loads none.
+#[cfg(tachyon_torch)]
+fn mtp_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("TACHYON_TORCH_MTP")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Registers the head's tensors: `mtp.*` as they are, the stored layer as
+/// `mtp.layer.*`.
+#[cfg(tachyon_torch)]
+fn add_mtp(model: &mut UniquePtr<bridge::Model>, dir: &Path) -> Result<weights::Checkpoint, Error> {
+    let meta = std::fs::read_to_string(dir.join("MTP.json"))
+        .map_err(|e| Error::Io(format!("{}: {e}", dir.join("MTP.json").display())))?;
+    let slot = serde_json::from_str::<serde_json::Value>(&meta)
+        .ok()
+        .and_then(|v| v["layer"].as_u64())
+        .ok_or_else(|| Error::InvalidConfig("MTP.json has no layer index".into()))?;
+    let stored = format!("model.layers.{slot}.");
+    let checkpoint = weights::Checkpoint::open(dir)?;
+    for entry in &checkpoint.tensors {
+        if entry.name.contains(".self_attn.indexer.") {
+            continue;
+        }
+        let name = match entry.name.strip_prefix(&stored) {
+            Some(rest) => format!("mtp.layer.{rest}"),
+            None if entry.name.starts_with("mtp.") => entry.name.clone(),
+            None => continue,
+        };
+        // SAFETY: `checkpoint` is returned to the caller, which keeps it next
+        // to `model` and drops it after the model.
+        check(unsafe {
+            bridge::model_add_tensor(
+                model.pin_mut(),
+                &name,
+                &entry.dtype,
+                &entry.shape,
+                checkpoint.bytes(entry),
+            )
+        })?;
+    }
+    Ok(checkpoint)
 }
 
 #[cfg(tachyon_torch)]
@@ -376,6 +442,39 @@ pub struct TorchGraph {
     state: UniquePtr<bridge::State>,
     // Dropped after `state`, which points into the model.
     model: TorchQwen4,
+    /// Drafts per pass of the speculative greedy decode (0: off).
+    gamma: u32,
+    spec: SpecRun,
+}
+
+/// Where a speculative greedy decode stands between `decode_token` calls.
+#[derive(Default)]
+struct SpecRun {
+    /// Set by `prefill_token`: the sequence runs verify passes.
+    active: bool,
+    /// The head's drafts for the next pass.
+    drafts: Vec<u32>,
+    /// Tokens already decided by the last pass, not yet handed out.
+    pending: std::collections::VecDeque<u32>,
+    /// The token handed out last: the next call must pass it back.
+    last: Option<u32>,
+}
+
+/// `TACHYON_TORCH_SPEC`: drafts per verify pass of the speculative greedy
+/// decode (1 to 6; unset or 0 decodes one token per pass). Needs the MTP head
+/// (`TACHYON_TORCH_MTP`) and does not change sampled decoding.
+fn spec_gamma() -> Result<u32, Error> {
+    match std::env::var("TACHYON_TORCH_SPEC") {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|g| *g <= 6)
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!("TACHYON_TORCH_SPEC={v:?}: expected 0 to 6"))
+            }),
+        _ => Ok(0),
+    }
 }
 
 impl TorchGraph {
@@ -384,7 +483,19 @@ impl TorchGraph {
         {
             let mut state = UniquePtr::null();
             check(bridge::state_new(&model.model, &mut state))?;
-            Ok(Self { state, model })
+            let gamma = spec_gamma()?;
+            if gamma > 0 && !model.summary().contains("mtp=1") {
+                return Err(Error::InvalidConfig(
+                    "TACHYON_TORCH_SPEC needs the MTP head: set TACHYON_TORCH_MTP to its directory"
+                        .into(),
+                ));
+            }
+            Ok(Self {
+                state,
+                model,
+                gamma,
+                spec: SpecRun::default(),
+            })
         }
         #[cfg(not(tachyon_torch))]
         {
@@ -395,6 +506,33 @@ impl TorchGraph {
 
     pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
         Self::new(TorchQwen4::load(dir, device)?)
+    }
+
+    /// Drafts per verify pass of the greedy decode from the next
+    /// `prefill_token` on (what `TACHYON_TORCH_SPEC` sets at load; 0: off).
+    pub fn set_spec_drafts(&mut self, gamma: u32) -> Result<(), Error> {
+        if gamma > 6 {
+            return Err(Error::InvalidConfig(format!(
+                "{gamma} drafts per pass: expected 0 to 6"
+            )));
+        }
+        if gamma > 0 && !self.has_mtp() {
+            return Err(Error::InvalidConfig(
+                "speculative decode needs the MTP head (TACHYON_TORCH_MTP)".into(),
+            ));
+        }
+        self.gamma = gamma;
+        self.spec = SpecRun::default();
+        Ok(())
+    }
+
+    /// [`Self::load`] with an explicit MTP head directory.
+    pub fn load_with(
+        dir: impl AsRef<Path>,
+        device: Device,
+        mtp: Option<&Path>,
+    ) -> Result<Self, Error> {
+        Self::new(TorchQwen4::load_with(dir, device, mtp)?)
     }
 
     pub fn model(&self) -> &TorchQwen4 {
@@ -428,6 +566,7 @@ impl TorchGraph {
     }
 
     pub fn reset(&mut self) {
+        self.spec = SpecRun::default();
         #[cfg(tachyon_torch)]
         bridge::state_reset(self.state.pin_mut());
     }
@@ -468,6 +607,16 @@ impl TorchGraph {
 
     /// Resets, runs the prompt, returns the greedy next token (no logits copy).
     pub fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, Error> {
+        if self.gamma > 0 {
+            let (first, drafts) = self.prefill_spec(tokens, self.gamma)?;
+            self.spec = SpecRun {
+                active: true,
+                drafts,
+                pending: Default::default(),
+                last: Some(first),
+            };
+            return Ok(first);
+        }
         self.reset();
         Ok(self.extend(tokens, false)?.1)
     }
@@ -478,6 +627,16 @@ impl TorchGraph {
     /// state is left after the last token that was fed, so the last returned
     /// token is the next pending one.
     pub fn verify(&mut self, cur: u32, drafts: &[u32]) -> Result<Vec<u32>, Error> {
+        Ok(self.verify_round(cur, drafts)?.0)
+    }
+
+    /// [`Self::verify`] plus the MTP head's drafts for the next pass (as many
+    /// as `drafts`; empty without a head).
+    pub fn verify_round(
+        &mut self,
+        cur: u32,
+        drafts: &[u32],
+    ) -> Result<(Vec<u32>, Vec<u32>), Error> {
         if self.is_empty() {
             return Err(Error::InvalidConfig("verify before prefill".into()));
         }
@@ -486,6 +645,7 @@ impl TorchGraph {
             let mut out = bridge::SpecOut {
                 accepted: 0,
                 tokens: Vec::new(),
+                drafts: Vec::new(),
             };
             check(bridge::spec_verify(
                 &self.model.model,
@@ -494,7 +654,7 @@ impl TorchGraph {
                 drafts,
                 &mut out,
             ))?;
-            Ok(out.tokens)
+            Ok((out.tokens, out.drafts))
         }
         #[cfg(not(tachyon_torch))]
         {
@@ -503,20 +663,86 @@ impl TorchGraph {
         }
     }
 
+    /// Resets, runs the prompt and returns the first greedy token with
+    /// `gamma` drafts after it (empty without an MTP head).
+    pub fn prefill_spec(&mut self, tokens: &[u32], gamma: u32) -> Result<(u32, Vec<u32>), Error> {
+        #[cfg(tachyon_torch)]
+        {
+            let mut out = bridge::SpecOut {
+                accepted: 0,
+                tokens: Vec::new(),
+                drafts: Vec::new(),
+            };
+            check(bridge::spec_prefill(
+                &self.model.model,
+                self.state.pin_mut(),
+                tokens,
+                gamma,
+                &mut out,
+            ))?;
+            Ok((out.tokens[0], out.drafts))
+        }
+        #[cfg(not(tachyon_torch))]
+        {
+            let _ = (tokens, gamma);
+            Err(not_linked())
+        }
+    }
+
+    /// Whether an MTP head is loaded.
+    pub fn has_mtp(&self) -> bool {
+        #[cfg(tachyon_torch)]
+        {
+            self.model.summary().contains("mtp=1")
+        }
+        #[cfg(not(tachyon_torch))]
+        {
+            false
+        }
+    }
+
     /// Consumes one token, returns the next-token logits.
     pub fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
         if self.is_empty() {
             return Err(Error::InvalidConfig("decode before prefill".into()));
         }
+        if !self.spec.pending.is_empty() {
+            return Err(Error::InvalidConfig(
+                "decode with logits while a speculative pass has tokens in flight".into(),
+            ));
+        }
+        self.spec = SpecRun::default();
         Ok(self.extend(&[token], true)?.0)
     }
 
-    /// Consumes one token, returns its greedy successor (no logits copy).
+    /// Consumes one token, returns its greedy successor (no logits copy). With
+    /// `TACHYON_TORCH_SPEC` a pass decides several tokens at once: the later
+    /// ones are handed out by the next calls without running the model.
     pub fn decode_token(&mut self, token: u32) -> Result<u32, Error> {
         if self.is_empty() {
             return Err(Error::InvalidConfig("decode before prefill".into()));
         }
-        Ok(self.extend(&[token], false)?.1)
+        if !self.spec.active {
+            return Ok(self.extend(&[token], false)?.1);
+        }
+        if self.spec.last != Some(token) {
+            return Err(Error::InvalidConfig(format!(
+                "speculative decode: got token {token}, handed out {:?}",
+                self.spec.last
+            )));
+        }
+        let next = match self.spec.pending.pop_front() {
+            Some(next) => next,
+            None => {
+                let drafts = std::mem::take(&mut self.spec.drafts);
+                let (committed, next) = self.verify_round(token, &drafts)?;
+                self.spec.drafts = next;
+                self.spec.pending.extend(&committed[1..]);
+                committed[0]
+            }
+        };
+        self.spec.last = Some(next);
+        Ok(next)
     }
 }
 

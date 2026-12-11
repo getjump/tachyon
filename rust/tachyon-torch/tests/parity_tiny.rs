@@ -383,3 +383,115 @@ fn tiny_cuda_verify_matches_plain_decode() {
     }
     verify_matches_plain(Device::Cuda(0));
 }
+
+fn mtp_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/tiny-mtp")
+}
+
+/// With a head the verify pass drafts the next pass's tokens itself: the
+/// stream stays the plain greedy one whatever the head proposes, and every
+/// pass returns as many drafts as it was given.
+fn mtp_rounds_match_plain(device: Device) {
+    const N: usize = 40;
+    const GAMMA: usize = 2;
+    let reference = reference();
+    let mut plain_graph = TorchGraph::load(fixture(), device).expect("load tiny checkpoint");
+    let plain = plain_stream(&mut plain_graph, &reference.prompt, N);
+    drop(plain_graph);
+
+    let mtp = mtp_fixture();
+    let mut graph =
+        TorchGraph::load_with(fixture(), device, Some(&mtp)).expect("load tiny checkpoint + head");
+    assert!(graph.has_mtp());
+    let (first, mut drafts) = graph.prefill_spec(&reference.prompt, GAMMA as u32).unwrap();
+    assert_eq!(first, plain[0]);
+    assert_eq!(drafts.len(), GAMMA);
+    let mut out = vec![first];
+    let mut accepted = 0;
+    while out.len() < N {
+        let cur = *out.last().unwrap();
+        let (committed, next) = graph.verify_round(cur, &drafts).unwrap();
+        assert_eq!(next.len(), GAMMA);
+        accepted += committed.len() - 1;
+        out.extend(committed);
+        drafts = next;
+    }
+    out.truncate(N);
+    assert_eq!(
+        out, plain,
+        "{device}: head drafts changed the stream (accepted {accepted})"
+    );
+    eprintln!("{device}: {accepted} drafts accepted in {N} tokens");
+}
+
+#[test]
+fn tiny_cpu_mtp_rounds_match_plain_decode() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    mtp_rounds_match_plain(Device::Cpu);
+}
+
+#[test]
+fn tiny_cuda_mtp_rounds_match_plain_decode() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    mtp_rounds_match_plain(Device::Cuda(0));
+}
+
+/// The engine's token path with speculation on: `decode_token` hands out the
+/// plain greedy stream while passes decide several tokens at once.
+#[cfg(feature = "engine")]
+fn spec_trait_stream(device: Device) {
+    use tachyon_engine::worker::DecodeGraph;
+
+    const N: usize = 40;
+    let reference = reference();
+    let mut plain_graph = TorchGraph::load(fixture(), device).unwrap();
+    let plain = plain_stream(&mut plain_graph, &reference.prompt, N);
+    drop(plain_graph);
+
+    let mtp = mtp_fixture();
+    let mut graph = TorchGraph::load_with(fixture(), device, Some(&mtp)).unwrap();
+    graph.set_spec_drafts(3).unwrap();
+    // Two requests in a row: the second must not see the first's drafts.
+    for _ in 0..2 {
+        let mut out = vec![DecodeGraph::prefill_token(&mut graph, &reference.prompt).unwrap()];
+        while out.len() < N {
+            let next = DecodeGraph::decode_token(&mut graph, *out.last().unwrap()).unwrap();
+            out.push(next);
+        }
+        assert_eq!(out, plain, "{device}: speculative decode_token differs");
+    }
+    // Sampled decoding (logits) is untouched by the setting.
+    let first = graph.prefill(&reference.prompt).unwrap();
+    assert_eq!(argmax(&first), plain[0]);
+    let second = graph.decode(plain[0]).unwrap();
+    assert_eq!(argmax(&second), plain[1]);
+    // A wrong token between passes is refused rather than followed.
+    let _ = DecodeGraph::prefill_token(&mut graph, &reference.prompt).unwrap();
+    assert!(DecodeGraph::decode_token(&mut graph, plain[0] ^ 1).is_err());
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn tiny_cpu_spec_decode_token_matches_plain() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    spec_trait_stream(Device::Cpu);
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn tiny_cuda_spec_decode_token_matches_plain() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    spec_trait_stream(Device::Cuda(0));
+}

@@ -29,6 +29,8 @@ pub(crate) mod bridge {
     struct SpecOut {
         accepted: u32,
         tokens: Vec<u32>,
+        /// The head's drafts for the next pass; empty without an MTP head.
+        drafts: Vec<u32>,
     }
 
     /// The text config the forward pass needs, flattened.
@@ -113,6 +115,17 @@ pub(crate) mod bridge {
             want_logits: bool,
             logits: &mut Vec<f32>,
             argmax: &mut u32,
+        ) -> Status;
+
+        /// Resets the state and runs `tokens`; `out.tokens[0]` is the first
+        /// greedy token and, with an MTP head, `out.drafts` holds `gamma`
+        /// drafts after it.
+        fn spec_prefill(
+            model: &Model,
+            state: Pin<&mut State>,
+            tokens: &[u32],
+            gamma: u32,
+            out: &mut SpecOut,
         ) -> Status;
 
         /// Runs the pending token `cur` and `drafts` through one pass, accepts

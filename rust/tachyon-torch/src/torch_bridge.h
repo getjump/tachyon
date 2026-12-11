@@ -69,6 +69,13 @@ Status forward(
     rust::Vec<float>& logits,
     uint32_t& argmax);
 
+Status spec_prefill(
+    const Model& model,
+    State& state,
+    rust::Slice<const uint32_t> tokens,
+    uint32_t gamma,
+    SpecOut& out);
+
 Status spec_verify(
     const Model& model,
     State& state,

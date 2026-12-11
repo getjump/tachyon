@@ -20,8 +20,8 @@
 //! same prompt through verify passes of n drafts each, and report their speed
 //! and whether the stream equals the plain one) with `TACHYON_SPEC_DRAFT`
 //! choosing the drafts: `wrong` (never accepted: the cost of a pass),
-//! `oracle` (the plain stream: the best case) or `ngram` (prompt lookup;
-//! default). Prints one JSON
+//! `oracle` (the plain stream: the best case), `ngram` (prompt lookup;
+//! default) or `mtp` (the MTP head named by `TACHYON_TORCH_MTP` drafts). Prints one JSON
 //! object per prompt on stdout; progress goes to stderr. Exit code 2: the
 //! model lock is held.
 
@@ -201,7 +201,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             None => serde_json::Value::Null,
             Some(k) => {
                 let kind = std::env::var("TACHYON_SPEC_DRAFT").unwrap_or_else(|_| "ngram".into());
-                let first = graph.prefill_token(prompt)?;
+                let (first, mut head_drafts) = if kind == "mtp" {
+                    graph.prefill_spec(prompt, k as u32)?
+                } else {
+                    (graph.prefill_token(prompt)?, Vec::new())
+                };
                 let mut out = vec![first];
                 let mut history: Vec<u32> = prompt.clone();
                 history.push(first);
@@ -212,6 +216,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let cur = *out.last().unwrap();
                     let drafts = match kind.as_str() {
                         "wrong" => vec![1u32; k],
+                        "mtp" => head_drafts.clone(),
                         "oracle" => {
                             let at = out.len();
                             let mut d: Vec<u32> =
@@ -222,7 +227,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         _ => ngram_drafts(&history, k),
                     };
                     let ts = Instant::now();
-                    let committed = graph.verify(cur, &drafts)?;
+                    let (committed, next) = graph.verify_round(cur, &drafts)?;
+                    head_drafts = next;
                     rounds_ms.push(ts.elapsed().as_secs_f64() * 1e3);
                     accepted += committed.len() - 1;
                     history.extend(&committed);
