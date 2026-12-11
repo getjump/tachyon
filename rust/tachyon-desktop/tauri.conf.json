@@ -50,7 +50,8 @@
     "targets": "all",
     "category": "DeveloperTool",
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "minimumSystemVersion": "15.0"
     },
     "shortDescription": "Local LLM server control",
     "icon": [
