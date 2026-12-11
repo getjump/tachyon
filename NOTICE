@@ -9,7 +9,8 @@ Code copied or ported from other projects
 
 These files contain code copied from, or ported line by line from, other
 projects. That code stays under its upstream license; the license texts are in
-third_party/, and each file names its origin in its header.
+third_party/. A file listed below names its origin in its header; an entry
+for a directory covers every file in it.
 
 mlx-lm - https://github.com/ml-explore/mlx-lm
   MIT License, Copyright (c) 2023 Apple Inc. (third_party/LICENSE.mlx-lm)
@@ -52,11 +53,12 @@ Heretic - https://github.com/p-e-w/heretic
     implementation that applies the projection to sublayer outputs at runtime
     instead of editing weights. No Heretic source file is included.
 
-DFlash, SGLang, vLLM, oMLX, dmlx
-  - The DFlash drafter (rust/tachyon-model/src/qwen4/dflash.rs), the MTP head
-    and the speculative round policy (rust/tachyon-engine/src/dflash_rounds/,
-    spec.rs) follow the published designs and these projects' public
-    descriptions. No code from them is included.
+DFlash, SGLang, vLLM, oMLX, dmlx, Splash, Strata
+  - The DFlash drafter (rust/tachyon-model/src/qwen4/dflash.rs), the MTP head,
+    the verify kernel (rust/tachyon-model/src/qwen4/verify_rows.metal) and the
+    speculative round policy (rust/tachyon-engine/src/dflash_rounds/, spec.rs)
+    follow the published designs and these projects' public descriptions. No
+    code from them is included.
 
 --------------------------------------------------------------------------------
 Rust dependencies

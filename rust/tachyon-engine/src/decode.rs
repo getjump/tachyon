@@ -2516,33 +2516,33 @@ mod tests {
         let sys = stream(1, 32_076);
         let mut sim = Sim::new(legacy);
 
-        // 17:30:31 main turn 1: cold, 40 965 tokens, generation header at 40 963.
+        // main turn 1: cold, 40 965 tokens, generation header at 40 963.
         let p1: Vec<u32> = [sys.clone(), stream(2, 40_963 - 32_076), stream(3, 2)].concat();
         let s1 = [32_076, 40_963];
         assert_eq!(p1.len(), 40_965);
         let seen1 = sim.request(&p1, &s1, usize::MAX);
         assert_eq!(seen1.hit, 0);
 
-        // 17:30:38 title-fork: main prompt to its header, the answer (reasoning
+        // title-fork: main prompt to its header, the answer (reasoning
         // dropped: new tokens), the user's next message and the title ask.
         let p2: Vec<u32> = [p1[..40_963].to_vec(), stream(4, 1_391), stream(5, 2)].concat();
         let s2 = [32_076, 40_963, p2.len() - 2];
         sim.request(&p2, &s2, usize::MAX);
 
-        // 17:31:23 main turn 2: 42 216 tokens, header at 42 214.
+        // main turn 2: 42 216 tokens, header at 42 214.
         let p3: Vec<u32> = [p1[..40_963].to_vec(), stream(6, 1_251), stream(7, 2)].concat();
         let s3 = [32_076, 40_963, 42_214];
         assert_eq!(p3.len(), 42_216);
         let seen3 = sim.request(&p3, &s3, usize::MAX);
 
-        // 17:31:28 title-fork and 17:31:36 composer-prediction on turn 2.
+        // title-fork and composer-prediction on turn 2.
         for (tag, extra) in [(8, 1_640), (9, 1_580)] {
             let p: Vec<u32> = [p3[..42_214].to_vec(), stream(tag, extra), stream(tag + 10, 2)].concat();
             let s = [32_076, 40_963, 42_214, p.len() - 2];
             sim.request(&p, &s, usize::MAX);
         }
 
-        // 17:32:04 main turn 3: 43 803 tokens, header at 43 801.
+        // main turn 3: 43 803 tokens, header at 43 801.
         let p6: Vec<u32> = [p3[..42_214].to_vec(), stream(30, 1_587), stream(31, 2)].concat();
         let s6 = [32_076, 40_963, 42_214, 43_801];
         assert_eq!(p6.len(), 43_803);
