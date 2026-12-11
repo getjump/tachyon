@@ -37,6 +37,17 @@ struct Lfs {
     size: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Found {
+    pub id: String,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub likes: u64,
+    #[serde(default, rename(deserialize = "lastModified"))]
+    pub updated: String,
+}
+
 #[derive(Clone)]
 pub struct Hub {
     client: reqwest::Client,
@@ -119,6 +130,26 @@ impl Hub {
             }
         }
         Ok(out)
+    }
+
+    /// Model repos matching `query` that have MLX weights, most downloaded first.
+    pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<Found>, String> {
+        let resp = self
+            .get(&format!("{}/api/models", self.endpoint))
+            .query(&[
+                ("search", query),
+                ("filter", "mlx"),
+                ("sort", "downloads"),
+                ("direction", "-1"),
+                ("limit", &limit.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach {}: {e}", self.endpoint))?;
+        if !resp.status().is_success() {
+            return Err(format!("search failed: {}", resp.status()));
+        }
+        resp.json().await.map_err(|e| format!("unexpected search reply: {e}"))
     }
 
     pub async fn config(&self, repo: &str, revision: &str) -> Result<serde_json::Value, String> {

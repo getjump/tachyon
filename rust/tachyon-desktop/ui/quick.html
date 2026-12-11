@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Quick prompt</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="quick.css">
+  <script src="chat-core.js" defer></script>
+  <script src="quick.js" defer></script>
+</head>
+<body>
+  <div class="q-top" data-tauri-drag-region>
+    <svg class="q-mark" viewBox="0 0 48 48" aria-hidden="true" data-tauri-drag-region>
+      <path d="M40.40 4.63 L1.31 8.94 L0.88 9.02 L0.48 9.26 L0.18 9.61 L0.01 10.02 L0.00 10.43 L0.16 10.78 L0.46 11.01 L0.85 11.10 L38.11 15.41 Z"/>
+      <path d="M15.14 10.02 L11.42 45.53 L11.42 45.99 L11.59 46.37 L11.93 46.63 L12.37 46.73 L12.85 46.63 L13.29 46.37 L13.63 45.99 L13.82 45.53 L25.20 10.02 Z"/>
+      <circle class="ring" cx="39.26" cy="10.02" r="8.92"/>
+      <circle class="dot" cx="39.26" cy="10.02" r="7.32"/>
+    </svg>
+    <input id="q" type="text" placeholder="Ask the local model" spellcheck="false" autocomplete="off">
+  </div>
+  <div class="q-out md selectable" id="out"></div>
+  <div class="q-foot" data-tauri-drag-region><span id="state">Enter sends. Esc closes.</span><span class="sp"></span><a id="open-chat">Open in Chat</a></div>
+</body>
+</html>

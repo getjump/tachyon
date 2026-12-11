@@ -1,24 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <title>tachyon app icon</title>
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#161B24"/>
-      <stop offset="1" stop-color="#0B0E13"/>
-    </linearGradient>
-    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#2FC4F2" stop-opacity="0.45"/>
-      <stop offset="0.45" stop-color="#2FC4F2" stop-opacity="0.12"/>
-      <stop offset="1" stop-color="#2FC4F2" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="wake" gradientUnits="userSpaceOnUse" x1="281.3" y1="0" x2="603.6" y2="0">
-      <stop offset="0" stop-color="#2FC4F2" stop-opacity="0.45"/>
-      <stop offset="0.55" stop-color="#2FC4F2"/>
-    </linearGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#161B24"/><stop offset="1" stop-color="#0B0E13"/></linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#2FC4F2" stop-opacity="0.42"/><stop offset="0.45" stop-color="#2FC4F2" stop-opacity="0.12"/><stop offset="1" stop-color="#2FC4F2" stop-opacity="0"/></radialGradient>
+    <linearGradient id="w0" gradientUnits="userSpaceOnUse" x1="681.4" y1="356.4" x2="273.4" y2="356.4"><stop offset="0" stop-color="#2FC4F2"/><stop offset="1" stop-color="#2FC4F2" stop-opacity="0.3"/></linearGradient><linearGradient id="w1" gradientUnits="userSpaceOnUse" x1="477.4" y1="356.4" x2="396.7" y2="735.9"><stop offset="0" stop-color="#2FC4F2"/><stop offset="1" stop-color="#2FC4F2" stop-opacity="0.3"/></linearGradient>
   </defs>
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)"/>
   <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
-  <circle cx="683.9" cy="362.9" r="188.1" fill="url(#halo)"/>
-  <path fill="url(#wake)" d="M299.13 320.92 L603.61 320.92 L585.76 404.91 L281.28 404.91 Z"/>
-  <path fill="#2FC4F2" d="M417.77 404.91 L501.76 404.91 L434.81 719.88 L350.82 719.88 Z"/>
-  <circle fill="#E9FBFF" cx="683.9" cy="362.9" r="58.8"/>
+  <circle cx="681.4" cy="356.4" r="187.9" fill="url(#halo)"/>
+  <path fill="url(#w0)" d="M690.47 313.69 L275.20 347.85 L271.79 348.50 L268.63 350.35 L266.19 353.12 L264.84 356.39 L264.80 359.66 L266.06 362.43 L268.44 364.28 L271.57 364.93 L672.32 399.09 Z"/><path fill="url(#w1)" d="M437.54 356.39 L387.23 735.93 L387.18 739.56 L388.58 742.64 L391.22 744.70 L394.70 745.42 L398.48 744.70 L402.00 742.64 L404.71 739.56 L406.20 735.93 L517.24 356.39 Z"/>
+  <circle cx="681.4" cy="356.4" r="77.8" fill="#0B0E13"/>
+  <circle cx="681.4" cy="356.4" r="62.6" fill="#E9FBFF"/>
 </svg>

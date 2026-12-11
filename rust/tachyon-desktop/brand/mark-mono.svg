@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <title>tachyon mark, single colour (tray, favicon)</title>
+  <defs><mask id="cut"><rect width="64" height="64" fill="#fff"/><circle cx="49.90" cy="15.60" r="10.19" fill="#000"/></mask></defs>
   <g fill="#000000">
-    <path d="M6.61 9.21 L42.93 9.21 L40.80 19.23 L4.48 19.23 Z"/>
-    <path d="M20.76 19.23 L30.78 19.23 L22.79 56.80 L12.77 56.80 Z"/>
-    <circle cx="52.51" cy="14.22" r="7.01"/>
+    <g mask="url(#cut)"><path d="M51.25 9.27 L5.38 14.33 L4.88 14.43 L4.41 14.70 L4.05 15.11 L3.85 15.60 L3.84 16.08 L4.03 16.49 L4.38 16.76 L4.84 16.86 L48.56 21.92 Z"/><path d="M21.60 15.60 L17.24 57.26 L17.24 57.80 L17.44 58.25 L17.84 58.56 L18.35 58.66 L18.91 58.56 L19.43 58.25 L19.84 57.80 L20.06 57.26 L33.41 15.60 Z"/></g>
+    <circle cx="49.90" cy="15.60" r="8.59"/>
   </g>
 </svg>

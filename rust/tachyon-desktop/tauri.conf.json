@@ -19,6 +19,21 @@
         "visible": false,
         "backgroundColor": "#0b0e13",
         "center": true
+      },
+      {
+        "label": "quick",
+        "title": "Quick prompt",
+        "url": "quick.html",
+        "width": 640,
+        "height": 400,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": true,
+        "focus": true,
+        "backgroundColor": "#0b0e13"
       }
     ],
     "security": {
