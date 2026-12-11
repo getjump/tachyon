@@ -1,5 +1,5 @@
 //! Control from a terminal or over SSH: `tachyon-desktop status`, `start`,
-//! `stop`, `restart`, `clients`, `bench`, `quit`.
+//! `stop`, `restart`, `clients`, `bench`, `agents`, `quit`.
 //!
 //! The running app listens on a loopback port and writes the port and a
 //! random token to `control.json` in its data folder, readable only by its
@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 pub const IDENTIFIER: &str = "dev.tachyon.desktop";
 const FILE: &str = "control.json";
 
-pub const COMMANDS: &[&str] = &["status", "start", "stop", "restart", "clients", "bench", "quit"];
+pub const COMMANDS: &[&str] = &["status", "start", "stop", "restart", "clients", "bench", "agents", "quit"];
 
 const USAGE: &str = "usage: tachyon-desktop <command> [--json]
 
@@ -32,6 +32,9 @@ const USAGE: &str = "usage: tachyon-desktop <command> [--json]
   clients add NAME       make a client token and print it
   clients remove NAME    remove a client and its token
   bench                  run the benchmark and print the result
+  agents                 ACP agents that run on this server, for other apps
+                         to start (--json: the entries, see docs/API.md;
+                         --trust-foreign: for a server Tachyon did not start)
   quit                   stop a server the app started and quit the app
 
 The Tachyon app must be running (macOS: open -a Tachyon --args --hidden).";
@@ -199,6 +202,7 @@ async fn dispatch(app: &AppHandle, cmd: &str, args: &[String], step: &(dyn Fn(&s
             .await?;
             Ok(serde_json::to_value(r).unwrap_or_default())
         }
+        "agents" => app::agent_descriptors(&state, args.iter().any(|a| a == "--trust-foreign")),
         "quit" => {
             crate::request_quit(app);
             Ok(json!({ "quitting": true }))
@@ -263,6 +267,22 @@ fn human(cmd: &str, args: &[String], v: &Value) -> String {
             out
         }
         ("clients", Some("add")) => format!("{}\n{}\n", v["name"].as_str().unwrap_or(""), v["token"].as_str().unwrap_or("")),
+        ("agents", _) => {
+            let mut out = String::new();
+            for a in v["agents"].as_array().into_iter().flatten() {
+                let launch = crate::agents::Launch {
+                    program: a["command"].as_str().unwrap_or("").to_string(),
+                    args: a["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(),
+                    env: a["env"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), x.as_str().unwrap_or("").to_string())).collect(),
+                    unset: vec![],
+                };
+                out.push_str(&format!("{}\n  {}\n", a["name"].as_str().unwrap_or(""), crate::agents::command_line(&launch)));
+            }
+            for m in v["missing"].as_array().into_iter().flatten() {
+                out.push_str(&format!("not available: {}\n", m.as_str().unwrap_or("")));
+            }
+            out
+        }
         ("bench", _) => {
             let mut out = String::new();
             for p in v["prefill"].as_array().into_iter().flatten() {
@@ -364,5 +384,14 @@ mod tests {
         let c = json!([{ "name": "laptop", "token": "t", "stats": { "requests": 3.0, "prompt_tokens": 1000.0, "cached_tokens": 900.0, "ttft_ms": 40.0 } }]);
         let out = human("clients", &[], &c);
         assert!(out.lines().nth(1).unwrap().contains("90%"), "{out}");
+    }
+
+    #[test]
+    fn prints_agents_as_command_lines() {
+        let v = json!({ "version": 1, "agents": [{ "id": "tachyon-omp", "name": "omp (tachyon)", "protocol": "acp", "command": "/bin/omp",
+            "args": ["--mode", "acp", "--model", "tachyon/m"], "env": { "PI_CODING_AGENT_DIR": "/data/my omp" } }],
+            "missing": ["node is not on PATH."] });
+        let out = human("agents", &[], &v);
+        assert_eq!(out, "omp (tachyon)\n  PI_CODING_AGENT_DIR='/data/my omp' /bin/omp --mode acp --model tachyon/m\nnot available: node is not on PATH.\n");
     }
 }

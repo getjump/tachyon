@@ -63,7 +63,7 @@ pub fn start(key: String, port: u16, access: gate::Access, up: Arc<dyn gate::Ups
     let listener = gate::Listener::bind(&format!("0.0.0.0:{port}"), access, up)?;
     let mdns = announce.then(mdns_sd::ServiceDaemon::new).and_then(Result::ok).and_then(|d| {
         let host = mdns_host(&host_name());
-        let props = [("path", "/v1"), ("model", model), ("auth", "bearer")];
+        let props = [("v", "1"), ("path", "/v1"), ("model", model), ("auth", "bearer")];
         let info = mdns_sd::ServiceInfo::new(SERVICE, &instance_name(), &host, "", port, &props[..]).ok()?.enable_addr_auto();
         let name = info.get_fullname().to_string();
         d.register(info).ok()?;

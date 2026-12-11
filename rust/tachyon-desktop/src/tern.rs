@@ -4,13 +4,12 @@
 //! point at the tachyon server, and removes them again; every other setting
 //! and custom agent is kept as it is.
 
+use crate::acp::{self, CLAUDE_ID, OMP_ID};
 use crate::agents::Target;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-const OMP_ID: &str = "tachyon-omp";
-const CLAUDE_ID: &str = "tachyon-claude";
 const OURS: [&str; 2] = [OMP_ID, CLAUDE_ID];
 
 /// Tern's data folder: the one holding `settings.json`.
@@ -24,7 +23,7 @@ pub fn app_installed() -> bool {
 }
 
 /// The ACP adapter for Claude Code that Tern installs from its Agents page.
-fn claude_adapter(tern: &Path) -> Option<PathBuf> {
+pub fn claude_adapter(tern: &Path) -> Option<PathBuf> {
     let root = tern.join("agents/claude");
     let bin = std::fs::read_to_string(root.join("installed.json"))
         .ok()
@@ -45,27 +44,12 @@ pub struct Tools {
 pub fn entries(tern: &Path, t: &Target, omp_dir: &Path, tools: &Tools) -> (Vec<Value>, Vec<String>) {
     let mut out = Vec::new();
     let mut missing = Vec::new();
-    let id = &t.model_id;
     match &tools.omp {
-        Some(omp) => out.push(json!({
-            "id": OMP_ID,
-            "name": "omp (tachyon)",
-            "command": omp.display().to_string(),
-            "args": ["--mode", "acp", "--model", format!("tachyon/{id}")],
-            "env": { "PI_CODING_AGENT_DIR": omp_dir.display().to_string() },
-        })),
+        Some(omp) => out.push(acp::omp(omp, t, omp_dir)),
         None => missing.push("omp is not on PATH.".to_string()),
     }
-    let mut claude_env: Map<String, Value> = crate::agents::claude_env(t).into_iter().collect();
-    claude_env.insert("ANTHROPIC_API_KEY".into(), "".into());
     match (claude_adapter(tern), &tools.node) {
-        (Some(adapter), Some(node)) => out.push(json!({
-            "id": CLAUDE_ID,
-            "name": "Claude Code (tachyon)",
-            "command": node.display().to_string(),
-            "args": [adapter.display().to_string()],
-            "env": claude_env,
-        })),
+        (Some(adapter), Some(node)) => out.push(acp::claude(node, &[adapter.display().to_string()], t)),
         (None, _) => missing.push("Install the Claude Code adapter on Tern's Agents page first.".to_string()),
         (_, None) => missing.push("node is not on PATH.".to_string()),
     }

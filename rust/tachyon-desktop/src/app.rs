@@ -1,7 +1,7 @@
 use crate::catalog::{self, Kind, Status};
 use crate::config::{self, Config, Profile, Store};
 use crate::server::{self, Phase, Server, Spawn};
-use crate::{agents, connect, front, hf, settings, share, storage, sys, tern, update, watch};
+use crate::{acp, agents, connect, front, hf, settings, share, storage, sys, tern, update, watch};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1104,6 +1104,32 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
             Ok(done(format!("Starting the server; {} opens when the model is loaded.", agent.name)))
         }
     }
+}
+
+/// `tachyon-desktop agents`: the ACP agents that run on this server, for any
+/// ACP host. Writes the omp profile the omp entry points to. Like a launch, it
+/// asks before it points agents at a server this app did not start.
+pub fn agent_descriptors(state: &App, trust_foreign: bool) -> Result<serde_json::Value, String> {
+    let cfg = state.store.get();
+    if foreign_server(state, &cfg) && !trust_foreign {
+        return Err(format!(
+            "The server at {} was not started by Tachyon: an agent would send your prompts and code to it. Run `agents --trust-foreign` to list the agents anyway.",
+            state.base_url(&cfg)
+        ));
+    }
+    let path = state.path_env();
+    let t = agent_target(state, &cfg);
+    let omp_dir = state.data_dir.join("agents/omp");
+    let found = acp::Found {
+        omp: sys::which("omp", &path),
+        claude_acp: sys::which("claude-agent-acp", &path),
+        tern_claude: tern::dir().and_then(|d| tern::claude_adapter(&d)),
+        node: sys::which("node", &path),
+    };
+    if found.omp.is_some() {
+        agents::omp_profile(&omp_dir, &t).map_err(|e| format!("cannot write the omp profile: {e}"))?;
+    }
+    Ok(acp::document(&t, &omp_dir, &found))
 }
 
 #[derive(Serialize)]

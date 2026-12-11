@@ -106,6 +106,78 @@ endpoint with `--mcp-token` when it is reachable by anything but you.
 clients that only speak MCP over stdio. Tool reference, limits and the
 intervention vector rules: `docs/MCP.md`.
 
+## Desktop app
+
+The desktop app (`rust/tachyon-desktop`) adds what other programs need to find
+the server and start agents on it. Fields may be added within a version;
+removing one or changing what it means raises the version.
+
+**Share.** With Share on the network on, the app listens on all interfaces
+(default port 9001) and passes requests to the server, which stays on
+loopback. Every request needs a token, as `Authorization: Bearer <token>` or
+`x-api-key: <token>`: the share token from Preferences, or a client token
+from `tachyon-desktop clients add NAME`. The proxy sets `x-tachyon-client` to
+the client's name (see [Clients and metrics](#clients-and-metrics)) and
+serves one request per connection: no keep-alive, no WebSocket. The address
+is plain `http`, so share only on a network you trust.
+
+**Discovery.** The app announces `_tachyon._tcp` over mDNS under its own
+host name, `tachyon-<host>.local`, with these TXT records:
+
+| key | value |
+|---|---|
+| `v` | `1`, the version of the share; absent on older apps |
+| `path` | API prefix, `/v1` |
+| `model` | model id |
+| `auth` | `bearer`: requests need a token |
+
+The QR code in Preferences encodes `http://<address>:<port>/v1`; the token is
+shown next to it.
+
+**Agents.** `tachyon-desktop agents --json` prints the ACP agents that run on
+this server, for an ACP host (an editor, Tern, a gateway that serves a phone)
+to start. The app must be running.
+
+```json
+{
+  "version": 1,
+  "server": { "url": "http://127.0.0.1:9000/v1", "model": "qwen4-35b" },
+  "agents": [
+    {
+      "id": "tachyon-omp",
+      "name": "omp (tachyon)",
+      "protocol": "acp",
+      "command": "/usr/local/bin/omp",
+      "args": ["--mode", "acp", "--model", "tachyon/qwen4-35b"],
+      "env": { "PI_CODING_AGENT_DIR": "<app data>/agents/omp" }
+    }
+  ],
+  "missing": ["Claude Code: no ACP adapter. ..."]
+}
+```
+
+| field | meaning |
+|---|---|
+| `version` | `1` |
+| `server.url`, `server.model` | the API address and model the agents use |
+| `agents[].id` | stable id: `tachyon-omp`, `tachyon-claude` |
+| `agents[].name` | display name |
+| `agents[].protocol` | `acp`: the program speaks ACP over stdio |
+| `agents[].command`, `args` | the program to start and its arguments |
+| `agents[].env` | variables to add to the environment, all strings |
+| `missing` | a note, for people, on each agent that cannot run here |
+
+- omp runs in ACP mode with a profile the app writes to its data folder when
+  it prints the list.
+- Claude Code runs through its ACP adapter: `claude-agent-acp` on `PATH`
+  (`npm i -g @agentclientprotocol/claude-agent-acp`), else the copy Tern
+  installs, started with `node`.
+- `env` holds the API key the server expects: `local` for this computer, a
+  share or client token for a remote server. Keep the output private.
+- For a server the app did not start, the command refuses unless given
+  `--trust-foreign`, as opening an agent asks first.
+- Without `--json` the command prints each agent as a shell command line.
+
 ## Example
 
 ```bash
