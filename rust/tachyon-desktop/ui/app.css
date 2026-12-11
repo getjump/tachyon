@@ -171,7 +171,7 @@ select { padding-right: var(--space-6); }
 @media (prefers-color-scheme: light) { .switch span { background: #c9ced6; } }
 
 /* chips */
-.chip { display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 8px; border-radius: var(--radius-pill); font: var(--text-label); border: 1px solid var(--border); color: var(--ink-muted); }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 8px; white-space: nowrap; border-radius: var(--radius-pill); font: var(--text-label); border: 1px solid var(--border); color: var(--ink-muted); }
 .chip.ok { color: var(--signal-ok); border-color: color-mix(in srgb, var(--signal-ok) 40%, transparent); }
 .chip.warn { color: var(--signal-warn); border-color: color-mix(in srgb, var(--signal-warn) 40%, transparent); }
 .chip.err { color: var(--signal-err); border-color: color-mix(in srgb, var(--signal-err) 40%, transparent); }

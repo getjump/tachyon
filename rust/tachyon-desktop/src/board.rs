@@ -435,13 +435,13 @@ pub fn bytes_at_4bit(params_b: f64) -> u64 {
     (params_b * 1e9 * 4.5 / 8.0) as u64
 }
 
-/// Sets each model's fit on a computer with `mem_total` bytes. Streaming
-/// experts under a budget is tachyon's, so only the models it serves get
-/// `budget`.
-pub fn mark_fit(board: &mut Board, mem_total: u64) {
+/// Sets each model's fit with `backend` on a computer with `mem_total` bytes.
+/// Streaming experts from disk is tachyon's, so only the models it serves
+/// get `budget`.
+pub fn mark_fit(board: &mut Board, backend: &str, mem_total: u64) {
     for m in &mut board.models {
         m.fit = m.params_b.map(|p| {
-            let f = crate::catalog::fit(bytes_at_4bit(p), mem_total);
+            let f = crate::catalog::fit(backend, bytes_at_4bit(p), mem_total);
             if f == "budget" && !m.serves { "too_big" } else { f }.to_string()
         });
     }
@@ -511,12 +511,16 @@ mod tests {
         let dense = j.add_repo("org/Dense-120B", "Dense 120B", &[]);
         assert!(j.models[q].serves && j.models[big].serves && !j.models[dense].serves);
         let mut b = Board { at: 0, sources: vec![], metrics: vec![], models: j.models };
-        mark_fit(&mut b, 48_000_000_000);
+        mark_fit(&mut b, "mlx", 48_000_000_000);
         let fit: Vec<_> = b.models.iter().map(|m| m.fit.as_deref()).collect();
         assert_eq!(fit, [Some("fits"), Some("too_big"), Some("too_big")]);
-        mark_fit(&mut b, 128_000_000_000);
+        mark_fit(&mut b, "mlx", 128_000_000_000);
         assert_eq!(b.models[1].fit.as_deref(), Some("budget"));
         assert_eq!(b.models[2].fit.as_deref(), Some("fits"));
+        // A 16 GB computer on the cpu backend: the 35B streams from disk.
+        mark_fit(&mut b, "cpu", 16_000_000_000);
+        let fit: Vec<_> = b.models.iter().map(|m| m.fit.as_deref()).collect();
+        assert_eq!(fit, [Some("budget"), Some("too_big"), Some("too_big")]);
     }
 
     #[test]

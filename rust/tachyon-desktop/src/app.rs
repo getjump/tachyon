@@ -350,7 +350,10 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         if let Some(d) = settings::value(&p, "TACHYON_DFLASH") {
             need += safetensors_bytes(&config::expand_home(d));
         }
-        if settings::value(&p, "TACHYON_MEM_BUDGET").is_none() && settings::mesh_workers(&p).is_empty() {
+        // Only mlx loads the weights into memory it owns; the cpu backend maps
+        // the checkpoint and reads what does not fit from disk, so it neither
+        // swaps nor takes a memory budget.
+        if backend == "mlx" && settings::value(&p, "TACHYON_MEM_BUDGET").is_none() && settings::mesh_workers(&p).is_empty() {
             let sysv = state.probe.lock().unwrap().view(None);
             let margin = 2_000_000_000u64;
             if need + margin > sysv.mem_total {
@@ -649,11 +652,13 @@ fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileVi
         });
     }
     let need = safetensors_bytes(&ckpt);
-    let speed = (backend != "mock" && need > 0 && catalog::supported_architecture(&catalog::architectures(&ckpt))).then(|| {
-        let budget = settings::value(p, "TACHYON_MEM_BUDGET").and_then(|v| v.parse::<f64>().ok());
-        let mem_total = state.probe.lock().unwrap().view(None).mem_total;
-        catalog::speed(budget, need, mem_total)
-    });
+    let speed = (need > 0 && catalog::supported_architecture(&catalog::architectures(&ckpt)))
+        .then(|| {
+            let budget = settings::value(p, "TACHYON_MEM_BUDGET").and_then(|v| v.parse::<f64>().ok());
+            let mem_total = state.probe.lock().unwrap().view(None).mem_total;
+            catalog::speed(&backend, budget, need, mem_total)
+        })
+        .flatten();
     ProfileView {
         name: name.into(),
         values: p.values.clone(),
@@ -1251,7 +1256,7 @@ pub async fn hub_search(state: State<'_, App>, query: String) -> Res<Vec<hf::Fou
 pub async fn board_get(state: State<'_, App>, refresh: bool) -> Res<crate::board::Board> {
     let mut b = crate::board::load(&state.data_dir.join("board.json"), refresh).await;
     let mem_total = state.probe.lock().unwrap().view(None).mem_total;
-    crate::board::mark_fit(&mut b, mem_total);
+    crate::board::mark_fit(&mut b, settings::DEFAULT_BACKEND, mem_total);
     Ok(b)
 }
 
@@ -1292,7 +1297,7 @@ pub async fn hub_probe(state: State<'_, App>, repo: String) -> Res<Probe> {
         supported: catalog::supported_architecture(&architectures),
         bits,
         group_size,
-        fit: catalog::fit(bytes, mem_total),
+        fit: catalog::fit(settings::DEFAULT_BACKEND, bytes, mem_total),
         added: catalog::all(&cfg).iter().any(|e| e.repo == repo),
         repo,
         architectures,
@@ -1455,6 +1460,49 @@ pub async fn quit(app: AppHandle) -> Res<()> {
 
 /// Polls the server: readiness while loading, metrics while ready, and
 /// whether something else already answers at the configured address.
+/// Address and API key for the server's own endpoints: the loopback port of a
+/// server this app runs, else the profile's address.
+fn server_endpoint(state: &App, cfg: &Config) -> (String, String) {
+    let base = if state.server.owns_process() {
+        state.server.view().base_url
+    } else {
+        state.base_url(cfg)
+    };
+    (base, state.api_key(cfg))
+}
+
+/// Reads the server's `/metrics`, and `/nice` while it backs off, into the
+/// server state.
+async fn read_metrics(state: &App, http: &reqwest::Client, base: &str, key: &str) {
+    let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(key).send();
+    let Ok(r) = get("/metrics").await else { return };
+    let Ok(text) = r.text().await else { return };
+    let m = server::parse_metrics(&text);
+    state.server.set_clients(server::parse_clients(&text));
+    let backing_off = m.get("tachyon_nice_level").is_some_and(|l| *l > 0.0);
+    state.server.set_metrics(m);
+    let mut reasons = String::new();
+    if backing_off
+        && let Ok(r) = get("/nice").await
+        && let Ok(v) = r.json::<serde_json::Value>().await
+    {
+        reasons = v["reasons"].as_str().unwrap_or("").to_string();
+    }
+    state.server.set_nice_reasons(reasons);
+}
+
+/// Reads the metrics now instead of waiting for the poll loop's next read
+/// (every 2 s), so `tachyon-desktop status` right after a request counts it.
+pub async fn refresh_metrics(state: &App) {
+    if !matches!(state.server.phase(), Phase::Ready | Phase::External) {
+        return;
+    }
+    let cfg = state.store.get();
+    let (base, key) = server_endpoint(state, &cfg);
+    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_millis(1500)).build() else { return };
+    read_metrics(state, &http, &base, &key).await;
+}
+
 pub async fn poll(app: AppHandle) {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
@@ -1535,12 +1583,7 @@ pub async fn poll(app: AppHandle) {
             });
         }
         let owned = state.server.owns_process();
-        let base = if owned {
-            state.server.view().base_url
-        } else {
-            state.base_url(&cfg)
-        };
-        let key = state.api_key(&cfg);
+        let (base, key) = server_endpoint(&state, &cfg);
         let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&key).send();
         match phase {
             Phase::Starting => {
@@ -1552,22 +1595,7 @@ pub async fn poll(app: AppHandle) {
                 }
             }
             Phase::Ready | Phase::External if tick % 2 == 0 => {
-                if let Ok(r) = get("/metrics").await {
-                    if let Ok(text) = r.text().await {
-                        let m = server::parse_metrics(&text);
-                        state.server.set_clients(server::parse_clients(&text));
-                        let backing_off = m.get("tachyon_nice_level").is_some_and(|l| *l > 0.0);
-                        state.server.set_metrics(m);
-                        let mut reasons = String::new();
-                        if backing_off
-                            && let Ok(r) = get("/nice").await
-                            && let Ok(v) = r.json::<serde_json::Value>().await
-                        {
-                            reasons = v["reasons"].as_str().unwrap_or("").to_string();
-                        }
-                        state.server.set_nice_reasons(reasons);
-                    }
-                }
+                read_metrics(&state, &http, &base, &key).await;
                 if phase == Phase::External {
                     let alive = get("/health").await.is_ok_and(|r| r.status().is_success());
                     state.server.set_external(alive.then(|| base.clone()));
@@ -1601,13 +1629,19 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
     let owned = state.server.owns_process();
     // In nice mode the server sheds and, at worst, exits by itself.
     let nice = settings::switch_on(&cfg.profile(), "--nice");
+    // Only mlx holds the weights in memory a budget can bound; the cpu
+    // backend's mapped checkpoint is page cache, never swapped out.
+    let budget = settings::backend(&cfg.profile()) == "mlx";
     match rose {
         Some(watch::Level::Critical) if cfg.memory_guard == "stop" && owned && !nice => {
             state.server.stop();
             alert(
                 app,
                 "error",
-                format!("Stopped the server: swap grew {grew} in a minute and the computer was about to stall. Set a memory budget in Settings before starting it again."),
+                format!(
+                    "Stopped the server: swap grew {grew} in a minute and the computer was about to stall.{}",
+                    if budget { " Set a memory budget in Settings before starting it again." } else { " Close other apps before starting it again." }
+                ),
                 None,
             );
         }
@@ -1620,7 +1654,7 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
         Some(watch::Level::Warn) => alert(
             app,
             "warn",
-            format!("Swap grew {grew} in a minute while the server runs. Close other apps or set a memory budget."),
+            format!("Swap grew {grew} in a minute while the server runs. Close other apps{}.", if budget { " or set a memory budget" } else { "" }),
             None,
         ),
         _ => {}

@@ -107,6 +107,12 @@ async fn session(app: AppHandle, sock: tokio::net::TcpStream, token: &str) -> st
     w.write_all(format!("{out}\n").as_bytes()).await
 }
 
+/// A latency from the server's metrics, if it measured one. No latency is
+/// zero: older servers report 0 before the first generation finishes.
+fn measured(m: &std::collections::BTreeMap<String, f64>, key: &str) -> Option<f64> {
+    m.get(key).copied().filter(|v| *v > 0.0)
+}
+
 fn status(app: &AppHandle) -> Value {
     let state = app.state::<App>();
     let cfg = state.store.get();
@@ -123,12 +129,13 @@ fn status(app: &AppHandle) -> Value {
         "on_demand": front::door_open(&state),
         "uptime_s": v.uptime_s,
         "idle_stop_min": cfg.idle_stop_min,
-        "decode_tps": m.get("tachyon_itl_ms").filter(|i| **i > 0.0).map(|i| 1000.0 / i),
-        "ttft_ms": m.get("tachyon_ttft_ms"),
+        "decode_tps": measured(m, "tachyon_itl_ms").map(|i| 1000.0 / i),
+        "ttft_ms": measured(m, "tachyon_ttft_ms"),
         "prefix_hit_ratio": m.get("tachyon_prefix_hit_ratio"),
         "nice_level": m.get("tachyon_nice_level"),
         "nice_reasons": v.nice_reasons,
         "server_rss": sys.server_rss,
+        "server_mapped": sys.server_mapped,
         "mem_used": sys.mem_total.saturating_sub(sys.mem_available),
         "mem_total": sys.mem_total,
         "swap_used": sys.swap_used,
@@ -150,7 +157,10 @@ async fn wait_ready(app: &AppHandle) -> Result<Value, String> {
 async fn dispatch(app: &AppHandle, cmd: &str, args: &[String], step: &(dyn Fn(&str) + Send + Sync)) -> Result<Value, String> {
     let state = app.state::<App>();
     match cmd {
-        "status" => Ok(status(app)),
+        "status" => {
+            app::refresh_metrics(&state).await;
+            Ok(status(app))
+        }
         "start" => {
             let force = args.iter().any(|a| a == "--force");
             let out = app::start_server(&state, force)?;
@@ -370,6 +380,15 @@ pub fn client(argv: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_is_absent_until_measured() {
+        let m: std::collections::BTreeMap<String, f64> =
+            [("tachyon_ttft_ms".to_string(), 0.0), ("tachyon_itl_ms".to_string(), 400.0)].into();
+        assert_eq!(measured(&m, "tachyon_ttft_ms"), None);
+        assert_eq!(measured(&m, "tachyon_itl_ms"), Some(400.0));
+        assert_eq!(measured(&m, "tachyon_prefix_hit_ratio"), None);
+    }
 
     #[test]
     fn identifier_matches_the_tauri_config() {

@@ -12,7 +12,6 @@ const errText = (e) => (typeof e === "string" ? e : e?.message || JSON.stringify
 if (/Mac/.test(navigator.platform || navigator.userAgent)) document.documentElement.classList.add("mac");
 
 const S = {
-  cpuNoticeSeen: localStorage.getItem("cpuNoticeSeen") === "1",
   page: "server",
   snap: null,
   schema: null,
@@ -197,16 +196,9 @@ function renderChrome() {
   const banner = $("#banner");
   let msg = "";
   if (s.remote) msg = `Connected to a remote server at ${esc(s.remote)}. Start and stop it on that machine.`;
-  else if (!s.system.engine_supported && !S.cpuNoticeSeen) msg = `On this computer the model runs on the cpu backend: plain Rust on the CPU, much slower than on an Apple Silicon Mac. Or connect to a Mac in Preferences. <a data-act="dismiss-cpu">Got it</a>`;
   else if (!s.cli_found) msg = `tachyon-cli was not found${s.cli ? ` at ${esc(s.cli)}` : ""}. Build it with <code>cargo build --release -p tachyon-cli</code> or set its path in Preferences.`;
   banner.hidden = !msg;
   if (msg && banner.dataset.msg !== msg) { banner.innerHTML = msg; banner.dataset.msg = msg; }
-  if (!banner.dataset.wired) {
-    banner.dataset.wired = "1";
-    banner.addEventListener("click", (e) => {
-      if (e.target.closest("[data-act=dismiss-cpu]")) { S.cpuNoticeSeen = true; localStorage.setItem("cpuNoticeSeen", "1"); banner.hidden = true; }
-    });
-  }
   renderToasts();
 }
 
@@ -266,7 +258,7 @@ function benchCard(live) {
     return `${ms(a.cold_ttft_ms)} <span class="faint">→</span> ${warm == null ? "-" : ms(warm)}${a.cached_ratio != null ? ` <span class="faint">${Math.round(a.cached_ratio * 100)}% cached</span>` : ""}`;
   };
   return `<div class="card stack">
-    <div class="row"><h3>Benchmark</h3><span class="small muted">Prefill at 4k and 16k tokens, 256 tokens of decode, then an agent trace: a 6k-token agent prompt over three turns, first token cold and warm. Takes about a minute.</span><span class="spacer"></span>
+    <div class="row"><h3>Benchmark</h3><span class="small muted">Prefill at 4k and 16k tokens, 256 tokens of decode, then an agent trace: a 6k-token agent prompt over three turns, first token cold and warm. Takes about a minute on an Apple Silicon Mac, much longer on the cpu backend.</span><span class="spacer"></span>
       <button class="btn" data-act="bench" ${r?.pending ? "disabled" : ""}>${r?.pending ? "Running..." : "Run"}</button></div>
     ${r?.pending ? `<div class="small muted">${esc(r.step || "")}</div>` : r?.error ? `<div class="small" style="color:var(--signal-err)">${esc(r.error)}</div>` : ""}
     ${rows.length ? `<table class="bench"><thead><tr><th>When</th><th>Profile</th><th>Prefill 4k, tok/s</th><th>Prefill 16k, tok/s</th><th>Decode, tok/s</th><th title="Time to the first token: the first turn of an agent conversation (nothing cached), then the slowest later turn">Agent first token, cold → warm</th></tr></thead><tbody>
@@ -393,7 +385,7 @@ const serverPage = {
           <div class="row"><h3>Memory</h3>${guardChip}${nice}<span class="spacer"></span><span class="small muted mono">${gb(sys.mem_total - sys.mem_available)} of ${gb(sys.mem_total)} used</span></div>
           <div class="meter"><span class="model" style="width:${rssPct.toFixed(1)}%"></span><span class="used" style="width:${Math.max(0, usedPct - rssPct).toFixed(1)}%"></span></div>
           ${spark(S.history, sys.mem_total)}
-          <div class="small muted">${sys.swap_used > 1e9 ? `Swap in use: <span class="mono">${gb(sys.swap_used)}</span>. Heavy swapping slows decoding; a memory budget avoids it.` : "No heavy swapping."}${s.lock_present ? " The model lock is held by another process." : ""}</div>
+          <div class="small muted">${sys.swap_used > 1e9 ? `Swap in use: <span class="mono">${gb(sys.swap_used)}</span>. Heavy swapping slows decoding${sys.engine_supported ? "; a memory budget avoids it" : ""}.` : "No heavy swapping."}${sys.server_mapped >= 1e8 ? ` The server also maps <span class="mono">${gb(sys.server_mapped)}</span> of the checkpoint: page cache the system takes back when other apps need memory.` : ""}${s.lock_present ? " The model lock is held by another process." : ""}</div>
         </div>
         <div class="card stack">
           <div class="row"><h3>Test prompt</h3><span class="spacer"></span>
@@ -576,7 +568,7 @@ const modelsPage = {
     const quant = (r) => !r.supported || r.bits == null ? ""
       : r.bits === 4 && (r.group_size ?? 64) === 64 ? `<span class="chip">4-bit</span>`
       : `<span class="chip warn" title="Runs on the general MLX path, without tachyon's 4-bit kernels; decode is slower.">${r.bits}-bit, slower</span>`;
-    const FIT = { fits: ["ok", "Fits in memory"], budget: ["warn", "Needs a memory budget"], too_big: ["err", "Too big for this computer"] };
+    const FIT = { fits: ["ok", "Fits in memory"], budget: ["warn", S.snap?.system.engine_supported ? "Needs a memory budget" : "Reads from disk"], too_big: ["err", "Too big for this computer"] };
     morph($("#hub-results"), (this.results || []).map((r, i) => {
       const fit = r.probed && FIT[r.fit];
       const chips = r.probing ? `<span class="chip">Checking...</span>`
@@ -732,7 +724,7 @@ modelsPage.board = {
     const metric = Object.fromEntries(d.metrics.map((m) => [m.key, m]));
     const { keys, sort, rows } = this.rows();
     const fmt = (m, v) => v == null ? `<span class="faint">-</span>` : m.unit === "%" ? v.toFixed(1) : Math.round(v);
-    const FIT = { fits: ["ok", "Fits"], budget: ["warn", "With a budget"], too_big: ["", "Too big"] };
+    const FIT = { fits: ["ok", "Fits"], budget: ["warn", S.snap?.system.engine_supported ? "With a budget" : "From disk"], too_big: ["", "Too big"] };
     const size = (m) => m.params_b == null ? "" : `${m.params_b >= 1000 ? `${+(m.params_b / 1000).toFixed(1)}T` : `${+m.params_b.toFixed(1)}B`}${m.active_b ? ` · A${+m.active_b.toFixed(1)}B` : ""}`;
     const head = `<tr><th>#</th><th>Model</th><th>Size</th><th></th>${keys.map((k) => `<th class="num"><a data-act="board-sort" data-k="${k}" class="${k === sort ? "on" : ""}" title="${esc(`${metric[k].label}: ${metric[k].source}`)}">${esc(metric[k].label)}${k === sort ? " ↓" : ""}</a></th>`).join("")}<th></th></tr>`;
     const body = rows.slice(0, this.limit).map((m, i) => {
@@ -922,15 +914,16 @@ const settingsPage = {
       box.classList.toggle("warn", issue && !issue.error);
       row.classList.toggle("field-error", !!issue?.error);
       row.classList.toggle("changed", (S.draft[key] ?? "") !== (S.saved[key] ?? ""));
-      // The budget row also says what speed to expect.
+      // One row also says what speed to expect: the memory budget on mlx,
+      // the backend on cpu.
       box.classList.remove("info");
-      if (key === "TACHYON_MEM_BUDGET" && !issue && pv.speed) {
+      if (pv.speed && key === pv.speed.key && !issue) {
         const sp = pv.speed;
         box.hidden = false;
         box.classList.add("info");
         box.textContent = sp.high > 0
-          ? `Expect about ${sp.low.toFixed(0)}-${sp.high.toFixed(0)} tok/s decoding (${sp.note}; from measurements of Qwen4 35B-A3B on an Apple Silicon Mac).`
-          : `Expect no useful speed: ${sp.note}.`;
+          ? `Expect about ${sp.low.toFixed(0)}-${sp.high.toFixed(0)} tok/s decoding (${sp.note}; ${sp.source}).`
+          : `${sp.note}.`;
       }
     }
   },

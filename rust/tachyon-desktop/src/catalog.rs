@@ -68,7 +68,7 @@ pub fn builtin() -> Vec<Entry> {
             kind: Kind::Checkpoint,
             size_gb: 32.2,
             description: "The model tachyon serves. Mixture of experts, 3B active parameters, \
-                          affine 4-bit, group 64. Needs about 32 GB of memory, or a memory budget."
+                          affine 4-bit, group 64. Needs about 32 GB of memory; with less, cold experts are read from disk."
                 .into(),
             builtin: true,
         },
@@ -166,29 +166,37 @@ pub fn supported_architecture(archs: &[String]) -> bool {
     archs.iter().any(|a| a.starts_with("Qwen4Moe"))
 }
 
-/// Whether a checkpoint of `need` bytes runs on a computer with `mem_total`
-/// bytes: `fits` with room for the system and the KV cache, `budget` with a
-/// memory budget (cold experts stream from disk), else `too_big`.
-pub fn fit(need: u64, mem_total: u64) -> &'static str {
-    const HEADROOM: u64 = 8_000_000_000;
+/// Room left for the system and the KV cache when the weights are resident.
+const HEADROOM: u64 = 8_000_000_000;
+
+/// Whether a checkpoint of `need` bytes runs with `backend` on a computer
+/// with `mem_total` bytes: `fits` with room for the system and the KV cache;
+/// `budget` when part of it streams from disk, with at least about a third
+/// of the weights in memory (on mlx under a memory budget, on cpu from the
+/// mapped checkpoint); else `too_big`.
+pub fn fit(backend: &str, need: u64, mem_total: u64) -> &'static str {
+    let streams = if backend == "cpu" { mem_total } else { mem_total.saturating_sub(HEADROOM) };
     if need + HEADROOM <= mem_total {
         "fits"
-    } else if need <= 3 * mem_total.saturating_sub(HEADROOM) {
+    } else if need <= 3 * streams {
         "budget"
     } else {
         "too_big"
     }
 }
 
-/// Expected decode speed of the served checkpoint, from measurements of
-/// Qwen4 35B-A3B 4-bit on an Apple Silicon Mac; other chips scale with
-/// memory bandwidth.
+/// What decode speed to expect from the served checkpoint, and the settings
+/// row that says it.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Speed {
-    /// Decode tokens per second, low and high.
+    /// Decode tokens per second, low and high; 0 when there is no number.
     pub low: f64,
     pub high: f64,
     pub note: String,
+    /// Where the numbers come from.
+    pub source: &'static str,
+    /// The settings row it belongs to.
+    pub key: &'static str,
 }
 
 /// Budget GB, decode tok/s low and high: `TACHYON_MEM_BUDGET` at 3, 8 and
@@ -199,27 +207,61 @@ const BUDGET_SPEED: [(f64, f64, f64); 3] = [(3.0, 4.6, 5.2), (8.0, 9.3, 13.7), (
 const BUDGET_CEILING: (f64, f64) = (17.0, 27.0);
 /// Fully resident, fused.
 const RESIDENT: f64 = 90.0;
+const MLX_SOURCE: &str = "from measurements of Qwen4 35B-A3B on an Apple Silicon Mac";
 
-/// `budget_gb`: `TACHYON_MEM_BUDGET`, if set. `need`: checkpoint bytes.
-pub fn speed(budget_gb: Option<f64>, need: u64, mem_total: u64) -> Speed {
-    let gb = |b: u64| b as f64 / 1e9;
+fn gb(b: u64) -> f64 {
+    b as f64 / 1e9
+}
+
+/// The expectation for `backend`, if there is one: mlx from measurements of
+/// its memory budget, cpu from how much of the checkpoint fits in memory.
+pub fn speed(backend: &str, budget_gb: Option<f64>, need: u64, mem_total: u64) -> Option<Speed> {
+    match backend {
+        "mlx" => Some(mlx_speed(budget_gb, need, mem_total)),
+        "cpu" => Some(cpu_speed(need, mem_total)),
+        _ => None,
+    }
+}
+
+/// The cpu backend maps the checkpoint: what fits stays in the page cache,
+/// the rest is read again on every token. A memory budget does not apply,
+/// and its speed is the CPU's and the disk's, so there is no number to give.
+fn cpu_speed(need: u64, mem_total: u64) -> Speed {
+    let note = if fit("cpu", need, mem_total) == "fits" {
+        format!(
+            "The {:.0} GB checkpoint fits in {:.0} GB of memory: after the first requests the cpu backend reads it from memory, and the CPU sets the speed",
+            gb(need),
+            gb(mem_total)
+        )
+    } else {
+        format!(
+            "{:.0} GB of weights on {:.0} GB of memory: the cpu backend reads the experts that do not fit from disk on every token, so the disk sets the speed",
+            gb(need),
+            gb(mem_total)
+        )
+    };
+    Speed { low: 0.0, high: 0.0, note, source: "", key: "--backend" }
+}
+
+fn mlx_speed(budget_gb: Option<f64>, need: u64, mem_total: u64) -> Speed {
+    let speed = |low: f64, high: f64, note: String| Speed { low, high, note, source: MLX_SOURCE, key: "TACHYON_MEM_BUDGET" };
     let Some(b) = budget_gb else {
-        return if fit(need, mem_total) == "fits" {
-            Speed { low: RESIDENT * 0.9, high: RESIDENT, note: "all weights in memory".into() }
+        return if fit("mlx", need, mem_total) == "fits" {
+            speed(RESIDENT * 0.9, RESIDENT, "all weights in memory".into())
         } else {
-            Speed {
-                low: 0.0,
-                high: 0.0,
-                note: format!(
-                    "{:.0} GB of weights on {:.0} GB of memory without a budget swaps; set a memory budget",
+            speed(
+                0.0,
+                0.0,
+                format!(
+                    "Expect no useful speed: {:.0} GB of weights on {:.0} GB of memory without a budget swaps; set a memory budget",
                     gb(need),
                     gb(mem_total)
                 ),
-            }
+            )
         };
     };
     if b < BUDGET_SPEED[0].0 {
-        return Speed { low: 0.0, high: 0.0, note: "below about 3 GB the budget plan refuses to start".into() };
+        return speed(0.0, 0.0, "Expect no useful speed: below about 3 GB the budget plan refuses to start".into());
     }
     let last = BUDGET_SPEED[BUDGET_SPEED.len() - 1];
     let (low, high) = if b >= last.0 {
@@ -236,10 +278,10 @@ pub fn speed(budget_gb: Option<f64>, need: u64, mem_total: u64) -> Speed {
     let mut note = format!("{b:.0} GB budget: cold experts stream from disk");
     if b > gb(mem_total) {
         note = format!("the budget is larger than this computer's {:.0} GB of memory", gb(mem_total));
-    } else if fit(need, mem_total) == "fits" {
+    } else if fit("mlx", need, mem_total) == "fits" {
         note.push_str(&format!("; without a budget it would run at about {RESIDENT:.0} tok/s"));
     }
-    Speed { low, high, note }
+    speed(low, high, note)
 }
 
 pub fn dir_size(dir: &Path) -> u64 {
@@ -267,17 +309,32 @@ mod speed_tests {
     #[test]
     fn speed_follows_the_measured_budgets() {
         let need = 32 * GB;
-        let at = |b: f64| speed(Some(b), need, 24 * GB);
+        let at = |b: f64| speed("mlx", Some(b), need, 24 * GB).unwrap();
         assert_eq!((at(8.0).low, at(8.0).high), (9.3, 13.7));
+        assert_eq!(at(8.0).key, "TACHYON_MEM_BUDGET");
         let mid = at(12.0);
         assert!(mid.low > 9.3 && mid.high < 17.0, "{mid:?}");
         assert!(at(20.0).high <= 27.0 && at(20.0).high > 17.0);
         assert_eq!(at(2.0).high, 0.0);
-        assert_eq!(speed(None, need, 64 * GB).high, 90.0);
-        let swaps = speed(None, need, 24 * GB);
+        assert_eq!(speed("mlx", None, need, 64 * GB).unwrap().high, 90.0);
+        let swaps = speed("mlx", None, need, 24 * GB).unwrap();
         assert_eq!(swaps.high, 0.0);
         assert!(swaps.note.contains("budget"));
-        assert!(speed(Some(48.0), need, 24 * GB).note.contains("larger"));
+        assert!(at(48.0).note.contains("larger"));
+    }
+
+    /// The cpu backend gets no Mac numbers and no budget advice: it says how
+    /// much of the checkpoint is read from disk, on the backend row.
+    #[test]
+    fn cpu_speed_names_the_disk_not_a_budget() {
+        let deck = speed("cpu", None, 32 * GB, 15 * GB).unwrap();
+        assert_eq!((deck.low, deck.high, deck.key), (0.0, 0.0, "--backend"));
+        assert!(deck.note.contains("from disk on every token"), "{}", deck.note);
+        assert!(!deck.note.contains("budget") && !deck.note.contains("Mac"), "{}", deck.note);
+        assert_eq!(speed("cpu", Some(8.0), 32 * GB, 15 * GB).unwrap(), deck);
+        let roomy = speed("cpu", None, 32 * GB, 64 * GB).unwrap();
+        assert!(roomy.note.contains("fits in 64 GB"), "{}", roomy.note);
+        assert_eq!(speed("mock", None, 32 * GB, 15 * GB), None);
     }
 }
 
@@ -288,9 +345,13 @@ mod tests {
     #[test]
     fn fit_classes() {
         let gb = 1_000_000_000u64;
-        assert_eq!(fit(32 * gb, 48 * gb), "fits");
-        assert_eq!(fit(32 * gb, 36 * gb), "budget");
-        assert_eq!(fit(32 * gb, 16 * gb), "too_big");
+        assert_eq!(fit("mlx", 32 * gb, 48 * gb), "fits");
+        assert_eq!(fit("mlx", 32 * gb, 36 * gb), "budget");
+        assert_eq!(fit("mlx", 32 * gb, 16 * gb), "too_big");
+        // The cpu backend maps the checkpoint and reads the rest from disk.
+        assert_eq!(fit("cpu", 32 * gb, 48 * gb), "fits");
+        assert_eq!(fit("cpu", 32 * gb, 16 * gb), "budget");
+        assert_eq!(fit("cpu", 32 * gb, 8 * gb), "too_big");
     }
 
     #[test]

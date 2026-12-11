@@ -117,7 +117,13 @@ pub struct SystemView {
     pub swap_total: u64,
     pub swap_used: u64,
     pub engine_supported: bool,
+    /// Memory the server holds for itself. On Linux the pages of files it
+    /// maps are left out: they are `server_mapped`.
     pub server_rss: Option<u64>,
+    /// Pages of mapped files the server has in memory, the cpu backend's
+    /// checkpoint: page cache that the system takes back under pressure.
+    /// Linux only.
+    pub server_mapped: Option<u64>,
 }
 
 pub const ENGINE_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
@@ -135,10 +141,13 @@ impl Probe {
 
     pub fn view(&mut self, server_pid: Option<u32>) -> SystemView {
         self.sys.refresh_memory();
-        let server_rss = server_pid.and_then(|pid| {
-            let pid = sysinfo::Pid::from_u32(pid);
-            self.sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-            self.sys.process(pid).map(|p| p.memory())
+        let split = server_pid.and_then(own_and_mapped);
+        let server_rss = split.map(|(own, _)| own).or_else(|| {
+            server_pid.and_then(|pid| {
+                let pid = sysinfo::Pid::from_u32(pid);
+                self.sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                self.sys.process(pid).map(|p| p.memory())
+            })
         });
         SystemView {
             os: std::env::consts::OS,
@@ -149,8 +158,34 @@ impl Probe {
             swap_used: self.sys.used_swap(),
             engine_supported: ENGINE_SUPPORTED,
             server_rss,
+            server_mapped: split.map(|(_, mapped)| mapped),
         }
     }
+}
+
+/// A process's own resident memory and its resident pages of mapped files.
+/// The resident set (`VmRSS`) counts both, so a server that maps a 30 GB
+/// checkpoint would look like it holds whatever of it is in the page cache.
+#[cfg(target_os = "linux")]
+fn own_and_mapped(pid: u32) -> Option<(u64, u64)> {
+    parse_proc_status(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn own_and_mapped(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+/// `RssAnon + RssShmem` and `RssFile` of `/proc/<pid>/status`, in bytes.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_proc_status(status: &str) -> Option<(u64, u64)> {
+    let kb = |key: &str| {
+        status.lines().find_map(|l| {
+            let v = l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim();
+            v.parse::<u64>().ok().map(|k| k * 1024)
+        })
+    };
+    Some((kb("RssAnon:")? + kb("RssShmem:").unwrap_or(0), kb("RssFile:").unwrap_or(0)))
 }
 
 pub fn reveal(path: &Path) -> Result<(), String> {
@@ -211,6 +246,21 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_checkpoint_pages_are_not_the_servers_own() {
+        let status = "Name:\ttachyon-cli\nVmRSS:\t 8132412 kB\nRssAnon:\t  301204 kB\n\
+                      RssFile:\t 7830180 kB\nRssShmem:\t    1028 kB\nVmSwap:\t       0 kB\n";
+        assert_eq!(parse_proc_status(status), Some((302_232 * 1024, 7_830_180 * 1024)));
+        assert_eq!(parse_proc_status("Name:\tx\nVmRSS:\t 10 kB\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_and_mapped_reads_this_process() {
+        let (own, _) = own_and_mapped(std::process::id()).unwrap();
+        assert!(own > 0);
+    }
 
     #[cfg(unix)]
     #[test]

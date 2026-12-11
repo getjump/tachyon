@@ -109,26 +109,31 @@ impl Default for Config {
 }
 
 pub fn presets() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
-    vec![
+    let mut agents = vec![(
+        "TACHYON_SAMPLING_DEFAULTS",
+        r#"{"temperature":1.0,"top_p":0.95,"top_k":20}"#,
+    )];
+    // The prefix budget and the buffer cache are the mlx engine's; the cpu
+    // backend reads only the sampling defaults.
+    if crate::sys::ENGINE_SUPPORTED {
+        agents.extend([
+            ("TACHYON_PREFIX_BUDGET", "196608"),
+            ("TACHYON_IDLE_CLEAR_CACHE", "1"),
+            ("TACHYON_CACHE_LIMIT_MB", "256"),
+        ]);
+    }
+    let mut out = vec![
         (DEFAULT_PROFILE, vec![]),
-        (
-            "Coding agents",
-            vec![
-                (
-                    "TACHYON_SAMPLING_DEFAULTS",
-                    r#"{"temperature":1.0,"top_p":0.95,"top_k":20}"#,
-                ),
-                ("TACHYON_PREFIX_BUDGET", "196608"),
-                ("TACHYON_IDLE_CLEAR_CACHE", "1"),
-                ("TACHYON_CACHE_LIMIT_MB", "256"),
-            ],
-        ),
-        (
-            "Low memory",
-            vec![("TACHYON_MEM_BUDGET", "20"), ("TACHYON_PREFIX_SLOTS", "2")],
-        ),
+        ("Coding agents", agents),
         ("Mock (no model)", vec![("--backend", "mock")]),
-    ]
+    ];
+    // Both knobs are the mlx engine's. The cpu backend reads what does not
+    // fit in memory from disk and has no prefix slots, so there the profile
+    // would be Default under another name.
+    if crate::sys::ENGINE_SUPPORTED {
+        out.insert(2, ("Low memory", vec![("TACHYON_MEM_BUDGET", "20"), ("TACHYON_PREFIX_SLOTS", "2")]));
+    }
+    out
 }
 
 impl Config {
@@ -287,6 +292,22 @@ pub fn replace_owner_only(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_set_mlx_knobs_only_where_the_mlx_engine_runs() {
+        const MLX_ONLY: [&str; 5] = [
+            "TACHYON_MEM_BUDGET",
+            "TACHYON_PREFIX_SLOTS",
+            "TACHYON_PREFIX_BUDGET",
+            "TACHYON_IDLE_CLEAR_CACHE",
+            "TACHYON_CACHE_LIMIT_MB",
+        ];
+        let keys: Vec<&str> = presets().into_iter().flat_map(|(_, v)| v.into_iter().map(|(k, _)| k)).collect();
+        for key in MLX_ONLY {
+            assert_eq!(keys.contains(&key), crate::sys::ENGINE_SUPPORTED, "{key}");
+        }
+        assert!(keys.contains(&"TACHYON_SAMPLING_DEFAULTS"));
+    }
 
     #[test]
     fn store_round_trips_and_repairs_active_profile() {

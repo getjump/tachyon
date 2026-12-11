@@ -290,6 +290,13 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
     if backend(p) == "mlx" && !crate::sys::ENGINE_SUPPORTED {
         out.push(issue("--backend", true, "mlx needs an Apple Silicon Mac; use cpu on this computer"));
     }
+    if backend(p) == "cpu" && value(p, "TACHYON_MEM_BUDGET").is_some() {
+        out.push(issue(
+            "TACHYON_MEM_BUDGET",
+            false,
+            "the cpu backend ignores it: it maps the checkpoint and reads what does not fit in memory from disk",
+        ));
+    }
     if let Some(w) = value(p, "TACHYON_WIRED_MB") {
         if w != "max" && w.parse::<u64>().is_err() {
             out.push(issue("TACHYON_WIRED_MB", true, "must be a number of MB or max"));
@@ -573,7 +580,11 @@ mod tests {
 
         let token = &"t".repeat(20);
         let p = profile(&[("--mesh", "a:9101, b:9101"), ("TACHYON_MESH_TOKEN", token)]);
-        assert!(validate(&p).iter().all(|i| !i.error), "{:?}", validate(&p));
+        // The mesh runs on mlx, which needs Apple Silicon; elsewhere the
+        // default backend is cpu and the backend row is the one error.
+        let errors: Vec<_> = validate(&p).into_iter().filter(|i| i.error).map(|i| i.key).collect();
+        let expected: &[&str] = if crate::sys::ENGINE_SUPPORTED { &[] } else { &["--backend"] };
+        assert_eq!(errors, expected);
         let l = compose(&p, Some("/m"));
         let tail = l.args.iter().skip_while(|a| !a.starts_with("--mesh")).cloned().collect::<Vec<_>>();
         assert_eq!(tail, ["--mesh", "a:9101", "--mesh", "b:9101", "--mesh-balance", "0"]);
