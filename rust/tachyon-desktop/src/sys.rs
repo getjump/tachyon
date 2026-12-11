@@ -18,6 +18,8 @@ pub fn user_path() -> String {
     for extra in [".local/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin", ".opencode/bin", ".volta/bin"] {
         dirs.push(home.join(extra).display().to_string());
     }
+    #[cfg(target_os = "macos")]
+    dirs.extend(["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string()]);
     #[cfg(unix)]
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
     let mut seen = std::collections::HashSet::new();
@@ -79,7 +81,8 @@ pub fn which(name: &str, path: &str) -> Option<PathBuf> {
 pub const CLI_NAME: &str = if cfg!(windows) { "tachyon-cli.exe" } else { "tachyon-cli" };
 
 /// Finds `tachyon-cli`: the configured path, `$TACHYON_CLI`, next to this
-/// executable, a `target/release` build in a parent folder, then PATH.
+/// executable, a `target/release` build in a parent folder, the engine the
+/// app installed, then PATH.
 pub fn find_cli(configured: &str, path: &str) -> Option<PathBuf> {
     let configured = configured.trim();
     if !configured.is_empty() {
@@ -105,7 +108,7 @@ pub fn find_cli(configured: &str, path: &str) -> Option<PathBuf> {
             }
         }
     }
-    which("tachyon-cli", path)
+    crate::engine::find().or_else(|| which("tachyon-cli", path))
 }
 
 #[derive(Clone, Debug, Serialize)]
