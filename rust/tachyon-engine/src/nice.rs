@@ -1192,7 +1192,15 @@ mod sys {
         0
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    fn load1() -> f64 {
+        std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0.0)
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
     fn load1() -> f64 {
         let mut load = [0f64; 3];
         if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } >= 1 {
