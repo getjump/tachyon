@@ -197,14 +197,20 @@ function renderChrome() {
   const banner = $("#banner");
   let msg = "";
   if (s.remote) msg = `Connected to a remote server at ${esc(s.remote)}. Start and stop it on that machine.`;
-  else if (!s.system.engine_supported && !S.cpuNoticeSeen) msg = `On this computer the model runs on the cpu backend: plain Rust on the CPU, much slower than on an Apple Silicon Mac. Or connect to a Mac in Preferences. <a data-act="dismiss-cpu">Got it</a>`;
+  else if (!s.cli_found && s.engine_installable) msg = `The engine is not installed. <a data-act="banner-engine">Install engine ${esc(s.version)}</a>, or set the path to an existing tachyon-cli in Preferences.`;
   else if (!s.cli_found) msg = `tachyon-cli was not found${s.cli ? ` at ${esc(s.cli)}` : ""}. Build it with <code>cargo build --release -p tachyon-cli</code> or set its path in Preferences.`;
+  else if (!s.system.engine_supported && !S.cpuNoticeSeen) msg = `On this computer the model runs on the cpu backend: plain Rust on the CPU, much slower than on an Apple Silicon Mac. Or connect to a Mac in Preferences. <a data-act="dismiss-cpu">Got it</a>`;
   banner.hidden = !msg;
   if (msg && banner.dataset.msg !== msg) { banner.innerHTML = msg; banner.dataset.msg = msg; }
   if (!banner.dataset.wired) {
     banner.dataset.wired = "1";
     banner.addEventListener("click", (e) => {
       if (e.target.closest("[data-act=dismiss-cpu]")) { S.cpuNoticeSeen = true; localStorage.setItem("cpuNoticeSeen", "1"); banner.hidden = true; }
+      if (e.target.closest("[data-act=banner-engine]")) {
+        go("prefs");
+        setTimeout(() => prefsPage.engine(), 300);
+        run(() => invoke("engine_install"), "Engine installed.").then(() => prefsPage.engine());
+      }
     });
   }
   renderToasts();
