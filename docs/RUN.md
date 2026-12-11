@@ -29,7 +29,13 @@ cargo build --release -p tachyon-cli
 
 `probe` prints the backends in the binary, the MLX version, the device and a
 small quantized-matmul timing; if it fails, the MLX install is the problem,
-not the model.
+not the model. `tachyon-cli --version` prints the version; quote it in bug
+reports.
+
+Prebuilt archives are attached to each GitHub release: `aarch64-apple-darwin`
+includes MLX and its Metal library next to the binary (`lib/`), the others
+carry the portable `cpu` backend only. Unpack and run `bin/tachyon-cli` from
+the archive; `SHA256SUMS` lists the checksums.
 
 Without Apple Silicon (Linux, Windows, Intel Macs) build without MLX; no
 Python is needed:
