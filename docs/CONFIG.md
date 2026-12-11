@@ -111,11 +111,11 @@ bit for bit; these knobs change only speed and what the cache keeps.
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_MOE_SIDE` | `expert` | `expert` loads an expert's scales and biases with its weights; `layer` keeps every layer's scales and biases resident |
-| `TACHYON_MOE_POLICY` | `lfu` | eviction inside a layer: `lfu` (decayed use count, ties by recency) or `lru` |
+| `TACHYON_MOE_POLICY` | `lru` | eviction inside a layer: `lru` or `lfu` (decayed use count, ties by recency) |
 | `TACHYON_MOE_HALF_LIFE` | `512` | LFU half-life, in positions of that layer |
 | `TACHYON_MOE_FUSED` | `1` | `0` runs one-position steps through the gathered-expert stack instead of the fused decode kernels over the cache |
 | `TACHYON_MOE_SPECULATE` | `auto` | decode maps expert ids to cache slots on the GPU and checks the ids afterwards: `auto` per layer while its miss rate stays low, `1` always, `0` never (read the ids first) |
-| `TACHYON_MOE_SPEC_MISS` | `0.2` | miss-rate threshold for `auto` (moving average of a layer's step misses) |
+| `TACHYON_MOE_SPEC_MISS` | `0.8` | miss-rate threshold for `auto` (moving average of a layer's step misses) |
 | `TACHYON_MOE_SPEC_LAG` | `1` | layers between a mapped step and the check of its ids |
 | `TACHYON_MOE_WARM` | `0` | `1` reads at load every expert of the layers whose cache share holds all of them |
 | `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies |

@@ -20,8 +20,11 @@
 //!
 //! The budget is split evenly over the layers ([`ExpertCache::quotas`]); it
 //! can change at any time ([`ExpertCache::set_budget`]). Inside a layer the
-//! replacement policy ([`Policy`], `TACHYON_MOE_POLICY`) is LFU with an
-//! exponentially decayed count by default, or LRU.
+//! replacement policy ([`Policy`], `TACHYON_MOE_POLICY`) is LRU by default,
+//! or LFU with an exponentially decayed count. Decode routing is mostly
+//! recency: replayed on a 512-token routing trace, LRU's decode hit rate is
+//! 0.874 at 77 slots a layer against 0.838 for LFU with a 512-position
+//! half-life, and the two meet from about 134 slots.
 //!
 //! Disk path ([`tachyon_io`]): one reader pool over the shards, opened with
 //! the page cache bypassed (a streamed expert is copied into a device buffer
@@ -427,7 +430,7 @@ pub enum Policy {
 }
 
 impl Policy {
-    /// `TACHYON_MOE_POLICY=lru|lfu` (default lfu), `TACHYON_MOE_HALF_LIFE`
+    /// `TACHYON_MOE_POLICY=lru|lfu` (default lru), `TACHYON_MOE_HALF_LIFE`
     /// in positions (default [`DEFAULT_HALF_LIFE`]).
     pub fn from_env() -> Self {
         let half_life = std::env::var("TACHYON_MOE_HALF_LIFE")
@@ -436,8 +439,8 @@ impl Policy {
             .filter(|h| *h > 0.0)
             .unwrap_or(DEFAULT_HALF_LIFE);
         match std::env::var("TACHYON_MOE_POLICY").as_deref() {
-            Ok("lru") => Self::Lru,
-            _ => Self::Lfu { half_life },
+            Ok("lfu") => Self::Lfu { half_life },
+            _ => Self::Lru,
         }
     }
 }
@@ -455,8 +458,13 @@ pub enum Speculate {
 }
 
 /// Default miss-rate bound under which a layer speculates
-/// (`TACHYON_MOE_SPEC_MISS`).
-pub const DEFAULT_SPEC_MISS: f32 = 0.2;
+/// (`TACHYON_MOE_SPEC_MISS`). Re-running a layer after a miss costs less than
+/// waiting for the GPU at every layer until nearly every step misses: on a
+/// 34-token prompt, 128 tokens, LRU, `auto` at 0.8 decodes at 12.7 / 21.6 /
+/// 36.9 tok/s with 8 / 12 / 16 GB budgets, against 10.0 / 13.2 / 19.7 for
+/// reading every layer's ids first and 8.9 / 19.2 / 36.6 for speculating
+/// everywhere.
+pub const DEFAULT_SPEC_MISS: f32 = 0.8;
 
 /// One layer's slot arena: up to `cap` experts' gate/up/down matrices in the
 /// resident `[experts, out, packed]` layout, so the resident kernels read a
@@ -2933,13 +2941,14 @@ pub(crate) mod tests {
     #[test]
     fn a_cyclic_layer_scan_below_one_steps_working_set_still_hits() {
         // 4 layers route 3 experts a token, two of them stable. The budget
-        // holds 9 records, less than the 12 of one token: each layer keeps
-        // its stable pair and streams the third.
+        // holds 9 records, less than the 12 of one token: under LFU each
+        // layer keeps its stable pair and streams the third.
         let layers: Vec<SwitchGlu> = (0..4).map(|i| resident_with_seed(6, i)).collect();
         let refs: Vec<&SwitchGlu> = layers.iter().collect();
         let layout = file_layout(&refs, "cyclic");
         let record = layout.record_bytes(0, SideMode::Expert).unwrap();
         let mut c = ExpertCache::from_layout(layout, 9 * record, SideMode::Expert).expect("cache");
+        c.policy = Policy::Lfu { half_life: DEFAULT_HALF_LIFE };
         for t in 0..30 {
             for l in 0..4 {
                 let ids = [0, 1, 2 + (t % 3) as i32];
