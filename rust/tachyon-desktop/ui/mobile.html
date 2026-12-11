@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0e13">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <meta name="apple-mobile-web-app-title" content="Tachyon">
+  <title>Tachyon</title>
+  <link rel="icon" href="icon.png">
+  <link rel="apple-touch-icon" href="icon.png">
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="mobile.css">
+  <script src="chat-core.js" defer></script>
+  <script src="mobile.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <svg class="mark" viewBox="0 0 48 48" aria-hidden="true">
+      <path d="M40.40 4.63 L1.31 8.94 L0.88 9.02 L0.48 9.26 L0.18 9.61 L0.01 10.02 L0.00 10.43 L0.16 10.78 L0.46 11.01 L0.85 11.10 L38.11 15.41 Z"/>
+      <path d="M15.14 10.02 L11.42 45.53 L11.42 45.99 L11.59 46.37 L11.93 46.63 L12.37 46.73 L12.85 46.63 L13.29 46.37 L13.63 45.99 L13.82 45.53 L25.20 10.02 Z"/>
+      <circle class="mark-ring" cx="39.26" cy="10.02" r="8.92"/>
+      <circle class="mark-dot" cx="39.26" cy="10.02" r="7.32"/>
+    </svg>
+    <div class="title">
+      <b id="title">tachyon</b>
+      <span id="subtitle" class="faint"></span>
+    </div>
+    <div class="chip" id="chip" hidden><span class="dot"></span><span id="chip-text">Checking</span></div>
+    <button class="icon" id="menu-btn" aria-label="Menu" hidden>
+      <svg viewBox="0 0 20 20"><circle cx="10" cy="4.5" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="10" cy="15.5" r="1.4"/></svg>
+    </button>
+  </header>
+
+  <main>
+    <section id="view-connect" class="view" hidden>
+      <div class="card stack">
+        <h2 id="connect-title">Connect to a Mac</h2>
+        <p class="muted" id="connect-hint"></p>
+        <div id="found-box" hidden>
+          <div class="row"><span class="label">On this network</span><span class="spacer"></span><button type="button" class="link" id="rescan">Search again</button></div>
+          <div id="found" class="list"></div>
+        </div>
+        <form id="connect-form" class="stack" autocomplete="off">
+          <label id="addr-row"><span class="label">Address</span>
+            <input id="addr" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="192.168.1.20:9001">
+          </label>
+          <label><span class="label">Token</span>
+            <input id="token" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Paste the share token">
+          </label>
+          <div class="error" id="connect-error" role="alert" hidden></div>
+          <div class="row">
+            <button type="button" class="btn" id="scan" hidden>Scan QR code</button>
+            <span class="spacer"></span>
+            <button type="submit" class="btn primary" id="connect-btn">Connect</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="view-chat" class="view chat" hidden>
+      <div id="log" class="log" aria-live="polite"></div>
+      <form id="composer" class="composer">
+        <textarea id="input" rows="1" placeholder="Message" autocapitalize="sentences" enterkeyhint="enter"></textarea>
+        <button type="submit" class="send" id="send" aria-label="Send">
+          <svg class="i-send" viewBox="0 0 20 20"><path d="M3 10 17 3l-4 14-3-6z"/></svg>
+          <svg class="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>
+        </button>
+      </form>
+    </section>
+
+    <section id="view-status" class="view" hidden>
+      <div class="card stack">
+        <div class="row"><h2 id="st-state">Checking</h2><span class="spacer"></span><span class="faint" id="st-note"></span></div>
+        <div class="kv"><span>Model</span><b id="st-model" class="mono">-</b></div>
+        <div class="kv"><span>Server</span><b id="st-base" class="mono">-</b></div>
+      </div>
+      <div class="grid" id="st-metrics">
+        <div class="metric"><span>Decode speed</span><b id="m-tps">-</b><small>tokens/s</small></div>
+        <div class="metric"><span>First token</span><b id="m-ttft">-</b><small>ms</small></div>
+        <div class="metric"><span>Queue</span><b id="m-queue">-</b><small>waiting</small></div>
+        <div class="metric"><span>KV cache</span><b id="m-kv">-</b><small>full</small></div>
+        <div class="metric"><span>Prefix cache</span><b id="m-prefix">-</b><small>hits</small></div>
+        <div class="metric"><span>Swap</span><b id="m-swap">-</b><small>GB</small></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabs" id="tabs" hidden>
+    <button data-view="chat" class="tab"><svg viewBox="0 0 20 20"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3A1.5 1.5 0 0 1 4 11.5z"/></svg>Chat</button>
+    <button data-view="status" class="tab"><svg viewBox="0 0 20 20"><path d="M3 11h3l2-5 3 9 2-4h4"/></svg>Status</button>
+  </nav>
+
+  <dialog id="menu">
+    <form method="dialog" class="stack">
+      <h2>Chat</h2>
+      <label><span class="label">Thinking</span>
+        <select id="effort">
+          <option value="">Server default</option>
+          <option value="none">Off</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="keep"> Keep this chat on the phone</label>
+      <button class="btn" id="clear" value="clear">New chat</button>
+      <h2>Server</h2>
+      <div class="muted small" id="menu-server"></div>
+      <button type="button" class="btn danger" id="forget">Disconnect</button>
+      <button class="btn" value="close">Close</button>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

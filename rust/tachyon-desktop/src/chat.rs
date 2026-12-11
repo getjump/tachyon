@@ -3,13 +3,18 @@
 //! IPC, and a remote server needs the share token), so requests go through
 //! here and come back as events on a channel.
 
+#[cfg(desktop)]
 use crate::app::{self, App};
+#[cfg(desktop)]
 use crate::server::Phase;
 use serde::{Deserialize, Serialize};
+#[cfg(desktop)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(desktop)]
 use tauri::ipc::Channel;
+#[cfg(desktop)]
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Serialize)]
@@ -21,6 +26,7 @@ pub enum Event {
     Error { message: String },
 }
 
+#[cfg(desktop)]
 #[derive(Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -146,6 +152,7 @@ pub async fn stream(
 
 /// The address and key of a server that answers, starting the local one
 /// when it is stopped. `status` hears what is going on meanwhile.
+#[cfg(desktop)]
 pub async fn ensure_server(app: &AppHandle, cancel: &AtomicBool, status: impl Fn(&str)) -> Result<(String, String, String), String> {
     let state = app.state::<App>();
     let cfg = state.store.get();
@@ -179,6 +186,7 @@ pub async fn ensure_server(app: &AppHandle, cancel: &AtomicBool, status: impl Fn
     }
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn chat_send(app: AppHandle, req: Request, on_event: Channel<Event>) -> Result<(), String> {
     let state = app.state::<App>();
@@ -222,6 +230,7 @@ pub async fn chat_send(app: AppHandle, req: Request, on_event: Channel<Event>) -
     Ok(())
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn chat_stop(app: AppHandle, id: u64) -> Result<(), String> {
     if let Some(c) = app.state::<App>().chats.lock().unwrap().get(&id) {
@@ -230,10 +239,12 @@ pub async fn chat_stop(app: AppHandle, id: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(desktop)]
 fn chats_file(app: &AppHandle) -> std::path::PathBuf {
     app.state::<App>().data_dir.join("chats.json")
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn chats_load(app: AppHandle) -> Result<serde_json::Value, String> {
     if !app.state::<App>().store.get().chat_save {
@@ -246,6 +257,7 @@ pub async fn chats_load(app: AppHandle) -> Result<serde_json::Value, String> {
 }
 
 /// Keeps the chats on disk while saving is on; turning it off deletes the file.
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn chats_store(app: AppHandle, chats: serde_json::Value) -> Result<(), String> {
     let path = chats_file(&app);
@@ -256,6 +268,7 @@ pub async fn chats_store(app: AppHandle, chats: serde_json::Value) -> Result<(),
     crate::config::write_private(&path, &serde_json::to_vec(&chats).unwrap()).map_err(|e| format!("cannot save chats: {e}"))
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn clipboard_set(text: String) -> Result<(), String> {
     crate::sys::copy_to_clipboard(&text)

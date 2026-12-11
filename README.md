@@ -128,14 +128,16 @@ docs/                user and contributor docs, ADRs
 | `docs/MCP.md` | MCP tools, limits, intervention vectors |
 | `docs/ARCHITECTURE.md` | request path, threading, prefix reuse, memory, crates |
 | `docs/ABLATION.md` | directional ablation sidecar: training and serving |
-| `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
+| `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents; Android app and phone page |
 | `docs/adr/` | architecture decisions |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |
 | `SECURITY.md` | network exposure, MCP control, reporting issues |
 
 ## Non-goals
 
-Training, fine-tuning, mobile, Windows, a model hub.
+Training, fine-tuning, running a model on a phone, Windows, a model hub. A
+phone is a client: the Android app and the page that Safari opens
+talk to a server on a Mac (`rust/tachyon-desktop/README.md`).
 
 ## License
 

@@ -59,6 +59,31 @@ endpoint with `--mcp-token` when it is reachable by anything but you.
 clients that only speak MCP over stdio. Tool reference, limits and the
 intervention vector rules: `docs/MCP.md`.
 
+## Shared on the network
+
+The desktop app (`rust/tachyon-desktop/README.md`) can share a server on the
+local network. The listener it opens is not the server: it checks a share
+token and passes requests on to the server, which stays on loopback.
+
+- **Token.** `Authorization: Bearer <token>` or `x-api-key: <token>`. A request
+  without it gets `401` with a JSON error body. The token is checked on every
+  request: the proxy asks the server to close the connection after one
+  answer, so a connection never carries a later request past the check.
+- **Announcement.** `_tachyon._tcp` over mDNS, with the TXT records `path`
+  (`/v1`), `model` and `auth` (`bearer`). The token is not announced.
+- **Phone page.** `GET` and `HEAD` of exactly `/`, `/mobile.css`, `/mobile.js`,
+  `/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico` are answered
+  without a token. They are fixed files built into the app: no secrets, no
+  per-installation data, nothing read from disk, no other path. The page
+  sends the API requests above with the token it keeps in `localStorage`.
+  It is answered with a `Content-Security-Policy` that allows only its own
+  files and this origin, and `Referrer-Policy: no-referrer`.
+- **Token in the link.** The address that the desktop app shows as a QR code
+  is `http://<host>:<port>/#token=<token>`. The token travels in the
+  fragment, which a browser does not send, and never in the query string:
+  the page reads it once, stores it and removes it from the address bar, and
+  a query string is ignored. A pasted token works as well.
+
 ## Example
 
 ```bash

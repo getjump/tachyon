@@ -6,6 +6,11 @@
     "main",
     "quick"
   ],
+  "platforms": [
+    "macOS",
+    "windows",
+    "linux"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging"

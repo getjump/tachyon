@@ -1125,6 +1125,8 @@ pub struct ShareView {
     port: u16,
     token: String,
     url: Option<String>,
+    /// What a phone opens: the phone page with the token in the fragment.
+    phone_url: Option<String>,
     qr: String,
     error: Option<String>,
     remote: bool,
@@ -1134,6 +1136,7 @@ pub struct ShareView {
 pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
     let cfg = state.store.get();
     let url = share_url(cfg.share_port);
+    let phone_url = share::phone_url(cfg.share_port, &cfg.share_token).filter(|_| !cfg.share_token.is_empty());
     let running = state.share.lock().unwrap().is_some();
     let error = state.share_error.lock().unwrap().clone();
     Ok(ShareView {
@@ -1141,7 +1144,8 @@ pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
         running,
         port: cfg.share_port,
         token: cfg.share_token.clone(),
-        qr: url.as_deref().filter(|_| cfg.share).map(share::qr_svg).unwrap_or_default(),
+        qr: phone_url.as_deref().filter(|_| cfg.share).map(share::qr_svg).unwrap_or_default(),
+        phone_url,
         url,
         error,
         remote: !remote_base(&cfg.remote_url).is_empty(),

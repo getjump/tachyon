@@ -1,6 +1,6 @@
 # tachyon desktop
 
-A small tray app for macOS, Windows and Linux that downloads models, configures and runs `tachyon-cli serve`, and connects coding agents to it. Tauri 2 shell, plain HTML/CSS/JS UI, no bundler. The app never links MLX: it runs the server as a child process.
+A small tray app for macOS, Windows and Linux that downloads models, configures and runs `tachyon-cli serve`, and connects coding agents to it. Tauri 2 shell, plain HTML/CSS/JS UI, no bundler. The app never links MLX: it runs the server as a child process. The same crate builds an Android app, a client for a server another computer shares (see [Phones](#phones)).
 
 ## What it does
 
@@ -33,6 +33,39 @@ cargo tauri build
 
 Linux needs `webkit2gtk-4.1` and `libayatana-appindicator3` (Debian/Ubuntu: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev`).
 
+## Phones
+
+A phone is a client of a tachyon server that runs on a Mac in the same network. Nothing runs a model on the phone. Both ways in use the same page (`ui/mobile.html`, `mobile.css`, `mobile.js`): chat with streaming and a thinking section, and a status tab with readiness, model id and the server's metrics.
+
+**On the Mac:** Preferences, Share on the network. The app shows an address, the token, and a QR code that encodes `http://<mac-ip>:<port>/#token=<token>`. Anyone with the token can use the server; make a new token to cut off a phone.
+
+**Android app.** It looks for servers announced as `_tachyon._tcp` over mDNS (the app holds a Wi-Fi multicast lock while it is open) and lists them. Pair by scanning the QR code with the app, or enter the address and paste the token; a pasted link with `#token=` fills both. The app checks the pair against the server before it keeps it. The link is stored in the app's private storage (`phone.json`, mode 0600, excluded from Android backups), and the page never sees the token: the app adds it to every request. On an emulator mDNS does not cross the virtual network; enter `10.0.2.2:<port>`, which is the host machine.
+
+**iPhone, or any browser.** Point the Camera at the QR code and open the link in Safari, or type `http://<mac-ip>:<port>/` and paste the token. The share listener serves the page itself, so there is nothing to install. The page reads the token from the URL fragment, which a browser does not send to any server, keeps it in `localStorage`, and removes it from the address bar. The page talks to the same origin, so there is no CORS or mixed content. Notes: the page is plain `http` on the local network; Safari may clear site storage after a week without a visit, then scan the code again; a home-screen copy may keep its storage apart from Safari's, so paste the token once there.
+
+**What the share listener answers without a token:** `GET` and `HEAD` of `/`, `/mobile.css`, `/mobile.js`, `/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico`, which are fixed files built into the app (`src/web.rs`). Every other request needs the token, and the token is checked on every request (the proxy closes the connection after one answer). `docs/API.md` has the list.
+
+### Build the Android app
+
+Needs the Android SDK (a platform and build tools for the `compileSdk` in `gen/android/app/build.gradle.kts`), an NDK (r27 or newer), JDK 17 or newer, and the Rust targets and Tauri CLI:
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+cargo install tauri-cli --version "^2" --locked
+export ANDROID_HOME=/path/to/android-sdk
+export NDK_HOME=$ANDROID_HOME/ndk/<version>
+export JAVA_HOME=/path/to/jdk
+```
+
+`rustup` must provide `cargo` and `rustc` (a distribution `rustc` has no Android standard library). Then, in this folder:
+
+```sh
+cargo tauri android build --debug --apk --target aarch64
+adb install -r gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+```
+
+`--target aarch64` builds for 64-bit ARM phones only; leave it out to include all four ABIs. The Android project in `gen/android` is committed (it was made by `cargo tauri android init`); Gradle is capped there at `-Xmx2048m` and two workers, so a build does not take more than a few GB. `tauri.android.conf.json` points the window at `mobile.html` and sets the app id `dev.tachyon.mobile`; `capabilities/mobile.json` allows the camera for the QR scanner. The desktop build does not use any of this: `cargo build` and `cargo tauri build` are unchanged.
+
 ## Test
 
 ```sh
@@ -51,7 +84,12 @@ cargo test
 | `src/agents.rs` | agent launchers and snippets |
 | `src/tray.rs` | tray icon and menu |
 | `src/app.rs` | commands for the UI, start preflight, poll loop |
-| `ui/` | the window: `tokens.css` (brand tokens), `app.css`, `app.js` |
+| `src/share.rs` | sharing on the network: token proxy, mDNS announce and discovery, QR code |
+| `src/web.rs` | the phone page's files, built in and served by the share listener |
+| `src/mobile.rs` | the Android app's side: link storage, discovery, status and chat requests with the token |
+| `src/lib.rs` | app entry: the tray app on desktop, `mobile.rs` on Android (`src/main.rs` only calls it) |
+| `ui/` | the window: `tokens.css` (brand tokens), `app.css`, `app.js`; the phone page: `mobile.html`, `mobile.css`, `mobile.js` |
+| `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`) |
 | `brand/` | logo sources; `brand/render.sh` renders `icons/` (needs `rsvg-convert`, and `iconutil` on macOS) |
 
 Config is stored in the OS config directory (`dev.tachyon.desktop/config.json`, mode 0600 on Unix); agent profiles that need a directory go in the app data directory.

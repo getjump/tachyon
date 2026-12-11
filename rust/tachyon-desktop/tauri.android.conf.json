@@ -1,0 +1,13 @@
+{
+  "identifier": "dev.tachyon.mobile",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Tachyon",
+        "url": "mobile.html",
+        "backgroundColor": "#0b0e13"
+      }
+    ]
+  }
+}

@@ -1,17 +1,25 @@
 //! Sharing a server on the local network. The server keeps listening on
 //! loopback; this app listens on all interfaces and lets a connection through
-//! once its first request carries the share token (`Authorization: Bearer`
-//! or `x-api-key`). The rest of that connection, streaming included, is
-//! copied both ways as is. The service is announced over mDNS as
-//! `_tachyon._tcp`, so other Tachyon apps find it.
+//! once its request carries the share token (`Authorization: Bearer` or
+//! `x-api-key`). The request is passed on with `Connection: close`, so a
+//! connection carries one request and every request is checked; the response,
+//! streaming included, is copied back as is. The one exception is the phone
+//! page (`web`): a request for one of its fixed files is answered here
+//! without the token. The service is announced over mDNS as `_tachyon._tcp`,
+//! so other Tachyon apps find it.
 
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const SERVICE: &str = "_tachyon._tcp.local.";
 const MAX_HEAD: usize = 64 * 1024;
+/// All of a request head must arrive within this time, however slowly.
+const HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Connections that have not yet shown a token, at most; more are dropped.
+const MAX_PENDING: usize = 128;
 
 /// Compares in time that does not depend on where the inputs differ.
 fn same(a: &str, b: &str) -> bool {
@@ -41,34 +49,83 @@ fn reply(status: &str, message: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn handle(mut client: TcpStream, token: Arc<String>, backend: Arc<String>) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(4096);
-    let end = loop {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(20), client.read_buf(&mut buf))
-            .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-        if n == 0 {
-            return Ok(());
+/// The request with its `Connection` header replaced by `close`, so the server
+/// ends the connection after answering and the next request has to show the
+/// token again. A request that asks for an upgrade is passed on unchanged.
+fn one_request(buf: &[u8], end: usize) -> Vec<u8> {
+    let name = |line: &[u8]| line.split(|b| *b == b':').next().unwrap_or(&[]).to_vec();
+    let lines: Vec<&[u8]> = buf[..end].split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
+    if lines.iter().skip(1).any(|l| name(l).eq_ignore_ascii_case(b"upgrade")) {
+        return buf.to_vec();
+    }
+    let mut out = Vec::with_capacity(buf.len() + 20);
+    for (i, line) in lines.iter().enumerate() {
+        if i == 0 || !name(line).eq_ignore_ascii_case(b"connection") {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"connection: close\r\n\r\n");
+    out.extend_from_slice(&buf[end + 4..]);
+    out
+}
+
+/// Reads up to the end of the request head, whose offset it returns; `None`
+/// when the client closes first.
+async fn read_head(client: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
+    loop {
+        if client.read_buf(buf).await? == 0 {
+            return Ok(None);
         }
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
+            return Ok(Some(i));
         }
         if buf.len() > MAX_HEAD {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        }
+    }
+}
+
+async fn handle(mut client: TcpStream, token: Arc<String>, backend: Arc<String>, pending: OwnedSemaphorePermit) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let end = match tokio::time::timeout(HEAD_DEADLINE, read_head(&mut client, &mut buf)).await {
+        Err(_) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
             return client.write_all(&reply("431 Request Header Fields Too Large", "request head too large")).await;
         }
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Ok(Some(i))) => i,
     };
     let head = String::from_utf8_lossy(&buf[..end]);
+    if let Some(page) = crate::web::respond(&head) {
+        client.write_all(&page).await?;
+        return client.shutdown().await;
+    }
     if !authorized(&head, &token) {
         return client
             .write_all(&reply("401 Unauthorized", "This tachyon server is shared with a token. Send it as a bearer token."))
             .await;
     }
+    drop(pending);
     let mut server = match TcpStream::connect(backend.as_str()).await {
         Ok(s) => s,
         Err(_) => return client.write_all(&reply("502 Bad Gateway", "The tachyon server is not running.")).await,
     };
-    server.write_all(&buf).await?;
-    tokio::io::copy_bidirectional(&mut client, &mut server).await.map(|_| ())
+    server.write_all(&one_request(&buf, end)).await?;
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_server, mut to_server) = server.split();
+    // The request body goes on while the response comes back; the exchange is
+    // over when the server has said all it will say.
+    let upload = async {
+        let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+        let _ = to_server.shutdown().await;
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        done = tokio::io::copy(&mut from_server, &mut to_client) => done.map(|_| ()),
+        () = upload => Ok(()),
+    }
 }
 
 pub struct Running {
@@ -122,9 +179,11 @@ pub fn start(key: String, port: u16, token: String, backend: String, model: &str
     let (token, backend) = (Arc::new(token), Arc::new(backend));
     let task = tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else { return };
+        let pending = Arc::new(Semaphore::new(MAX_PENDING));
         while let Ok((sock, _)) = listener.accept().await {
+            let Ok(permit) = pending.clone().try_acquire_owned() else { continue };
             let _ = sock.set_nodelay(true);
-            tokio::spawn(handle(sock, token.clone(), backend.clone()));
+            tokio::spawn(handle(sock, token.clone(), backend.clone(), permit));
         }
     });
     let mdns = announce.then(mdns_sd::ServiceDaemon::new).and_then(Result::ok).and_then(|d| {
@@ -179,6 +238,12 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?;
     Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+/// The address a phone opens to use this server: the phone page, with the
+/// token in the fragment, which a browser never sends to any server.
+pub fn phone_url(port: u16, token: &str) -> Option<String> {
+    lan_ip().map(|ip| format!("http://{ip}:{port}/#token={token}"))
 }
 
 pub fn qr_svg(text: &str) -> String {
@@ -243,6 +308,62 @@ mod tests {
         assert!(ask("").await.starts_with("HTTP/1.1 401"));
         assert!(ask("authorization: Bearer tok\r\n").await.ends_with("ok"));
         run.stop();
+    }
+
+    #[tokio::test]
+    async fn page_is_public_and_a_connection_that_asked_for_it_gets_no_api() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut s in upstream.incoming().flatten() {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nsecret");
+            }
+        });
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let run = start("k".into(), port, "tok".into(), up_addr, "m", false).unwrap();
+        let ask = |raw: &'static str| async move {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        let page = ask("GET / HTTP/1.1\r\nhost: x\r\n\r\n").await;
+        assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("<html"));
+        assert!(!page.contains("secret"));
+        assert!(ask("GET /v1/models HTTP/1.1\r\nhost: x\r\n\r\n").await.starts_with("HTTP/1.1 401"));
+        assert!(ask("GET /metrics?token=tok HTTP/1.1\r\nhost: x\r\n\r\n").await.starts_with("HTTP/1.1 401"));
+        let piggyback = ask("GET / HTTP/1.1\r\nhost: x\r\n\r\nGET /v1/models HTTP/1.1\r\nhost: x\r\n\r\n").await;
+        assert!(!piggyback.contains("secret"));
+        assert_eq!(piggyback.matches("HTTP/1.1").count(), 1);
+        run.stop();
+    }
+
+    #[test]
+    fn a_request_is_passed_on_for_one_answer() {
+        let raw = b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\nConnection: keep-alive\r\nauthorization: Bearer t\r\ncontent-length: 2\r\n\r\nhi";
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let out = String::from_utf8(one_request(raw, end)).unwrap();
+        assert_eq!(
+            out,
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\nauthorization: Bearer t\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi"
+        );
+        let upgrade = b"GET /x HTTP/1.1\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n";
+        let end = upgrade.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert_eq!(one_request(upgrade, end), upgrade.to_vec());
+    }
+
+    #[test]
+    fn the_phone_link_keeps_the_token_out_of_the_query() {
+        if let Some(u) = phone_url(9001, "abc") {
+            assert!(u.ends_with(":9001/#token=abc"));
+            assert!(!u.contains('?'));
+        }
     }
 
     #[test]
