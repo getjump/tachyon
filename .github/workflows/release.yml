@@ -1,16 +1,20 @@
-# Builds release archives for a version tag and drafts a GitHub release.
+# Builds release archives and desktop bundles for a version tag and drafts a
+# GitHub release.
 #
 # Push a tag that matches the workspace version (rust/Cargo.toml,
-# [workspace.package] version), e.g. v0.1.0. The workflow builds every
-# target, checks that each packaged binary starts, attaches the archives with
-# SHA256SUMS and build-provenance attestations, and leaves the release as a
-# draft: a maintainer reviews the notes and publishes it.
+# [workspace.package] version, and rust/tachyon-desktop/Cargo.toml), e.g.
+# v0.1.0. The workflow builds every target, checks that each packaged binary
+# starts, signs the archives and app bundles with the release key, writes the
+# updater feed (latest.json), attaches everything with SHA256SUMS and
+# build-provenance attestations, and leaves the release as a draft: a
+# maintainer reviews the notes and publishes it. Publishing is what makes the
+# release reach the in-app updater and distribute.yml (docs/RELEASING.md).
 #
 # Supply chain: no job here restores a cache, so nothing a pull request wrote
-# into the Actions cache can reach a release binary. Only the publish job can
-# write to the repository, and it runs in the `release` environment, which
-# deploys only from v* tags (and a tag ruleset lets only maintainers create
-# them).
+# into the Actions cache can reach a release binary. Only the publish job
+# holds the signing key and can write to the repository; it runs in the
+# `release` environment, which deploys only from v* tags (and a tag ruleset
+# lets only maintainers create them).
 name: release
 
 on:
@@ -27,6 +31,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MLX_VERSION: "0.32.5"
+  TAURI_CLI_VERSION: "2.13.0"
 
 jobs:
   version:
@@ -44,10 +49,13 @@ jobs:
         run: |
           version="${TAG#v}"
           crate=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' rust/Cargo.toml)
-          if [ "$version" != "$crate" ]; then
-            echo "::error::tag $TAG does not match the workspace version $crate"
+          desktop=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' rust/tachyon-desktop/Cargo.toml)
+          if [ "$version" != "$crate" ] || [ "$version" != "$desktop" ]; then
+            echo "::error::tag $TAG does not match the workspace version $crate and the desktop version $desktop"
             exit 1
           fi
+          [ -s tools/release/release-key.pub ] \
+            || { echo "::error::tools/release/release-key.pub is missing (docs/RELEASING.md)"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
@@ -102,13 +110,15 @@ jobs:
           features=(--no-default-features --features portable)
           [ "$MLX" = true ] && features=()
           cargo build --locked --release -p tachyon-cli --target "$TARGET" "${features[@]}"
+          cargo build --locked --release -p tachyon-portable --features mesh --bin tachyon-worker --target "$TARGET"
       - name: package
         shell: bash
         run: |
           ext=""
           case "$TARGET" in *windows*) ext=.exe ;; esac
           args=(--target "$TARGET" --version "$VERSION" --out dist
-                --bin "rust/target/$TARGET/release/tachyon-cli$ext")
+                --bin "rust/target/$TARGET/release/tachyon-cli$ext"
+                --bin "rust/target/$TARGET/release/tachyon-worker$ext")
           if [ "$MLX" = true ]; then
             args+=(--mlx-lib "$(echo .venv/lib/python3*/site-packages/mlx/lib)")
           fi
@@ -132,9 +142,73 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+  desktop:
+    name: desktop / ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
+      - name: Tauri CLI
+        run: cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+      - name: release channel and key
+        shell: bash
+        run: |
+          echo "TACHYON_RELEASES_REPO=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
+          echo "TACHYON_UPDATE_PUBKEY=$(tr -d '[:space:]' < tools/release/release-key.pub)" >> "$GITHUB_ENV"
+      - name: bundle
+        shell: bash
+        working-directory: rust/tachyon-desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: cargo tauri build --ci --target "$TARGET"
+      - name: collect
+        shell: bash
+        run: |
+          tools/release/desktop-collect.sh --target "$TARGET" --version "$VERSION" \
+            --bundle "rust/tachyon-desktop/target/$TARGET/release/bundle" --out dist
+      - name: the app binary starts
+        shell: bash
+        run: |
+          case "$TARGET" in
+            *apple*) app=rust/tachyon-desktop/target/$TARGET/release/bundle/macos/Tachyon.app/Contents/MacOS/tachyon-desktop ;;
+            *windows*) app=rust/tachyon-desktop/target/$TARGET/release/tachyon-desktop.exe ;;
+            *) app=rust/tachyon-desktop/target/$TARGET/release/tachyon-desktop ;;
+          esac
+          "$app" help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: draft the release
-    needs: [version, build]
+    needs: [version, build, desktop]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -151,15 +225,25 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: dist-*
+          pattern: "*-*"
           merge-multiple: true
           path: dist
-      - name: checksums
+      - name: Tauri CLI and minisign
+        run: |
+          cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+      - name: sign with the release key
         working-directory: dist
-        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/*
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          for f in *; do
+            cargo tauri signer sign "$f" > /dev/null
+          done
+      - name: every signature checks against the committed public key
+        run: tools/release/verify-sigs.sh tools/release/release-key.pub dist
       - name: release notes from the commit subjects since the previous tag
         run: |
           prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)
@@ -173,10 +257,23 @@ jobs:
             fi
             echo
             echo "Archives: aarch64-apple-darwin bundles MLX $MLX_VERSION and runs the mlx and cpu backends;"
-            echo "the other targets carry the portable cpu backend. Verify with SHA256SUMS or"
-            echo "\`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`."
+            echo "the other targets carry the portable cpu backend. The desktop app is optional and"
+            echo "installs the engine of its own version when none is found; macOS builds are not"
+            echo "notarized. Verify with SHA256SUMS, the .sig files (minisign, release key in"
+            echo "tools/release/release-key.pub) or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
           } > notes.md
           cat notes.md
+      - name: updater feed
+        run: |
+          tools/release/latest-json.sh --version "$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --dir dist --notes notes.md > dist/latest.json
+          cat dist/latest.json
+      - name: checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
       - name: draft release
         env:
           GH_TOKEN: ${{ github.token }}

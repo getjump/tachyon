@@ -75,11 +75,28 @@ one process, token-hash parity, no swap.
 
 ## Install
 
+macOS and Linux, into `~/.local` (add `--desktop` on macOS for the app):
+
+```bash
+curl -fsSL https://tachyon.getjump.me/install.sh | sh
+```
+
+Homebrew:
+
+```bash
+brew install getjump/tap/tachyon
+```
+
 Each [release](https://github.com/getjump/tachyon/releases) carries archives
 for Apple Silicon (MLX and CPU backends, MLX bundled in `lib/`) and for Linux,
-Windows and Intel Macs (CPU backend), with `SHA256SUMS` and build provenance
-(`gh attestation verify <archive> --repo getjump/tachyon`). Unpack and run
-`bin/tachyon-cli serve`. To build from source instead:
+Windows and Intel Macs (CPU backend), the desktop app for macOS, Windows and
+Linux, with `SHA256SUMS`, minisign signatures and build provenance
+(`gh attestation verify <archive> --repo getjump/tachyon`). Unpack an archive
+and run `bin/tachyon-cli serve`. The desktop app is optional: it installs the
+engine of its own version when none is found and updates itself. The macOS
+builds are not notarized: the install script and Homebrew run them as they
+are, a downloaded .dmg needs Open Anyway in System Settings, Privacy &
+Security. To build from source instead:
 
 ## Build and run
 

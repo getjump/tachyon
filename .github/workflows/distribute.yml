@@ -1,0 +1,63 @@
+# Updates the package channels when a maintainer publishes a release (not a
+# prerelease): the Homebrew formula in the project's tap, rendered from the
+# release's SHA256SUMS. Nothing is rebuilt here; every channel points at the
+# release's own files.
+#
+# The `distribute` environment deploys only from v* tags and holds
+# HOMEBREW_TAP_TOKEN, a fine-grained token with contents write access to the
+# tap repository only (docs/RELEASING.md). The variable HOMEBREW_TAP names
+# the tap repository; it defaults to getjump/homebrew-tap.
+name: distribute
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: distribute-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  homebrew:
+    name: homebrew formula
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    environment: distribute
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      TAP: ${{ vars.HOMEBREW_TAP || 'getjump/homebrew-tap' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - name: checksums of the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir dist
+      - name: formula
+        run: |
+          tools/release/homebrew.sh --version "${TAG#v}" --repo "$GITHUB_REPOSITORY" \
+            --sums dist/SHA256SUMS > tachyon.rb
+          cat tachyon.rb
+      - name: push to the tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$auth" clone --depth 1 "https://github.com/$TAP.git" tap
+          mkdir -p tap/Formula
+          cp tachyon.rb tap/Formula/tachyon.rb
+          cd tap
+          git add Formula/tachyon.rb
+          if git diff --cached --quiet; then
+            echo "the formula is already at ${TAG#v}"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "tachyon ${TAG#v}"
+          git -c "http.https://github.com/.extraheader=$auth" push origin HEAD

@@ -22,4 +22,5 @@
 # Project
 
 - [Roadmap](ROADMAP.md)
+- [Releasing](RELEASING.md)
 - [Brand and design system](BRAND.md)
