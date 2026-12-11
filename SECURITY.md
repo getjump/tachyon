@@ -3,14 +3,18 @@
 tachyon is a local inference server. Its defaults assume one trusted user on
 one machine:
 
-- `serve` listens on `127.0.0.1:9000`. The OpenAI and Anthropic endpoints have
-  no authentication; any process that can reach the port can use the model.
-  Put an authenticating proxy in front before exposing it to a network.
+- `serve` listens on `127.0.0.1:9000`. Without `--api-token` the API has no
+  authentication: any process that can reach the port can use the model.
+  `serve` refuses an address other than loopback without a token; the token
+  crosses the network in clear text, so on a network you do not trust put a
+  tunnel or a TLS proxy in front (`docs/API.md`, "Authentication").
 - Web pages the user opens are kept out by a browser guard on every route: a
   request with an `Origin` header is served only from loopback pages, local
   app schemes, the server's own origin or `--allow-origin`, and only `Host`
-  names that are IP literals, loopback, single-label, `.local` or listed with
-  `--allow-host` are answered (DNS rebinding). `*` turns a check off; do that
+  names that are IP literals, loopback, this computer's own names or listed
+  with `--allow-host` are answered (DNS rebinding; other single-label and
+  `.local` names need listing, since anyone on the local network can answer
+  those lookups). `*` turns a check off; do that
   only behind authentication (`docs/API.md`, "Browser guard").
 - Request size is bounded: body size (`--max-body-mb`), `max_tokens`
   (`--max-tokens-limit`) and waiting requests (`--max-queue`, then 429).

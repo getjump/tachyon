@@ -95,8 +95,9 @@ with status 70, so a supervisor can restart it.
 
 ### Browser guard
 
-The API has no authentication of its own, so any web page the user opens
-could otherwise reach it through the browser. Every route checks two headers:
+Without `--api-token` the API has no authentication, so any web page the
+user opens could otherwise reach it through the browser. Every route checks
+two headers:
 
 - **`Origin`.** A request that carries one is served only when it is a
   loopback page (`http://localhost:*`, `http://127.0.0.1:*`), a local app
@@ -104,9 +105,12 @@ could otherwise reach it through the browser. Every route checks two headers:
   server's own origin, or listed with `--allow-origin`. `Origin: null` is
   refused. SDKs, `curl` and agents send no `Origin` and are not affected.
 - **`Host`** (DNS rebinding). Served: IP literals, `localhost` and
-  `*.localhost`, single-label names, `.local` (mDNS) names, and names given
-  with `--allow-host`. A reverse proxy that passes its public name through
-  needs that name in `--allow-host`.
+  `*.localhost`, this computer's own host names (`<name>`, `<name>.local`,
+  the full name), and names given with `--allow-host`. Other single-label and
+  `.local` names need listing too, since anyone on the local network can
+  answer those lookups. A reverse proxy that passes its public name through
+  needs that name in `--allow-host`; the desktop app lists the name its
+  network share announces.
 
 `*` in either list turns that check off.
 

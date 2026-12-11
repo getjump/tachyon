@@ -382,6 +382,11 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
     if let Some(i) = launch.args.iter().position(|a| a == "--addr") {
         launch.args[i + 1] = addr.clone();
     }
+    // The network share passes each client's Host through; the server answers
+    // IP addresses and this computer's own names, and this lets it answer the
+    // name the share announces over mDNS.
+    launch.args.push("--allow-host".into());
+    launch.args.push(share::mdns_host(&share::host_name()).trim_end_matches('.').to_string());
     state.server.start(Spawn {
         binary: cli,
         args: launch.args,

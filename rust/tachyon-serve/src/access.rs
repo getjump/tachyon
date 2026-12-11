@@ -1,7 +1,8 @@
 //! Browser guard for every route: `Host` and `Origin` checks.
 //!
-//! The API has no authentication, so on its own any web page the user opens
-//! could reach it through the browser. Two checks close that:
+//! Without `--api-token` the API has no authentication, so on its own any web
+//! page the user opens could reach it through the browser. Two checks close
+//! that:
 //!
 //! - **`Origin`** (cross-site requests). Browsers send it on every
 //!   cross-origin `POST`, including the "simple" `no-cors` form a page can
@@ -12,12 +13,14 @@
 //! - **`Host`** (DNS rebinding). A page on an attacker's domain can re-resolve
 //!   that domain to `127.0.0.1` and become same-origin with the server; its
 //!   requests then carry `Host: <attacker domain>`. Only IP literals,
-//!   `localhost`, single-label and mDNS (`.local`) names, and the names given
-//!   with `--allow-host` are served.
+//!   `localhost`, this computer's own host names and the names given with
+//!   `--allow-host` are served. Other single-label and mDNS (`.local`) names
+//!   need listing too: anyone on the local network can answer those lookups.
 //!
 //! `*` in either list turns that check off.
 
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -64,14 +67,47 @@ fn is_loopback_name(name: &str) -> bool {
 /// Whether a request's `Host` may be served (see the module docs).
 pub fn host_allowed(host: &str, allowed: &[String]) -> bool {
     let name = host_name(host);
-    if name.parse::<IpAddr>().is_ok()
-        || is_loopback_name(&name)
-        || !name.contains('.')
-        || name.ends_with(".local")
+    if name.parse::<IpAddr>().is_ok() || is_loopback_name(&name) || machine_names().contains(&name)
     {
         return true;
     }
     allowed.iter().any(|a| a == "*" || host_name(a) == name)
+}
+
+/// This computer's own names, lowercase: the host name the system reports,
+/// its first label and `<label>.local`. Read once.
+fn machine_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let Some(full) = system_host_name() else {
+            return Vec::new();
+        };
+        let full = full.trim_end_matches('.').to_ascii_lowercase();
+        let label = full.split('.').next().unwrap_or_default().to_string();
+        let mut names = vec![format!("{label}.local"), label, full];
+        names.retain(|n| !n.is_empty() && n != ".local");
+        names.sort();
+        names.dedup();
+        names
+    })
+}
+
+#[cfg(unix)]
+fn system_host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` outlives the call and its length is passed with it.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec())
+        .ok()
+        .filter(|n| !n.is_empty())
+}
+
+#[cfg(not(unix))]
+fn system_host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty())
 }
 
 /// Whether a request carrying `Origin: origin` may be served. `host` is the
@@ -165,8 +201,6 @@ mod tests {
             "localhost:9000",
             "[::1]:9000",
             "192.168.1.20:9000",
-            "studio:9000",
-            "tachyon-studio.local:9001",
             "app.localhost",
         ] {
             assert!(host_allowed(ok, &[]), "{ok}");
@@ -175,6 +209,8 @@ mod tests {
             "evil.example:9000",
             "127.0.0.1.nip.io",
             "rebind.attacker.net",
+            "tachyon-rebind-probe:9000",
+            "tachyon-rebind-probe.local:9001",
         ] {
             assert!(!host_allowed(refused, &[]), "{refused}");
         }
@@ -182,7 +218,23 @@ mod tests {
             "studio.tail.ts.net:9000",
             &list(&["studio.tail.ts.net"])
         ));
+        assert!(host_allowed(
+            "tachyon-studio.local:9001",
+            &list(&["tachyon-studio.local"])
+        ));
         assert!(host_allowed("anything.example", &list(&["*"])));
+    }
+
+    #[test]
+    fn this_computers_own_names_pass() {
+        let names = machine_names();
+        for name in names {
+            assert!(host_allowed(&format!("{name}:9000"), &[]), "{name}");
+            assert!(host_allowed(&name.to_ascii_uppercase(), &[]), "{name}");
+        }
+        if let Some(label) = names.iter().find(|n| !n.contains('.')) {
+            assert!(names.contains(&format!("{label}.local")));
+        }
     }
 
     #[test]

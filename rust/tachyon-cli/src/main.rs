@@ -183,7 +183,7 @@ fn usage() {
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
          \n\
          serve answers browsers only from loopback pages and local apps (Origin) and only\n\
-         for IP, localhost, single-label and .local host names (Host); --allow-origin and\n\
+         for IP, localhost and this computer's own host names (Host); --allow-origin and\n\
          --allow-host add more, `*` turns a check off. Past --max-queue waiting requests\n\
          (default {DEFAULT_QUEUE_LIMIT}) new ones get 429 with Retry-After.\n\
          \n\
