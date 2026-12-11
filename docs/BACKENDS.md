@@ -90,11 +90,12 @@ NVIDIA); the n-gram tables stay in the host mapping.
   CUDA graph (the build needs the CUDA toolkit: `CUDA_HOME`, else
   `/usr/local/cuda`; without it the switch fails with a message). The step keeps no shape or host value that changes per token:
   the position and token live in device buffers, the KV cache is preallocated
-  and attended whole under a mask, the chosen experts are gathered on the
-  device, and the n-gram rows are looked up on the host before each replay. The
-  graph is captured again when the KV cache grows. Its attention kernel differs
-  from the eager one, so greedy tokens are not bit-identical to the default
-  decode (the same size of difference as switching the SDPA backend;
+  and attended whole under an additive mask (batched matmul over the grouped
+  heads, softmax in f32, so decode speed does not fall with the context), the
+  chosen experts are gathered on the device, and the n-gram rows are looked up on the host before each replay. The
+  graph is captured again when the KV cache grows. Its attention differs
+  from the eager SDPA call, so greedy tokens are not bit-identical to the
+  default decode (the same size of difference as switching the SDPA backend;
   teacher-forced loss on real text matches), which is why it is opt-in. Eager decode issues one
   launch per ATen op (about 2.5k per token) and reads the expert ids back once
   per layer. Prefill sorts the token-expert pairs on the device and reads only

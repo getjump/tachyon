@@ -38,7 +38,7 @@ running server's `/mcp`; it never loads a model.
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
 | `TACHYON_TORCH_DEVICE` | `cuda` when present, else `cpu` | device of the `torch` backend: `cpu`, `cuda`, `cuda:N` or `mps` |
 | `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging) |
-| `TACHYON_TORCH_GRAPH` | `0` | `1` replays the `torch` backend's single-token decode as a captured CUDA graph, about 2.5x faster on a CUDA build with the toolkit found at build time; greedy tokens then differ from the eager decode in the last bits (`docs/BACKENDS.md`) |
+| `TACHYON_TORCH_GRAPH` | `0` | `1` replays the `torch` backend's single-token decode as a captured CUDA graph, about 2.5x faster (and flat in the context length) on a CUDA build with the toolkit found at build time; greedy tokens then differ from the eager decode in the last bits (`docs/BACKENDS.md`) |
 | `TACHYON_TORCH_MOE_GATHER` | `0` | `1` makes the eager `torch` decode pick the routed experts on the device instead of reading their ids back; the graph decode always does |
 | `TACHYON_TORCH_GDN_CHUNK` | `64` | chunk of the `torch` backend's GatedDeltaNet prefill; `0` runs the token recurrence |
 | `TACHYON_QSA` | `1` | sparse (picked-key) attention past the indexer budget, as in the reference; `0` turns it off. Needs Metal and the checkpoint's indexer weights |

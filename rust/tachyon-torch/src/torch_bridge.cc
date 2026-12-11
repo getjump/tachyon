@@ -1024,7 +1024,9 @@ Tensor ple_forward(
 
 // Single-token attention with a position that lives on the device: the new
 // K/V row is written at `pos` and the whole preallocated cache is attended
-// under `mask` ([1, 1, 1, cap] bool), so no shape depends on the position.
+// with `bias` ([1, 1, cap] f32, 0 or -inf), so no shape depends on the
+// position. The grouped heads share one K/V head through a batched matmul
+// (no expanded copy), scores and softmax in f32.
 Tensor attention_pos(
     const MI& m,
     const Layer& L,
@@ -1032,7 +1034,7 @@ Tensor attention_pos(
     const Tensor& x,
     const Tensor& pos,
     const Tensor& pos_f,
-    const Tensor& mask) {
+    const Tensor& bias) {
   const int64_t H = m.n_heads;
   auto qg = L.q(x).view({1, H, 2 * m.hd});
   auto q = qg.narrow(-1, 0, m.hd);
@@ -1045,9 +1047,10 @@ Tensor attention_pos(
   st.k.index_copy_(1, pos, k.contiguous());
   st.v.index_copy_(1, pos, v.contiguous());
   const double scale = 1.0 / std::sqrt(static_cast<double>(m.hd));
-  auto out = at::scaled_dot_product_attention(
-      q.unsqueeze(0), st.k.unsqueeze(0), st.v.unsqueeze(0), mask, 0.0, false, scale, m.n_kv != H);
-  out = out.squeeze(0).transpose(0, 1).reshape({1, H * m.hd});
+  auto qh = q.reshape({m.n_kv, H / m.n_kv, m.hd});
+  auto scores = at::bmm(qh, st.k.transpose(1, 2)).to(at::kFloat) * scale + bias;
+  auto probs = at::softmax(scores, -1).to(at::kBFloat16);
+  auto out = at::bmm(probs, st.v).reshape({1, H * m.hd});
   return L.o(out * at::sigmoid(gate));
 }
 
@@ -1057,7 +1060,9 @@ void graph_body(const MI& m, State::Impl& st, GraphRun& g) {
   auto ids_t = g.ctl.narrow(0, 0, 1);
   auto pos = g.ctl.narrow(0, 1, 1);
   auto pos_f = pos.to(at::kFloat);
-  auto mask = (at::arange(g.cap, pos.options()) <= pos).view({1, 1, 1, g.cap});
+  auto bias = at::zeros({g.cap}, at::TensorOptions().dtype(at::kFloat).device(m.device))
+                  .masked_fill_(at::arange(g.cap, pos.options()) > pos, -INFINITY)
+                  .view({1, 1, g.cap});
   auto h = dequant(
                m.embed_q.index_select(0, ids_t),
                m.embed_s.index_select(0, ids_t),
@@ -1075,7 +1080,7 @@ void graph_body(const MI& m, State::Impl& st, GraphRun& g) {
       ple_at += w;
     }
     auto [x, inject] = gated_residual(m, L.attn_hc, h);
-    x = L.full ? attention_pos(m, L, ls, x, pos, pos_f, mask) : gdn(m, L, ls, x);
+    x = L.full ? attention_pos(m, L, ls, x, pos, pos_f, bias) : gdn(m, L, ls, x);
     h = inject_add(m, h, x, inject);
     auto [y, inject2] = gated_residual(m, L.mlp_hc, h);
     h = inject_add(m, h, moe(m, L, y, true), inject2);
