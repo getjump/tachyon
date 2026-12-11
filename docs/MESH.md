@@ -54,7 +54,8 @@ within the workers' offers. In between its share moves linearly. The workers
 split what the head leaves in proportion to their offers.
 
 The desktop app has these settings under Settings, Mesh: the workers, a
-token generator, and the balance as a slider from speed to save memory.
+token generator, and the balance as a slider from speed to save memory. It
+also runs a worker; see "From the desktop app" below.
 
 ## Run
 
@@ -163,6 +164,35 @@ the output head add 0.3 GB each to the first and the last span.
 `adb forward` carries the link over USB; over Wi-Fi, listen on `0.0.0.0` with
 a token instead. A phone with its screen off throttles the worker and its
 network: keep the screen on while it serves.
+
+## From the desktop app
+
+On a worker, the Server page shares the computer as a mesh worker. The app
+runs `tachyon-cli worker` (on a computer without MLX, `tachyon-worker` found
+next to `tachyon-cli` or on `PATH`) with the profile's checkpoint and these
+settings from Settings, Mesh:
+
+| setting | flag | default |
+|---|---|---|
+| Address as a worker | `--listen` | `0.0.0.0:9101` |
+| Memory offered as a worker, GB | `--mem-gb` | three quarters of physical memory |
+| Mesh token | `TACHYON_MESH_TOKEN` | none; required |
+
+The token goes to the worker's environment, never its arguments or the log.
+The card shows from the worker's output whether it listens, the head it
+serves, the layers it holds and the last connection it turned away. The
+worker takes the same model lock as the server, so one computer serves the
+model or holds layers for another, not both at once.
+
+While the worker listens beyond loopback the app announces it over mDNS as
+`_tachyon-mesh._tcp` under the host name `tachyon-worker-<host>.local`. TXT
+carries `v`, `model` (the checkpoint folder name) and `backend`, and no
+secret: anyone on the network can see that a worker is there, its port and
+its model, but only a peer with the token gets past the handshake. On the
+head, Find next to Workers lists the announced workers, this computer's own
+left out, and adds the ticked ones in the order they are ticked, which is the
+pipeline order. A worker started from a terminal is not announced; type its
+address in.
 
 ## Behaviour
 

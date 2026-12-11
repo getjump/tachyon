@@ -1,7 +1,7 @@
 use crate::catalog::{self, Kind, Status};
 use crate::config::{self, Config, Profile, Store};
 use crate::server::{self, Phase, Server, Spawn};
-use crate::{acp, agents, connect, front, hf, settings, share, storage, sys, tern, update, watch};
+use crate::{acp, agents, connect, front, hf, mesh, settings, share, storage, sys, tern, update, watch};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,12 @@ pub struct App {
     pub history: Mutex<watch::History>,
     pub share: Mutex<Option<share::Running>>,
     pub share_error: Mutex<Option<String>>,
+    /// This computer shared as a mesh worker: a process of its own, apart
+    /// from the server, since it answers no HTTP.
+    pub worker: Arc<Server>,
+    pub worker_status: Arc<Mutex<mesh::WorkerStatus>>,
+    /// The announcement of the listening worker, keyed by what it says.
+    pub worker_advert: Mutex<Option<(String, Option<mesh::Advert>)>>,
     pub front: front::Front,
     pub update: Mutex<Option<update::Update>>,
     /// The last `tachyon-cli probe` answer.
@@ -62,6 +68,9 @@ impl App {
             history: Mutex::new(watch::History::new(360)),
             share: Mutex::new(None),
             share_error: Mutex::new(None),
+            worker: Server::named("worker"),
+            worker_status: Arc::new(Mutex::new(mesh::WorkerStatus::default())),
+            worker_advert: Mutex::new(None),
             front: front::Front::default(),
             update: Mutex::new(None),
             backends: Mutex::new(None),
@@ -224,6 +233,7 @@ pub struct Snapshot {
     /// The address clients use, which is the front door's when it listens.
     client_url: String,
     update: Option<update::Update>,
+    worker: WorkerView,
 }
 
 #[tauri::command]
@@ -251,7 +261,7 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         profile: cfg.active_profile.clone(),
         profiles: cfg.profiles.keys().cloned().collect(),
         remote: remote_base(&cfg.remote_url),
-        lock_present: server::lock_present() && !state.server.owns_process(),
+        lock_present: server::lock_present() && !state.server.owns_process() && !state.worker.owns_process(),
         notices,
         version: env!("CARGO_PKG_VERSION"),
         guard,
@@ -262,6 +272,7 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         on_demand: front::door_open(&state),
         client_url: state.base_url(&cfg),
         update,
+        worker: worker_view(&state, &cfg),
     })
 }
 
@@ -298,6 +309,9 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
     let p = cfg.profile();
     if !remote_base(&cfg.remote_url).is_empty() {
         return Err("A remote server is set in Preferences. Clear it to run a server on this computer.".into());
+    }
+    if state.worker.owns_process() {
+        return Err("This computer is shared as a mesh worker. Stop the worker on the Server page first.".into());
     }
     let errors: Vec<String> = settings::validate(&p)
         .into_iter()
@@ -390,11 +404,183 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         base_url: format!("http://{}", server::connect_addr(&addr)),
         model_id: settings::model_id(&p),
         take_lock: backend != "mock",
+        ready_line: server::SERVE_READY,
+        on_line: None,
     })?;
     Ok(StartOutcome {
         started: true,
         warnings,
     })
+}
+
+#[derive(Serialize)]
+pub struct WorkerView {
+    phase: Phase,
+    detail: String,
+    status: mesh::WorkerStatus,
+    /// What a head lists in `--mesh` for this computer.
+    addr: Option<String>,
+    checkpoint: String,
+    command: String,
+    /// What keeps the worker from starting; empty when it can.
+    issues: Vec<settings::Issue>,
+    announced: bool,
+    uptime_s: Option<u64>,
+    /// The worker's last lines of output.
+    log: Vec<server::LogLine>,
+}
+
+/// The worker program: `tachyon-cli worker` on an Apple Silicon Mac,
+/// `tachyon-worker` (portable, CPU) elsewhere; true for the second.
+fn worker_binary(state: &App, cfg: &Config) -> Res<(PathBuf, bool)> {
+    let cli = state.cli(cfg).filter(|p| server::executable(p));
+    if sys::ENGINE_SUPPORTED {
+        return cli.map(|c| (c, false)).ok_or_else(|| {
+            "tachyon-cli not found. Build it with `cargo build --release -p tachyon-cli` or set its path in Preferences.".to_string()
+        });
+    }
+    mesh::portable_worker(cli.as_deref(), &state.path_env()).map(|w| (w, true)).ok_or_else(|| {
+        "tachyon-worker not found. Build it with `cargo build --release -p tachyon-portable --features mesh --bin tachyon-worker` and put it next to tachyon-cli or on PATH.".to_string()
+    })
+}
+
+fn worker_view(state: &App, cfg: &Config) -> WorkerView {
+    let p = cfg.profile();
+    let v = state.worker.view();
+    let ckpt = state.checkpoint(cfg, &p);
+    let binary = worker_binary(state, cfg);
+    let portable = binary.as_ref().is_ok_and(|(_, portable)| *portable);
+    let launch = settings::compose_worker(&p, &ckpt.display().to_string(), portable);
+    let shown = match &binary {
+        Ok((b, _)) => b.display().to_string(),
+        Err(_) => if sys::ENGINE_SUPPORTED { sys::CLI_NAME } else { mesh::WORKER_NAME }.to_string(),
+    };
+    let mut issues = settings::validate_worker(&p);
+    if let Err(e) = binary {
+        issues.push(settings::Issue { key: "binary".into(), error: true, message: e });
+    }
+    if !ckpt.join("model.safetensors.index.json").is_file() {
+        issues.push(settings::Issue {
+            key: "--model".into(),
+            error: true,
+            message: format!("no checkpoint at {}; a worker needs a copy of the head's", ckpt.display()),
+        });
+    }
+    let status = state.worker_status.lock().unwrap().clone();
+    let listen = status.listening.clone().unwrap_or_else(|| settings::worker_listen(&p));
+    let announced = state.worker_advert.lock().unwrap().as_ref().is_some_and(|(_, a)| a.is_some());
+    WorkerView {
+        phase: v.phase,
+        detail: v.detail,
+        addr: mesh::reach_addr(&listen, share::lan_ip()),
+        checkpoint: ckpt.display().to_string(),
+        command: settings::preview(&shown, &launch, true),
+        issues,
+        announced,
+        uptime_s: v.uptime_s,
+        log: state.worker.tail(8),
+        status,
+    }
+}
+
+/// Shares this computer as a mesh worker. It takes the model lock like the
+/// server, so the two never hold the model at once.
+pub fn start_worker(state: &App) -> Res<()> {
+    let cfg = state.store.get();
+    let p = cfg.profile();
+    if state.server.owns_process() {
+        return Err("Stop the server first: this computer either serves the model or holds layers for another one, not both at once.".into());
+    }
+    let errors: Vec<String> = settings::validate_worker(&p)
+        .into_iter()
+        .map(|i| format!("{}: {}", i.key, i.message))
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!("Fix Settings, Mesh first: {}", errors.join("; ")));
+    }
+    let (binary, portable) = worker_binary(state, &cfg)?;
+    if !portable
+        && let Some(have) = state.cli_backends(&binary)
+        && !have.iter().any(|b| b == "mlx")
+    {
+        return Err(format!("This tachyon-cli has no mlx backend (it has {}), so it has no worker command.", have.join(", ")));
+    }
+    let ckpt = state.checkpoint(&cfg, &p);
+    if !ckpt.join("model.safetensors.index.json").is_file() {
+        return Err(format!(
+            "No checkpoint at {}. A worker needs its own copy of the head's checkpoint: download it on the Models page or pick its folder.",
+            ckpt.display()
+        ));
+    }
+    let listen = settings::worker_listen(&p);
+    if !server::port_free(&listen) {
+        return Err(format!("{listen} is in use. Stop what listens there or change Address as a worker in Settings, Mesh."));
+    }
+    let model = ckpt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    *state.worker_status.lock().unwrap() = mesh::WorkerStatus::new(model, if portable { "cpu" } else { "mlx" });
+    let status = state.worker_status.clone();
+    let launch = settings::compose_worker(&p, &ckpt.display().to_string(), portable);
+    state.worker.start(Spawn {
+        binary,
+        args: launch.args,
+        env: launch.env,
+        path_env: Some(state.path_env()),
+        base_url: String::new(),
+        model_id: String::new(),
+        take_lock: true,
+        ready_line: mesh::READY_LINE,
+        on_line: Some(Arc::new(move |line: &str| status.lock().unwrap().observe(line))),
+    })
+}
+
+/// Announces the worker while it listens beyond loopback, so heads find
+/// it, and withdraws the announcement when it stops.
+fn reconcile_worker_advert(state: &App) {
+    let st = state.worker_status.lock().unwrap().clone();
+    let want = st
+        .listening
+        .as_deref()
+        .filter(|l| state.worker.phase() == Phase::Ready && !settings::is_loopback(l))
+        .and_then(|l| l.rsplit_once(':')?.1.parse::<u16>().ok())
+        .map(|port| (format!("{port}|{}|{}", st.model, st.backend), port));
+    let mut cur = state.worker_advert.lock().unwrap();
+    if cur.as_ref().map(|(k, _)| k) == want.as_ref().map(|(k, _)| k) {
+        return;
+    }
+    if let Some((_, Some(a))) = cur.take() {
+        a.stop();
+    }
+    if let Some((key, port)) = want {
+        let advert = mesh::advertise(port, &st.model, &st.backend)
+            .map_err(|e| state.worker.log_line(format!("cannot announce the worker on the network: {e}")))
+            .ok();
+        *cur = Some((key, advert));
+    }
+}
+
+#[tauri::command]
+pub async fn worker_start(state: State<'_, App>) -> Res<()> {
+    start_worker(&state)
+}
+
+#[tauri::command]
+pub async fn worker_stop(state: State<'_, App>) -> Res<()> {
+    state.worker.stop();
+    Ok(())
+}
+
+/// Mesh workers announced on the network, this computer's own left out.
+#[tauri::command]
+pub async fn mesh_discover(state: State<'_, App>) -> Res<Vec<mesh::Found>> {
+    let own = state
+        .worker_advert
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|(_, a)| a.as_ref().map(|a| a.fullname().to_string()));
+    tauri::async_runtime::spawn_blocking(move || mesh::discover(Duration::from_millis(2500), own.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1535,6 +1721,7 @@ pub async fn poll(app: AppHandle) {
             );
         }
         last_phase = phase;
+        reconcile_worker_advert(&state);
         if tick % 2 == 0 {
             watch_memory(&app, &state, &cfg, phase);
         }

@@ -75,7 +75,12 @@ struct Logs {
 pub struct Server {
     inner: Mutex<Inner>,
     logs: Mutex<Logs>,
+    /// What the log and the messages call the process.
+    noun: &'static str,
 }
+
+/// Sees every line the process prints, stdout and stderr alike.
+pub type LineHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Spawn {
     pub binary: PathBuf,
@@ -85,10 +90,20 @@ pub struct Spawn {
     pub base_url: String,
     pub model_id: String,
     pub take_lock: bool,
+    /// A line containing this marks the process ready.
+    pub ready_line: &'static str,
+    pub on_line: Option<LineHook>,
 }
+
+pub const SERVE_READY: &str = "tachyon serve: ready on";
 
 impl Server {
     pub fn new() -> Arc<Self> {
+        Self::named("server")
+    }
+
+    /// A supervisor whose log lines and messages call the process `noun`.
+    pub fn named(noun: &'static str) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 phase: Phase::Stopped,
@@ -107,6 +122,7 @@ impl Server {
                 generation: 0,
             }),
             logs: Mutex::new(Logs::default()),
+            noun,
         })
     }
 
@@ -155,6 +171,12 @@ impl Server {
         }
     }
 
+    /// The last `n` lines.
+    pub fn tail(&self, n: usize) -> Vec<LogLine> {
+        let l = self.logs.lock().unwrap();
+        l.lines.iter().skip(l.lines.len().saturating_sub(n)).cloned().collect()
+    }
+
     pub fn logs_since(&self, since: u64) -> (Vec<LogLine>, u64) {
         let l = self.logs.lock().unwrap();
         (
@@ -166,7 +188,7 @@ impl Server {
     pub fn start(self: &Arc<Self>, spec: Spawn) -> Result<(), String> {
         let mut i = self.inner.lock().unwrap();
         if i.child.is_some() || matches!(i.phase, Phase::Starting | Phase::Ready | Phase::Stopping) {
-            return Err("the server is already running".into());
+            return Err(format!("the {} is already running", self.noun));
         }
         if i.phase == Phase::External {
             return Err(format!("a server not started by this app is answering at {}", i.base_url));
@@ -213,10 +235,15 @@ impl Server {
         ] {
             if let Some(s) = stream {
                 let me = self.clone();
+                let ready_line = spec.ready_line;
+                let hook = spec.on_line.clone();
                 std::thread::spawn(move || {
                     for line in BufReader::new(s).lines().map_while(Result::ok) {
-                        if line.contains("tachyon serve: ready on") {
+                        if line.contains(ready_line) {
                             me.mark_ready(generation);
+                        }
+                        if let Some(h) = &hook {
+                            h(&line);
                         }
                         me.log(line, err);
                     }
@@ -268,7 +295,7 @@ impl Server {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
                 Err(e) => {
-                    i.detail = format!("lost track of the server: {e}");
+                    i.detail = format!("lost track of the {}: {e}", self.noun);
                     return;
                 }
             };
@@ -291,10 +318,10 @@ impl Server {
                 i.detail = "gave its memory back under critical memory pressure (nice mode)".into();
             } else {
                 i.phase = Phase::Failed;
-                i.detail = format!("server exited ({status}); see the log");
+                i.detail = format!("{} exited ({status}); see the log", self.noun);
             }
             drop(i);
-            self.log(format!("server exited: {status}"), !stopping && !status.success() && !nice);
+            self.log(format!("{} exited: {status}", self.noun), !stopping && !status.success() && !nice);
             return;
         }
     }
@@ -342,7 +369,7 @@ impl Server {
                 }
             }
             drop(i);
-            me.log("server did not stop in time; killed", true);
+            me.log(format!("{} did not stop in time; killed", me.noun), true);
         });
     }
 
@@ -566,6 +593,8 @@ mod tests {
                 base_url: "http://127.0.0.1:1".into(),
                 model_id: "m".into(),
                 take_lock: false,
+                ready_line: SERVE_READY,
+                on_line: None,
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -581,6 +610,8 @@ mod tests {
             base_url: String::new(),
             model_id: String::new(),
             take_lock: false,
+            ready_line: SERVE_READY,
+            on_line: None,
         })
         .is_err());
         server.stop_and_wait(Duration::from_secs(5));
@@ -588,5 +619,54 @@ mod tests {
         let (lines, _) = server.logs_since(0);
         assert!(lines.iter().any(|l| l.text == "bye"));
         let _ = std::fs::remove_file(script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_is_ready_on_its_own_line_and_its_output_reaches_the_hook() {
+        let worker = Server::named("worker");
+        let status = Arc::new(Mutex::new(crate::mesh::WorkerStatus::default()));
+        let seen = status.clone();
+        worker
+            .start(Spawn {
+                binary: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".into(),
+                    "echo 'mesh worker: listening on 0.0.0.0:9101' >&2; \
+                     echo 'mesh worker: serving layers 20..40 to 10.0.0.2:5000' >&2; \
+                     trap 'exit 0' TERM; while true; do sleep 0.1; done"
+                        .into(),
+                ],
+                env: vec![],
+                path_env: None,
+                base_url: String::new(),
+                model_id: String::new(),
+                take_lock: false,
+                ready_line: crate::mesh::READY_LINE,
+                on_line: Some(Arc::new(move |l: &str| seen.lock().unwrap().observe(l))),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status.lock().unwrap().head.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(worker.phase(), Phase::Ready);
+        let s = status.lock().unwrap().clone();
+        assert_eq!((s.layers, s.head.as_deref()), (Some((20, 40)), Some("10.0.0.2:5000")));
+        assert!(worker.start(Spawn {
+            binary: PathBuf::from("/bin/true"),
+            args: vec![],
+            env: vec![],
+            path_env: None,
+            base_url: String::new(),
+            model_id: String::new(),
+            take_lock: false,
+            ready_line: SERVE_READY,
+            on_line: None,
+        })
+        .is_err_and(|e| e.contains("worker is already running")));
+        worker.stop_and_wait(Duration::from_secs(5));
+        assert_eq!(worker.phase(), Phase::Stopped);
+        assert_eq!(worker.tail(1)[0].text, "worker exited: exit status: 0");
     }
 }

@@ -31,6 +31,9 @@ pub struct Setting {
     pub advanced: bool,
     /// The backends that read this setting.
     pub backends: &'static [&'static str],
+    /// Read by the mesh worker the Server page starts, which runs on any
+    /// backend, so a profile on any backend shows and checks it.
+    pub worker: bool,
 }
 
 impl Setting {
@@ -38,6 +41,12 @@ impl Setting {
     /// know is taken to read every setting.
     pub fn applies(&self, backend: &str) -> bool {
         !BACKENDS.contains(&backend) || self.backends.contains(&backend)
+    }
+
+    /// Whether a profile on `backend` uses this setting: its server reads
+    /// it, or the mesh worker started from the Server page does.
+    pub fn in_use(&self, backend: &str) -> bool {
+        self.worker || self.applies(backend)
     }
 }
 
@@ -52,6 +61,8 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:9000";
 /// `mlx` on Apple Silicon Macs, the plain-Rust `cpu` backend elsewhere.
 pub const DEFAULT_BACKEND: &str = if crate::sys::ENGINE_SUPPORTED { "mlx" } else { "cpu" };
 pub const DEFAULT_MODEL_ID: &str = "qwen4-35b";
+/// Where this computer listens when it is shared as a mesh worker.
+pub const DEFAULT_WORKER_LISTEN: &str = "0.0.0.0:9101";
 
 const fn s(
     key: &'static str,
@@ -70,6 +81,7 @@ const fn s(
         default,
         advanced: false,
         backends: BACKENDS,
+        worker: false,
     }
 }
 
@@ -80,6 +92,11 @@ const fn adv(mut x: Setting) -> Setting {
 
 const fn on(backends: &'static [&'static str], mut x: Setting) -> Setting {
     x.backends = backends;
+    x
+}
+
+const fn worker(mut x: Setting) -> Setting {
+    x.worker = true;
     x
 }
 
@@ -143,11 +160,15 @@ pub static SCHEMA: &[Setting] = &[
       "Metal queue priority of the server's GPU work (1 is the default); off leaves it."))),
 
     on(MLX, s("--mesh", "Mesh", "Workers", Ty::List, "",
-      "Other computers that hold part of the model, HOST:PORT, comma separated. Start each with `tachyon-cli worker --listen 0.0.0.0:9101` on a Mac or `tachyon-worker --listen 0.0.0.0:9101 --model DIR` on any CPU, with the same token and a copy of the checkpoint. Empty: the whole model runs here.")),
+      "Other computers that hold part of the model, HOST:PORT, comma separated, in pipeline order; Find lists the ones shared as a worker from Tachyon's Server page. Or start each with `tachyon-cli worker --listen 0.0.0.0:9101` on a Mac or `tachyon-worker --listen 0.0.0.0:9101 --model DIR` on any CPU, with the same token and a copy of the checkpoint. Empty: the whole model runs here.")),
     on(MLX, s("--mesh-balance", "Mesh", "Speed or memory", Ty::Slider { min: 0.0, max: 1.0, step: 0.05, low: "Speed", high: "Save memory" }, "0",
       "Speed keeps as many layers here as fit, and the workers stay idle while the whole model fits; save memory keeps as few here as the workers can take. Each computer the layers pass through adds a network round trip to every token.")),
-    on(MLX, s("TACHYON_MESH_TOKEN", "Mesh", "Mesh token", Ty::Secret, "",
-      "Shared secret of at least 16 characters, the same here and on every worker; it encrypts and authenticates the links. Generate one, then copy it to the workers.")),
+    worker(on(MLX, s("TACHYON_MESH_TOKEN", "Mesh", "Mesh token", Ty::Secret, "",
+      "Shared secret of at least 16 characters, the same here and on every worker; it encrypts and authenticates the links. Generate one, then copy it to the workers."))),
+    worker(s("--listen", "Mesh", "Address as a worker", Ty::Text, DEFAULT_WORKER_LISTEN,
+      "Where this computer listens when the Server page shares it as a mesh worker. Heads connect here with the mesh token above, and their Find lists it while it is shared.")),
+    worker(adv(s("--mem-gb", "Mesh", "Memory offered as a worker, GB", Ty::Float { min: 1.0 }, "",
+      "Memory this computer gives a head's layers when it is shared as a worker; default: three quarters of RAM."))),
     on(MLX, adv(s("--mesh-mem-gb", "Mesh", "Memory offered here, GB", Ty::Float { min: 1.0 }, "",
       "Memory this computer gives its share of the layers; default: three quarters of RAM."))),
     on(MLX, adv(s("--mesh-split", "Mesh", "Fixed split", Ty::Text, "",
@@ -254,7 +275,7 @@ pub fn is_loopback(addr: &str) -> bool {
 pub fn validate(p: &Profile) -> Vec<Issue> {
     let mut out = Vec::new();
     let b = backend(p);
-    let read = |key: &str| find(key).is_none_or(|s| s.applies(&b));
+    let read = |key: &str| find(key).is_none_or(|s| s.in_use(&b));
     for (key, raw) in &p.values {
         let v = raw.trim();
         if v.is_empty() {
@@ -265,7 +286,7 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
             continue;
         };
         // Reported once below, whatever the value: the backend never sees it.
-        if !setting.applies(&b) {
+        if !setting.in_use(&b) {
             continue;
         }
         match setting.ty {
@@ -336,6 +357,15 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
         Some(Ok(port)) if port > 0 => {}
         _ => out.push(issue("--addr", true, "must be HOST:PORT")),
     }
+    match host_port(&worker_listen(p)) {
+        None => out.push(issue("--listen", true, "must be HOST:PORT")),
+        Some((_, port)) if host_port(&a).is_some_and(|(_, own)| own == port) => out.push(issue(
+            "--listen",
+            false,
+            format!("the server listens on port {port} too; a worker cannot start while it does"),
+        )),
+        Some(_) => {}
+    }
     if !is_loopback(&a) {
         out.push(issue(
             "--addr",
@@ -354,7 +384,7 @@ pub fn validate(p: &Profile) -> Vec<Issue> {
     for (key, raw) in &p.values {
         if let Some(s) = find(key)
             && !raw.trim().is_empty()
-            && !s.applies(&b)
+            && !s.in_use(&b)
         {
             out.push(issue(key, false, ignored(s, &b)));
         }
@@ -374,6 +404,17 @@ fn ignored(s: &Setting, backend: &str) -> String {
     format!("ignored by the {backend} backend and left out of the command: {why}")
 }
 
+/// `HOST:PORT` split into a non-empty host and a non-zero port.
+fn host_port(s: &str) -> Option<(&str, u16)> {
+    let (h, port) = s.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok().filter(|n| *n > 0)?;
+    (!h.is_empty()).then_some((h, port))
+}
+
+pub fn worker_listen(p: &Profile) -> String {
+    value(p, "--listen").unwrap_or(DEFAULT_WORKER_LISTEN).to_string()
+}
+
 /// Worker addresses of the mesh; empty when the model runs here alone.
 pub fn mesh_workers(p: &Profile) -> Vec<&str> {
     value(p, "--mesh")
@@ -382,6 +423,8 @@ pub fn mesh_workers(p: &Profile) -> Vec<&str> {
 }
 
 const MESH_KEYS: &[&str] = &["--mesh-balance", "--mesh-mem-gb", "--mesh-split", "TACHYON_MESH_TOKEN"];
+/// Settings of this computer as a mesh worker; `serve` never gets them.
+const WORKER_KEYS: &[&str] = &["--listen", "--mem-gb"];
 const MIN_MESH_TOKEN: usize = 16;
 
 fn validate_mesh(p: &Profile, out: &mut Vec<Issue>) {
@@ -389,12 +432,8 @@ fn validate_mesh(p: &Profile, out: &mut Vec<Issue>) {
     if workers.is_empty() {
         return;
     }
-    for w in &workers {
-        let port = w.rsplit_once(':').map(|(h, port)| (h, port.parse::<u16>()));
-        if !matches!(port, Some((h, Ok(n))) if !h.is_empty() && n > 0) {
-            out.push(issue("--mesh", true, format!("{w} is not HOST:PORT")));
-            break;
-        }
+    if let Some(w) = workers.iter().find(|w| host_port(w).is_none()) {
+        out.push(issue("--mesh", true, format!("{w} is not HOST:PORT")));
     }
     if value(p, "TACHYON_MESH_TOKEN").is_none_or(|t| t.len() < MIN_MESH_TOKEN) {
         out.push(issue(
@@ -412,6 +451,41 @@ fn validate_mesh(p: &Profile, out: &mut Vec<Issue>) {
     if value(p, "--mesh-split").is_some() && value(p, "--mesh-balance").is_some() {
         out.push(issue("--mesh-balance", false, "ignored: the fixed split decides"));
     }
+}
+
+/// What keeps this computer from starting as a mesh worker: its own
+/// settings and the token. The rest of the profile does not matter here.
+pub fn validate_worker(p: &Profile) -> Vec<Issue> {
+    let mut out: Vec<Issue> = validate(p)
+        .into_iter()
+        .filter(|i| i.error && WORKER_KEYS.contains(&i.key.as_str()))
+        .collect();
+    if value(p, "TACHYON_MESH_TOKEN").is_none_or(|t| t.len() < MIN_MESH_TOKEN) {
+        out.push(issue(
+            "TACHYON_MESH_TOKEN",
+            true,
+            format!("a worker needs the head's mesh token, at least {MIN_MESH_TOKEN} characters"),
+        ));
+    }
+    out
+}
+
+/// `tachyon-cli worker` arguments and environment that share this computer
+/// as a mesh worker; `portable` makes them `tachyon-worker`'s, which has no
+/// subcommand. The token goes to the environment only.
+pub fn compose_worker(p: &Profile, checkpoint: &str, portable: bool) -> Launch {
+    let mut args: Vec<String> = Vec::new();
+    if !portable {
+        args.push("worker".into());
+    }
+    args.extend(["--listen".into(), worker_listen(p), "--model".into(), checkpoint.into()]);
+    if let Some(g) = value(p, "--mem-gb") {
+        args.extend(["--mem-gb".into(), g.into()]);
+    }
+    let env = value(p, "TACHYON_MESH_TOKEN")
+        .map(|t| vec![("TACHYON_MESH_TOKEN".to_string(), t.to_string())])
+        .unwrap_or_default();
+    Launch { args, env }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -444,7 +518,7 @@ pub fn compose(p: &Profile, checkpoint: Option<&str>) -> Launch {
     let split = value(p, "--mesh-split").is_some();
     for (key, raw) in &p.values {
         let v = raw.trim();
-        if v.is_empty() || matches!(key.as_str(), "--addr" | "--model-id" | "--model") {
+        if v.is_empty() || matches!(key.as_str(), "--addr" | "--model-id" | "--model") || WORKER_KEYS.contains(&key.as_str()) {
             continue;
         }
         if MESH_KEYS.contains(&key.as_str()) && (!mesh || (split && key == "--mesh-balance")) {
@@ -661,6 +735,55 @@ mod tests {
         for k in ["--mesh", "--mesh-balance", "TACHYON_MESH_TOKEN"] {
             assert!(keys.iter().any(|x| x == k), "{k} not flagged: {keys:?}");
         }
+    }
+
+    #[test]
+    fn worker_compose_passes_only_its_own_settings_and_hides_the_token() {
+        let token = &"w".repeat(32);
+        let p = profile(&[
+            ("--listen", "0.0.0.0:9200"),
+            ("--mem-gb", "24"),
+            ("TACHYON_MESH_TOKEN", token),
+            ("--mesh", "a:9101"),
+            ("--reasoning", "field"),
+            ("TACHYON_PREFIX", "0"),
+        ]);
+        let l = compose_worker(&p, "/m/qwen", false);
+        assert_eq!(l.args, ["worker", "--listen", "0.0.0.0:9200", "--model", "/m/qwen", "--mem-gb", "24"]);
+        assert_eq!(l.env, [("TACHYON_MESH_TOKEN".to_string(), token.to_string())]);
+        let shown = preview("/bin/tachyon-cli", &l, true);
+        assert!(!shown.contains(token.as_str()), "{shown}");
+        assert!(shown.contains("TACHYON_MESH_TOKEN='***'"));
+
+        let portable = compose_worker(&profile(&[("TACHYON_MESH_TOKEN", token)]), "/m/qwen", true);
+        assert_eq!(portable.args, ["--listen", DEFAULT_WORKER_LISTEN, "--model", "/m/qwen"]);
+
+        let serve = compose(&p, Some("/m/qwen"));
+        assert!(!serve.args.iter().any(|a| a == "--listen" || a == "--mem-gb" || a == "0.0.0.0:9200"), "{:?}", serve.args);
+        assert!(serve.env.iter().all(|(k, _)| k != "--mem-gb" && k != "--listen"));
+    }
+
+    #[test]
+    fn worker_validation_needs_a_token_and_its_own_settings_only() {
+        let token = &"w".repeat(16);
+        let ok = profile(&[("TACHYON_MESH_TOKEN", token), ("TACHYON_SAMPLING_DEFAULTS", "[1]")]);
+        assert!(validate_worker(&ok).is_empty(), "{:?}", validate_worker(&ok));
+        assert!(validate(&ok).iter().any(|i| i.key == "TACHYON_SAMPLING_DEFAULTS" && i.error));
+
+        let none = validate_worker(&profile(&[]));
+        assert_eq!(none.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["TACHYON_MESH_TOKEN"]);
+        assert!(validate_worker(&profile(&[("TACHYON_MESH_TOKEN", "short")])).iter().any(|i| i.key == "TACHYON_MESH_TOKEN"));
+
+        let bad = profile(&[("TACHYON_MESH_TOKEN", token), ("--listen", "9101"), ("--mem-gb", "0.5")]);
+        let mut keys: Vec<_> = validate_worker(&bad).into_iter().map(|i| i.key).collect();
+        keys.sort();
+        assert_eq!(keys, ["--listen", "--mem-gb"]);
+        assert!(validate_worker(&profile(&[("TACHYON_MESH_TOKEN", token), ("--listen", ":9101")])).iter().any(|i| i.key == "--listen"));
+
+        let clash = profile(&[("--addr", "0.0.0.0:9101"), ("TACHYON_MESH_TOKEN", token)]);
+        let i = validate(&clash).into_iter().find(|i| i.key == "--listen").expect("port clash noted");
+        assert!(!i.error, "the server may still start: {i:?}");
+        assert!(validate_worker(&clash).is_empty());
     }
 
     #[test]
@@ -896,6 +1019,8 @@ mod tests {
             .iter()
             // Read by the rayon library, not by tachyon's sources.
             .filter(|s| !s.key.starts_with("RAYON_"))
+            // Read by the workers the Server page starts, never by serve.
+            .filter(|s| !WORKER_KEYS.contains(&s.key))
             .filter(|s| {
                 let found = text.contains(&format!("\"{}\"", s.key));
                 let no_effect = inert.iter().any(|(k, _)| *k == s.key);

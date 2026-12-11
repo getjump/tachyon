@@ -16,7 +16,8 @@ A small tray app for macOS, Windows and Linux that downloads models, configures 
 - Best open models: a table of open-weight models joined from public benchmark data (OpenRouter's catalog with Artificial Analysis indices, Epoch AI's benchmark hub, LMArena), grouped into coding, agentic, reasoning and chat, with a fit check against this computer's memory and a link to find an MLX build. The data is cached for a day in `board.json`; each source is shown with its license.
 - Models: search Hugging Face for MLX repos with size, quantization and a fits-in-memory check against this computer; downloads with resume, sha256 check against the LFS id, a free-space check and safe delete. Supported checkpoints and DFlash drafts are built in; any other repo can be added and is probed for its architecture. Storage shows the models, the prefix snapshots (cleared only while the server is stopped) and the app data. Copies other apps downloaded are used where they are, never copied: a model missing at its own path shows a copy in the Hugging Face cache (`HF_HUB_CACHE`, else `HF_HOME/hub`, else `~/.cache/huggingface/hub`) or LM Studio's models folder, and Found on this computer lists every MLX 4-bit Qwen4 MoE checkpoint there. Ollama's GGUF files are not readable by the MLX engine and are not searched.
 - Settings: every `tachyon-cli serve` flag and `TACHYON_*` variable in profiles (Default, Coding agents, Low memory on Apple Silicon, Mock; elsewhere Coding agents sets only the sampling defaults, the one knob of it the cpu backend reads). A test checks that each key is still read by the engine sources. The page lists the settings the profile's backend reads (on mock, only the server and MCP ones); a value set for another backend stays listed with a warning and is left out of the command. A second test checks the cpu rows against the sources of a build with only the `portable` feature: a key listed for cpu must be read there, and a hidden one must not be, apart from a few keys read there without effect, each named with its reason; a third checks the backends of each `TACHYON_*` key against the engine's knob registry (`rust/tachyon-core/src/knobs.json`). On the mlx backend the memory budget shows the decode speed to expect on this computer, interpolated from decode measured with budgets of 3, 8 and 16 GB (about 5, 9-14 and 14-17 tok/s, cold) and fully resident (about 90 tok/s). On the cpu backend the backend row says whether the checkpoint fits in memory or is partly read from disk on every token; a memory budget does not apply to it.
-- Mesh: Settings, Mesh splits the model across this computer and others running `tachyon-cli worker` or `tachyon-worker`. List the workers, generate a token and copy it to them, and move one slider from speed (keep every layer that fits here; the workers stay idle while the model fits) to save memory (keep as few layers here as the workers can take). The app passes `--mesh`, `--mesh-balance` and `TACHYON_MESH_TOKEN` (in the environment, masked in the preview) and skips its memory check, since the head plans to its own budget; the plan shows in the server log.
+- Mesh: Settings, Mesh splits the model across this computer and others running `tachyon-cli worker` or `tachyon-worker`. List the workers, generate a token and copy it to them, and move one slider from speed (keep every layer that fits here; the workers stay idle while the model fits) to save memory (keep as few layers here as the workers can take). The app passes `--mesh`, `--mesh-balance` and `TACHYON_MESH_TOKEN` (in the environment, masked in the preview) and skips its memory check, since the head plans to its own budget; the plan shows in the server log. Find next to Workers lists the workers announced on the network, this computer's own left out, and adds the ticked ones in the order they are ticked, which is the pipeline order.
+- Mesh worker: the Server page shares this computer as a worker for a head elsewhere. The app runs `tachyon-cli worker --listen <Address as a worker> --model <checkpoint> [--mem-gb N]` (on a computer without MLX, `tachyon-worker` found next to `tachyon-cli` or on `PATH`) with `TACHYON_MESH_TOKEN` in the environment only, and shows from the worker's output whether it listens, which head it serves, the layers it holds and the last connection it turned away, with the last lines of its log. The worker is a second process beside the server, not a mode of it: it answers no HTTP, so none of the server's readiness, metrics, idle stop or proxies apply. It takes the same model lock, so a computer serves the model or holds layers for another, not both. While it listens beyond loopback it is announced over mDNS as `_tachyon-mesh._tcp` under `tachyon-worker-<host>.local`, with `v`, `model` (the checkpoint folder name) and `backend` in TXT and no secret. Quitting the app stops it.
 - Agents: opens Claude Code, Codex, OpenCode, omp or Aider in a terminal with environment variables pointed at the local server, without changing their configs. Make default writes the server into the agent's own config (`~/.claude/settings.json`, `$CODEX_HOME/config.toml`, `opencode.json`) after a confirmation, keeps a `.before-tachyon` copy, leaves the file readable only by its owner (it can hold an API key) and records the values it replaced; Disconnect puts them back. Add to Tern registers omp and Claude Code as ACP agents in Tern; `tachyon-desktop agents --json` prints the same agents for any other ACP host (see `docs/API.md`, "Desktop app"). Snippets for editors and MCP clients.
 - Share on the network: an optional proxy on all interfaces (default port 9001) that accepts requests with the share token or a client token as `Authorization: Bearer` or `x-api-key` and passes them to the server, which stays on loopback. Each request gets a connection of its own, so each one is checked. It announces itself over mDNS as `_tachyon._tcp` under its own host name (`tachyon-<host>.local`), so it never claims the computer's name. Preferences shows the URL, the token and a QR code; Find lists other shared servers for the Remote server setting.
 - Updates: with a release channel built in, a daily check of the latest GitHub release and a notice when it is newer.
@@ -85,6 +86,18 @@ Open at login is kept by the OS (a LaunchAgent on macOS), not in the config.
 
 `TACHYON_RELEASES_REPO=owner/name`, set at build time or at run time, names the GitHub repository the update check reads; without it the build has no release channel and makes no update requests.
 
+## Settings for the mesh worker
+
+The profile's Settings, Mesh group holds them next to the head's; `serve` never gets the two flags.
+
+| setting | flag | default |
+|---|---|---|
+| Address as a worker | `--listen` | `0.0.0.0:9101` |
+| Memory offered as a worker, GB (Advanced) | `--mem-gb` | three quarters of physical memory |
+| Mesh token | `TACHYON_MESH_TOKEN` | none; a worker refuses to start without one of 16 characters or more |
+
+The checkpoint is the profile's, as for the server. A worker on the same port as the server's address is noted in Settings; it cannot start while the server, or the app's listener for Start on the first request, holds that port.
+
 ## Test
 
 ```sh
@@ -96,7 +109,7 @@ cargo test
 
 | path | what |
 |---|---|
-| `src/server.rs` | child process, phases, lock, logs, metrics parser |
+| `src/server.rs` | child process (the server, and the mesh worker), phases, lock, logs, metrics parser |
 | `src/settings.rs` | the settings schema, validation, command line |
 | `src/hf.rs` | Hugging Face downloader |
 | `src/catalog.rs` | built-in models, paths and status |
@@ -111,6 +124,7 @@ cargo test
 | `src/gate.rs` | the proxy: client names, head rewrite, answers while the server is stopped |
 | `src/front.rs` | start on the first request, client tokens, per-client usage, pins and warm-up |
 | `src/share.rs` | network share on the proxy, mDNS announce and discovery, QR code |
+| `src/mesh.rs` | this computer as a mesh worker: its state from the worker's output, mDNS announce and the Find of workers |
 | `src/caches.rs` | copies in the Hugging Face cache and LM Studio |
 | `src/board.rs` | the best open models table: sources, join, fit |
 | `src/storage.rs` | disk use of models and prefix snapshots |
