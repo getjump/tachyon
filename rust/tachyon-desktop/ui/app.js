@@ -324,7 +324,8 @@ function workerCard(s) {
       <pre class="cmd selectable">${esc(w.command)}</pre>`;
   }
   const errLine = st.error ? `<div class="small" style="color:var(--signal-err)">${esc(st.error)}</div>` : "";
-  const log = (running || w.phase === "failed") && w.log.length ? `<pre class="cmd selectable">${esc(w.log.map((l) => l.text).join("\n"))}</pre>` : "";
+  const tail = w.log.filter((l) => !l.text.startsWith("$ ")).slice(-3);
+  const log = (running || w.phase === "failed") && tail.length ? `<pre class="cmd tail selectable">${esc(tail.map((l) => l.text).join("\n"))}</pre>` : "";
   return `<div class="card stack worker" data-key="worker-${running ? "on" : "off"}">
     <div class="row"><h3>Mesh worker</h3>${chip}<span class="spacer"></span>${button}</div>
     ${body}${errLine}${log}</div>`;
