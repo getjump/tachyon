@@ -31,7 +31,7 @@ replace one of them and leave the rest to the reference.
 |---|---|---|
 | macOS, Apple silicon | `cargo build --release -p tachyon-cli` | `mlx` (default), `cpu`, `mock` |
 | Linux, Windows, any CPU | `cargo build --release -p tachyon-cli --no-default-features --features portable` | `cpu` (default), `mock` |
-| Linux with libtorch (CUDA, ROCm) | `cargo build --release -p tachyon-cli --no-default-features --features torch,portable` | `torch` (default), `cpu`, `mock` |
+| Linux with libtorch (CUDA) | `cargo build --release -p tachyon-cli --no-default-features --features torch,portable` | `torch` (default), `cpu`, `mock` |
 | HTTP layer only | `cargo build -p tachyon-cli --no-default-features` | `mock` |
 
 The `mlx` feature links MLX (`MLX_ROOT`, see `RUN.md`). Without it no crate in
@@ -73,8 +73,9 @@ decoding. Those stay with `mlx`.
 
 ## The torch backend
 
-`rust/tachyon-torch`. The forward pass is C++ ATen over libtorch, on CUDA,
-ROCm or CPU, reading the same 4-bit affine checkpoint. Quantized linears run on
+`rust/tachyon-torch`. The forward pass is C++ ATen over libtorch, on CUDA or
+CPU, reading the same 4-bit affine checkpoint. A ROCm libtorch is detected at
+build time (`torch_hip`, device string `cuda`); it has not been run yet. Quantized linears run on
 torch's int4 pack (`_weight_int4pack_mm`, compute capability 8.0 or newer on
 NVIDIA); the n-gram tables stay in the host mapping.
 

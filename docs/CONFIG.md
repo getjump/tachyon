@@ -13,7 +13,7 @@ notice.
 | `--tokenizer FILE` | `DIR/tokenizer.json` | tokenizer override |
 | `--model-id ID` | `qwen4-35b` | id served in `/v1/models` and expected in requests |
 | `--addr HOST:PORT` | `127.0.0.1:9000` | listen address |
-| `--backend mlx\|torch\|cpu\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, `torch` when linked, else `cpu` | `cpu` is the portable backend (`docs/BACKENDS.md`); `torch` runs libtorch on CUDA, ROCm or CPU (`TACHYON_TORCH_DEVICE`); `mock` serves without a model (tests, client wiring) |
+| `--backend mlx\|torch\|cpu\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, `torch` when linked, else `cpu` | `cpu` is the portable backend (`docs/BACKENDS.md`); `torch` runs libtorch on CUDA or CPU (`TACHYON_TORCH_DEVICE`); `mock` serves without a model (tests, client wiring) |
 | `--reasoning inline\|field\|hidden` | `inline` | Chat Completions reasoning: in `content` inside think tags, in `reasoning_content`, or dropped |
 | `--mcp` | off | MCP endpoint at `/mcp`, read-only tools |
 | `--mcp-control` | off | MCP tools that change sampling defaults, caches, switches and steering |

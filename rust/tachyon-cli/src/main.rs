@@ -123,7 +123,7 @@ fn usage() {
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
-         torch runs libtorch (CUDA, ROCm or CPU; TACHYON_TORCH_DEVICE picks the device).\n\
+         torch runs libtorch (CUDA or CPU; TACHYON_TORCH_DEVICE picks the device).\n\
          \n\
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\

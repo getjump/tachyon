@@ -64,12 +64,16 @@ Status guarded(Fn&& fn) {
   throw std::invalid_argument(message);
 }
 
-// libtorch_cuda registers the CUDA kernels when it loads. A link with
-// --as-needed drops it (nothing references it directly), so load it here.
+// libtorch_cuda (libtorch_hip on ROCm) registers the GPU kernels when it
+// loads. A link with --as-needed drops it (nothing references it directly), so
+// load it here.
+#ifndef TACHYON_TORCH_GPU_LIB
+#define TACHYON_TORCH_GPU_LIB "libtorch_cuda.so"
+#endif
 void try_load_cuda() {
 #if defined(__linux__) && defined(TACHYON_TORCH_LIB_DIR)
   if (!at::hasCUDA()) {
-    dlopen(TACHYON_TORCH_LIB_DIR "/libtorch_cuda.so", RTLD_NOW | RTLD_GLOBAL);
+    dlopen(TACHYON_TORCH_LIB_DIR "/" TACHYON_TORCH_GPU_LIB, RTLD_NOW | RTLD_GLOBAL);
   }
 #endif
 }
