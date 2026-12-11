@@ -2,7 +2,7 @@
   <title>tachyon tray icon for Windows and Linux, server stopped</title>
   <rect x="2" y="2" width="60" height="60" rx="14" fill="#0B0E13"/>
   <rect x="2.5" y="2.5" width="59" height="59" rx="13.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.14"/>
-  <path fill="#6B7585" d="M13.70 15.57 L39.88 15.57 L38.34 22.79 L12.16 22.79 Z"/>
-  <path fill="#6B7585" d="M23.90 22.79 L31.12 22.79 L25.36 49.88 L18.14 49.88 Z"/>
-  <circle fill="#A3ACB9" cx="46.78" cy="19.18" r="5.06"/>
+  <path fill="#6B7585" d="M46.43 14.95 L12.04 18.75 L11.66 18.82 L11.31 19.03 L11.03 19.33 L10.88 19.70 L10.88 20.06 L11.02 20.37 L11.28 20.57 L11.63 20.65 L44.42 24.44 Z"/><path fill="#6B7585" d="M24.20 19.70 L20.93 50.94 L20.93 51.35 L21.08 51.69 L21.38 51.92 L21.76 52.00 L22.18 51.92 L22.58 51.69 L22.88 51.35 L23.04 50.94 L33.06 19.70 Z"/>
+  <circle fill="#0B0E13" cx="45.43" cy="19.70" r="7.84"/>
+  <circle fill="#A3ACB9" cx="45.43" cy="19.70" r="6.44"/>
 </svg>

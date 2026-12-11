@@ -2,13 +2,22 @@
 
 mod agents;
 mod app;
+mod bench;
 mod catalog;
+mod chat;
 mod config;
+mod connect;
 mod hf;
+mod quick;
 mod server;
 mod settings;
+mod share;
+mod storage;
 mod sys;
+mod tern;
 mod tray;
+mod update;
+mod watch;
 
 use app::App;
 use std::sync::atomic::Ordering;
@@ -43,6 +52,9 @@ pub fn request_quit(app: &AppHandle) {
     }
     hide_main(app);
     state.downloads.cancel_all();
+    if let Some(r) = state.share.lock().unwrap().take() {
+        r.stop();
+    }
     let stop = state.store.get().stop_on_quit && state.server.owns_process();
     let app = app.clone();
     std::thread::spawn(move || {
@@ -61,6 +73,12 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .plugin(quick::plugin())
         .invoke_handler(tauri::generate_handler![
             app::snapshot,
             app::notice_dismiss,
@@ -89,6 +107,29 @@ fn main() {
             app::model_forget,
             app::agents_list,
             app::agent_launch,
+            app::tern_state,
+            app::tern_apply,
+            app::connect_list,
+            app::agent_connect,
+            app::storage_get,
+            app::prefix_clear,
+            app::hub_search,
+            app::hub_probe,
+            app::share_get,
+            app::share_set,
+            app::share_discover,
+            app::update_check,
+            app::history_get,
+            app::autostart_set,
+            chat::chat_send,
+            chat::chat_stop,
+            chat::chats_load,
+            chat::chats_store,
+            chat::clipboard_set,
+            bench::bench_run,
+            bench::bench_history,
+            quick::quick_hide,
+            quick::open_page,
             app::reveal,
             app::open_url,
             app::quit,
@@ -101,8 +142,20 @@ fn main() {
             app.manage(state);
             app.manage(tray::TrayState::new());
             let handle = app.handle().clone();
-            std::thread::spawn(move || handle.state::<App>().resolve_path_env());
+            std::thread::spawn(move || {
+                let state = handle.state::<App>();
+                state.resolve_path_env();
+                if state.store.get().start_server_on_launch {
+                    match app::start_server(&state, false) {
+                        Ok(out) if !out.started => state.notify("warn", out.warnings.join(" "), Some("start-force")),
+                        Ok(_) => {}
+                        Err(e) => state.notify("error", e, None),
+                    }
+                }
+            });
             tray::create(app.handle())?;
+            quick::apply_saved(app.handle());
+            app::reconcile_share(&app.state::<App>());
             tauri::async_runtime::spawn(app::poll(app.handle().clone()));
             if start_hidden {
                 hide_main(app.handle());
@@ -111,13 +164,21 @@ fn main() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" && !window.app_handle().state::<App>().quitting.load(Ordering::SeqCst) {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if !window.app_handle().state::<App>().quitting.load(Ordering::SeqCst) {
                     api.prevent_close();
-                    hide_main(window.app_handle());
+                    if window.label() == "main" {
+                        hide_main(window.app_handle());
+                    } else {
+                        quick::hide(window.app_handle());
+                    }
                 }
             }
+            WindowEvent::Focused(false) if window.label() == quick::LABEL => {
+                let _ = window.hide();
+            }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("failed to build the app");

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 pub const DEFAULT_PROFILE: &str = "Default";
+pub const DEFAULT_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +20,22 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     pub model_paths: BTreeMap<String, String>,
     pub custom_models: Vec<CustomModel>,
+    /// `warn`, `stop` or `off`: what fast swap growth does while a server runs.
+    pub memory_guard: String,
+    /// Minutes without requests before a server this app started stops; 0 keeps it.
+    pub idle_stop_min: u32,
+    pub start_server_on_launch: bool,
+    /// Global shortcut for the quick prompt; empty turns it off.
+    pub quick_shortcut: String,
+    pub chat_save: bool,
+    pub share: bool,
+    pub share_port: u16,
+    pub share_token: String,
+    /// Bearer token for a remote server shared by another Tachyon app.
+    pub remote_token: String,
+    pub update_check: bool,
+    /// Agent configs changed to use tachyon, by agent id.
+    pub connected: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -59,6 +76,17 @@ impl Default for Config {
             profiles,
             model_paths: BTreeMap::new(),
             custom_models: Vec::new(),
+            memory_guard: "warn".into(),
+            idle_stop_min: 0,
+            start_server_on_launch: false,
+            quick_shortcut: DEFAULT_SHORTCUT.into(),
+            chat_save: false,
+            share: false,
+            share_port: 9001,
+            share_token: String::new(),
+            remote_token: String::new(),
+            update_check: true,
+            connected: BTreeMap::new(),
         }
     }
 }
@@ -132,6 +160,18 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
+}
+
+/// 256 bits from the OS random source that seeds `RandomState`, as hex.
+pub fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    (0..4)
+        .map(|i| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(i);
+            format!("{:016x}", h.finish())
+        })
+        .collect()
 }
 
 pub fn home() -> PathBuf {

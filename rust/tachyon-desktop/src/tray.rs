@@ -104,6 +104,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, Handles)> {
     let cfg = state.store.get();
     let status = MenuItem::with_id(app, "status", "Server stopped", false, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open Tachyon", true, None::<&str>)?;
+    let chat = MenuItem::with_id(app, "chat", "Chat", true, None::<&str>)?;
+    let quick = MenuItem::with_id(app, "quick", "Quick prompt", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "Start server", true, None::<&str>)?;
     let restart = MenuItem::with_id(app, "restart", "Restart server", false, None::<&str>)?;
     let copy = MenuItem::with_id(app, "copy-url", "Copy API address", true, None::<&str>)?;
@@ -136,6 +138,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, Handles)> {
     let menu = Menu::new(app)?;
     menu.append(&status)?;
     menu.append(&open)?;
+    menu.append(&chat)?;
+    menu.append(&quick)?;
     menu.append(&sep()?)?;
     menu.append(&toggle)?;
     menu.append(&restart)?;
@@ -195,6 +199,10 @@ fn refresh(app: &AppHandle) {
     let state = app.state::<App>();
     let v = state.server.view();
     let addr = v.base_url.trim_start_matches("http://").to_string();
+    let guard = {
+        let g = state.guard.lock().unwrap();
+        (g.level != crate::watch::Level::Ok).then(|| format!(" - swap +{}/min", crate::hf::gb(g.growth())))
+    };
     let status = match v.phase {
         Phase::Ready => format!("Ready: {} at {addr}", v.model_id),
         Phase::Starting => "Loading the model...".to_string(),
@@ -202,7 +210,7 @@ fn refresh(app: &AppHandle) {
         Phase::Failed => "Server failed, open for details".to_string(),
         Phase::External => format!("Running at {addr} (started elsewhere)"),
         Phase::Stopped => "Server stopped".to_string(),
-    };
+    } + guard.as_deref().unwrap_or("");
     let running = matches!(v.phase, Phase::Ready | Phase::Starting | Phase::Stopping);
     let toggle = if running { "Stop server" } else { "Start server" };
     let toggle_enabled = v.phase != Phase::Stopping && v.phase != Phase::External;
@@ -249,6 +257,12 @@ fn on_menu(app: &AppHandle, id: &str) {
     let state = app.state::<App>();
     match id {
         "open" | "downloads" | "status" => crate::show_main(app),
+        "chat" => {
+            use tauri::Emitter;
+            crate::show_main(app);
+            let _ = app.emit_to("main", "go", "chat");
+        }
+        "quick" => crate::quick::toggle(app),
         "toggle" => {
             if state.server.owns_process() {
                 state.server.stop();
@@ -290,8 +304,18 @@ fn on_menu(app: &AppHandle, id: &str) {
                     state.notify("error", e, None);
                 }
             } else if let Some(agent) = other.strip_prefix("agent:") {
-                match app::launch_agent(app, agent, None) {
-                    Ok(msg) => state.notify("info", msg, None),
+                match app::launch_agent(app, agent, None, false) {
+                    Ok(out) => match out.confirm {
+                        None => state.notify("info", out.message, None),
+                        Some(_) => {
+                            state.notify(
+                                "warn",
+                                "The running server was not started by Tachyon. Open the agent from the Agents page to confirm.",
+                                None,
+                            );
+                            crate::show_main(app);
+                        }
+                    },
                     Err(e) => {
                         state.notify("error", e, None);
                         crate::show_main(app);

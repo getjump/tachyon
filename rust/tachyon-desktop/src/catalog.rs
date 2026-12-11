@@ -166,6 +166,20 @@ pub fn supported_architecture(archs: &[String]) -> bool {
     archs.iter().any(|a| a.starts_with("Qwen4Moe"))
 }
 
+/// Whether a checkpoint of `need` bytes runs on a computer with `mem_total`
+/// bytes: `fits` with room for the system and the KV cache, `budget` with a
+/// memory budget (cold experts stream from disk), else `too_big`.
+pub fn fit(need: u64, mem_total: u64) -> &'static str {
+    const HEADROOM: u64 = 8_000_000_000;
+    if need + HEADROOM <= mem_total {
+        "fits"
+    } else if need <= 3 * mem_total.saturating_sub(HEADROOM) {
+        "budget"
+    } else {
+        "too_big"
+    }
+}
+
 pub fn dir_size(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
@@ -185,6 +199,14 @@ pub fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_classes() {
+        let gb = 1_000_000_000u64;
+        assert_eq!(fit(32 * gb, 48 * gb), "fits");
+        assert_eq!(fit(32 * gb, 36 * gb), "budget");
+        assert_eq!(fit(32 * gb, 16 * gb), "too_big");
+    }
 
     #[test]
     fn status_tracks_required_files_and_manifest() {

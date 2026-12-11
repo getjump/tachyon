@@ -291,6 +291,10 @@ pub fn compose(p: &Profile, checkpoint: Option<&str>) -> Launch {
             continue;
         }
         let setting = find(key);
+        if let Some(var) = secret_env(key) {
+            env.push((var.to_string(), v.to_string()));
+            continue;
+        }
         if key.starts_with("--") {
             match setting.map(|x| x.ty) {
                 Some(Ty::Switch) => {
@@ -324,6 +328,15 @@ pub fn compose(p: &Profile, checkpoint: Option<&str>) -> Launch {
     Launch { args, env }
 }
 
+/// Secret flags the engine also reads from the environment. They are passed
+/// there, so the value never shows in the process list or the log.
+fn secret_env(key: &str) -> Option<&'static str> {
+    match key {
+        "--mcp-token" => Some("TACHYON_MCP_TOKEN"),
+        _ => None,
+    }
+}
+
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -338,7 +351,12 @@ pub fn shell_quote(s: &str) -> String {
 pub fn preview(binary: &str, launch: &Launch, mask_secrets: bool) -> String {
     let mut parts = Vec::new();
     for (k, v) in &launch.env {
-        parts.push(format!("{k}={}", shell_quote(v)));
+        let secret = ["--mcp-token"].iter().any(|f| secret_env(f) == Some(k.as_str()));
+        if secret && mask_secrets {
+            parts.push(format!("{k}='***'"));
+        } else {
+            parts.push(format!("{k}={}", shell_quote(v)));
+        }
     }
     parts.push(shell_quote(binary));
     let mut hide_next = false;
@@ -414,6 +432,16 @@ mod tests {
             assert!(keys.contains(&k.to_string()), "{k} missing from {keys:?}");
         }
         assert!(validate(&profile(&[("--addr", "127.0.0.1:9000"), ("--mcp", "1")])).iter().all(|i| !i.error));
+    }
+
+    #[test]
+    fn secrets_go_to_the_environment_and_stay_masked() {
+        let l = compose(&profile(&[("--mcp", "1"), ("--mcp-token", "s3cret")]), Some("/m/qwen"));
+        assert!(l.args.iter().all(|a| !a.contains("s3cret") && a != "--mcp-token"));
+        assert!(l.env.contains(&("TACHYON_MCP_TOKEN".to_string(), "s3cret".to_string())));
+        let shown = preview("/bin/tachyon-cli", &l, true);
+        assert!(!shown.contains("s3cret"));
+        assert!(shown.contains("TACHYON_MCP_TOKEN='***'"));
     }
 
     #[test]

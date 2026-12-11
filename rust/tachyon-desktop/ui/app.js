@@ -26,6 +26,12 @@ const S = {
   smoke: null,
   localToasts: [],
   seenNotices: new Set(),
+  chats: [],
+  chatActive: null,
+  chatBusy: null,
+  history: [],
+  bench: null,
+  benchRun: null,
 };
 
 const PHASE = { stopped: "Stopped", starting: "Loading", ready: "Ready", stopping: "Stopping", failed: "Failed", external: "Running" };
@@ -77,7 +83,7 @@ function renderToasts() {
       setTimeout(() => invoke("notice_dismiss", { id: n.id }), 6000);
     }
   }
-  const act = { "start-force": "Start anyway", restart: "Restart now" };
+  const act = { "start-force": "Start anyway", restart: "Restart now", "stop-server": "Stop server", update: "Details" };
   const items = [
     ...notices.map((n) => ({ key: `n${n.id}`, level: n.level, text: n.text, action: n.action, id: n.id })),
     ...S.localToasts.map((t) => ({ key: t.id, level: t.level, text: t.text, local: true })),
@@ -100,6 +106,8 @@ $("#toasts").addEventListener("click", async (e) => {
   if (b.dataset.act === "notice-act") {
     if (b.dataset.a === "start-force") await startServer(true);
     if (b.dataset.a === "restart") await run(() => invoke("server_restart"), "Restarting the server.");
+    if (b.dataset.a === "stop-server") await run(() => invoke("server_stop"));
+    if (b.dataset.a === "update") go("prefs");
   }
   tick();
 });
@@ -138,7 +146,8 @@ async function copy(text) {
 async function run(fn, ok) {
   try {
     const r = await fn();
-    if (ok) toast("info", typeof ok === "function" ? ok(r) : ok);
+    const msg = typeof ok === "function" ? ok(r) : ok;
+    if (msg) toast("info", msg);
     return r;
   } catch (e) {
     toast("error", errText(e), 9000);
@@ -149,7 +158,8 @@ async function run(fn, ok) {
 }
 
 /* ---------- chrome ---------- */
-const TITLES = { server: "Server", models: "Models", settings: "Settings", agents: "Agents", logs: "Log", prefs: "Preferences" };
+const TITLES = { server: "Server", chat: "Chat", models: "Models", settings: "Settings", agents: "Agents", logs: "Log", prefs: "Preferences" };
+const ORDER = ["server", "chat", "models", "settings", "agents", "logs"];
 function go(page) {
   S.page = page;
   $$(".nav").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
@@ -221,6 +231,50 @@ function metric(label, value, unit, dim = false) {
   return `<div class="metric ${dim ? "dim" : ""}"><div class="label">${label}</div><div class="value">${value}<span class="unit">${unit}</span></div></div>`;
 }
 
+/* Last hour of memory in use (line) and swap (amber), from 10 s samples. */
+function spark(h, total) {
+  if (!h || h.length < 2 || !total) return "";
+  const W = 300, H = 44;
+  const t0 = h[0].t, span = Math.max(60, h[h.length - 1].t - t0);
+  const x = (s) => ((s.t - t0) / span) * W;
+  const y = (v) => H - 2 - Math.min(1, v / total) * (H - 4);
+  const line = (f) => h.map((s, i) => `${i ? "L" : "M"}${x(s).toFixed(1)} ${y(f(s)).toFixed(1)}`).join("");
+  const swapMax = Math.max(...h.map((s) => s.swap));
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Memory over the last hour">
+    <path class="a" d="${line((s) => s.used)}"/>${swapMax > 1e8 ? `<path class="b" d="${line((s) => s.swap)}"/>` : ""}</svg>
+    <div class="row small faint"><span>${dur(h[h.length - 1].t - t0)} ago</span><span class="spacer"></span><span><i class="key a"></i>in use${swapMax > 1e8 ? ` <i class="key b"></i>swap` : ""}</span></div>`;
+}
+
+function benchCard(live) {
+  const r = S.benchRun;
+  const rows = (S.bench || []).slice(-6).reverse();
+  const tps = (v) => (v == null ? "-" : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${Math.round(v / 1e3)}k` : v >= 100 ? Math.round(v) : v.toFixed(1));
+  const pre = (b, i) => (b.prefill[i] ? `${tps(b.prefill[i].tps)} <span class="faint">${(b.prefill[i].ttft_ms / 1000).toFixed(1)} s</span>` : "-");
+  return `<div class="card stack">
+    <div class="row"><h3>Benchmark</h3><span class="small muted">Prefill at 4k and 16k tokens, then 256 tokens of decode. Takes under a minute.</span><span class="spacer"></span>
+      <button class="btn" data-act="bench" ${r?.pending ? "disabled" : ""}>${r?.pending ? "Running..." : "Run"}</button></div>
+    ${r?.pending ? `<div class="small muted">${esc(r.step || "")}</div>` : r?.error ? `<div class="small" style="color:var(--signal-err)">${esc(r.error)}</div>` : ""}
+    ${rows.length ? `<table class="bench"><thead><tr><th>When</th><th>Profile</th><th>Prefill 4k, tok/s</th><th>Prefill 16k, tok/s</th><th>Decode, tok/s</th></tr></thead><tbody>
+      ${rows.map((b) => `<tr><td>${new Date(b.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</td><td>${esc(b.profile)}</td><td class="mono">${pre(b, 0)}</td><td class="mono">${pre(b, 1)}</td><td class="mono">${tps(b.decode_tps)}</td></tr>`).join("")}
+      </tbody></table>` : `<div class="small faint">${live ? "No runs yet." : "No runs yet. The server starts for the run."}</div>`}
+  </div>`;
+}
+
+async function runBench() {
+  S.benchRun = { pending: true, step: "Starting..." };
+  serverPage.tick();
+  const ch = new window.__TAURI__.core.Channel();
+  ch.onmessage = (ev) => {
+    if (ev.kind === "step") S.benchRun.step = ev.text;
+    if (ev.kind === "done") { S.benchRun = null; (S.bench ||= []).push(ev.result); }
+    if (ev.kind === "error") S.benchRun = { error: ev.message };
+    serverPage.tick();
+  };
+  try { await invoke("bench_run", { onEvent: ch }); } catch (e) { S.benchRun = { error: errText(e) }; }
+  if (S.benchRun?.pending) S.benchRun = null;
+  serverPage.tick();
+}
+
 const serverPage = {
   el: $("#page-server"),
   show() {
@@ -239,6 +293,7 @@ const serverPage = {
       case "ready":
         title = esc(v.model_id);
         sub = `Serving at <span class="mono selectable">${esc(url)}</span>${v.uptime_s != null ? ` - up ${dur(v.uptime_s)}` : ""}${v.load_s ? `, loaded in ${v.load_s.toFixed(1)} s` : ""}`;
+        if (s.idle_left_s != null) sub += `<br>Stops after idle time in ${dur(s.idle_left_s)} unless a request comes.`;
         break;
       case "starting":
         title = "Loading the model";
@@ -274,6 +329,14 @@ const serverPage = {
     const usedPct = sys.mem_total ? ((sys.mem_total - sys.mem_available) * 100) / sys.mem_total : 0;
     const rssPct = sys.server_rss && sys.mem_total ? Math.min(usedPct, (sys.server_rss * 100) / sys.mem_total) : 0;
     const smoke = S.smoke;
+    if (s.share_url) sub += `<br>Shared on the network at <span class="mono selectable">${esc(s.share_url)}</span>.`;
+    const growth = s.swap_growth || 0;
+    const guardChip = s.guard === "critical" ? `<span class="chip err">Swap +${gb(growth)}/min</span>` : s.guard === "warn" ? `<span class="chip warn">Swap +${gb(growth)}/min</span>` : "";
+    if (Date.now() - (this.histAt || 0) > 10000) {
+      this.histAt = Date.now();
+      invoke("history_get").then((h) => { S.history = h; }).catch(() => {});
+      if (!S.bench) invoke("bench_history").then((b) => { S.bench = b; this.tick(); }).catch(() => {});
+    }
     morph(this.el, `
       <div class="card hero">
         <div>
@@ -294,8 +357,9 @@ const serverPage = {
       </div>
       <div class="grid2">
         <div class="card stack">
-          <div class="row"><h3>Memory</h3><span class="spacer"></span><span class="small muted mono">${gb(sys.mem_total - sys.mem_available)} of ${gb(sys.mem_total)} used</span></div>
+          <div class="row"><h3>Memory</h3>${guardChip}<span class="spacer"></span><span class="small muted mono">${gb(sys.mem_total - sys.mem_available)} of ${gb(sys.mem_total)} used</span></div>
           <div class="meter"><span class="model" style="width:${rssPct.toFixed(1)}%"></span><span class="used" style="width:${Math.max(0, usedPct - rssPct).toFixed(1)}%"></span></div>
+          ${spark(S.history, sys.mem_total)}
           <div class="small muted">${sys.swap_used > 1e9 ? `Swap in use: <span class="mono">${gb(sys.swap_used)}</span>. Heavy swapping slows decoding; a memory budget avoids it.` : "No heavy swapping."}${s.lock_present ? " The model lock is held by another process." : ""}</div>
         </div>
         <div class="card stack">
@@ -306,6 +370,7 @@ const serverPage = {
           </div>
         </div>
       </div>
+      ${benchCard(live)}
       ${S.profileView && !s.remote ? `<div class="card stack">
         <div class="row"><h3>Command</h3><span class="spacer"></span>
           <button class="btn ghost" data-act="copy-cmd">${ICON.copy} Copy</button>
@@ -326,6 +391,7 @@ serverPage.el.addEventListener("click", async (e) => {
     case "copy-cmd": return copy(S.profileView.command);
     case "logs": return go("logs");
     case "settings": return go("settings");
+    case "bench": return runBench();
     case "smoke":
       S.smoke = { pending: true };
       serverPage.tick();
@@ -343,27 +409,70 @@ const modelsPage = {
     if (!this.list) {
       this.el.innerHTML = `<div id="model-list" class="stack"></div>
         <div class="card stack">
-          <h3>Add a model from Hugging Face</h3>
-          <div class="small muted">tachyon serves Qwen4 MoE checkpoints in MLX 4-bit format and DFlash drafts. Other repos download, but the server will not load them.</div>
-          <form class="add-model" id="add-model">
-            <input type="text" name="repo" placeholder="org/model-name" autocomplete="off" spellcheck="false">
-            <select name="kind"><option value="auto">Detect</option><option value="checkpoint">Checkpoint</option><option value="dflash">DFlash draft</option><option value="other">Other</option></select>
-            <button class="btn">Add</button>
+          <div class="row"><h3>Find a model on Hugging Face</h3><span class="spacer"></span><span class="small muted">tachyon serves Qwen4 MoE checkpoints in MLX 4-bit and DFlash drafts.</span></div>
+          <form class="add-model" id="hub-form">
+            <input type="text" name="q" placeholder="Search, or paste org/model-name" autocomplete="off" spellcheck="false">
+            <select name="kind"><option value="auto">Detect kind</option><option value="checkpoint">Checkpoint</option><option value="dflash">DFlash draft</option><option value="other">Other</option></select>
+            <button class="btn primary">Search</button>
           </form>
-        </div>`;
+          <div id="hub-results" class="stack"></div>
+        </div>
+        <div class="card stack" id="storage"></div>`;
       this.list = $("#model-list", this.el);
-      $("#add-model").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const f = e.target;
-        const r = await run(() => invoke("model_add", { repo: f.repo.value, kind: f.kind.value }));
-        if (r) {
-          f.repo.value = "";
-          toast(r.supported || r.kind !== "checkpoint" ? "info" : "warn", `Added ${r.repo}${r.architectures.length ? ` (${r.architectures.join(", ")})` : ""}.${r.kind === "other" ? " It is not a model tachyon serves." : ""}`);
-          this.refresh();
-        }
-      });
+      $("#hub-form").addEventListener("submit", (e) => { e.preventDefault(); this.search(e.target.q.value.trim()); });
     }
     this.refresh();
+    this.storage();
+  },
+  async storage() {
+    let st;
+    try { st = await invoke("storage_get"); } catch { return; }
+    const row = (name, bytes, extra = "") => `<div class="row small"><span>${esc(name)}</span><span class="spacer"></span><span class="mono">${bytes ? gb(bytes) : "-"}</span>${extra}</div>`;
+    morph($("#storage"), `
+      <div class="row"><h3>Storage</h3>${st.low ? `<span class="chip warn">Disk nearly full</span>` : ""}<span class="spacer"></span>
+        <span class="small muted">${st.models_free != null ? `${gb(st.models_free)} free on the models disk` : ""}</span></div>
+      ${st.models.map((m) => row(m.name, m.bytes)).join("") || `<div class="small faint">No models on disk.</div>`}
+      <div class="storage-sep"></div>
+      ${row(`${st.prefix.name}: saved prompt prefixes that make repeat requests start fast`, st.prefix.bytes, `<button class="btn ghost" data-act="prefix-clear" ${st.prefix.bytes && ["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "disabled"} title="${["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "Stop the server first: it reads and writes them while it runs."}">Clear</button><button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.prefix.path)}" title="Show in file manager">${ICON.folder}</button>`)}
+      ${row(st.app.name, st.app.bytes, `<button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.app.path)}" title="Show in file manager">${ICON.folder}</button>`)}`);
+  },
+  async search(q) {
+    const box = $("#hub-results");
+    const kind = $("#hub-form").kind.value;
+    const exact = /^[\w.-]+\/[\w.-]+$/.test(q);
+    box.innerHTML = `<div class="small muted">Searching...</div>`;
+    let found = [];
+    try { found = await invoke("hub_search", { query: q }); } catch (e) { box.innerHTML = `<div class="small" style="color:var(--signal-err)">${esc(errText(e))}</div>`; return; }
+    if (exact && !found.some((f) => f.id === q)) found.unshift({ id: q, downloads: null });
+    this.results = found.map((f) => ({ ...f, kind }));
+    this.renderResults();
+    this.results.slice(0, 8).forEach((r) => this.probe(r));
+  },
+  async probe(r) {
+    r.probing = true;
+    this.renderResults();
+    try { Object.assign(r, await invoke("hub_probe", { repo: r.id }), { probed: true }); } catch (e) { r.error = errText(e); }
+    r.probing = false;
+    this.renderResults();
+  },
+  renderResults() {
+    const quant = (r) => !r.supported || r.bits == null ? ""
+      : r.bits === 4 && (r.group_size ?? 64) === 64 ? `<span class="chip">4-bit</span>`
+      : `<span class="chip warn" title="Runs on the general MLX path, without tachyon's 4-bit kernels; decode is slower.">${r.bits}-bit, slower</span>`;
+    const FIT = { fits: ["ok", "Fits in memory"], budget: ["warn", "Needs a memory budget"], too_big: ["err", "Too big for this computer"] };
+    morph($("#hub-results"), (this.results || []).map((r, i) => {
+      const fit = r.probed && FIT[r.fit];
+      const chips = r.probing ? `<span class="chip">Checking...</span>`
+        : r.error ? `<span class="chip err">${esc(r.error)}</span>`
+        : r.probed ? `${r.bytes ? `<span class="chip">${gb(r.bytes)}</span>` : ""}${fit && r.bytes ? `<span class="chip ${fit[0]}">${fit[1]}</span>` : ""}${quant(r)}${r.supported ? `<span class="chip ok">Supported</span>` : `<span class="chip warn">${r.architectures?.length ? esc(r.architectures[0]) : "Unknown architecture"}</span>`}`
+        : `<button class="btn ghost" data-act="hub-probe" data-i="${i}">Check fit</button>`;
+      return `<div class="hub-row" data-key="${esc(r.id)}">
+        <a data-act="hub-open" data-i="${i}" class="mono">${esc(r.id)}</a>
+        <span class="small faint">${r.downloads != null ? `${Number(r.downloads).toLocaleString()} downloads` : ""}</span>
+        <span class="row">${chips}</span>
+        <button class="btn ${r.added ? "" : "primary"}" data-act="hub-add" data-i="${i}" ${r.added ? "disabled" : ""}>${r.added ? "Added" : "Add"}</button>
+      </div>`;
+    }).join("") || `<div class="small faint">Nothing found.</div>`);
   },
   tick() {
     if (Date.now() - this.timer > 1500) this.refresh();
@@ -430,6 +539,27 @@ const modelsPage = {
 modelsPage.el.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b || b.disabled) return;
+  const r = modelsPage.results?.[Number(b.dataset.i)];
+  switch (b.dataset.act) {
+    case "hub-probe": return modelsPage.probe(r);
+    case "hub-open": return run(() => invoke("open_url", { url: `https://huggingface.co/${r.id}` }));
+    case "hub-add": {
+      const out = await run(() => invoke("model_add", { repo: r.id, kind: r.kind || "auto" }));
+      if (out) {
+        r.added = true;
+        modelsPage.renderResults();
+        toast(out.supported || out.kind !== "checkpoint" ? "info" : "warn", `Added ${out.repo}. Download it from the list above.${out.kind === "other" ? " It is not a model tachyon serves." : ""}`);
+        modelsPage.refresh();
+      }
+      return;
+    }
+    case "prefix-clear": {
+      const ok = await ask({ title: "Clear prefix snapshots?", body: "The server saves the start of long prompts so a repeat request skips most of the prefill. Clearing frees the disk space; the next long requests start slower until the snapshots are rebuilt.", ok: "Clear" });
+      if (ok) { await run(() => invoke("prefix_clear"), (m) => m); modelsPage.storage(); }
+      return;
+    }
+    case "reveal-path": return run(() => invoke("reveal", { path: b.dataset.path }));
+  }
   const id = b.closest("[data-id]")?.dataset.id;
   const m = S.models?.find((x) => x.id === id);
   if (!m) return;
@@ -453,6 +583,7 @@ modelsPage.el.addEventListener("click", async (e) => {
     case "forget": await run(() => invoke("model_forget", { id })); break;
   }
   modelsPage.refresh();
+  if (["delete", "download"].includes(b.dataset.act)) modelsPage.storage();
 });
 
 /* ---------- settings page ---------- */
@@ -576,6 +707,34 @@ settingsPage.el.addEventListener("click", async (e) => {
 });
 
 /* ---------- agents page ---------- */
+function ternCard(t) {
+  if (!t || (!t.found && !t.added.length)) return "";
+  const added = t.added.length > 0;
+  const chips = !t.found ? `<span class="chip">Not found</span>`
+    : t.stale ? `<span class="chip warn">Out of date</span>`
+    : added ? `<span class="chip ok">Added</span>` : `<span class="chip ok">Installed</span>`;
+  const note = t.error ? esc(t.error)
+    : added ? `${esc(t.added.join(", "))} ${t.added.length > 1 ? "are" : "is"} in Tern's agent list.${t.stale ? " The server address or model changed since: update them." : ""}`
+    : "Adds omp and Claude Code to Tern's agent chat, pointed at this server. Other Tern settings stay as they are; the file is backed up first.";
+  const miss = t.missing.length ? `<div class="small muted">${t.missing.map(esc).join(" ")}</div>` : "";
+  return `
+      <div class="card agent" data-key="tern" data-id="tern">
+        <div class="stack">
+          <div class="row"><h3>Tern</h3><span class="chip">ACP</span>${chips}</div>
+          <div class="small muted">${note}</div>${miss}
+        </div>
+        <div class="row">
+          ${added ? `<button class="btn" data-act="tern-remove">Remove</button>` : ""}
+          <button class="btn ${!added || t.stale ? "primary" : ""}" data-act="tern-add" ${t.found && !t.error ? "" : "disabled"}>${added ? (t.stale ? "Update" : "Rewrite") : "Add to Tern"}</button>
+        </div>
+        <div class="snippets">
+          <details class="snippet" data-key="tern-0"><summary>settings.json (agents.custom)</summary>
+            <div class="code"><pre class="selectable">${esc(t.snippet)}</pre><button class="btn" data-act="tern-copy">${ICON.copy} Copy</button></div>
+          </details>
+        </div>
+      </div>`;
+}
+
 const agentsPage = {
   el: $("#page-agents"),
   list: null,
@@ -599,38 +758,242 @@ const agentsPage = {
   async refresh() {
     this.timer = Date.now();
     try { S.agents = await invoke("agents_list"); } catch { return; }
+    try { S.tern = await invoke("tern_state"); } catch { S.tern = null; }
+    try { S.connect = await invoke("connect_list"); } catch { S.connect = []; }
     const live = ["ready", "external"].includes(S.snap?.server.phase);
-    morph(this.list, S.agents.map((a) => `
+    const conOf = (a) => S.connect.find((c) => c.id === a.id);
+    morph(this.list, ternCard(S.tern) + S.agents.map((a) => {
+      const con = conOf(a);
+      const conChip = con?.connected ? (con.stale ? `<span class="chip warn">Default, out of date</span>` : `<span class="chip accent">Default</span>`) : "";
+      const conBtns = !con || !a.installed ? "" : con.connected
+        ? `${con.stale ? `<button class="btn primary" data-act="connect">Update</button>` : ""}<button class="btn ghost" data-act="disconnect">Disconnect</button>`
+        : `<button class="btn ghost" data-act="connect" ${con.blocked ? "disabled" : ""} title="Write the tachyon settings into ${esc(con.file)}">Make default</button>`;
+      return `
       <div class="card agent" data-key="${a.id}" data-id="${a.id}">
         <div class="stack">
           <div class="row"><h3>${esc(a.name)}</h3><span class="chip">${esc(a.wire)}</span>
-            ${a.binary ? (a.installed ? `<span class="chip ok">Installed</span>` : `<span class="chip">Not found on PATH</span>`) : ""}</div>
-          <div class="small muted">${esc(a.note)}</div>
+            ${a.binary ? (a.installed ? `<span class="chip ok">Installed</span>` : `<span class="chip">Not found on PATH</span>`) : ""}${conChip}</div>
+          <div class="small muted">${esc(a.note)}${con?.connected ? ` Plain <code>${esc(a.binary)}</code> in any terminal uses tachyon too.` : ""}</div>
+          ${con?.blocked ? `<div class="small faint">${esc(con.blocked)}</div>` : ""}
         </div>
-        <div class="row">${a.launch ? `<button class="btn ${live ? "primary" : ""}" data-act="launch" ${a.installed ? "" : "disabled"}>${ICON.term} ${live ? "Open in terminal" : "Start server and open"}</button>` : ""}</div>
+        <div class="row">${conBtns}${a.launch ? `<button class="btn ${live ? "primary" : ""}" data-act="launch" ${a.installed ? "" : "disabled"}>${ICON.term} ${live ? "Open in terminal" : "Start server and open"}</button>` : ""}</div>
         <div class="snippets">${a.snippets.map((s, i) => `
           <details class="snippet" data-key="${a.id}-${i}"><summary>${esc(s.title)}</summary>
             <div class="code"><pre class="selectable">${esc(s.text)}</pre><button class="btn" data-act="copy" data-i="${i}">${ICON.copy} Copy</button></div>
           </details>`).join("")}</div>
-      </div>`).join(""));
+      </div>`;
+    }).join(""));
   },
 };
 agentsPage.el.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b || b.disabled) return;
   const id = b.closest("[data-id]")?.dataset.id;
+  if (id === "tern") {
+    if (b.dataset.act === "tern-copy") return copy(S.tern?.snippet || "");
+    const remove = b.dataset.act === "tern-remove";
+    if (remove && !(await ask({ title: "Remove from Tern?", body: "The tachyon agents leave Tern's agent list. Nothing else in Tern changes.", ok: "Remove" }))) return;
+    await run(() => invoke("tern_apply", { remove }), (msg) => msg);
+    return agentsPage.refresh();
+  }
   const a = S.agents?.find((x) => x.id === id);
   if (!a) return;
   if (b.dataset.act === "copy") return copy(a.snippets[Number(b.dataset.i)].text);
+  if (b.dataset.act === "connect" || b.dataset.act === "disconnect") {
+    const on = b.dataset.act === "connect";
+    const con = S.connect.find((c) => c.id === id);
+    if (on && !con.connected && !(await ask({
+      title: `Make tachyon the default for ${a.name}?`,
+      body: `Writes the server address and model into <span class="mono">${esc(con.file)}</span>, so <code>${esc(a.binary)}</code> started anywhere talks to tachyon. A copy of the file as it is now stays next to it (<span class="mono">.before-tachyon</span>), and Disconnect puts back the values it replaced.`,
+      ok: "Make default",
+    }))) return;
+    await run(() => invoke("agent_connect", { id, on }), (m) => m);
+    return agentsPage.refresh();
+  }
   if (b.dataset.act === "launch") {
     const cwd = $("#agent-cwd").value.trim();
-    await run(() => invoke("agent_launch", { id, cwd: cwd || null }), (msg) => msg);
+    const launch = (trustForeign) => run(() => invoke("agent_launch", { id, cwd: cwd || null, trustForeign }), (out) => out.message || null);
+    const out = await launch(false);
+    if (out?.confirm && (await ask({ title: "Server not started by Tachyon", body: esc(out.confirm), ok: "Open anyway" }))) await launch(true);
   }
 });
 $("#page-agents").addEventListener("change", async (e) => {
   if (e.target.id !== "agent-cwd") return;
-  const p = await invoke("prefs_get");
-  await run(() => invoke("prefs_set", { prefs: { binary: p.binary, models_dir: p.models_dir, hf_endpoint: p.hf_endpoint, hf_token: null, remote_url: p.remote_url, agent_cwd: e.target.value, stop_on_quit: p.stop_on_quit } }));
+  await run(() => invoke("prefs_set", { prefs: { agent_cwd: e.target.value } }));
+});
+
+/* ---------- chat page ---------- */
+const { render: mdRender, splitThink, chatStream } = window.chatCore;
+const chatPage = {
+  el: $("#page-chat"),
+  ready: false,
+  saveTimer: 0,
+  frame: 0,
+  async show() {
+    if (!this.ready) {
+      this.ready = true;
+      this.el.innerHTML = `<div class="chat">
+        <aside class="chat-list"><button class="btn" data-act="chat-new">New chat</button><div id="chat-items" class="stack"></div></aside>
+        <section class="chat-main">
+          <div class="chat-head row" id="chat-head"></div>
+          <div class="chat-log" id="chat-log"></div>
+          <div class="chat-hint small faint" id="chat-hint"></div>
+          <form class="chat-input" id="chat-form">
+            <textarea id="chat-text" rows="1" placeholder="Message the local model. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
+            <button class="btn primary big" id="chat-go">Send</button>
+          </form>
+        </section></div>`;
+      const ta = $("#chat-text");
+      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = `${Math.min(200, ta.scrollHeight)}px`; });
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#chat-form").requestSubmit(); }
+      });
+      $("#chat-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (S.chatBusy) return invoke("chat_stop", { id: S.chatBusy.id });
+        const text = ta.value.trim();
+        if (!text) return;
+        ta.value = "";
+        ta.style.height = "auto";
+        this.send(this.current(true), text);
+      });
+      try {
+        const saved = await invoke("chats_load");
+        if (Array.isArray(saved) && !S.chats.length) S.chats = saved;
+      } catch {}
+    }
+    this.renderAll();
+    $("#chat-text").focus();
+  },
+  tick() { this.hint(); },
+  current(create) {
+    let c = S.chats.find((x) => x.id === S.chatActive);
+    if (!c && create) {
+      c = { id: Date.now(), title: "New chat", messages: [], reasoning: "", temperature: "", maxTokens: "" };
+      S.chats.unshift(c);
+      S.chats.length = Math.min(S.chats.length, 50);
+      S.chatActive = c.id;
+    }
+    return c;
+  },
+  hint() {
+    const el = $("#chat-hint");
+    if (!el) return;
+    const s = S.snap;
+    const phase = s?.server.phase;
+    let t = "";
+    if (s && !["ready", "external"].includes(phase)) t = s.remote ? "The remote server does not answer." : phase === "starting" ? "The model is loading." : "The server starts when you send a message.";
+    if (el.textContent !== t) el.textContent = t;
+    const go = $("#chat-go");
+    const label = S.chatBusy ? "Stop" : "Send";
+    if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !S.chatBusy); }
+  },
+  renderAll() {
+    morph($("#chat-items"), S.chats.map((c) => `<button class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}" data-act="chat-open" data-id="${c.id}">${esc(c.title)}</button>`).join("") || `<div class="small faint">No chats yet.</div>`);
+    const c = this.current(false);
+    $("#chat-head").innerHTML = c ? `<b class="chat-title">${esc(c.title)}</b>
+      <label class="small muted row">Reasoning <select data-opt="reasoning">${[["", "Server default"], ["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]].map(([v, l]) => `<option value="${v}" ${c.reasoning === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label class="small muted row">Temp <input type="number" step="0.1" min="0" max="2" data-opt="temperature" value="${esc(c.temperature)}" placeholder="auto"></label>
+      <label class="small muted row">Max <input type="number" step="64" min="0" data-opt="maxTokens" value="${esc(c.maxTokens)}" placeholder="none"></label>
+      <button class="btn ghost danger" data-act="chat-delete">Delete</button>` : `<span class="muted small">Chats stay in memory${S.prefs?.chat_save ? " and on disk" : ""}. Turn on saving in Preferences to keep them.</span>`;
+    this.renderLog();
+    this.hint();
+  },
+  renderLog() {
+    const c = this.current(false);
+    const log = $("#chat-log");
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
+    if (!c || !c.messages.length) {
+      morph(log, `<div class="chat-empty"><svg class="mark big" viewBox="0 0 48 48" aria-hidden="true">${$(".brand .mark").innerHTML}</svg><div class="muted">Ask the model running in tachyon. Nothing leaves this computer${S.snap?.remote ? " except to your remote server" : ""}.</div></div>`);
+      return;
+    }
+    morph(log, c.messages.map((m, i) => this.message(m, i, i === c.messages.length - 1)).join(""));
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  },
+  message(m, i, last) {
+    if (m.role === "user") return `<div class="msg user" data-key="m${i}"><div class="bubble selectable">${esc(m.content)}</div></div>`;
+    const parts = splitThink(m.content);
+    const think = (m.reasoning || "") + parts.think;
+    const thinking = m.pending && !parts.answer && (think || parts.open);
+    const foot = m.stats ? `${m.stats.tokens ?? "-"} tokens${m.stats.tps ? `, ${m.stats.tps.toFixed(1)} tok/s` : ""}${m.stats.ttft_ms != null ? `, first token ${m.stats.ttft_ms} ms` : ""}` : "";
+    return `<div class="msg assistant" data-key="m${i}">
+      ${think ? `<details class="think" data-key="t${i}" ${thinking ? "open" : ""}><summary>${thinking ? "Thinking..." : "Reasoning"}</summary><div class="md selectable">${mdRender(think)}</div></details>` : ""}
+      <div class="md selectable">${mdRender(parts.answer)}${m.pending && !parts.answer && !think ? `<span class="muted">${esc(m.status || "...")}</span>` : ""}</div>
+      ${m.error ? `<div class="msg-err selectable">${esc(m.error)}</div>` : ""}
+      ${m.pending ? "" : `<div class="msg-foot"><span>${foot}</span><button class="btn ghost" data-act="msg-copy" data-i="${i}">${ICON.copy} Copy</button>${last ? `<button class="btn ghost" data-act="msg-again">Regenerate</button>` : ""}</div>`}
+    </div>`;
+  },
+  schedule() {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => { this.frame = 0; if (S.page === "chat") this.renderLog(); });
+  },
+  save() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => invoke("chats_store", { chats: S.chats.map((c) => ({ ...c, messages: c.messages.filter((m) => !m.pending) })) }).catch(() => {}), 800);
+  },
+  async send(c, text) {
+    if (text) {
+      c.messages.push({ role: "user", content: text });
+      if (c.title === "New chat") c.title = text.replace(/\s+/g, " ").slice(0, 48);
+    }
+    const msg = { role: "assistant", content: "", reasoning: "", pending: true, status: "" };
+    c.messages.push(msg);
+    const id = Date.now();
+    S.chatBusy = { id, chat: c.id };
+    this.renderAll();
+    const history = c.messages.filter((m) => m !== msg && !m.error).map((m) => ({ role: m.role, content: m.role === "assistant" ? splitThink(m.content).answer : m.content }));
+    const done = () => { msg.pending = false; if (S.chatBusy?.id === id) S.chatBusy = null; };
+    try {
+      await chatStream({
+        id,
+        messages: history,
+        temperature: c.temperature === "" ? null : Number(c.temperature),
+        max_tokens: c.maxTokens === "" ? null : Number(c.maxTokens),
+        reasoning: c.reasoning || null,
+      }, (ev) => {
+        if (ev.kind === "status") msg.status = ev.text;
+        else if (ev.kind === "delta") { msg.content += ev.content; msg.reasoning += ev.reasoning; }
+        else if (ev.kind === "done") { msg.stats = ev; done(); }
+        else if (ev.kind === "error") { msg.error = ev.message; done(); }
+        this.schedule();
+      });
+    } catch (e) {
+      msg.error = errText(e);
+    }
+    done();
+    if (S.page === "chat") this.renderAll();
+    this.save();
+  },
+};
+chatPage.el.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  const c = chatPage.current(false);
+  switch (b.dataset.act) {
+    case "chat-new": S.chatActive = null; chatPage.current(true); chatPage.renderAll(); $("#chat-text").focus(); break;
+    case "chat-open": S.chatActive = Number(b.dataset.id); chatPage.renderAll(); break;
+    case "chat-delete":
+      if (S.chatBusy?.chat === c.id) await invoke("chat_stop", { id: S.chatBusy.id });
+      S.chats = S.chats.filter((x) => x !== c);
+      S.chatActive = S.chats[0]?.id ?? null;
+      chatPage.renderAll();
+      chatPage.save();
+      break;
+    case "copy-code": copy(b.closest(".md-code").querySelector("pre").textContent); break;
+    case "msg-copy": copy(splitThink(c.messages[Number(b.dataset.i)].content).answer); break;
+    case "msg-again":
+      if (S.chatBusy) return;
+      if (c.messages[c.messages.length - 1]?.role === "assistant") c.messages.pop();
+      chatPage.send(c, null);
+      break;
+  }
+});
+chatPage.el.addEventListener("change", (e) => {
+  const k = e.target.dataset.opt;
+  const c = chatPage.current(false);
+  if (!k || !c) return;
+  c[k] = e.target.value;
+  chatPage.save();
 });
 
 /* ---------- logs page ---------- */
@@ -678,39 +1041,142 @@ const prefsPage = {
   async show() {
     const p = (S.prefs = await invoke("prefs_get"));
     const row = (label, help, control) => `<div class="pref"><div><div>${label}</div><div class="help">${help}</div></div><div>${control}</div></div>`;
-    this.el.innerHTML = `<form class="card" id="prefs-form">
-      ${row("tachyon-cli", "The server binary. Empty: found next to this app, in a target/release build or on PATH.", `<input type="text" name="binary" style="width:100%" value="${esc(p.binary)}" placeholder="${esc(p.binary_resolved || "not found")}" spellcheck="false">`)}
-      ${row("Models folder", "Where downloads go; each model gets its own folder.", `<input type="text" name="models_dir" style="width:100%" value="${esc(p.models_dir)}" placeholder="${esc(p.models_dir_resolved)}" spellcheck="false">`)}
-      ${row("Hugging Face token", p.hf_token_source === "environment" ? "Found in HF_TOKEN or the Hugging Face CLI login." : "Needed for gated or private repos. Stored in this app's config file, readable only by you.", `<input type="password" name="hf_token" style="width:100%" placeholder="${p.hf_token_set ? "set" : "not set"}" autocomplete="off">`)}
-      ${row("Hugging Face endpoint", "A mirror, if you use one.", `<input type="text" name="hf_endpoint" style="width:100%" value="${esc(p.hf_endpoint)}" placeholder="https://huggingface.co" spellcheck="false">`)}
-      ${row("Remote server", "Use a tachyon server on another machine, for example a Mac on your network. Empty: run it on this computer.", `<input type="text" name="remote_url" style="width:100%" value="${esc(p.remote_url)}" placeholder="this computer" spellcheck="false">`)}
-      ${row("Stop the server on quit", "Quitting the app stops a server it started.", `<label class="switch"><input type="checkbox" name="stop_on_quit" ${p.stop_on_quit ? "checked" : ""}><span></span></label>`)}
-      <div class="row" style="margin-top:16px"><span class="small faint mono selectable">${esc(p.config_path)}</span><span class="spacer"></span>
+    const sw = (name, on) => `<label class="switch"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><span></span></label>`;
+    const text = (name, value, ph, type = "text") => `<input type="${type}" name="${name}" style="width:100%" value="${esc(value)}" placeholder="${esc(ph)}" spellcheck="false" autocomplete="off">`;
+    const select = (name, value, opts) => `<select name="${name}">${opts.map(([v, l]) => `<option value="${v}" ${String(value) === String(v) ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+    this.el.innerHTML = `<form class="stack" id="prefs-form">
+      <div class="card"><h3>Server</h3>
+        ${row("tachyon-cli", "The server binary. Empty: found next to this app, in a target/release build or on PATH.", text("binary", p.binary, p.binary_resolved || "not found"))}
+        ${row("Start with Tachyon", "Starts the server when the app starts.", sw("start_server_on_launch", p.start_server_on_launch))}
+        ${row("Stop when idle", "Frees the model's memory after a stretch without requests. The chat and agent launches start it again.", select("idle_stop_min", p.idle_stop_min, [[0, "Never"], [15, "After 15 min"], [30, "After 30 min"], [60, "After 1 hour"], [120, "After 2 hours"], [240, "After 4 hours"]]))}
+        ${row("Memory guard", "Watches swap while the server runs: swap growing by gigabytes a minute comes before a stalled computer.", select("memory_guard", p.memory_guard, [["warn", "Warn me"], ["stop", "Warn and stop the server"], ["off", "Off"]]))}
+        ${row("Stop the server on quit", "Quitting the app stops a server it started.", sw("stop_on_quit", p.stop_on_quit))}
+      </div>
+      <div class="card"><h3>App</h3>
+        ${row("Open at login", "Starts in the menu bar with the window hidden.", `<label class="switch"><input type="checkbox" id="login" ${p.launch_at_login ? "checked" : ""}><span></span></label>`)}
+        ${row("Quick prompt shortcut", "Opens a small prompt over any app; Enter on the answer copies it. For example CmdOrCtrl+Shift+Space or Alt+Space. Empty turns it off.", text("quick_shortcut", p.quick_shortcut, "off"))}
+        ${row("Keep chats", "Saves chats in the app data folder. Off: they last until Tachyon quits.", sw("chat_save", p.chat_save))}
+      </div>
+      <div class="card"><h3>Models</h3>
+        ${row("Models folder", "Where downloads go; each model gets its own folder.", text("models_dir", p.models_dir, p.models_dir_resolved))}
+        ${row("Hugging Face token", p.hf_token_source === "environment" ? "Found in HF_TOKEN or the Hugging Face CLI login." : "Needed for gated or private repos. Stored in this app's config file, readable only by you.", text("hf_token", "", p.hf_token_set ? "set" : "not set", "password"))}
+        ${row("Hugging Face endpoint", "A mirror, if you use one.", text("hf_endpoint", p.hf_endpoint, "https://huggingface.co"))}
+      </div>
+      <div class="card"><h3>Remote server</h3>
+        ${row("Address", "Use a tachyon server on another computer, for example a Mac on your network. Empty: run it on this computer.", `<div class="row">${text("remote_url", p.remote_url, "this computer")}<button type="button" class="btn" data-act="find">Find</button></div>`)}
+        ${row("Token", "The token of a computer that shares its server from Tachyon.", `<div class="row">${text("remote_token", "", p.remote_token_set ? "set" : "not set", "password")}${p.remote_token_set ? `<button type="button" class="btn ghost" data-act="token-clear">Clear</button>` : ""}</div>`)}
+        <div id="found" class="stack"></div>
+      </div>
+      <div class="row"><span class="small faint mono selectable">${esc(p.config_path)}</span><span class="spacer"></span>
         <button type="button" class="btn ghost danger" data-act="quit">Quit Tachyon</button>
         <button class="btn primary">Save</button></div>
-    </form>`;
-    $("#prefs-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const f = e.target;
-      const token = f.hf_token.value;
-      await run(() => invoke("prefs_set", { prefs: {
-        binary: f.binary.value, models_dir: f.models_dir.value, hf_endpoint: f.hf_endpoint.value,
-        hf_token: token === "" ? null : token, remote_url: f.remote_url.value,
-        agent_cwd: S.prefs.agent_cwd, stop_on_quit: f.stop_on_quit.checked } }), "Saved.");
-      this.show();
-    });
-    $("[data-act=quit]", this.el).addEventListener("click", () => invoke("quit"));
+    </form>
+    <div class="card stack" id="share-card"></div>
+    <div class="card stack" id="update-card"></div>`;
+    this.share();
+    this.updates();
+  },
+  async share() {
+    let sh;
+    try { sh = await invoke("share_get"); } catch { return; }
+    S.share = sh;
+    const body = sh.remote ? `<div class="small muted">This app uses a remote server; sharing is for a server on this computer.</div>`
+      : !sh.on ? `<div class="small muted">Lets other computers on your network use this server, with a token as the API key. The server itself stays on loopback; Tachyon checks the token and passes requests on. Other Tachyon apps find it with Find.</div>`
+      : `<div class="share">
+          <div class="stack">
+            ${sh.error ? `<div class="small" style="color:var(--signal-err)">${esc(sh.error)}</div>` : ""}
+            <div class="small muted">Base URL</div>
+            <div class="row"><span class="mono selectable">${esc(sh.url || "no network address")}</span><button class="btn icon ghost" data-act="share-copy-url" title="Copy">${ICON.copy}</button></div>
+            <div class="small muted">API key</div>
+            <div class="row"><span class="mono selectable">${esc(sh.token.slice(0, 6))}...${esc(sh.token.slice(-4))}</span><button class="btn icon ghost" data-act="share-copy-token" title="Copy">${ICON.copy}</button><button class="btn ghost" data-act="share-new">New token</button></div>
+            <div class="row small muted">Port <input type="number" id="share-port" min="1024" max="65535" value="${sh.port}" style="width:90px"><button class="btn ghost" data-act="share-port">Apply</button></div>
+          </div>
+          ${sh.qr ? `<div class="qr" title="Base URL">${sh.qr}</div>` : ""}
+        </div>`;
+    morph($("#share-card"), `<div class="row"><h3>Share on the network</h3>${sh.running ? `<span class="chip ok">On</span>` : ""}<span class="spacer"></span>
+      <label class="switch"><input type="checkbox" id="share-on" ${sh.on ? "checked" : ""} ${sh.remote ? "disabled" : ""}><span></span></label></div>${body}`);
+  },
+  async updates(result) {
+    const p = S.prefs;
+    const u = result || S.snap?.update;
+    morph($("#update-card"), `<div class="row"><h3>Updates</h3><span class="spacer"></span>
+        ${p.releases ? `<label class="row small muted">Check daily <span class="switch"><input type="checkbox" id="update-daily" ${p.update_check ? "checked" : ""}><span></span></span></label>
+        <button class="btn" data-act="update-now">Check now</button>` : ""}</div>
+      <div class="small muted">${p.releases ? (u ? esc(u.message) : `Tachyon ${esc(S.snap?.version || "")}. Releases come from ${esc(p.releases)}.`) : "This build has no release channel."}</div>
+      ${u?.newer ? `${u.notes ? `<pre class="cmd selectable">${esc(u.notes)}</pre>` : ""}<div class="row"><span class="spacer"></span><button class="btn primary" data-act="update-open">Open the release page</button></div>` : ""}`);
+    this.updateResult = u;
   },
 };
+prefsPage.el.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const prefs = {
+    binary: f.binary.value, models_dir: f.models_dir.value, hf_endpoint: f.hf_endpoint.value, remote_url: f.remote_url.value,
+    stop_on_quit: f.stop_on_quit.checked, start_server_on_launch: f.start_server_on_launch.checked,
+    idle_stop_min: Number(f.idle_stop_min.value), memory_guard: f.memory_guard.value,
+    quick_shortcut: f.quick_shortcut.value, chat_save: f.chat_save.checked,
+  };
+  if (f.hf_token.value) prefs.hf_token = f.hf_token.value;
+  if (f.remote_token.value) prefs.remote_token = f.remote_token.value;
+  const ok = await run(() => invoke("prefs_set", { prefs }).then(() => true), "Saved.");
+  if (ok) prefsPage.show();
+});
+prefsPage.el.addEventListener("change", async (e) => {
+  const t = e.target;
+  if (t.id === "login") { await run(() => invoke("autostart_set", { on: t.checked })); return prefsPage.show(); }
+  if (t.id === "share-on") { await run(() => invoke("share_set", { on: t.checked, port: S.share.port, newToken: false })); return prefsPage.share(); }
+  if (t.id === "update-daily") { await run(() => invoke("prefs_set", { prefs: { update_check: t.checked } })); S.prefs.update_check = t.checked; }
+});
+prefsPage.el.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b || b.disabled) return;
+  const sh = S.share;
+  switch (b.dataset.act) {
+    case "quit": return invoke("quit");
+    case "token-clear": await run(() => invoke("prefs_set", { prefs: { remote_token: "" } }), "Cleared."); return prefsPage.show();
+    case "find": {
+      const box = $("#found");
+      box.innerHTML = `<div class="small muted">Looking for tachyon servers on the network...</div>`;
+      let found = [];
+      try { found = await invoke("share_discover"); } catch (err) { box.innerHTML = `<div class="small" style="color:var(--signal-err)">${esc(errText(err))}</div>`; return; }
+      prefsPage.found = found.filter((f) => !f.own);
+      box.innerHTML = prefsPage.found.map((f, i) => `<div class="row small"><b>${esc(f.name)}</b><span class="mono">${esc(f.url)}</span><span class="faint">${esc(f.model)}</span><span class="spacer"></span><button type="button" class="btn" data-act="use-found" data-i="${i}">Use</button></div>`).join("")
+        || `<div class="small muted">No shared tachyon servers found. On the other computer, turn on Share on the network in Tachyon's preferences.</div>`;
+      return;
+    }
+    case "use-found": {
+      const f = prefsPage.found[Number(b.dataset.i)];
+      $("#prefs-form").remote_url.value = f.url;
+      $("#prefs-form").remote_token.focus();
+      return toast("info", "Paste the other computer's token, then Save.");
+    }
+    case "share-copy-url": return copy(sh.url || "");
+    case "share-copy-token": return copy(sh.token);
+    case "share-new":
+      if (!(await ask({ title: "Make a new token?", body: "Clients that use the current token stop working until they get the new one.", ok: "New token" }))) return;
+      await run(() => invoke("share_set", { on: true, port: sh.port, newToken: true }), "New token made.");
+      return prefsPage.share();
+    case "share-port":
+      await run(() => invoke("share_set", { on: sh.on, port: Number($("#share-port").value), newToken: false }));
+      return prefsPage.share();
+    case "update-now": {
+      b.disabled = true;
+      const u = await run(() => invoke("update_check"));
+      return prefsPage.updates(u);
+    }
+    case "update-open": return run(() => invoke("open_url", { url: prefsPage.updateResult.url }));
+  }
+});
 
-const PAGES = { server: serverPage, models: modelsPage, settings: settingsPage, agents: agentsPage, logs: logsPage, prefs: prefsPage };
+const PAGES = { server: serverPage, chat: chatPage, models: modelsPage, settings: settingsPage, agents: agentsPage, logs: logsPage, prefs: prefsPage };
 
 document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && /^[1-5]$/.test(e.key)) {
-    go(["server", "models", "settings", "agents", "logs"][Number(e.key) - 1]);
+  if ((e.metaKey || e.ctrlKey) && /^[1-6]$/.test(e.key)) {
+    go(ORDER[Number(e.key) - 1]);
     e.preventDefault();
   }
 });
+window.__TAURI__.event.listen("go", (e) => { if (PAGES[e.payload]) go(e.payload); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 setInterval(() => { if (!document.hidden) tick(); }, 1000);
 go("server");

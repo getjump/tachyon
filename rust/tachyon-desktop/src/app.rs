@@ -1,7 +1,7 @@
 use crate::catalog::{self, Kind, Status};
 use crate::config::{self, Config, Profile, Store};
 use crate::server::{self, Phase, Server, Spawn};
-use crate::{agents, hf, settings, sys};
+use crate::{agents, connect, hf, settings, share, storage, sys, tern, update, watch};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +19,13 @@ pub struct App {
     path_env: OnceLock<String>,
     notices: Mutex<Vec<Notice>>,
     notice_seq: AtomicU64,
+    pub chats: Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>,
+    last_activity: Mutex<Instant>,
+    pub guard: Mutex<watch::Guard>,
+    pub history: Mutex<watch::History>,
+    pub share: Mutex<Option<share::Running>>,
+    pub share_error: Mutex<Option<String>>,
+    pub update: Mutex<Option<update::Update>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -43,6 +50,32 @@ impl App {
             path_env: OnceLock::new(),
             notices: Mutex::new(Vec::new()),
             notice_seq: AtomicU64::new(1),
+            chats: Mutex::new(Default::default()),
+            last_activity: Mutex::new(Instant::now()),
+            guard: Mutex::new(watch::Guard::new()),
+            history: Mutex::new(watch::History::new(360)),
+            share: Mutex::new(None),
+            share_error: Mutex::new(None),
+            update: Mutex::new(None),
+        }
+    }
+
+    /// Marks the server as in use now, for idle stop.
+    pub fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.last_activity.lock().unwrap().elapsed()
+    }
+
+    /// The key requests to the server carry: the share token of a remote
+    /// server, `local` otherwise.
+    pub fn api_key(&self, cfg: &Config) -> String {
+        if !remote_base(&cfg.remote_url).is_empty() && !cfg.remote_token.trim().is_empty() {
+            cfg.remote_token.trim().to_string()
+        } else {
+            "local".into()
         }
     }
 
@@ -109,6 +142,20 @@ pub fn remote_base(raw: &str) -> String {
     }
 }
 
+/// A notice in the window and, while the window is not in front, a system
+/// notification.
+pub fn alert(app: &AppHandle, level: &'static str, text: impl Into<String>, action: Option<&'static str>) {
+    let text = text.into();
+    app.state::<App>().notify(level, text.clone(), action);
+    let front = app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
+    if !front {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder().title("Tachyon").body(text).show();
+    }
+}
+
 fn safetensors_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .map(|rd| {
@@ -133,6 +180,11 @@ pub struct Snapshot {
     lock_present: bool,
     notices: Vec<Notice>,
     version: &'static str,
+    guard: watch::Level,
+    swap_growth: u64,
+    idle_left_s: Option<u64>,
+    share_url: Option<String>,
+    update: Option<update::Update>,
 }
 
 #[tauri::command]
@@ -141,6 +193,16 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
     let cli = state.cli(&cfg);
     let server = state.server.view();
     let system = state.probe.lock().unwrap().view(state.server.pid());
+    // One statement per lock: a guard taken inside the struct literal would
+    // live until the literal ends, and a second lock of the same mutex there
+    // would wait forever.
+    let (guard, swap_growth) = {
+        let g = state.guard.lock().unwrap();
+        (g.level, g.growth())
+    };
+    let share_url = state.share.lock().unwrap().as_ref().and_then(|r| share_url(r.port));
+    let update = state.update.lock().unwrap().clone().filter(|u| u.newer);
+    let notices = state.notices.lock().unwrap().clone();
     Ok(Snapshot {
         server,
         downloads: state.downloads.views(),
@@ -151,9 +213,19 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         profiles: cfg.profiles.keys().cloned().collect(),
         remote: remote_base(&cfg.remote_url),
         lock_present: server::lock_present() && !state.server.owns_process(),
-        notices: state.notices.lock().unwrap().clone(),
+        notices,
         version: env!("CARGO_PKG_VERSION"),
+        guard,
+        swap_growth,
+        idle_left_s: (cfg.idle_stop_min > 0 && state.server.owns_process() && state.server.phase() == Phase::Ready)
+            .then(|| (u64::from(cfg.idle_stop_min) * 60).saturating_sub(state.idle_for().as_secs())),
+        share_url,
+        update,
     })
+}
+
+fn share_url(port: u16) -> Option<String> {
+    share::lan_ip().map(|ip| format!("http://{ip}:{port}/v1"))
 }
 
 #[tauri::command]
@@ -312,7 +384,7 @@ pub async fn smoke_test(state: State<'_, App>) -> Res<Smoke> {
     let t0 = Instant::now();
     let resp = reqwest::Client::new()
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("local")
+        .bearer_auth(state.api_key(&cfg))
         .json(&body)
         .timeout(Duration::from_secs(300))
         .send()
@@ -343,10 +415,20 @@ pub struct Prefs {
     agent_cwd: String,
     stop_on_quit: bool,
     config_path: String,
+    memory_guard: String,
+    idle_stop_min: u32,
+    start_server_on_launch: bool,
+    launch_at_login: bool,
+    quick_shortcut: String,
+    chat_save: bool,
+    update_check: bool,
+    remote_token_set: bool,
+    releases: Option<String>,
 }
 
 #[tauri::command]
-pub async fn prefs_get(state: State<'_, App>) -> Res<Prefs> {
+pub async fn prefs_get(app: AppHandle, state: State<'_, App>) -> Res<Prefs> {
+    use tauri_plugin_autostart::ManagerExt;
     let cfg = state.store.get();
     let source = if !cfg.hf_token.trim().is_empty() {
         "app"
@@ -367,39 +449,88 @@ pub async fn prefs_get(state: State<'_, App>) -> Res<Prefs> {
         agent_cwd: cfg.agent_cwd.clone(),
         stop_on_quit: cfg.stop_on_quit,
         config_path: state.data_dir.display().to_string(),
+        memory_guard: cfg.memory_guard.clone(),
+        idle_stop_min: cfg.idle_stop_min,
+        start_server_on_launch: cfg.start_server_on_launch,
+        launch_at_login: app.autolaunch().is_enabled().unwrap_or(false),
+        quick_shortcut: cfg.quick_shortcut.clone(),
+        chat_save: cfg.chat_save,
+        update_check: cfg.update_check,
+        remote_token_set: !cfg.remote_token.trim().is_empty(),
+        releases: update::repo(),
     })
 }
 
-#[derive(Deserialize)]
+/// Preferences to change; a field left out keeps its value.
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct PrefsIn {
-    binary: String,
-    models_dir: String,
-    hf_endpoint: String,
+    binary: Option<String>,
+    models_dir: Option<String>,
+    hf_endpoint: Option<String>,
     hf_token: Option<String>,
-    remote_url: String,
-    agent_cwd: String,
-    stop_on_quit: bool,
+    remote_url: Option<String>,
+    remote_token: Option<String>,
+    agent_cwd: Option<String>,
+    stop_on_quit: Option<bool>,
+    memory_guard: Option<String>,
+    idle_stop_min: Option<u32>,
+    start_server_on_launch: Option<bool>,
+    quick_shortcut: Option<String>,
+    chat_save: Option<bool>,
+    update_check: Option<bool>,
 }
 
 #[tauri::command]
-pub async fn prefs_set(state: State<'_, App>, prefs: PrefsIn) -> Res<()> {
-    let remote = remote_base(&prefs.remote_url);
-    if !remote.is_empty() && state.server.owns_process() {
-        return Err("Stop the local server before switching to a remote one.".into());
-    }
-    state.store.update(|c| {
-        c.binary = prefs.binary.trim().into();
-        c.models_dir = prefs.models_dir.trim().into();
-        c.hf_endpoint = prefs.hf_endpoint.trim().into();
-        if let Some(t) = prefs.hf_token {
-            c.hf_token = t.trim().into();
+pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) -> Res<()> {
+    let before = state.store.get();
+    if let Some(r) = &prefs.remote_url {
+        if !remote_base(r).is_empty() && state.server.owns_process() {
+            return Err("Stop the local server before switching to a remote one.".into());
         }
-        c.remote_url = prefs.remote_url.trim().into();
-        c.agent_cwd = prefs.agent_cwd.trim().into();
-        c.stop_on_quit = prefs.stop_on_quit;
+    }
+    if let Some(g) = &prefs.memory_guard {
+        if !["warn", "stop", "off"].contains(&g.as_str()) {
+            return Err("The memory guard is warn, stop or off.".into());
+        }
+    }
+    if let Some(s) = &prefs.quick_shortcut {
+        if s.trim() != before.quick_shortcut {
+            crate::quick::register(&app, s.trim())?;
+        }
+    }
+    let trim = |s: Option<String>| s.map(|v| v.trim().to_string());
+    state.store.update(|c| {
+        if let Some(v) = trim(prefs.binary) { c.binary = v; }
+        if let Some(v) = trim(prefs.models_dir) { c.models_dir = v; }
+        if let Some(v) = trim(prefs.hf_endpoint) { c.hf_endpoint = v; }
+        if let Some(v) = trim(prefs.hf_token) { c.hf_token = v; }
+        if let Some(v) = trim(prefs.remote_url) { c.remote_url = v; }
+        if let Some(v) = trim(prefs.remote_token) { c.remote_token = v; }
+        if let Some(v) = trim(prefs.agent_cwd) { c.agent_cwd = v; }
+        if let Some(v) = prefs.stop_on_quit { c.stop_on_quit = v; }
+        if let Some(v) = prefs.memory_guard { c.memory_guard = v; }
+        if let Some(v) = prefs.idle_stop_min { c.idle_stop_min = v.min(24 * 60); }
+        if let Some(v) = prefs.start_server_on_launch { c.start_server_on_launch = v; }
+        if let Some(v) = trim(prefs.quick_shortcut) { c.quick_shortcut = v; }
+        if let Some(v) = prefs.chat_save { c.chat_save = v; }
+        if let Some(v) = prefs.update_check { c.update_check = v; }
     })?;
-    state.server.set_external(None);
+    if state.store.get().remote_url != before.remote_url {
+        state.server.set_external(None);
+    }
+    if !state.store.get().chat_save {
+        let _ = std::fs::remove_file(state.data_dir.join("chats.json"));
+    }
+    state.touch();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn autostart_set(app: AppHandle, on: bool) -> Res<()> {
+    use tauri_plugin_autostart::ManagerExt;
+    let l = app.autolaunch();
+    if on { l.enable() } else { l.disable() }.map_err(|e| format!("cannot change launch at login: {e}"))
 }
 
 #[tauri::command]
@@ -704,8 +835,16 @@ pub async fn model_forget(state: State<'_, App>, id: String) -> Res<()> {
     })
 }
 
+/// A server that answers at the local address but was not started by this
+/// app. Anything can listen there, so agents only go to it after the user
+/// confirms, and they never get the MCP token.
+fn foreign_server(state: &App, cfg: &Config) -> bool {
+    state.server.phase() == Phase::External && remote_base(&cfg.remote_url).is_empty()
+}
+
 fn agent_target(state: &App, cfg: &Config) -> agents::Target {
     let p = cfg.profile();
+    let foreign = foreign_server(state, cfg);
     let model_id = match state.server.phase() {
         Phase::Ready | Phase::Starting => state.server.view().model_id,
         _ => String::new(),
@@ -714,11 +853,12 @@ fn agent_target(state: &App, cfg: &Config) -> agents::Target {
         base: state.base_url(cfg),
         model_id: if model_id.is_empty() { settings::model_id(&p) } else { model_id },
         mcp: settings::switch_on(&p, "--mcp") || settings::switch_on(&p, "--mcp-control"),
-        mcp_token: settings::value(&p, "--mcp-token").map(String::from),
+        mcp_token: if foreign { None } else { settings::value(&p, "--mcp-token").map(String::from) },
         cli: state
             .cli(cfg)
             .map(|c| c.display().to_string())
             .unwrap_or_else(|| "tachyon-cli".into()),
+        key: state.api_key(cfg),
     }
 }
 
@@ -735,11 +875,29 @@ pub async fn agents_list(state: State<'_, App>) -> Res<Vec<agents::Agent>> {
     Ok(agent_list(&state))
 }
 
+#[derive(Serialize)]
+pub struct LaunchOutcome {
+    pub message: String,
+    /// Set when the server was not started by this app: the launch waits
+    /// for the user to confirm this text.
+    pub confirm: Option<String>,
+}
+
 /// Opens an agent in a terminal. A stopped local server is started first,
 /// and the terminal opens once it is ready.
-pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>) -> Res<String> {
+pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreign: bool) -> Res<LaunchOutcome> {
     let state = app.state::<App>();
     let cfg = state.store.get();
+    let done = |message: String| LaunchOutcome { message, confirm: None };
+    if foreign_server(&state, &cfg) && !trust_foreign {
+        return Ok(LaunchOutcome {
+            message: String::new(),
+            confirm: Some(format!(
+                "The server at {} was not started by Tachyon. The agent will send your prompts and code to it. Open the agent anyway?",
+                state.base_url(&cfg)
+            )),
+        });
+    }
     let agent = agent_list(&state)
         .into_iter()
         .find(|a| a.id == id)
@@ -766,7 +924,7 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>) -> Res<Strin
     match state.server.phase() {
         Phase::Ready | Phase::External => {
             agents::open_in_terminal(&scripts, id, &cwd, &launch, Some(&path))?;
-            Ok(format!("{} opened in a terminal.", agent.name))
+            Ok(done(format!("{} opened in a terminal.", agent.name)))
         }
         _ if remote => Err("The remote server does not answer.".into()),
         phase => {
@@ -798,14 +956,261 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>) -> Res<Strin
                     }
                 }
             });
-            Ok(format!("Starting the server; {} opens when the model is loaded.", agent.name))
+            Ok(done(format!("Starting the server; {} opens when the model is loaded.", agent.name)))
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct TernView {
+    #[serde(flatten)]
+    state: tern::State,
+    /// The `agents.custom` entries, for adding them by hand.
+    snippet: String,
+}
+
+fn tern_plan(state: &App) -> (Option<PathBuf>, Vec<serde_json::Value>, Vec<String>) {
+    let cfg = state.store.get();
+    let path = state.path_env();
+    let tools = tern::Tools { omp: sys::which("omp", &path), node: sys::which("node", &path) };
+    let dir = tern::dir();
+    let (want, missing) = match &dir {
+        Some(d) => tern::entries(d, &agent_target(state, &cfg), &state.data_dir.join("agents/omp"), &tools),
+        None => (vec![], vec![]),
+    };
+    (dir, want, missing)
+}
+
+#[tauri::command]
+pub async fn tern_state(state: State<'_, App>) -> Res<TernView> {
+    let (dir, want, missing) = tern_plan(&state);
+    let snippet = serde_json::to_string_pretty(&serde_json::json!({ "agents": { "custom": want } })).unwrap();
+    Ok(TernView { state: tern::state(dir.as_deref(), &want, missing), snippet })
+}
+
+/// Adds the tachyon agents to Tern's settings, or removes them.
+#[tauri::command]
+pub async fn tern_apply(state: State<'_, App>, remove: bool) -> Res<String> {
+    let (dir, want, _) = tern_plan(&state);
+    let dir = dir.ok_or("Tern's settings folder was not found. Open Tern once, then try again.")?;
+    if remove {
+        tern::apply(&dir, &[])?;
+        return Ok("Removed the tachyon agents from Tern.".into());
+    }
+    if want.is_empty() {
+        return Err("Nothing to add: neither omp nor Tern's Claude Code adapter was found.".into());
+    }
+    let cfg = state.store.get();
+    agents::omp_profile(&state.data_dir.join("agents/omp"), &agent_target(&state, &cfg))
+        .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+    tern::apply(&dir, &want)?;
+    let names: Vec<&str> = want.iter().filter_map(|a| a["name"].as_str()).collect();
+    Ok(format!("Added {} to Tern. Pick it in a new agent chat there.", names.join(" and ")))
+}
+
+#[tauri::command]
+pub async fn agent_launch(app: AppHandle, id: String, cwd: Option<String>, trust_foreign: Option<bool>) -> Res<LaunchOutcome> {
+    launch_agent(&app, &id, cwd, trust_foreign.unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn connect_list(state: State<'_, App>) -> Res<Vec<connect::Status>> {
+    let cfg = state.store.get();
+    let t = agent_target(&state, &cfg);
+    Ok(connect::AGENTS.iter().map(|id| connect::status(id, &config::home(), &t, cfg.connected.get(*id))).collect())
+}
+
+/// Makes an agent use this server by default (`on`), or puts its config back.
+#[tauri::command]
+pub async fn agent_connect(state: State<'_, App>, id: String, on: bool) -> Res<String> {
+    let cfg = state.store.get();
+    if !connect::AGENTS.contains(&id.as_str()) {
+        return Err("This agent cannot be connected permanently.".into());
+    }
+    if on && foreign_server(&state, &cfg) {
+        return Err("The running server was not started by Tachyon; start your own before making it the default.".into());
+    }
+    let home = config::home();
+    let record = cfg.connected.get(&id).cloned();
+    if on {
+        let rec = connect::connect(&id, &home, &agent_target(&state, &cfg), record.as_ref())?;
+        state.store.update(|c| c.connected.insert(id.clone(), rec))?;
+        Ok(format!("{} now uses tachyon by default. Disconnect puts its config back.", connect_name(&id)))
+    } else {
+        connect::disconnect(&id, &home, record.as_ref())?;
+        state.store.update(|c| c.connected.remove(&id))?;
+        Ok(format!("{} is back on its own settings.", connect_name(&id)))
+    }
+}
+
+fn connect_name(id: &str) -> &'static str {
+    match id {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        _ => "OpenCode",
+    }
+}
+
+#[tauri::command]
+pub async fn storage_get(state: State<'_, App>) -> Res<storage::Storage> {
+    Ok(storage::scan(&state.store.get(), &state.data_dir))
+}
+
+#[tauri::command]
+pub async fn prefix_clear(state: State<'_, App>) -> Res<String> {
+    if !matches!(state.server.phase(), Phase::Stopped | Phase::Failed) {
+        return Err("Stop the server first: it reads and writes these snapshots.".into());
+    }
+    let freed = storage::clear_prefix(&storage::prefix_dir(&state.store.get()))?;
+    Ok(format!("Freed {}.", hf::gb(freed)))
+}
+
+#[tauri::command]
+pub async fn hub_search(state: State<'_, App>, query: String) -> Res<Vec<hf::Found>> {
+    let cfg = state.store.get();
+    let q = query.trim();
+    hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token()).search(if q.is_empty() { "Qwen4" } else { q }, 20).await
+}
+
+#[derive(Serialize)]
+pub struct Probe {
+    repo: String,
+    architectures: Vec<String>,
+    supported: bool,
+    /// Quantization bits and group size from config.json; the fast kernels
+    /// cover 4-bit, group 64.
+    bits: Option<u64>,
+    group_size: Option<u64>,
+    bytes: u64,
+    fit: &'static str,
+    mem_total: u64,
+    added: bool,
+}
+
+/// Size and architecture of a repo, and whether it fits this computer.
+#[tauri::command]
+pub async fn hub_probe(state: State<'_, App>, repo: String) -> Res<Probe> {
+    let cfg = state.store.get();
+    let hub = hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token());
+    let (files, conf) = tokio::join!(hub.list(&repo, "main"), hub.config(&repo, "main"));
+    let bytes: u64 = files?.iter().filter(|f| f.path.ends_with(".safetensors")).map(|f| f.size).sum();
+    let conf = conf.ok();
+    let quant = conf.as_ref().map(|c| &c["quantization"]);
+    let bits = quant.and_then(|q| q["bits"].as_u64());
+    let group_size = quant.and_then(|q| q["group_size"].as_u64());
+    let architectures: Vec<String> = conf
+        .and_then(|c| c["architectures"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let mem_total = state.probe.lock().unwrap().view(None).mem_total;
+    Ok(Probe {
+        supported: catalog::supported_architecture(&architectures),
+        bits,
+        group_size,
+        fit: catalog::fit(bytes, mem_total),
+        added: catalog::all(&cfg).iter().any(|e| e.repo == repo),
+        repo,
+        architectures,
+        bytes,
+        mem_total,
+    })
+}
+
+#[derive(Serialize)]
+pub struct ShareView {
+    on: bool,
+    running: bool,
+    port: u16,
+    token: String,
+    url: Option<String>,
+    qr: String,
+    error: Option<String>,
+    remote: bool,
+}
+
+#[tauri::command]
+pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
+    let cfg = state.store.get();
+    let url = share_url(cfg.share_port);
+    let running = state.share.lock().unwrap().is_some();
+    let error = state.share_error.lock().unwrap().clone();
+    Ok(ShareView {
+        on: cfg.share,
+        running,
+        port: cfg.share_port,
+        token: cfg.share_token.clone(),
+        qr: url.as_deref().filter(|_| cfg.share).map(share::qr_svg).unwrap_or_default(),
+        url,
+        error,
+        remote: !remote_base(&cfg.remote_url).is_empty(),
+    })
+}
+
+#[tauri::command]
+pub async fn share_set(state: State<'_, App>, on: bool, port: u16, new_token: bool) -> Res<()> {
+    if port < 1024 {
+        return Err("Use a port from 1024 up.".into());
+    }
+    let cfg = state.store.get();
+    if on && settings::addr(&cfg.profile()).ends_with(&format!(":{port}")) {
+        return Err(format!("The server itself listens on port {port}; pick another one."));
+    }
+    state.store.update(|c| {
+        c.share = on;
+        c.share_port = port;
+        if new_token || c.share_token.is_empty() {
+            c.share_token = config::random_token();
+        }
+    })?;
+    reconcile_share(&state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn share_discover(state: State<'_, App>) -> Res<Vec<share::Found>> {
+    let own = state.share.lock().unwrap().as_ref().and_then(|r| r.announced().map(String::from));
+    tauri::async_runtime::spawn_blocking(move || share::discover(Duration::from_millis(2500), own.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Starts, restarts or stops sharing to match the preferences and the
+/// server's address.
+pub fn reconcile_share(state: &App) {
+    let cfg = state.store.get();
+    let p = cfg.profile();
+    let backend = server::connect_addr(&settings::addr(&p));
+    let model = settings::model_id(&p);
+    let want = (cfg.share && remote_base(&cfg.remote_url).is_empty() && !cfg.share_token.is_empty())
+        .then(|| format!("{}|{}|{}|{}", cfg.share_port, cfg.share_token, backend, model));
+    let mut cur = state.share.lock().unwrap();
+    if cur.as_ref().map(|r| &r.key) == want.as_ref() {
+        return;
+    }
+    if let Some(r) = cur.take() {
+        r.stop();
+    }
+    *state.share_error.lock().unwrap() = None;
+    if let Some(key) = want {
+        match share::start(key, cfg.share_port, cfg.share_token.clone(), backend, &model, true) {
+            Ok(r) => *cur = Some(r),
+            Err(e) => *state.share_error.lock().unwrap() = Some(e),
         }
     }
 }
 
 #[tauri::command]
-pub async fn agent_launch(app: AppHandle, id: String, cwd: Option<String>) -> Res<String> {
-    launch_agent(&app, &id, cwd)
+pub async fn update_check(state: State<'_, App>) -> Res<update::Update> {
+    let u = update::check().await;
+    *state.update.lock().unwrap() = Some(u.clone());
+    Ok(u)
+}
+
+#[tauri::command]
+pub async fn history_get(state: State<'_, App>) -> Res<Vec<watch::Sample>> {
+    Ok(state.history.lock().unwrap().all())
 }
 
 #[tauri::command]
@@ -844,6 +1249,8 @@ pub async fn poll(app: AppHandle) {
         .build()
         .expect("http client");
     let mut tick: u64 = 0;
+    let mut last_phase = Phase::Stopped;
+    let mut activity = watch::Activity::new();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         tick += 1;
@@ -853,13 +1260,63 @@ pub async fn poll(app: AppHandle) {
         }
         let cfg = state.store.get();
         let phase = state.server.phase();
+        if phase == Phase::Ready && last_phase != Phase::Ready {
+            state.touch();
+        }
+        last_phase = phase;
+        if tick % 2 == 0 {
+            watch_memory(&app, &state, &cfg, phase);
+        }
+        if tick % 2 == 1 && phase == Phase::Ready && state.server.owns_process() {
+            let v = state.server.view();
+            if activity.busy(v.pid, &v.metrics) {
+                state.touch();
+            }
+            let n = cfg.idle_stop_min;
+            if n > 0 && state.idle_for() >= Duration::from_secs(u64::from(n) * 60) {
+                state.server.stop();
+                alert(
+                    &app,
+                    "info",
+                    format!("Stopped the server after {n} min without requests; its memory is free again. The chat and agent launches start it again."),
+                    None,
+                );
+            }
+        }
+        if tick % 10 == 0 {
+            let v = state.server.view();
+            let sys = state.probe.lock().unwrap().view(v.pid);
+            let live = matches!(v.phase, Phase::Ready | Phase::External);
+            let tps = v.metrics.get("tachyon_itl_ms").copied().filter(|i| live && *i > 0.0).map(|i| 1000.0 / i);
+            state.history.lock().unwrap().push(watch::Sample {
+                t: watch::unix_now(),
+                tps,
+                rss: sys.server_rss,
+                swap: sys.swap_used,
+                used: sys.mem_total.saturating_sub(sys.mem_available),
+            });
+        }
+        if tick % 5 == 0 {
+            reconcile_share(&state);
+        }
+        if cfg.update_check && update::repo().is_some() && (tick == 20 || tick % 86_400 == 0) {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let u = update::check().await;
+                let prev = app.state::<App>().update.lock().unwrap().replace(u.clone());
+                if u.newer && prev.and_then(|p| p.latest) != u.latest {
+                    alert(&app, "info", u.message.clone(), Some("update"));
+                }
+            });
+        }
         let owned = state.server.owns_process();
         let base = if owned {
             state.server.view().base_url
         } else {
             state.base_url(&cfg)
         };
-        let get = |path: &str| http.get(format!("{base}{path}")).send();
+        let key = state.api_key(&cfg);
+        let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&key).send();
         match phase {
             Phase::Starting => {
                 let generation = state.server.generation();
@@ -889,6 +1346,45 @@ pub async fn poll(app: AppHandle) {
             }
             _ => {}
         }
+    }
+}
+
+fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
+    let live = matches!(phase, Phase::Starting | Phase::Ready | Phase::External);
+    if !live || cfg.memory_guard == "off" {
+        state.guard.lock().unwrap().reset();
+        return;
+    }
+    let sys = state.probe.lock().unwrap().view(None);
+    let (rose, grew) = {
+        let mut g = state.guard.lock().unwrap();
+        let rose = g.observe(Instant::now(), sys.swap_used, sys.mem_available, sys.mem_total);
+        (rose, hf::gb(g.growth()))
+    };
+    let owned = state.server.owns_process();
+    match rose {
+        Some(watch::Level::Critical) if cfg.memory_guard == "stop" && owned => {
+            state.server.stop();
+            alert(
+                app,
+                "error",
+                format!("Stopped the server: swap grew {grew} in a minute and the computer was about to stall. Set a memory budget in Settings before starting it again."),
+                None,
+            );
+        }
+        Some(watch::Level::Critical) => alert(
+            app,
+            "error",
+            format!("Swap grew {grew} in a minute. Stop the server or close other apps now, or the computer may stall."),
+            owned.then_some("stop-server"),
+        ),
+        Some(watch::Level::Warn) => alert(
+            app,
+            "warn",
+            format!("Swap grew {grew} in a minute while the server runs. Close other apps or set a memory budget."),
+            None,
+        ),
+        _ => {}
     }
 }
 

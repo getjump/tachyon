@@ -10,6 +10,9 @@ pub struct Target {
     pub mcp: bool,
     pub mcp_token: Option<String>,
     pub cli: String,
+    /// API key the server expects: `local` for this computer, the share
+    /// token for a server shared by another Tachyon app.
+    pub key: String,
 }
 
 impl Target {
@@ -73,8 +76,9 @@ pub fn command_line(l: &Launch) -> String {
 
 pub fn omp_profile(dir: &Path, t: &Target) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let auth = if t.key == "local" { "auth: none".to_string() } else { format!("apiKey: {}", t.key) };
     let models = format!(
-        "providers:\n  tachyon:\n    baseUrl: {v1}\n    api: openai-completions\n    auth: none\n    models:\n      - id: {id}\n        name: {id} (tachyon)\n        api: openai-completions\n        reasoning: true\n        input: [text]\n        supportsTools: true\n        cost:\n          input: 0\n          output: 0\n          cacheRead: 0\n          cacheWrite: 0\n        contextWindow: 32768\n        maxTokens: 8192\n",
+        "providers:\n  tachyon:\n    baseUrl: {v1}\n    api: openai-completions\n    {auth}\n    models:\n      - id: {id}\n        name: {id} (tachyon)\n        api: openai-completions\n        reasoning: true\n        input: [text]\n        supportsTools: true\n        cost:\n          input: 0\n          output: 0\n          cacheRead: 0\n          cacheWrite: 0\n        contextWindow: 32768\n        maxTokens: 8192\n",
         v1 = t.v1(),
         id = t.model_id
     );
@@ -99,7 +103,7 @@ pub fn opencode_config(t: &Target) -> serde_json::Value {
             "tachyon": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "tachyon",
-                "options": { "baseURL": t.v1(), "apiKey": "local" },
+                "options": { "baseURL": t.v1(), "apiKey": t.key },
                 "models": { t.model_id.clone(): { "name": t.model_id.clone() } }
             }
         },
@@ -113,6 +117,26 @@ pub fn opencode_config(t: &Target) -> serde_json::Value {
         cfg["mcp"] = serde_json::json!({ "tachyon": remote });
     }
     cfg
+}
+
+/// The environment Claude Code needs for this server. Launches also pass it
+/// with `--settings`, so an `env` block in the user's own settings cannot
+/// send the session elsewhere.
+pub fn claude_env(t: &Target) -> Vec<(String, serde_json::Value)> {
+    let id = &t.model_id;
+    [
+        ("ANTHROPIC_BASE_URL", t.base.as_str()),
+        ("ANTHROPIC_AUTH_TOKEN", t.key.as_str()),
+        ("ANTHROPIC_MODEL", id),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", id),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", id),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", id),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", id),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), serde_json::Value::from(v)))
+    .collect()
 }
 
 fn mcp_bridge_json(t: &Target) -> String {
@@ -140,8 +164,9 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
         "Environment",
         "bash",
         format!(
-            "export ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_AUTH_TOKEN=local\nexport ANTHROPIC_MODEL={id}\nexport ANTHROPIC_DEFAULT_OPUS_MODEL={id}\nexport ANTHROPIC_DEFAULT_SONNET_MODEL={id}\nexport ANTHROPIC_DEFAULT_HAIKU_MODEL={id}\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nunset ANTHROPIC_API_KEY\nclaude",
-            base = t.base
+            "export ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_AUTH_TOKEN={key}\nexport ANTHROPIC_MODEL={id}\nexport ANTHROPIC_DEFAULT_OPUS_MODEL={id}\nexport ANTHROPIC_DEFAULT_SONNET_MODEL={id}\nexport ANTHROPIC_DEFAULT_HAIKU_MODEL={id}\nexport CLAUDE_CODE_SUBAGENT_MODEL={id}\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nunset ANTHROPIC_API_KEY\nclaude",
+            base = t.base,
+            key = t.key
         ),
     )];
     if t.mcp {
@@ -158,19 +183,15 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
         note: "Every model tier points at the local model; nothing in ~/.claude changes.".into(),
         binary: Some("claude"),
         installed: found("claude"),
-        launch: Some(Launch {
-            program: "claude".into(),
-            args: vec![],
-            env: vec![
-                ("ANTHROPIC_BASE_URL".into(), t.base.clone()),
-                ("ANTHROPIC_AUTH_TOKEN".into(), "local".into()),
-                ("ANTHROPIC_MODEL".into(), id.clone()),
-                ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), id.clone()),
-                ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), id.clone()),
-                ("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), id.clone()),
-                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
-            ],
-            unset: vec!["ANTHROPIC_API_KEY".into()],
+        launch: Some({
+            let env = claude_env(t);
+            let settings = serde_json::json!({ "env": env.iter().cloned().collect::<serde_json::Map<String, serde_json::Value>>() });
+            Launch {
+                program: "claude".into(),
+                args: vec!["--settings".into(), settings.to_string()],
+                env: env.into_iter().map(|(k, v)| (k, v.as_str().unwrap_or("").to_string())).collect(),
+                unset: vec!["ANTHROPIC_API_KEY".into()],
+            }
         }),
         snippets: claude_snips,
     });
@@ -212,7 +233,7 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
     let codex_launch = Launch {
         program: "codex".into(),
         args: codex_args,
-        env: vec![("TACHYON_API_KEY".into(), "local".into())],
+        env: vec![("TACHYON_API_KEY".into(), t.key.clone())],
         unset: vec![],
     };
     codex_snips.insert(0, snip("One-off, no config change", "bash", command_line(&codex_launch)));
@@ -291,7 +312,7 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
             ],
             env: vec![
                 ("OPENAI_API_BASE".into(), t.v1()),
-                ("OPENAI_API_KEY".into(), "local".into()),
+                ("OPENAI_API_KEY".into(), t.key.clone()),
             ],
             unset: vec![],
         }),
@@ -299,8 +320,9 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
             "Environment",
             "bash",
             format!(
-                "export OPENAI_API_BASE={}\nexport OPENAI_API_KEY=local\naider --model openai/{id}",
-                t.v1()
+                "export OPENAI_API_BASE={}\nexport OPENAI_API_KEY={}\naider --model openai/{id}",
+                t.v1(),
+                t.key
             ),
         )],
     });
@@ -310,8 +332,9 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
             "Continue (config.yaml)",
             "yaml",
             format!(
-                "models:\n  - name: tachyon\n    provider: openai\n    model: {id}\n    apiBase: {}\n    apiKey: local",
-                t.v1()
+                "models:\n  - name: tachyon\n    provider: openai\n    model: {id}\n    apiBase: {}\n    apiKey: {}",
+                t.v1(),
+                t.key
             ),
         ),
         snip(
@@ -325,7 +348,7 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
         snip(
             "Cline, Roo, any OpenAI-compatible client",
             "text",
-            format!("Provider: OpenAI Compatible\nBase URL: {}\nAPI key: local\nModel: {id}", t.v1()),
+            format!("Provider: OpenAI Compatible\nBase URL: {}\nAPI key: {}\nModel: {id}", t.v1(), t.key),
         ),
     ];
     if t.mcp {
@@ -462,6 +485,7 @@ mod tests {
             mcp,
             mcp_token: mcp.then(|| "t0k".into()),
             cli: "/opt/tachyon-cli".into(),
+            key: "local".into(),
         }
     }
 
@@ -473,6 +497,9 @@ mod tests {
         let l = claude.launch.as_ref().unwrap();
         assert!(l.env.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:9000".into())));
         assert_eq!(l.unset, ["ANTHROPIC_API_KEY"]);
+        assert_eq!(l.args[0], "--settings");
+        let s: serde_json::Value = serde_json::from_str(&l.args[1]).unwrap();
+        assert_eq!(s["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "qwen4-35b");
         assert!(claude.snippets.iter().any(|s| s.text.contains("Bearer t0k")));
         let codex = agents.iter().find(|a| a.id == "codex").unwrap();
         assert!(!codex.installed);
