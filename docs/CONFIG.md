@@ -57,6 +57,8 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 | `TACHYON_ZAYA_DIR` | `~/.cache/zaya1.5-8b-diffusion` | checkpoint directory for tests and benches |
 | `TACHYON_ZAYA_BITS` | `8` | load precision: `16` (bf16), `8` or `4` (affine MLX quantization of linears, experts, embedding and head; 4 bits does not pass parity) |
 | `TACHYON_ZAYA_GROUP` | `64` | quantization group size |
+| `TACHYON_ZAYA_HEAD_BITS` | unset | LM head at `4`, `5`, `6` or `8` bits as its own copy (the embedding lookup keeps `TACHYON_ZAYA_BITS`); `6` and `5` stay within the 8-bit parity bounds (teacher-forced greedy 63/64 and 60/64), `4` at group 64 does not |
+| `TACHYON_ZAYA_EXPERT_BITS` | unset | experts at `4` or `8` bits independently of `TACHYON_ZAYA_BITS`; `4` stays within the 8-bit parity bounds with a larger worst top-64 logit difference (about 8 against 1.6) |
 | `TACHYON_ZAYA_COMPILE` | `1` | `0` runs each layer op by op instead of through `mx::compile` |
 | `TACHYON_ZAYA_LOOKAHEAD` | `1` | `0` reads each token before submitting the next decode step |
 | `TACHYON_ZAYA_FUSED` | `1` | `0` replaces the fused CCA, router and residual-norm kernels with MLX ops for 1-32 rows |

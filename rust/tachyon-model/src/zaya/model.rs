@@ -40,6 +40,11 @@ pub struct ZayaLoad {
     /// attention projections, the experts and the embedding/head affine at
     /// `group_size`; routers, convs and norms stay bf16.
     pub bits: Option<u8>,
+    /// Bits of the LM head when it differs from `bits` (`Some(4 | 5 | 6 |
+    /// 8)`); the embedding lookup keeps `bits`, so the head gets its own copy.
+    pub head_bits: Option<u8>,
+    /// Bits of the experts when they differ from `bits` (`Some(4 | 8)`).
+    pub expert_bits: Option<u8>,
     pub group_size: u8,
     /// Load `draft-heads.safetensors` (self-speculative decoding).
     pub draft_heads: bool,
@@ -52,6 +57,8 @@ impl Default for ZayaLoad {
     fn default() -> Self {
         Self {
             bits: None,
+            head_bits: None,
+            expert_bits: None,
             group_size: 64,
             draft_heads: false,
             compile: true,
@@ -79,12 +86,40 @@ impl ZayaLoad {
                 .map_err(|_| Error::InvalidConfig(format!("TACHYON_ZAYA_GROUP={v}")))?,
         };
         let compile = std::env::var("TACHYON_ZAYA_COMPILE").map_or(true, |v| v != "0");
+        let part_bits = |name: &str, allowed: &[u8]| -> R<Option<u8>> {
+            match std::env::var(name).ok().as_deref() {
+                None | Some("") => Ok(None),
+                Some(v) => match v.parse::<u8>() {
+                    Ok(b) if allowed.contains(&b) => Ok(Some(b)),
+                    _ => Err(Error::InvalidConfig(format!(
+                        "{name}={v}: expected one of {allowed:?}"
+                    ))),
+                },
+            }
+        };
         Ok(Self {
             bits,
+            head_bits: part_bits("TACHYON_ZAYA_HEAD_BITS", &[4, 5, 6, 8])?,
+            expert_bits: part_bits("TACHYON_ZAYA_EXPERT_BITS", &[4, 8])?,
             group_size,
             draft_heads: false,
             compile,
         })
+    }
+}
+
+impl ZayaLoad {
+    /// These options with every quantized weight at `bits`.
+    fn with_bits(&self, bits: Option<u8>) -> Self {
+        Self {
+            bits,
+            ..self.clone()
+        }
+    }
+
+    /// The options the experts are quantized with.
+    fn for_experts(&self) -> Self {
+        self.with_bits(self.expert_bits.or(self.bits))
     }
 }
 
@@ -939,8 +974,14 @@ impl Moe {
     fn load(l: &Loader, p: &str, cfg: &ZayaConfig, opts: &ZayaLoad) -> R<Self> {
         Ok(Self {
             router: Router::load(l, &format!("{p}.gate"), cfg)?,
-            gate_up: Experts::new(l.array(&format!("{p}.experts.gate_up_proj"))?, opts)?,
-            down: Experts::new(l.array(&format!("{p}.experts.down_proj"))?, opts)?,
+            gate_up: Experts::new(
+                l.array(&format!("{p}.experts.gate_up_proj"))?,
+                &opts.for_experts(),
+            )?,
+            down: Experts::new(
+                l.array(&format!("{p}.experts.down_proj"))?,
+                &opts.for_experts(),
+            )?,
             inter: cfg.moe_intermediate,
         })
     }
@@ -1258,6 +1299,9 @@ pub struct Model {
     /// Traced `silu(gate) * up` for the fused path (compile on).
     swiglu: Option<Compiled>,
     norm: MlxArray,
+    /// The LM head at `ZayaLoad::head_bits` when they differ from the
+    /// embedding's; `None`: the tied embedding is the head.
+    lm_head: Option<Linear>,
     pub draft: Option<DraftHeads>,
     pub opts: ZayaLoad,
 }
@@ -1283,6 +1327,13 @@ impl Model {
         let l = Loader::new(&store, &map);
 
         let embed = Embedding::new(l.array("model.embed_tokens.weight")?, opts)?;
+        let lm_head = match opts.head_bits {
+            Some(bits) if Some(bits) != opts.bits => Some(Linear::new(
+                l.array("model.embed_tokens.weight")?,
+                &opts.with_bits(Some(bits)),
+            )?),
+            _ => None,
+        };
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             // `Linear::new` / `Experts::new` realize each quantized weight
@@ -1325,6 +1376,7 @@ impl Model {
             in_scale: l.array("model.input_hidden_states_scale")?,
             norm: l.array("model.norm.weight")?,
             embed,
+            lm_head,
             layers,
             compiled,
             draft,
@@ -1435,7 +1487,7 @@ impl Model {
     /// Logits `[s, vocab]` (bf16) for every position of `ids`.
     pub fn forward(&self, cache: &mut Cache, ids: &[u32]) -> R<MlxArray> {
         let (h, _) = self.hidden(cache, ids)?;
-        self.embed.head(&h)
+        self.head(&h)
     }
 
     /// Logits `[1, vocab]` of the last position only.
@@ -1454,7 +1506,7 @@ impl Model {
         let s = h.shape()[0] as i32;
         let d = h.shape()[1] as i32;
         let last = h.slice(&[s - 1, 0], &[s, d], &[1, 1])?;
-        self.embed.head(&last)
+        self.head(&last)
     }
 
     /// Final hidden states `[rows, hidden]` of a mask canvas after the cache's
@@ -1504,7 +1556,10 @@ impl Model {
 
     /// The LM head over hidden states `[s, hidden]`.
     pub fn head(&self, h: &MlxArray) -> R<MlxArray> {
-        self.embed.head(h)
+        match &self.lm_head {
+            Some(head) => head.forward(h),
+            None => self.embed.head(h),
+        }
     }
 }
 
