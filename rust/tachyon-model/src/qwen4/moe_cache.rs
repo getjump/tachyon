@@ -1,19 +1,27 @@
 //! Hot-set expert cache for the routed (`switch_mlp`) experts.
 //!
 //! The 18.12 GB of routed experts is 92% of the Qwen4 checkpoint and cannot be
-//! resident under a small budget. This module keeps only an LRU set of expert
-//! *records* on the device and reads the rest from the checkpoint on demand.
-//! A record is one expert's gate, up and down packed weights (plus, in
-//! [`SideMode::Expert`], its scales/biases rows) with the quantized values
-//! unchanged, so a gather over the cached records feeds the same
-//! `mx.gather_qmm` the resident path uses.
+//! resident under a small budget. This module keeps a per-layer share of the
+//! experts on the device and reads the rest from the checkpoint on demand.
 //!
-//! The hit path is bit-identical by construction: each routed row is the same
-//! quantized matrix-vector product against the same packed expert, so only the
-//! *set* of matrices in the gather changes. [`gather_prepared`] runs the exact
-//! resident call over the union of experts a step routes to;
-//! [`ExpertCache::prepare`] maps the router's expert ids to that union's
-//! positions on the device.
+//! Each layer owns a slot arena: per projection one `[slots, out, packed]`
+//! array (weights, scales, biases) with the layout of the resident
+//! `[experts, out, packed]` tensors, so the same kernels read it with slot
+//! numbers in place of expert ids. A one-position step runs the fused decode
+//! kernels straight on the arena: the router's ids go through a device table
+//! (`expert -> slot`) and only a miss involves the host
+//! ([`ExpertCache::device_slots`], [`ExpertCache::step_slots`], and the
+//! verification loop in `Model::decode_fused`). A longer step (prefill,
+//! verify rows) stacks the union of its experts from the arena plus
+//! transient copies of the misses the policy does not keep
+//! ([`ExpertCache::prepare`]) and runs the resident path's gather over it.
+//! Either way each routed row is the same quantized product against the same
+//! packed expert, so the output is bit-identical to the resident path.
+//!
+//! The budget is split evenly over the layers ([`ExpertCache::quotas`]); it
+//! can change at any time ([`ExpertCache::set_budget`]). Inside a layer the
+//! replacement policy ([`Policy`], `TACHYON_MOE_POLICY`) is LFU with an
+//! exponentially decayed count by default, or LRU.
 //!
 //! Disk path ([`tachyon_io`]): one reader pool over the shards, opened with
 //! the page cache bypassed (a streamed expert is copied into a device buffer
@@ -32,11 +40,12 @@
 //! [`QuantLinear`]: super::weights::QuantLinear
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tachyon_core::{DType, Error};
 use tachyon_io::{CacheMode, Chunk, IoPool, IoStats, Priority, ReadFile, Segment, Ticket};
@@ -399,15 +408,448 @@ impl ExpertLayout {
     }
 }
 
-/// One resident expert: gate/up/down packed matrices. `bytes` counts device
-/// bytes the record owns: weights, plus scales/biases in expert side mode.
-struct Record {
-    projs: Vec<QuantLinear>,
-    bytes: usize,
-    last_used: u64,
-    /// Lookups that found or brought this record, saturating: the
-    /// per-layer eviction below keeps experts reused across tokens.
-    uses: u32,
+/// Free slot / non-resident expert in the slot maps.
+const NONE: u32 = u32::MAX;
+
+/// Default LFU half-life in positions (tokens) of the per-expert counts.
+pub const DEFAULT_HALF_LIFE: f32 = 512.0;
+
+/// Replacement policy inside one layer's arena (`TACHYON_MOE_POLICY`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Policy {
+    /// Evict the least recently routed expert.
+    Lru,
+    /// Evict the expert with the fewest routed rows, counts halved every
+    /// `half_life` positions (LFU with aging); ties go to the least recent.
+    /// A missed expert is admitted only over a colder resident one, so a
+    /// one-off expert of a long prefill does not push out the hot set.
+    Lfu { half_life: f32 },
+}
+
+impl Policy {
+    /// `TACHYON_MOE_POLICY=lru|lfu` (default lfu), `TACHYON_MOE_HALF_LIFE`
+    /// in positions (default [`DEFAULT_HALF_LIFE`]).
+    pub fn from_env() -> Self {
+        let half_life = std::env::var("TACHYON_MOE_HALF_LIFE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|h| *h > 0.0)
+            .unwrap_or(DEFAULT_HALF_LIFE);
+        match std::env::var("TACHYON_MOE_POLICY").as_deref() {
+            Ok("lru") => Self::Lru,
+            _ => Self::Lfu { half_life },
+        }
+    }
+}
+
+/// Whether one-position steps remap on the device without reading the router
+/// ids first (`TACHYON_MOE_SPECULATE=0|1|auto`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Speculate {
+    /// Every layer reads its ids before its experts run (40 syncs a token).
+    Off,
+    /// A layer speculates while its recent miss rate is below the threshold.
+    Auto,
+    /// Every layer with an arena speculates (tests, measurements).
+    On,
+}
+
+/// Default miss-rate bound under which a layer speculates
+/// (`TACHYON_MOE_SPEC_MISS`).
+pub const DEFAULT_SPEC_MISS: f32 = 0.2;
+
+/// One layer's slot arena: up to `cap` experts' gate/up/down matrices in the
+/// resident `[experts, out, packed]` layout, so the resident kernels read a
+/// slot where they read an expert id and get that expert's bits.
+struct Arena {
+    /// `[proj]`, each `[cap, out, ...]`.
+    mats: Vec<QuantLinear>,
+    cap: usize,
+}
+
+fn with_leading(n: usize, shape: &[usize]) -> Vec<usize> {
+    let mut s = Vec::with_capacity(shape.len() + 1);
+    s.push(n);
+    s.extend_from_slice(shape);
+    s
+}
+
+/// Replace `a` by `f(a)`, dropping the old handle so MLX may donate its
+/// buffer to the update (an in-place write) when nothing else holds it.
+fn update(a: &mut MlxArray, f: impl FnOnce(&MlxArray) -> R<MlxArray>) -> R<()> {
+    let next = f(a)?;
+    *a = next;
+    Ok(())
+}
+
+impl Arena {
+    fn zeros(layout: &ExpertLayout, layer: usize, cap: usize) -> R<Self> {
+        let mut mats = Vec::with_capacity(3);
+        for proj in PROJS {
+            let m = layout.meta(layer, proj)?;
+            let biases = match &m.biases {
+                Some((shape, dtype)) => Some(MlxArray::zeros(&with_leading(cap, shape), *dtype)?),
+                None => None,
+            };
+            mats.push(QuantLinear {
+                weight: MlxArray::zeros(&with_leading(cap, &m.weight_shape), m.weight_dtype)?,
+                scales: MlxArray::zeros(&with_leading(cap, &m.scales_shape), m.scales_dtype)?,
+                biases,
+                group_size: m.group_size,
+                bits: m.bits,
+                mode: m.mode.clone(),
+            });
+        }
+        Ok(Self { mats, cap })
+    }
+
+    /// Write one expert's `[out, packed]` matrices into `slot`.
+    fn write(&mut self, slot: usize, record: &[QuantLinear]) -> R<()> {
+        let at = slot as i32;
+        for (dst, src) in self.mats.iter_mut().zip(record) {
+            let w = with_expert_axis(&src.weight)?;
+            update(&mut dst.weight, |a| a.slice_update(&w, 0, at))?;
+            let s = with_expert_axis(&src.scales)?;
+            update(&mut dst.scales, |a| a.slice_update(&s, 0, at))?;
+            if let (Some(dst_b), Some(src_b)) = (dst.biases.as_mut(), src.biases.as_ref()) {
+                let b = with_expert_axis(src_b)?;
+                update(dst_b, |a| a.slice_update(&b, 0, at))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Materialize the arena, then wait up to `patience` until no command
+    /// still holds its buffers, so the next writes reuse them in place
+    /// instead of copying the arena. Returns whether they will.
+    fn settle(&self, patience: Duration) -> R<bool> {
+        let arrays: Vec<&MlxArray> = self
+            .mats
+            .iter()
+            .flat_map(|q| [Some(&q.weight), Some(&q.scales), q.biases.as_ref()])
+            .flatten()
+            .collect();
+        for a in &arrays {
+            a.eval()?;
+        }
+        let start = Instant::now();
+        loop {
+            let mut free = true;
+            for a in &arrays {
+                if !a.is_donatable()? {
+                    free = false;
+                    break;
+                }
+            }
+            if free {
+                return Ok(true);
+            }
+            if start.elapsed() >= patience {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+
+    /// Slot `slot` of projection `proj` as a `[1, out, ...]` union member.
+    fn member(&self, proj: usize, slot: usize) -> R<[Option<MlxArray>; 3]> {
+        let one = |a: &MlxArray| -> R<MlxArray> {
+            let s = a.shape();
+            let mut start = vec![0i32; s.len()];
+            let mut stop: Vec<i32> = s.iter().map(|&v| v as i32).collect();
+            start[0] = slot as i32;
+            stop[0] = slot as i32 + 1;
+            a.slice(&start, &stop, &vec![1; s.len()])
+        };
+        let q = &self.mats[proj];
+        Ok([
+            Some(one(&q.weight)?),
+            Some(one(&q.scales)?),
+            q.biases.as_ref().map(one).transpose()?,
+        ])
+    }
+
+    /// The arena with only `keep` (old slot numbers, in their new order) and
+    /// `cap` slots in all, the tail zero.
+    fn compact(&self, keep: &[usize], cap: usize) -> R<Self> {
+        let idx = super::weights::i32_array(
+            &[keep.len()],
+            &keep.iter().map(|&s| s as i32).collect::<Vec<_>>(),
+        )?;
+        let fit = |a: &MlxArray| -> R<MlxArray> {
+            let tail = a.shape()[1..].to_vec();
+            let dtype = dtype_from_name(&a.dtype());
+            let kept = if keep.is_empty() {
+                None
+            } else {
+                Some(a.take(&idx, 0)?)
+            };
+            let pad = if cap > keep.len() {
+                Some(MlxArray::zeros(&with_leading(cap - keep.len(), &tail), dtype)?)
+            } else {
+                None
+            };
+            match (kept, pad) {
+                (Some(k), Some(p)) => tachyon_mlx::concatenate(&[&k, &p], 0),
+                (Some(k), None) => Ok(k),
+                (None, Some(p)) => Ok(p),
+                (None, None) => MlxArray::zeros(&with_leading(0, &tail), dtype),
+            }
+        };
+        let mut mats = Vec::with_capacity(3);
+        for q in &self.mats {
+            mats.push(QuantLinear {
+                weight: fit(&q.weight)?,
+                scales: fit(&q.scales)?,
+                biases: q.biases.as_ref().map(fit).transpose()?,
+                group_size: q.group_size,
+                bits: q.bits,
+                mode: q.mode.clone(),
+            });
+        }
+        Ok(Self { mats, cap })
+    }
+}
+
+/// One layer's residency and policy state.
+struct LayerSlots {
+    arena: Option<Arena>,
+    /// Slots this layer may hold (its share of the budget).
+    quota: usize,
+    /// `[experts]`: slot of each resident expert, else [`NONE`].
+    slot_of: Vec<u32>,
+    /// `[cap]`: expert in each slot, else [`NONE`].
+    expert_of: Vec<u32>,
+    /// Device copy of `slot_of` (`u32 [experts]`, absent experts at slot 0);
+    /// `None` after any change.
+    table: Option<MlxArray>,
+    /// Decayed routed-row count per expert at `stamp`.
+    freq: Vec<f32>,
+    stamp: Vec<u64>,
+    /// Global tick of the last step that routed to the expert.
+    last_used: Vec<u64>,
+    /// Positions this layer has processed (the LFU clock).
+    clock: u64,
+    /// Exponential average of "this layer's step missed".
+    miss_rate: f32,
+}
+
+impl LayerSlots {
+    fn new(experts: usize) -> Self {
+        Self {
+            arena: None,
+            quota: 0,
+            slot_of: vec![NONE; experts],
+            expert_of: Vec::new(),
+            table: None,
+            freq: vec![0.0; experts],
+            stamp: vec![0; experts],
+            last_used: vec![0; experts],
+            clock: 0,
+            miss_rate: 1.0,
+        }
+    }
+
+    fn cap(&self) -> usize {
+        self.arena.as_ref().map_or(0, |a| a.cap)
+    }
+
+    fn resident(&self, expert: usize) -> bool {
+        self.slot_of.get(expert).is_some_and(|&s| s != NONE)
+    }
+
+    fn occupied(&self) -> usize {
+        self.expert_of.iter().filter(|&&e| e != NONE).count()
+    }
+
+    fn decayed(&self, expert: usize, half_life: f32) -> f32 {
+        let dt = self.clock.saturating_sub(self.stamp[expert]) as f32;
+        self.freq[expert] * (-dt / half_life).exp2()
+    }
+
+    /// Eviction order: smaller is colder.
+    fn key(&self, expert: usize, policy: Policy) -> (f32, u64) {
+        match policy {
+            Policy::Lru => (0.0, self.last_used[expert]),
+            Policy::Lfu { half_life } => (self.decayed(expert, half_life), self.last_used[expert]),
+        }
+    }
+
+    fn drop_slot(&mut self, slot: usize) {
+        if let Some(e) = self.expert_of.get_mut(slot) {
+            if *e != NONE {
+                self.slot_of[*e as usize] = NONE;
+                *e = NONE;
+                self.table = None;
+            }
+        }
+    }
+
+    fn place(&mut self, slot: usize, expert: usize) {
+        self.drop_slot(slot);
+        self.expert_of[slot] = expert as u32;
+        self.slot_of[expert] = slot as u32;
+        self.table = None;
+    }
+
+    fn reset(&mut self) {
+        let experts = self.slot_of.len();
+        let quota = self.quota;
+        *self = Self::new(experts);
+        self.quota = quota;
+    }
+
+    /// Count one step that routed `rows[e]` rows to each expert of `union`
+    /// over `positions` positions, at global step `tick`; returns the experts
+    /// that were not resident.
+    fn touch(&mut self, union: &[usize], rows: &[u32], positions: usize, tick: u64, policy: Policy) -> u64 {
+        self.clock += positions as u64;
+        let mut misses = 0u64;
+        for &e in union {
+            if !self.resident(e) {
+                misses += 1;
+            }
+            if let Policy::Lfu { half_life } = policy {
+                self.freq[e] = self.decayed(e, half_life) + rows[e] as f32;
+                self.stamp[e] = self.clock;
+            }
+            self.last_used[e] = tick;
+        }
+        self.miss_rate = 0.9 * self.miss_rate + 0.1 * f32::from(u8::from(misses > 0));
+        misses
+    }
+
+    /// Slots for the `missing` experts of `union` (sorted): free slots
+    /// first, then residents outside the union, coldest first; the hottest
+    /// missed experts claim slots first. Without `force` a resident gives
+    /// way only to a hotter expert; the experts left out are used once.
+    fn placement(&self, union: &[usize], missing: &[usize], force: bool, policy: Policy) -> Vec<(usize, usize)> {
+        let cap = self.expert_of.len();
+        let mut free: Vec<usize> = (0..cap).filter(|&slot| self.expert_of[slot] == NONE).collect();
+        free.reverse();
+        let mut victims: Vec<usize> = (0..cap)
+            .filter(|&slot| {
+                let e = self.expert_of[slot];
+                e != NONE && union.binary_search(&(e as usize)).is_err()
+            })
+            .collect();
+        victims.sort_by(|a, b| {
+            let ka = self.key(self.expert_of[*a] as usize, policy);
+            let kb = self.key(self.expert_of[*b] as usize, policy);
+            kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut order = missing.to_vec();
+        order.sort_by(|a, b| {
+            self.key(*b, policy)
+                .partial_cmp(&self.key(*a, policy))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut placed = Vec::new();
+        for &e in &order {
+            if let Some(slot) = free.pop() {
+                placed.push((e, slot));
+                continue;
+            }
+            let Some(&slot) = victims.last() else {
+                break;
+            };
+            if !force && self.key(self.expert_of[slot] as usize, policy) >= self.key(e, policy) {
+                break;
+            }
+            victims.pop();
+            placed.push((e, slot));
+        }
+        placed
+    }
+}
+
+/// Hit counts of a replacement policy replayed over a routing trace.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Replay {
+    /// Unique-expert lookups per layer step, as [`CacheStats`] counts them.
+    pub hits: u64,
+    pub misses: u64,
+    /// One-position layer steps, and those whose experts were all resident
+    /// (a speculative step that would not have rolled back).
+    pub decode_steps: u64,
+    pub decode_clean: u64,
+    pub decode_hits: u64,
+    pub decode_misses: u64,
+}
+
+impl Replay {
+    pub fn hit_rate(&self) -> f64 {
+        self.hits as f64 / (self.hits + self.misses).max(1) as f64
+    }
+
+    pub fn decode_hit_rate(&self) -> f64 {
+        self.decode_hits as f64 / (self.decode_hits + self.decode_misses).max(1) as f64
+    }
+
+    pub fn clean_rate(&self) -> f64 {
+        self.decode_clean as f64 / self.decode_steps.max(1) as f64
+    }
+}
+
+/// Replay a routing trace ([`TRACE_MAGIC`]) against `quota` slots per layer
+/// under `policy`, admitting as the cache did: a forced step makes every
+/// routed expert resident, any other only those the policy keeps.
+pub fn replay(trace: &[u8], experts: usize, quota: usize, policy: Policy) -> R<Replay> {
+    let bad = |what: &str| Error::InvalidConfig(format!("moe trace: {what}"));
+    let body = trace
+        .strip_prefix(TRACE_MAGIC.as_slice())
+        .ok_or_else(|| bad("bad magic"))?;
+    let word = |at: usize| -> R<u32> {
+        body.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(|| bad("truncated"))
+    };
+    let mut layers: Vec<LayerSlots> = Vec::new();
+    let mut out = Replay::default();
+    let mut rows = vec![0u32; experts];
+    let mut at = 0usize;
+    let mut tick = 0u64;
+    while at < body.len() {
+        let (layer, tagged, n) = (word(at)? as usize, word(at + 4)?, word(at + 8)? as usize);
+        let positions = (tagged & !TRACE_FORCED) as usize;
+        let forced = tagged & TRACE_FORCED != 0;
+        at += 12;
+        let ids = body.get(at..at + 2 * n).ok_or_else(|| bad("truncated ids"))?;
+        at += 2 * n;
+        while layers.len() <= layer {
+            let mut s = LayerSlots::new(experts);
+            s.expert_of = vec![NONE; quota];
+            layers.push(s);
+        }
+        rows.iter_mut().for_each(|r| *r = 0);
+        for id in ids.chunks_exact(2) {
+            let e = u16::from_le_bytes([id[0], id[1]]) as usize;
+            if e < experts {
+                rows[e] += 1;
+            }
+        }
+        let union: Vec<usize> = (0..experts).filter(|&e| rows[e] > 0).collect();
+        tick += 1;
+        let s = &mut layers[layer];
+        let misses = s.touch(&union, &rows, positions, tick, policy);
+        let hits = union.len() as u64 - misses;
+        out.hits += hits;
+        out.misses += misses;
+        if positions == 1 {
+            out.decode_steps += 1;
+            out.decode_clean += u64::from(misses == 0);
+            out.decode_hits += hits;
+            out.decode_misses += misses;
+        }
+        if misses > 0 {
+            let missing: Vec<usize> = union.iter().copied().filter(|&e| !s.resident(e)).collect();
+            let force = forced && union.len() <= quota;
+            for (e, slot) in s.placement(&union, &missing, force, policy) {
+                s.place(slot, e);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Counters the bench reports. `bytes_read` counts expert bytes brought from
@@ -436,6 +878,26 @@ pub struct CacheStats {
     pub used_unique: u64,
     /// Wall time `prepare` spent blocked on reads.
     pub stall_ns: u64,
+    /// One-position layer steps through the fused kernels: read the ids
+    /// first (`sync_steps`) or remapped on the device and verified after
+    /// (`spec_steps`); `spec_misses` speculative steps found a non-resident
+    /// expert and ran again, `spec_wasted` layers were rolled back for them.
+    pub sync_steps: u64,
+    pub spec_steps: u64,
+    pub spec_misses: u64,
+    pub spec_wasted: u64,
+    /// Speculative steps of layers holding every expert: nothing to verify.
+    pub certain_steps: u64,
+    /// Arena writes that could not reuse the arena's buffers (a command
+    /// still held them), so MLX copied the arena.
+    pub arena_copies: u64,
+    /// Layer steps through the union stack (prefill, verify rows, or a layer
+    /// whose arena cannot hold a full top-k).
+    pub union_steps: u64,
+    /// Missed experts written into an arena, and missed experts served from
+    /// a transient copy the policy did not keep.
+    pub admitted: u64,
+    pub transient: u64,
     pub io: IoStats,
 }
 
@@ -505,6 +967,15 @@ impl CacheStats {
             predicted_used: self.predicted_used - earlier.predicted_used,
             used_unique: self.used_unique - earlier.used_unique,
             stall_ns: self.stall_ns - earlier.stall_ns,
+            sync_steps: self.sync_steps - earlier.sync_steps,
+            spec_steps: self.spec_steps - earlier.spec_steps,
+            spec_misses: self.spec_misses - earlier.spec_misses,
+            spec_wasted: self.spec_wasted - earlier.spec_wasted,
+            certain_steps: self.certain_steps - earlier.certain_steps,
+            arena_copies: self.arena_copies - earlier.arena_copies,
+            union_steps: self.union_steps - earlier.union_steps,
+            admitted: self.admitted - earlier.admitted,
+            transient: self.transient - earlier.transient,
             io: IoStats {
                 reads: self.io.reads - earlier.io.reads,
                 bytes: self.io.bytes - earlier.io.bytes,
@@ -554,8 +1025,10 @@ pub struct Prepared {
     pub idx: MlxArray,
 }
 
-/// A bounded LRU of expert records. All access is single-threaded; the reader
-/// pool's workers only fill host buffers.
+/// The routed experts under a byte budget: per layer a slot arena on the
+/// device plus the policy state, the rest read from the checkpoint on demand.
+/// All access is single-threaded; the reader pool's workers only fill host
+/// buffers.
 pub struct ExpertCache {
     layout: ExpertLayout,
     pool: IoPool,
@@ -563,13 +1036,15 @@ pub struct ExpertCache {
     layers: usize,
     experts: usize,
     budget: usize,
-    used: usize,
-    entries: HashMap<(usize, usize), Record>,
-    lru: VecDeque<(u64, (usize, usize))>,
+    slots: Vec<LayerSlots>,
+    policy: Policy,
+    speculate: Speculate,
+    /// One-position steps read the arena through the fused kernels
+    /// (`TACHYON_MOE_FUSED=0` keeps them on the union stack).
+    fused: bool,
+    spec_miss: f32,
+    spec_lag: usize,
     tick: u64,
-    /// `[layer]`: size of the layer's last routed union; their sum is one
-    /// step's working set (see [`ExpertCache::evict_for`]).
-    last_union: Vec<usize>,
     stats: CacheStats,
     stats_io_base: IoStats,
     /// `[layer][proj]`: the layer's full scales/biases ([`SideMode::Layer`]).
@@ -579,7 +1054,20 @@ pub struct ExpertCache {
     lookahead: Option<Lookahead>,
     /// `Some(limit)`: fail closed when MLX active + cache exceeds it.
     guard: Option<usize>,
+    /// `TACHYON_MOE_TRACE=<file>`: every counted layer step's routed ids.
+    trace: Option<std::io::BufWriter<std::fs::File>>,
 }
+
+/// Magic of a routing trace: then per layer step `u32 layer, u32 positions,
+/// u32 n` and `n` expert ids as `u16`, little endian. [`TRACE_FORCED`] in
+/// `positions` marks a step that made every routed expert resident (a
+/// one-position step on the fused kernels).
+pub const TRACE_MAGIC: &[u8; 8] = b"TQMOETR1";
+pub const TRACE_FORCED: u32 = 1 << 31;
+
+/// How long an arena write waits for the commands reading the arena to
+/// release it before MLX copies the arena instead.
+const SETTLE: Duration = Duration::from_millis(5);
 
 impl ExpertCache {
     /// Cache budget in bytes from `TACHYON_MOE_CACHE_GB` (GB = 1e9), or
@@ -613,12 +1101,12 @@ impl ExpertCache {
         budget: usize,
     ) -> R<Self> {
         let layout = ExpertLayout::from_store(store, map, cfg)?;
-        Self::from_layout(layout, budget, SideMode::from_env().unwrap_or(SideMode::Layer))
+        Self::from_layout(layout, budget, SideMode::from_env().unwrap_or(SideMode::Expert))
     }
 
     /// `TACHYON_MOE_READ_THREADS` / `TACHYON_IO_THREADS` readers (default 8),
     /// `TACHYON_IO_DIRECT=0` for buffered reads, `TACHYON_MOE_PREFETCH_MB`
-    /// prefetch cap.
+    /// prefetch cap, plus the policy and speculation knobs.
     pub fn from_layout(layout: ExpertLayout, budget: usize, side_mode: SideMode) -> R<Self> {
         let threads = std::env::var("TACHYON_MOE_READ_THREADS")
             .ok()
@@ -632,18 +1120,47 @@ impl ExpertCache {
             .map_or(DEFAULT_PREFETCH_BYTES, |mb| mb << 20);
         let layers = layout.layers();
         let experts = layout.experts();
-        Ok(Self {
+        let speculate = match std::env::var("TACHYON_MOE_SPECULATE").as_deref() {
+            Ok("0") => Speculate::Off,
+            Ok("1") => Speculate::On,
+            _ => Speculate::Auto,
+        };
+        let spec_miss = std::env::var("TACHYON_MOE_SPEC_MISS")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(DEFAULT_SPEC_MISS);
+        let fused = std::env::var("TACHYON_MOE_FUSED").map_or(true, |v| v != "0");
+        let spec_lag = std::env::var("TACHYON_MOE_SPEC_LAG")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let trace = match std::env::var_os("TACHYON_MOE_TRACE") {
+            Some(path) => {
+                let mut f = std::io::BufWriter::new(
+                    std::fs::File::create(&path)
+                        .map_err(|e| io_error("TACHYON_MOE_TRACE", e))?,
+                );
+                f.write_all(TRACE_MAGIC)
+                    .map_err(|e| io_error("TACHYON_MOE_TRACE", e))?;
+                Some(f)
+            }
+            None => None,
+        };
+        let mut cache = Self {
             layout,
             pool,
             side_mode,
             layers,
             experts,
             budget,
-            used: 0,
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
+            slots: (0..layers).map(|_| LayerSlots::new(experts)).collect(),
+            policy: Policy::from_env(),
+            speculate,
+            fused,
+            spec_miss,
+            spec_lag,
             tick: 0,
-            last_union: vec![0; layers],
             stats: CacheStats::default(),
             stats_io_base: IoStats::default(),
             side: (0..layers).map(|_| vec![None, None, None]).collect(),
@@ -651,7 +1168,10 @@ impl ExpertCache {
             prefetch_cap,
             lookahead: None,
             guard: None,
-        })
+            trace,
+        };
+        cache.plan_quotas();
+        Ok(cache)
     }
 
     pub fn layout(&self) -> &ExpertLayout {
@@ -662,12 +1182,51 @@ impl ExpertCache {
         self.budget
     }
 
+    /// Device bytes the cache holds: allocated arena slots (full or not) plus
+    /// the resident layer sides.
     pub fn used_bytes(&self) -> usize {
-        self.used
+        let arenas: usize = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(l, s)| s.cap() * self.slot_bytes(l))
+            .sum();
+        arenas + self.side_bytes()
+    }
+
+    fn side_bytes(&self) -> usize {
+        self.side
+            .iter()
+            .flat_map(|l| l.iter().flatten())
+            .map(|s| s.bytes)
+            .sum()
+    }
+
+    /// Device bytes of one arena slot of `layer`: the expert's packed weights
+    /// and its scales/biases (the fused kernels index both by slot).
+    fn slot_bytes(&self, layer: usize) -> usize {
+        self.layout.record_bytes(layer, SideMode::Expert).unwrap_or(0)
     }
 
     pub fn side_mode(&self) -> SideMode {
         self.side_mode
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+    }
+
+    pub fn set_speculate(&mut self, speculate: Speculate) {
+        self.speculate = speculate;
+    }
+
+    /// Spec layers a step may run ahead of their verification.
+    pub fn spec_lag(&self) -> usize {
+        self.spec_lag
     }
 
     pub fn prefetch_cap(&self) -> usize {
@@ -678,28 +1237,41 @@ impl ExpertCache {
         self.pool.threads()
     }
 
-    /// Change the side mode; drops every record (they are shaped by it).
+    /// Slots per layer the current budget gives.
+    pub fn quotas(&self) -> Vec<usize> {
+        self.slots.iter().map(|s| s.quota).collect()
+    }
+
+    /// Change the side mode; drops every resident expert (slots are filled
+    /// from the sides).
     pub fn set_side_mode(&mut self, mode: SideMode) {
         if mode != self.side_mode {
             self.clear();
             self.side_mode = mode;
+            self.plan_quotas();
         }
     }
 
-    /// New budget; records are evicted until it holds.
+    /// New budget, at any time (nice mode shrinks it under pressure): the
+    /// per-layer quotas are recomputed, arenas over their quota keep their
+    /// hottest experts and are compacted one layer at a time (the transient
+    /// is one layer's arena), arenas under it grow at their next miss.
     pub fn set_budget(&mut self, budget: usize) -> R<()> {
         self.budget = budget;
-        while self.used > self.budget {
-            if self.evict_one().is_err() {
-                // Only layer sides remain: drop them too.
-                self.drop_sides();
-                break;
+        if self.side_mode == SideMode::Layer && self.layout.total_side_bytes()? as usize > budget {
+            self.drop_sides();
+        }
+        self.plan_quotas();
+        for layer in 0..self.layers {
+            if self.slots[layer].cap() > self.slots[layer].quota {
+                self.resize(layer, self.slots[layer].quota)?;
             }
         }
-        if self.used > self.budget {
+        if self.used_bytes() > self.budget {
             return Err(Error::InvalidConfig(format!(
                 "expert cache: {} bytes still resident over a {} byte budget",
-                self.used, self.budget
+                self.used_bytes(),
+                self.budget
             )));
         }
         Ok(())
@@ -751,13 +1323,13 @@ impl ExpertCache {
         self.layout.meta(layer, proj)?.placeholder()
     }
 
-    /// Drop every resident record and pending prefetch (the budget stays).
-    /// Used to measure a cold pass after a warm-up.
+    /// Drop every resident expert, arena, policy count and pending prefetch
+    /// (the budget stays). Used to measure a cold pass after a warm-up.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.lru.clear();
+        for s in &mut self.slots {
+            s.reset();
+        }
         self.drop_sides();
-        self.used = 0;
         self.pool.cancel_low();
         for b in self.prefetch.drain(..) {
             let _ = b.ticket.wait();
@@ -770,9 +1342,7 @@ impl ExpertCache {
     fn drop_sides(&mut self) {
         for layer in &mut self.side {
             for slot in layer.iter_mut() {
-                if let Some(s) = slot.take() {
-                    self.used = self.used.saturating_sub(s.bytes);
-                }
+                slot.take();
             }
         }
     }
@@ -786,8 +1356,8 @@ impl ExpertCache {
         let io = self.pool.stats();
         let base = self.stats_io_base;
         CacheStats {
-            resident: self.entries.len(),
-            used_bytes: self.used,
+            resident: self.slots.iter().map(LayerSlots::occupied).sum(),
+            used_bytes: self.used_bytes(),
             budget_bytes: self.budget,
             io: IoStats {
                 reads: io.reads - base.reads,
@@ -799,10 +1369,176 @@ impl ExpertCache {
         }
     }
 
+    /// Split the slots the budget pays for evenly over the layers (each layer
+    /// is one cyclic step of the token loop, so a layer starved of slots
+    /// misses every token whatever the others hold).
+    fn plan_quotas(&mut self) {
+        let pinned = match self.side_mode {
+            SideMode::Layer => self.layout.total_side_bytes().unwrap_or(0) as usize,
+            SideMode::Expert => 0,
+        };
+        let slot = self.layout.max_record_bytes(SideMode::Expert).unwrap_or(1).max(1);
+        let total = self.budget.saturating_sub(pinned) / slot;
+        let layers = self.layers.max(1);
+        let (base, rem) = (total / layers, total % layers);
+        for (l, s) in self.slots.iter_mut().enumerate() {
+            s.quota = (base + usize::from(l < rem)).min(self.experts);
+        }
+    }
+
+    /// Whether every layer can serve a one-position step from its arena: the
+    /// fused kernels read all routed experts from one buffer, so each layer's
+    /// quota must hold a full top-k.
+    pub fn fused_ready(&self, top_k: usize) -> bool {
+        self.fused && self.slots.iter().all(|s| s.quota >= top_k)
+    }
+
+    /// Whether `layer`'s next one-position step should remap on the device
+    /// without reading the ids first.
+    pub fn speculate(&self, layer: usize) -> bool {
+        let Some(s) = self.slots.get(layer) else {
+            return false;
+        };
+        if s.arena.is_none() {
+            return false;
+        }
+        match self.speculate {
+            Speculate::Off => false,
+            Speculate::On => true,
+            Speculate::Auto => s.miss_rate < self.spec_miss,
+        }
+    }
+
+    /// Whether a speculative step of `layer` cannot miss: the layer holds
+    /// every expert, so the step needs no verification. Tracing reads every
+    /// step's ids, so nothing is certain while a trace is written.
+    pub fn certain(&self, layer: usize) -> bool {
+        self.trace.is_none()
+            && self
+                .slots
+                .get(layer)
+                .is_some_and(|s| s.arena.is_some() && s.occupied() == self.experts)
+    }
+
+    /// Count a step of a [`Self::certain`] layer, whose ids are not read:
+    /// `top_k` hits. The policy state of a full layer does not matter until
+    /// it evicts, so it is left as is.
+    pub fn note_certain(&mut self, layer: usize, top_k: usize) {
+        self.stats.certain_steps += 1;
+        self.stats.rows += top_k as u64;
+        self.stats.hits += top_k as u64;
+        let s = &mut self.slots[layer];
+        s.clock += 1;
+        s.miss_rate *= 0.9;
+    }
+
+    /// The arena matrices `[gate, up, down]` of `layer` for the fused kernels.
+    pub(crate) fn arena(&self, layer: usize) -> R<Vec<QuantLinear>> {
+        let arena = self.slots[layer]
+            .arena
+            .as_ref()
+            .ok_or_else(|| Error::InvalidConfig(format!("expert cache: layer {layer} has no arena")))?;
+        arena
+            .mats
+            .iter()
+            .map(|q| {
+                Ok(QuantLinear {
+                    weight: q.weight.try_clone()?,
+                    scales: q.scales.try_clone()?,
+                    biases: q.biases.as_ref().map(MlxArray::try_clone).transpose()?,
+                    group_size: q.group_size,
+                    bits: q.bits,
+                    mode: q.mode.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// `ids` (router output, any 32-bit integer dtype) remapped to slots on
+    /// the device through `layer`'s table; experts not resident map to slot
+    /// 0, so the step must be verified ([`Self::verify_step`]).
+    pub fn device_slots(&mut self, layer: usize, idx: &MlxArray) -> R<MlxArray> {
+        self.ensure_arena(layer)?;
+        let s = &mut self.slots[layer];
+        if s.table.is_none() {
+            let table: Vec<u8> = s
+                .slot_of
+                .iter()
+                .flat_map(|&v| (if v == NONE { 0 } else { v }).to_le_bytes())
+                .collect();
+            s.table = Some(MlxArray::from_bytes(&[self.experts], DType::U32, &table)?);
+        }
+        let table = s.table.as_ref().expect("built");
+        table.take(idx, 0)
+    }
+
+    /// Whether every expert of a speculative step of `layer` was resident.
+    /// If so the step is counted (stats, policy, trace) unless `counted`
+    /// (a rerun after [`Self::fill`] counted it already).
+    pub fn verify_step(&mut self, layer: usize, ids: &[i32], counted: bool) -> bool {
+        let s = &self.slots[layer];
+        let ok = ids
+            .iter()
+            .all(|&e| e >= 0 && (e as usize) < self.experts && s.resident(e as usize));
+        if ok && !counted {
+            let positions = 1;
+            let union = self.count_step(layer, ids, positions, true);
+            debug_assert!(union.iter().all(|&e| self.slots[layer].resident(e)));
+            self.stats.spec_steps += 1;
+        }
+        ok
+    }
+
+    /// After a failed verification: count the step and make every routed
+    /// expert of `ids` resident, so the rerun hits.
+    pub fn fill(&mut self, layer: usize, ids: &[i32]) -> R<()> {
+        self.check_guard(layer)?;
+        self.stats.spec_misses += 1;
+        let union = self.count_step(layer, ids, 1, true);
+        self.ensure_side(layer)?;
+        let transient = self.admit(layer, &union, true)?;
+        debug_assert!(transient.is_empty());
+        Ok(())
+    }
+
+    pub fn note_rollback(&mut self, layers: usize) {
+        self.stats.spec_wasted += layers as u64;
+    }
+
+    /// One-position step of `layer` that reads its ids first: count it, make
+    /// every routed expert resident (prefetched, then read), and return the
+    /// slots of `idx` (`u32`, `idx`'s shape) for the fused kernels. `x` is
+    /// the MoE input, for the router lookahead.
+    pub fn step_slots(&mut self, layer: usize, idx: &MlxArray, x: Option<&MlxArray>) -> R<MlxArray> {
+        self.check_guard(layer)?;
+        let shape = idx.shape();
+        let (ids, guess, target) = self.read_ids(layer, idx, x)?;
+        self.stats.sync_steps += 1;
+        let positions = (ids.len() / shape.last().copied().unwrap_or(1).max(1)).max(1);
+        let union = self.count_step(layer, &ids, positions, true);
+        if let Some(target) = target {
+            self.hint(target, &guess)?;
+        }
+        self.ensure_side(layer)?;
+        let transient = self.admit(layer, &union, true)?;
+        debug_assert!(transient.is_empty());
+        let s = &self.slots[layer];
+        let slots: Vec<u8> = ids
+            .iter()
+            .flat_map(|&e| {
+                let slot = usize::try_from(e).ok().and_then(|e| s.slot_of.get(e)).copied();
+                slot.filter(|&v| v != NONE).unwrap_or(0).to_le_bytes()
+            })
+            .collect();
+        MlxArray::from_bytes(&shape, DType::U32, &slots)
+    }
+
     /// The union of experts `idx` names, as cache positions, plus the device
     /// map from expert id to position, and the stacked matrices. `x` is the
     /// MoE input of this layer; with a lookahead it predicts the experts of
     /// `layer + depth`, read in the background while this layer computes.
+    /// Resident experts come from the arena, missed ones are admitted where
+    /// the policy keeps them and otherwise used once from a transient copy.
     pub fn prepare(&mut self, layer: usize, idx: &MlxArray, x: Option<&MlxArray>) -> R<Prepared> {
         if layer >= self.layers {
             return Err(Error::InvalidConfig(format!(
@@ -811,42 +1547,22 @@ impl ExpertCache {
             )));
         }
         self.check_guard(layer)?;
+        let shape = idx.shape();
         let idtype = idx.astype(DType::I32)?;
-        let rows: usize = idx.shape().iter().product();
-        let predict = self.predict_array(layer, x)?;
-        // One host read for this layer's ids and the lookahead's guess.
-        let host = match &predict {
-            Some((_, pred)) => {
-                let a = idtype.reshape(&[rows as i64])?;
-                let pn: usize = pred.shape().iter().product();
-                let b = pred.astype(DType::I32)?.reshape(&[pn as i64])?;
-                tachyon_mlx::concatenate(&[&a, &b], 0)?.to_vec_i32()?
-            }
-            None => idtype.to_vec_i32()?,
-        };
-        let (ids, guess) = host.split_at(rows.min(host.len()));
-        self.stats.rows += rows as u64;
-        let mut union: Vec<usize> = ids
-            .iter()
-            .map(|&e| e as usize)
-            .filter(|&e| e < self.experts)
-            .collect();
-        union.sort_unstable();
-        union.dedup();
-        self.score_prediction(layer, &union);
-        if let Some((target, _)) = predict {
-            let mut guess: Vec<usize> = guess
-                .iter()
-                .map(|&e| e as usize)
-                .filter(|&e| e < self.experts)
-                .collect();
-            guess.sort_unstable();
-            guess.dedup();
+        let (ids, guess, target) = self.read_ids(layer, idx, x)?;
+        self.stats.union_steps += 1;
+        let top_k = shape.last().copied().unwrap_or(1).max(1);
+        let union = self.count_step(layer, &ids, (ids.len() / top_k).max(1), false);
+        if let Some(target) = target {
             self.hint(target, &guess)?;
         }
-
+        if union.is_empty() {
+            return Err(Error::InvalidConfig(
+                "expert cache: empty routed union".into(),
+            ));
+        }
         self.ensure_side(layer)?;
-        self.load_union(layer, &union)?;
+        let transient = self.admit(layer, &union, false)?;
 
         let mut positions = vec![0i32; self.experts];
         for (pos, &expert) in union.iter().enumerate() {
@@ -857,7 +1573,7 @@ impl ExpertCache {
 
         let mut projs = Vec::with_capacity(3);
         for proj in PROJS {
-            projs.push(self.stack(layer, &union, proj)?);
+            projs.push(self.stack(layer, &union, &transient, proj)?);
         }
         let down = projs.pop().expect("three projections");
         let up = projs.pop().expect("three projections");
@@ -870,13 +1586,279 @@ impl ExpertCache {
         })
     }
 
-    /// A synchronous warm-up (used by the bench to fill a layer).
+    /// A synchronous warm-up (used by the bench to fill a layer): admit
+    /// `experts` into `layer`'s arena, up to its quota.
     pub fn prefetch(&mut self, layer: usize, experts: &[usize]) -> R<()> {
         self.ensure_side(layer)?;
-        let mut union = experts.to_vec();
+        let mut union: Vec<usize> = experts
+            .iter()
+            .copied()
+            .filter(|&e| e < self.experts)
+            .collect();
         union.sort_unstable();
         union.dedup();
-        self.load_union(layer, &union)
+        let _ = self.admit(layer, &union, false)?;
+        Ok(())
+    }
+
+    /// Load every expert of each layer whose quota holds them all, so those
+    /// layers never miss and their steps need no verification
+    /// (`TACHYON_MOE_WARM=1` at load). Synchronous; returns the layers warmed.
+    pub fn warm(&mut self) -> R<usize> {
+        let all: Vec<usize> = (0..self.experts).collect();
+        let mut warmed = 0;
+        for layer in 0..self.layers {
+            if self.slots[layer].quota < self.experts {
+                continue;
+            }
+            for group in all.chunks(32) {
+                self.prefetch(layer, group)?;
+            }
+            warmed += 1;
+        }
+        Ok(warmed)
+    }
+
+    /// The host ids of `idx` and, with a lookahead, the predicted experts of
+    /// a later layer, in one read: `(ids, guess, target layer)`.
+    fn read_ids(
+        &mut self,
+        layer: usize,
+        idx: &MlxArray,
+        x: Option<&MlxArray>,
+    ) -> R<(Vec<i32>, Vec<usize>, Option<usize>)> {
+        let rows: usize = idx.shape().iter().product();
+        let idtype = idx.astype(DType::I32)?.reshape(&[rows as i64])?;
+        let predict = self.predict_array(layer, x)?;
+        let host = match &predict {
+            Some((_, pred)) => {
+                let pn: usize = pred.shape().iter().product();
+                let b = pred.astype(DType::I32)?.reshape(&[pn as i64])?;
+                tachyon_mlx::concatenate(&[&idtype, &b], 0)?.read_i32()?
+            }
+            None => idtype.read_i32()?,
+        };
+        let (ids, guess) = host.split_at(rows.min(host.len()));
+        let mut guess: Vec<usize> = guess
+            .iter()
+            .map(|&e| e as usize)
+            .filter(|&e| e < self.experts)
+            .collect();
+        guess.sort_unstable();
+        guess.dedup();
+        Ok((ids.to_vec(), guess, predict.map(|(t, _)| t)))
+    }
+
+    /// Count one layer step of routed `ids` covering `positions` positions:
+    /// rows, unique hits and misses, the policy's counts, the speculation
+    /// miss rate, the lookahead score and the trace. Returns the sorted union.
+    fn count_step(&mut self, layer: usize, ids: &[i32], positions: usize, forced: bool) -> Vec<usize> {
+        let mut rows = vec![0u32; self.experts];
+        for &e in ids {
+            if e >= 0 && (e as usize) < self.experts {
+                rows[e as usize] += 1;
+            }
+        }
+        let union: Vec<usize> = (0..self.experts).filter(|&e| rows[e] > 0).collect();
+        self.stats.rows += ids.len() as u64;
+        self.score_prediction(layer, &union);
+        self.tick += 1;
+        let misses = self.slots[layer].touch(&union, &rows, positions, self.tick, self.policy);
+        self.stats.hits += union.len() as u64 - misses;
+        self.stats.misses += misses;
+        if let Some(trace) = &mut self.trace {
+            let mut buf = Vec::with_capacity(12 + 2 * ids.len());
+            buf.extend_from_slice(&(layer as u32).to_le_bytes());
+            let flag = if forced { TRACE_FORCED } else { 0 };
+            buf.extend_from_slice(&((positions as u32 & !TRACE_FORCED) | flag).to_le_bytes());
+            buf.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+            for &e in ids {
+                buf.extend_from_slice(&(e.clamp(0, u16::MAX as i32) as u16).to_le_bytes());
+            }
+            if trace.write_all(&buf).is_err() {
+                self.trace = None;
+            }
+        }
+        union
+    }
+
+    /// Bring `layer`'s arena to its quota: allocate it, or grow it in place
+    /// of the old one (slots keep their numbers).
+    fn ensure_arena(&mut self, layer: usize) -> R<()> {
+        let quota = self.slots[layer].quota;
+        let cap = self.slots[layer].cap();
+        if quota == 0 || cap >= quota {
+            return Ok(());
+        }
+        let keep: Vec<usize> = (0..cap).collect();
+        let arena = match &self.slots[layer].arena {
+            Some(old) => old.compact(&keep, quota)?,
+            None => Arena::zeros(&self.layout, layer, quota)?,
+        };
+        let s = &mut self.slots[layer];
+        s.arena = Some(arena);
+        s.expert_of.resize(quota, NONE);
+        s.table = None;
+        Ok(())
+    }
+
+    /// Shrink `layer`'s arena to `cap` slots, keeping its hottest experts.
+    fn resize(&mut self, layer: usize, cap: usize) -> R<()> {
+        let policy = self.policy;
+        let s = &mut self.slots[layer];
+        let mut live: Vec<(usize, usize)> = s
+            .expert_of
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| e != NONE)
+            .map(|(slot, &e)| (slot, e as usize))
+            .collect();
+        live.sort_by(|a, b| {
+            s.key(b.1, policy)
+                .partial_cmp(&s.key(a.1, policy))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let evicted = live.len().saturating_sub(cap) as u64;
+        live.truncate(cap);
+        if cap == 0 {
+            let experts = s.slot_of.len();
+            s.arena = None;
+            s.expert_of.clear();
+            s.slot_of = vec![NONE; experts];
+            s.table = None;
+            self.stats.evictions += evicted;
+            return Ok(());
+        }
+        let keep: Vec<usize> = live.iter().map(|&(slot, _)| slot).collect();
+        let arena = match &s.arena {
+            Some(old) => old.compact(&keep, cap)?,
+            None => return Ok(()),
+        };
+        let experts = s.slot_of.len();
+        s.arena = Some(arena);
+        s.slot_of = vec![NONE; experts];
+        s.expert_of = vec![NONE; cap];
+        for (slot, &(_, e)) in live.iter().enumerate() {
+            s.slot_of[e] = slot as u32;
+            s.expert_of[slot] = e as u32;
+        }
+        s.table = None;
+        self.stats.evictions += evicted;
+        Ok(())
+    }
+
+    /// Make the missed experts of `union` (sorted, already counted) resident
+    /// where the policy keeps them; with `force` every one of them (the
+    /// fused kernels read all routed experts from the arena). Returns the
+    /// records of missed experts the arena did not take.
+    fn admit(
+        &mut self,
+        layer: usize,
+        union: &[usize],
+        force: bool,
+    ) -> R<HashMap<usize, Vec<QuantLinear>>> {
+        let missing: Vec<usize> = union
+            .iter()
+            .copied()
+            .filter(|&e| !self.slots[layer].resident(e))
+            .collect();
+        if missing.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.ensure_arena(layer)?;
+        let policy = self.policy;
+        let s = &self.slots[layer];
+        if force && s.cap() < union.len() {
+            return Err(Error::InvalidConfig(format!(
+                "expert cache: layer {layer} holds {} slots, a step routes to {} experts; \
+                 raise the budget",
+                s.cap(),
+                union.len()
+            )));
+        }
+        let placed = s.placement(union, &missing, force, policy);
+        if force && placed.len() < missing.len() {
+            return Err(Error::InvalidConfig(format!(
+                "expert cache: layer {layer} cannot place {} routed experts",
+                missing.len()
+            )));
+        }
+        let records = self.load(layer, &missing)?;
+        if !placed.is_empty() {
+            let arena = self.slots[layer].arena.as_ref().expect("ensured");
+            if !arena.settle(SETTLE)? {
+                self.stats.arena_copies += 1;
+            }
+        }
+        let mut transient = HashMap::new();
+        let target: HashMap<usize, usize> = placed.iter().copied().collect();
+        for (e, record) in records {
+            match target.get(&e) {
+                Some(&slot) => {
+                    let s = &mut self.slots[layer];
+                    if s.expert_of[slot] != NONE {
+                        self.stats.evictions += 1;
+                    }
+                    s.arena.as_mut().expect("ensured").write(slot, &record)?;
+                    s.place(slot, e);
+                    self.stats.admitted += 1;
+                }
+                None => {
+                    self.stats.transient += 1;
+                    transient.insert(e, record);
+                }
+            }
+        }
+        Ok(transient)
+    }
+
+    /// Records of `missing` experts of `layer`: prefetched bytes first, the
+    /// rest as high-priority reads in groups of the prefetch cap.
+    fn load(&mut self, layer: usize, missing: &[usize]) -> R<Vec<(usize, Vec<QuantLinear>)>> {
+        let t0 = Instant::now();
+        let mut sync = Vec::with_capacity(missing.len());
+        let mut staged = Vec::new();
+        for &expert in missing {
+            match self.take_prefetched(layer, expert)? {
+                Some(chunks) => staged.push((expert, chunks)),
+                None => sync.push(expert),
+            }
+        }
+        self.stats.stall_ns += t0.elapsed().as_nanos() as u64;
+        let record = self.layout.record_bytes(layer, self.side_mode)?;
+        self.retire_prefetch(layer);
+        let mut out = Vec::with_capacity(missing.len());
+        for (expert, chunks) in staged {
+            self.stats.prefetch_hits += 1;
+            self.stats.prefetch_bytes += record as u64;
+            self.stats.bytes_read += record as u64;
+            out.push((expert, self.record_from_chunks(layer, expert, &chunks)?));
+        }
+        // Synchronous misses in groups of at most the prefetch cap, so host
+        // read buffers stay within what the plan reserves for them even
+        // when a prefill chunk misses all 256 experts of a layer (400 MB).
+        let group = (self.prefetch_cap / record.max(1)).max(1);
+        for part in sync.chunks(group) {
+            let mut segs = Vec::new();
+            for &e in part {
+                segs.extend(self.layout.expert_segments(layer, e, self.side_mode)?);
+            }
+            let per = segs.len() / part.len();
+            let t1 = Instant::now();
+            let chunks = self
+                .pool
+                .read(&segs, Priority::High)
+                .map_err(|e| io_error("expert cache: read", e))?;
+            self.stats.stall_ns += t1.elapsed().as_nanos() as u64;
+            for (i, &expert) in part.iter().enumerate() {
+                self.stats.bytes_read += record as u64;
+                out.push((
+                    expert,
+                    self.record_from_chunks(layer, expert, &chunks[i * per..(i + 1) * per])?,
+                ));
+            }
+        }
+        Ok(out)
     }
 
     fn check_guard(&self, layer: usize) -> R<()> {
@@ -981,7 +1963,7 @@ impl ExpertCache {
             if room == 0 {
                 break;
             }
-            if self.entries.contains_key(&(layer, e)) || queued.contains(&e) {
+            if self.slots[layer].resident(e) || queued.contains(&e) {
                 continue;
             }
             experts.push(e);
@@ -1062,77 +2044,6 @@ impl ExpertCache {
         self.prefetch = keep;
     }
 
-    /// Count the hits and fill the misses for one layer's union: prefetched
-    /// bytes first, the rest as one high-priority batch.
-    fn load_union(&mut self, layer: usize, union: &[usize]) -> R<()> {
-        self.last_union[layer] = union.len();
-        let mut missing = Vec::new();
-        for &expert in union {
-            if self.touch(layer, expert) {
-                self.stats.hits += 1;
-            } else {
-                missing.push(expert);
-            }
-        }
-        self.stats.misses += missing.len() as u64;
-        let t0 = Instant::now();
-        let mut sync = Vec::with_capacity(missing.len());
-        let mut staged = Vec::new();
-        for &expert in &missing {
-            match self.take_prefetched(layer, expert)? {
-                Some(chunks) => staged.push((expert, chunks)),
-                None => sync.push(expert),
-            }
-        }
-        self.stats.stall_ns += t0.elapsed().as_nanos() as u64;
-        let record = self.layout.record_bytes(layer, self.side_mode)?;
-        self.retire_prefetch(layer);
-        for (expert, chunks) in staged {
-            self.stats.prefetch_hits += 1;
-            self.stats.prefetch_bytes += record as u64;
-            let projs = self.record_from_chunks(layer, expert, &chunks)?;
-            self.insert_record(layer, expert, projs, union)?;
-        }
-        // Synchronous misses in groups of at most the prefetch cap, so host
-        // read buffers stay within what the plan reserves for them even
-        // when a prefill chunk misses all 256 experts of a layer (400 MB).
-        let group = (self.prefetch_cap / record.max(1)).max(1);
-        for part in sync.chunks(group) {
-            let mut segs = Vec::new();
-            for &e in part {
-                segs.extend(self.layout.expert_segments(layer, e, self.side_mode)?);
-            }
-            let per = segs.len() / part.len();
-            let t1 = Instant::now();
-            let chunks = self
-                .pool
-                .read(&segs, Priority::High)
-                .map_err(|e| io_error("expert cache: read", e))?;
-            self.stats.stall_ns += t1.elapsed().as_nanos() as u64;
-            for (i, &expert) in part.iter().enumerate() {
-                let projs = self.record_from_chunks(layer, expert, &chunks[i * per..(i + 1) * per])?;
-                self.insert_record(layer, expert, projs, union)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Mark an already-resident record as used; `false` on a miss.
-    fn touch(&mut self, layer: usize, expert: usize) -> bool {
-        let key = (layer, expert);
-        if let Some(record) = self.entries.get_mut(&key) {
-            self.tick += 1;
-            let tick = self.tick;
-            record.last_used = tick;
-            record.uses = record.uses.saturating_add(1);
-            self.lru.push_back((tick, key));
-            self.compact_lru();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Read and admit this layer's full scales/biases stacks once
     /// ([`SideMode::Layer`] only). ~50 MB a layer, one coalesced batch.
     fn ensure_side(&mut self, layer: usize) -> R<()> {
@@ -1153,9 +2064,6 @@ impl ExpertCache {
                 "expert cache: layer {layer} side is {bytes} bytes, budget is {}",
                 self.budget
             )));
-        }
-        while self.used + bytes > self.budget {
-            self.evict_one()?;
         }
         let t0 = Instant::now();
         let chunks = self
@@ -1178,7 +2086,6 @@ impl ExpertCache {
                 }
                 _ => None,
             };
-            self.used += side_bytes;
             self.stats.bytes_read += side_bytes as u64;
             self.side[layer][proj] = Some(Side {
                 scales,
@@ -1189,7 +2096,7 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Build one resident record from its read chunks.
+    /// Build one expert's record from its read chunks.
     fn record_from_chunks(
         &self,
         layer: usize,
@@ -1255,182 +2162,52 @@ impl ExpertCache {
         Ok((row(&side.scales)?, side.biases.as_ref().map(row).transpose()?))
     }
 
-    /// Admit one decoded record under the budget, evicting LRU records first.
-    /// Records of `protect` (the union being assembled, sorted) are never
-    /// evicted for it.
-    fn insert_record(
-        &mut self,
+    /// One projection of `union` stacked `[union, out, ...]` in union order:
+    /// arena slots for resident experts, `transient` records for the rest.
+    fn stack(
+        &self,
         layer: usize,
-        expert: usize,
-        projs: Vec<QuantLinear>,
-        protect: &[usize],
-    ) -> R<()> {
-        let bytes = self.layout.record_bytes(layer, self.side_mode)?;
-        if bytes > self.budget {
-            return Err(Error::InvalidConfig(format!(
-                "expert cache: one expert record is {bytes} bytes, budget is {}",
-                self.budget
-            )));
-        }
-        while self.used + bytes > self.budget {
-            self.evict_for(layer, protect, bytes)?;
-        }
-        self.used += bytes;
-        self.stats.bytes_read += bytes as u64;
-        self.tick += 1;
-        let tick = self.tick;
-        let key = (layer, expert);
-        self.lru.push_back((tick, key));
-        self.entries.insert(
-            key,
-            Record {
-                projs,
-                bytes,
-                last_used: tick,
-                uses: 1,
-            },
-        );
-        Ok(())
-    }
-
-    /// Touches append to the LRU queue and leave the older entry stale;
-    /// evictions drop stale entries from the front. When nothing is evicted
-    /// for long (a warm hot set), rebuild the queue from the live records so
-    /// it stays O(records) instead of growing with every routed token.
-    fn compact_lru(&mut self) {
-        if self.lru.len() <= 4 * self.entries.len() + 4096 {
-            return;
-        }
-        let mut live: Vec<(u64, (usize, usize))> =
-            self.entries.iter().map(|(k, r)| (r.last_used, *k)).collect();
-        live.sort_unstable();
-        self.lru = live.into();
-    }
-
-    /// Make room for one record of `layer`. With a budget above about two
-    /// steps' working set (every layer's last routed union) this is global
-    /// LRU. Below it the layer loop is a cyclic scan and global LRU evicts
-    /// exactly the records the next layers need: hit rate 0 at 3 GB (256
-    /// records, 320 lookups a token). There records are shared out per
-    /// layer instead: a layer at its fair share replaces its own coldest
-    /// record outside the current union, otherwise the layer holding the
-    /// most records (the most recently stepped on a tie, as it runs again
-    /// last) gives one up. Cold = fewest uses (capped); among equals, the
-    /// least recent of a layer's own stale records, but the most recent of
-    /// another layer's: that layer's records were all just touched and are
-    /// next needed together, so recency says nothing and evicting the
-    /// newest keeps the scan from always discarding the same expert.
-    fn evict_for(&mut self, layer: usize, protect: &[usize], record: usize) -> R<()> {
-        let working = self.last_union.iter().sum::<usize>().saturating_mul(record);
-        if self.layers < 2 || working.saturating_mul(2) <= self.budget {
-            return self.evict_unprotected(layer, protect);
-        }
-        let fair = (self.budget / record.max(1) / self.layers).max(1);
-        let mut held = vec![(0usize, 0u64); self.layers];
-        for (&(l, _), r) in &self.entries {
-            held[l].0 += 1;
-            held[l].1 = held[l].1.max(r.last_used);
-        }
-        if held[layer].0 >= fair && self.evict_coldest_of(layer, protect, false) {
-            return Ok(());
-        }
-        let fattest = (0..self.layers)
-            .filter(|&v| v != layer && held[v].0 > 0)
-            .max_by_key(|&v| held[v]);
-        match fattest {
-            Some(v) if self.evict_coldest_of(v, &[], true) => Ok(()),
-            _ => self.evict_unprotected(layer, protect),
-        }
-    }
-
-    fn evict_coldest_of(&mut self, layer: usize, protect: &[usize], newest: bool) -> bool {
-        let victim = self
-            .entries
-            .iter()
-            .filter(|(k, _)| k.0 == layer && protect.binary_search(&k.1).is_err())
-            .min_by_key(|(_, r)| {
-                let age = if newest { u64::MAX - r.last_used } else { r.last_used };
-                (r.uses.min(4), age)
-            })
-            .map(|(k, _)| *k);
-        let Some(record) = victim.and_then(|k| self.entries.remove(&k)) else {
-            return false;
-        };
-        self.used = self.used.saturating_sub(record.bytes);
-        self.stats.evictions += 1;
-        true
-    }
-
-    fn evict_one(&mut self) -> R<()> {
-        self.evict_unprotected(usize::MAX, &[])
-    }
-
-    fn evict_unprotected(&mut self, layer: usize, protect: &[usize]) -> R<()> {
-        let mut skipped = Vec::new();
-        let mut result = Err(Error::InvalidConfig(
-            "expert cache: budget too small for this layer's routed union; \
-             raise the budget or lower TACHYON_PREFILL_CHUNK"
-                .into(),
-        ));
-        while let Some((tick, key)) = self.lru.pop_front() {
-            let live = self.entries.get(&key).is_some_and(|r| r.last_used == tick);
-            if !live {
-                continue;
+        union: &[usize],
+        transient: &HashMap<usize, Vec<QuantLinear>>,
+        proj: usize,
+    ) -> R<QuantLinear> {
+        let has_biases = self.layout.meta(layer, proj)?.biases.is_some();
+        let s = &self.slots[layer];
+        let mut parts: [Vec<MlxArray>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for &expert in union {
+            let member = if s.resident(expert) {
+                let arena = s.arena.as_ref().expect("resident implies an arena");
+                arena.member(proj, s.slot_of[expert] as usize)?
+            } else {
+                let q = &transient
+                    .get(&expert)
+                    .ok_or_else(|| Error::InvalidConfig("expert cache: union member missing".into()))?[proj];
+                [
+                    Some(with_expert_axis(&q.weight)?),
+                    Some(with_expert_axis(&q.scales)?),
+                    q.biases.as_ref().map(with_expert_axis).transpose()?,
+                ]
+            };
+            for (i, m) in member.into_iter().enumerate() {
+                if let Some(m) = m {
+                    parts[i].push(m);
+                }
             }
-            if key.0 == layer && protect.binary_search(&key.1).is_ok() {
-                skipped.push((tick, key));
-                continue;
-            }
-            if let Some(record) = self.entries.remove(&key) {
-                self.used = self.used.saturating_sub(record.bytes);
-                self.stats.evictions += 1;
-            }
-            result = Ok(());
-            break;
         }
-        for item in skipped.into_iter().rev() {
-            self.lru.push_front(item);
-        }
-        result
-    }
-
-    fn stack(&self, layer: usize, union: &[usize], proj: usize) -> R<QuantLinear> {
-        if union.is_empty() {
+        if has_biases && parts[2].len() != union.len() {
             return Err(Error::InvalidConfig(
-                "expert cache: empty routed union".into(),
+                "expert cache: mixed biases in one union".into(),
             ));
         }
-        let mut weights: Vec<MlxArray> = Vec::with_capacity(union.len());
-        let mut scales: Vec<MlxArray> = Vec::with_capacity(union.len());
-        let mut biases: Vec<MlxArray> = Vec::with_capacity(union.len());
-        let has_biases = self.layout.meta(layer, proj)?.biases.is_some();
-        for &expert in union {
-            let record = self
-                .entries
-                .get(&(layer, expert))
-                .ok_or_else(|| Error::InvalidConfig("expert cache: union member missing".into()))?;
-            let q = &record.projs[proj];
-            weights.push(with_expert_axis(&q.weight)?);
-            scales.push(with_expert_axis(&q.scales)?);
-            if has_biases {
-                let b = q.biases.as_ref().ok_or_else(|| {
-                    Error::InvalidConfig("expert cache: mixed biases in one union".into())
-                })?;
-                biases.push(with_expert_axis(b)?);
-            }
-        }
-        let wrefs: Vec<&MlxArray> = weights.iter().collect();
-        let srefs: Vec<&MlxArray> = scales.iter().collect();
-        let brefs: Vec<&MlxArray> = biases.iter().collect();
+        let cat = |v: &Vec<MlxArray>| -> R<MlxArray> {
+            let refs: Vec<&MlxArray> = v.iter().collect();
+            tachyon_mlx::concatenate(&refs, 0)
+        };
         let meta = self.layout.meta(layer, proj)?;
         Ok(QuantLinear {
-            weight: tachyon_mlx::concatenate(&wrefs, 0)?,
-            scales: tachyon_mlx::concatenate(&srefs, 0)?,
-            biases: if has_biases {
-                Some(tachyon_mlx::concatenate(&brefs, 0)?)
-            } else {
-                None
-            },
+            weight: cat(&parts[0])?,
+            scales: cat(&parts[1])?,
+            biases: if has_biases { Some(cat(&parts[2])?) } else { None },
             group_size: meta.group_size,
             bits: meta.bits,
             mode: meta.mode.clone(),
@@ -1481,6 +2258,42 @@ impl CachedExperts {
     fn experts(&self) -> usize {
         self.cache.borrow().experts
     }
+}
+
+/// One position of a cached MoE block through the resident fused kernels:
+/// the fused router, then the experts over the layer's slot arena with slot
+/// ids in place of expert ids. With `spec` the ids are remapped on the device
+/// and not read: the returned ids must be checked with
+/// [`ExpertCache::verify_step`] before the result is trusted (a non-resident
+/// expert reads slot 0). Without it the ids are read here and every routed
+/// expert is made resident first, so the result is exact.
+/// One position of a cached block through the fused kernels, the routed
+/// experts read from `cached`'s arena by slot. With `spec` the ids are
+/// remapped on the device and returned for the caller to verify; without it
+/// they are read first and every routed expert is made resident.
+pub(crate) fn fused_step(
+    fused: &super::fused::Fused,
+    m: &super::layers::Moe,
+    cached: &CachedExperts,
+    x: &MlxArray,
+    spec: bool,
+) -> R<(MlxArray, Option<MlxArray>)> {
+    let (idx, weight) = fused.moe_route(m, x)?;
+    let (slots, keep) = if spec {
+        let slots = cached.cache.borrow_mut().device_slots(cached.layer, &idx)?;
+        (slots, Some(idx))
+    } else {
+        let slots = cached.cache.borrow_mut().step_slots(cached.layer, &idx, Some(x))?;
+        (slots, None)
+    };
+    let mats = cached.cache.borrow().arena(cached.layer)?;
+    let w = super::fused::RoutedWeights {
+        gate: &mats[PROJ_GATE],
+        up: &mats[PROJ_UP],
+        down: &mats[PROJ_DOWN],
+    };
+    let y = fused.moe_experts_with(m, w, x, &slots, &weight)?;
+    Ok((y, keep))
 }
 
 /// One product over a union stack with the resident path's kernel choice:
@@ -1596,6 +2409,7 @@ pub(crate) mod tests {
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect(),
+            "bfloat16" | "float16" => a.to_bytes().expect("bytes"),
             other => panic!("test serializer: dtype {other}"),
         }
     }
@@ -2039,52 +2853,88 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lru_evicts_and_counts() {
+    fn evicts_and_counts() {
         let resident = resident(6);
-        let layout = file_layout(&[&resident], "lru-probe");
-        let record = layout.record_bytes(0, SideMode::Layer).unwrap();
+        let layout = file_layout(&[&resident], "evict-probe");
+        let record = layout.record_bytes(0, SideMode::Expert).unwrap();
         let side = layout.layer_side_bytes(0).unwrap();
         let budget = side + 2 * record;
-        let cached = cached_glu(&resident, budget, SideMode::Layer, "lru");
-        let cache = cached.cache.as_ref().expect("cache").cache.clone();
-        let mut c = cache.borrow_mut();
-        for e in [0, 1, 0, 2] {
-            let idx = crate::qwen4::weights::i32_array(&[1, 1], &[e]).expect("idx");
-            c.prepare(0, &idx, None).expect("prepare");
+        for policy in [Policy::Lru, Policy::Lfu { half_life: DEFAULT_HALF_LIFE }] {
+            let cached = cached_glu(&resident, budget, SideMode::Layer, "evict");
+            let cache = cached.cache.as_ref().expect("cache").cache.clone();
+            let mut c = cache.borrow_mut();
+            c.set_policy(policy);
+            assert_eq!(c.quotas(), vec![2], "the layer sides are pinned, two slots remain");
+            for e in [0, 1, 0, 2] {
+                let idx = crate::qwen4::weights::i32_array(&[1, 1], &[e]).expect("idx");
+                c.prepare(0, &idx, None).expect("prepare");
+            }
+            let stats = c.stats();
+            assert_eq!(stats.hits, 1, "{policy:?}: a repeated expert is a hit");
+            assert_eq!(stats.evictions, 1, "{policy:?}: only one record left the cache");
+            assert!(c.slots[0].resident(0) && c.slots[0].resident(2), "{policy:?}: 1 was coldest");
+            assert!(stats.used_bytes <= budget, "never exceeds the hard budget");
+            c.set_budget(side + record).expect("shrink");
+            assert!(c.used_bytes() <= side + record);
+            assert!(c.slots[0].resident(2) != c.slots[0].resident(0), "one expert stays");
         }
-        let stats = c.stats();
-        assert_eq!(stats.hits, 1, "a repeated expert is a hit");
-        assert_eq!(stats.evictions, 1, "only one record left the cache");
-        assert!(stats.used_bytes <= budget, "never exceeds the hard budget");
-        c.set_budget(side + record).expect("shrink");
-        assert!(c.used_bytes() <= side + record);
     }
 
     #[test]
-    fn the_lru_queue_stays_bounded_on_a_warm_hot_set() {
+    fn lfu_keeps_a_hot_set_through_a_scan() {
+        // Experts 0 and 1 are routed every step; 2..6 pass by once each. With
+        // two slots LRU lets the scan evict the hot pair, LFU keeps it.
         let resident = resident(6);
-        let cached = cached_glu(&resident, 1 << 30, SideMode::Expert, "lru-bound");
+        let layout = file_layout(&[&resident], "lfu-scan");
+        let record = layout.record_bytes(0, SideMode::Expert).unwrap();
+        let mut rates = Vec::new();
+        for policy in [Policy::Lru, Policy::Lfu { half_life: DEFAULT_HALF_LIFE }] {
+            let mut c = ExpertCache::from_layout(layout.clone(), 2 * record, SideMode::Expert).expect("cache");
+            c.set_policy(policy);
+            let mut trace = TRACE_MAGIC.to_vec();
+            for t in 0..40 {
+                let ids: Vec<i32> = if t % 4 == 3 { vec![2 + (t / 4 % 4) as i32] } else { vec![0, 1] };
+                let idx = crate::qwen4::weights::i32_array(&[ids.len()], &ids).expect("idx");
+                c.prepare(0, &idx, None).expect("prepare");
+                for w in [0, 1, ids.len() as u32] {
+                    trace.extend_from_slice(&w.to_le_bytes());
+                }
+                for &e in &ids {
+                    trace.extend_from_slice(&(e as u16).to_le_bytes());
+                }
+            }
+            assert!(c.used_bytes() <= 2 * record);
+            let st = c.stats();
+            let r = replay(&trace, 6, 2, policy).expect("replay");
+            assert_eq!((r.hits, r.misses), (st.hits, st.misses), "{policy:?}: the replay is the cache");
+            rates.push(st.hit_rate());
+        }
+        assert!(rates[1] > rates[0], "lfu {:.3} vs lru {:.3}", rates[1], rates[0]);
+    }
+
+    #[test]
+    fn a_warm_hot_set_stays_resident_and_a_shrink_keeps_the_hottest() {
+        let resident = resident(6);
+        let cached = cached_glu(&resident, 1 << 30, SideMode::Expert, "hot-set");
         let mut c = cached.cache.as_ref().expect("cache").cache.borrow_mut();
         let idx = crate::qwen4::weights::i32_array(&[2], &[0, 1]).expect("idx");
         for _ in 0..5000 {
             c.prepare(0, &idx, None).expect("prepare");
         }
-        assert!(c.lru.len() <= 4 * c.entries.len() + 4096 + 2, "{}", c.lru.len());
         assert_eq!(c.stats().hits, 2 * 4999);
-        // The rebuilt queue still evicts the least recently used record.
         let one = crate::qwen4::weights::i32_array(&[1], &[1]).expect("idx");
         c.prepare(0, &one, None).expect("touch 1");
         let record = c.layout.record_bytes(0, SideMode::Expert).unwrap();
         c.set_budget(record).expect("shrink to one record");
-        assert!(c.entries.contains_key(&(0, 1)) && !c.entries.contains_key(&(0, 0)));
+        assert_eq!(c.quotas(), vec![1]);
+        assert!(c.slots[0].resident(1) && !c.slots[0].resident(0));
     }
 
     #[test]
     fn a_cyclic_layer_scan_below_one_steps_working_set_still_hits() {
         // 4 layers route 3 experts a token, two of them stable. The budget
-        // holds 9 records, less than the 12 of one token, and each layer's
-        // records are 9 lookups old when it runs again: global LRU would
-        // evict exactly those and never hit.
+        // holds 9 records, less than the 12 of one token: each layer keeps
+        // its stable pair and streams the third.
         let layers: Vec<SwitchGlu> = (0..4).map(|i| resident_with_seed(6, i)).collect();
         let refs: Vec<&SwitchGlu> = layers.iter().collect();
         let layout = file_layout(&refs, "cyclic");
@@ -2100,21 +2950,147 @@ pub(crate) mod tests {
         let s = c.stats();
         assert!(s.used_bytes <= 9 * record);
         assert!(s.hit_rate() > 0.5, "hit rate {:.3}", s.hit_rate());
+        assert!(s.transient > 0, "the third expert is streamed");
     }
 
     #[test]
-    fn a_union_larger_than_the_budget_is_an_error() {
+    fn a_union_larger_than_the_arena_streams_the_rest_exactly() {
         let resident = resident(6);
         let layout = file_layout(&[&resident], "union-probe");
         let record = layout.record_bytes(0, SideMode::Expert).unwrap();
         let cached = cached_glu(&resident, 2 * record, SideMode::Expert, "union");
-        let mut c = cached.cache.as_ref().expect("cache").cache.borrow_mut();
-        let idx = crate::qwen4::weights::i32_array(&[3], &[0, 1, 2]).expect("idx");
-        assert!(c.prepare(0, &idx, None).is_err());
-        let small = cached_glu(&resident, 16, SideMode::Expert, "tiny");
-        let mut c = small.cache.as_ref().expect("cache").cache.borrow_mut();
-        let idx = crate::qwen4::weights::i32_array(&[1], &[0]).expect("idx");
-        assert!(c.prepare(0, &idx, None).is_err());
+        forward_both(&resident, &cached);
+        let c = cached.cache.as_ref().expect("cache").cache.borrow();
+        assert!(c.stats().transient > 0);
+        assert!(c.used_bytes() <= 2 * record);
+        drop(c);
+        let streamed = cached_glu(&resident, 16, SideMode::Expert, "tiny");
+        forward_both(&resident, &streamed);
+        assert_eq!(streamed.cache.as_ref().unwrap().cache.borrow().used_bytes(), 0);
+    }
+
+    #[test]
+    fn an_arena_write_reuses_the_arena_buffer() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        let resident = resident(6);
+        let layout = file_layout(&[&resident], "in-place");
+        let record = layout.record_bytes(0, SideMode::Expert).unwrap();
+        let mut c = ExpertCache::from_layout(layout, 2 * record, SideMode::Expert).expect("cache");
+        c.fill(0, &[0, 1]).expect("fill");
+        let arena = || c.slots[0].arena.as_ref().expect("arena");
+        assert!(arena().settle(SETTLE).expect("settle"));
+        let before = arena().mats[PROJ_DOWN].weight.buffer_id().expect("id");
+        c.fill(0, &[2]).expect("evict one");
+        let arena = c.slots[0].arena.as_ref().expect("arena");
+        assert!(arena.settle(SETTLE).expect("settle"));
+        assert_eq!(arena.mats[PROJ_DOWN].weight.buffer_id().expect("id"), before);
+        assert_eq!(c.stats().arena_copies, 0);
+        assert_eq!(c.stats().evictions, 1);
+    }
+
+    /// A block over an expert cache: the routed matrices are the cache's
+    /// placeholders, everything else shares `moe`'s arrays.
+    fn cached_moe(cache: &Rc<RefCell<ExpertCache>>, moe: &super::super::layers::Moe) -> super::super::layers::Moe {
+        let lin = |q: &QuantLinear| QuantLinear {
+            weight: q.weight.try_clone().unwrap(),
+            scales: q.scales.try_clone().unwrap(),
+            biases: q.biases.as_ref().map(|b| b.try_clone().unwrap()),
+            group_size: q.group_size,
+            bits: q.bits,
+            mode: q.mode.clone(),
+        };
+        super::super::layers::Moe {
+            top_k: moe.top_k,
+            gate: moe.gate.try_clone().unwrap(),
+            gate_t: moe.gate_t.try_clone().unwrap(),
+            switch: cached_layer(cache, &moe.switch, 0),
+            shared: super::super::layers::Mlp {
+                gate: lin(&moe.shared.gate),
+                up: lin(&moe.shared.up),
+                down: lin(&moe.shared.down),
+            },
+            shared_gate: lin(&moe.shared_gate),
+            cfg: moe.cfg,
+        }
+    }
+
+    /// One-position steps through the fused kernels from a 12-slot arena
+    /// (top-k 8 of 256 experts, so nearly every step evicts) against the
+    /// resident fused block, bit for bit: ids read first, and speculative
+    /// steps verified after (a miss is filled and run again).
+    #[test]
+    fn fused_steps_from_the_arena_match_the_resident_kernels() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        use crate::qwen4::fused::tests::{Rng, mismatches, moe_layer, rand_bf16};
+        use crate::qwen4::fused::{moe_cached_supported, with_shared};
+        let mut rng = Rng(41);
+        let moe = moe_layer(&mut rng, 256, false);
+        let layout = file_layout(&[&moe.switch], "fused-step");
+        let record = layout.record_bytes(0, SideMode::Expert).unwrap();
+        let side = layout.layer_side_bytes(0).unwrap();
+        let xs: Vec<MlxArray> = (0..12)
+            .map(|i| {
+                let spread = [0.05f32, 1.0, 3.0, 12.0][i % 4];
+                rand_bf16(&[1, 1, 2048], &mut rng, -spread, spread)
+            })
+            .collect();
+        for side_mode in [SideMode::Expert, SideMode::Layer] {
+            let budget = 12 * record + if side_mode == SideMode::Layer { side } else { 0 };
+            for spec in [false, true] {
+                let cache = Rc::new(RefCell::new(
+                    ExpertCache::from_layout(layout.clone(), budget, side_mode).expect("cache"),
+                ));
+                assert_eq!(cache.borrow().quotas(), vec![12]);
+                let block = cached_moe(&cache, &moe);
+                assert!(moe_cached_supported(&block));
+                assert!(cache.borrow().fused_ready(8));
+                let cached = block.switch.cache.as_ref().expect("cached");
+                with_shared(|fused| {
+                    for (step, x) in xs.iter().enumerate() {
+                        let at = format!("{side_mode:?} spec={spec} step {step}");
+                        let want = fused.moe(&moe, x)?;
+                        let (got, ids) = fused_step(fused, &block, cached, x, spec)?;
+                        let got = match ids {
+                            Some(idx) => {
+                                let routed = idx.read_i32()?;
+                                if cache.borrow_mut().verify_step(0, &routed, false) {
+                                    got
+                                } else {
+                                    drop(got);
+                                    cache.borrow_mut().fill(0, &routed)?;
+                                    let (again, idx) = fused_step(fused, &block, cached, x, true)?;
+                                    assert_eq!(idx.expect("ids").read_i32()?, routed, "{at}: same routing");
+                                    assert!(cache.borrow_mut().verify_step(0, &routed, true), "{at}");
+                                    again
+                                }
+                            }
+                            None => got,
+                        };
+                        assert_eq!(mismatches(&got, &want), 0, "{at}");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let st = cache.borrow().stats();
+                eprintln!(
+                    "{side_mode:?} spec={spec}: sync {} spec {} misses {} evictions {} copies {}",
+                    st.sync_steps, st.spec_steps, st.spec_misses, st.evictions, st.arena_copies
+                );
+                if spec {
+                    assert_eq!(st.spec_steps + st.spec_misses, xs.len() as u64);
+                    assert!(st.spec_misses > 0, "a 12-slot arena misses");
+                } else {
+                    assert_eq!(st.sync_steps, xs.len() as u64);
+                }
+                assert!(st.evictions > 0);
+                assert_eq!(st.arena_copies, 0, "every arena write was in place");
+                assert!(cache.borrow().used_bytes() <= budget);
+            }
+        }
     }
 
     /// Two layers: layer 0's prepare predicts layer 1 with layer 1's router,

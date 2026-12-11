@@ -226,6 +226,9 @@ Status array_copy_bytes(const MlxArray& a, rust::Slice<uint8_t> dst);
 /// `mx::astype(a, int32)` then `eval`, copied into a Rust vector.
 Status array_to_vec_i32(const MlxArray& a, rust::Vec<int32_t>& out);
 Status array_item_i32(const MlxArray& a, int32_t& out);
+/// The values of an int32/uint32 array; waits on the array's own event and,
+/// when it is row-contiguous, queues no GPU work.
+Status array_read_i32(const MlxArray& a, rust::Vec<int32_t>& out);
 
 /// One `mx::eval` over the whole set (graph boundary).
 Status eval_arrays(rust::Slice<const MlxArray* const> arrays);

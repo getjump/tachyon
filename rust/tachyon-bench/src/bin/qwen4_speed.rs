@@ -67,6 +67,7 @@ fn main() {
     let mut ttft_ms = Vec::with_capacity(reps);
     let mut itl_p50 = Vec::with_capacity(reps);
     let mut hashes = Vec::with_capacity(reps);
+    graph.model().reset_moe_cache_stats();
     for _ in 0..reps {
         let run = generate(&mut graph, &prompt, tokens);
         decode_tps.push(run.decode_tps);
@@ -87,6 +88,23 @@ fn main() {
     println!("METRIC itl_p50_ms={:.4}", median(itl_p50));
     println!("METRIC token_hash={}", hashes[0]);
     println!("METRIC deterministic={}", u8::from(stable));
+    if let Some(s) = graph.model().moe_cache_stats() {
+        println!("METRIC moe_hit_rate={:.4}", s.hit_rate());
+        println!("METRIC moe_misses={}", s.misses);
+        println!("METRIC moe_mb_read_per_tok={:.2}", s.bytes_read as f64 / 1e6 / (reps * tokens) as f64);
+        println!(
+            "METRIC moe_steps union={} sync={} spec={} certain={} spec_misses={} spec_wasted={} transient={} arena_copies={}",
+            s.union_steps,
+            s.sync_steps,
+            s.spec_steps,
+            s.certain_steps,
+            s.spec_misses,
+            s.spec_wasted,
+            s.transient,
+            s.arena_copies
+        );
+        println!("METRIC moe_used_gb={:.3}", s.used_bytes as f64 / 1e9);
+    }
     if let Some((proposed, accepted)) = graph.draft_stats() {
         println!(
             "METRIC draft_accept={:.4} drafts={proposed}",

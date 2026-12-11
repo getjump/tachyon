@@ -309,11 +309,12 @@ fn moe_gate_up_launch(
     kernel: &FusedKernel,
     rows: usize,
     m: &Moe,
+    w: RoutedWeights<'_>,
     x: &MlxArray,
     idx: &MlxArray,
 ) -> R<(MlxArray, MlxArray)> {
     let inner = m.switch.gate.hidden;
-    let (gate, up) = (&m.switch.gate.w, &m.switch.up.w);
+    let (gate, up) = (w.gate, w.up);
     let shared = &m.shared;
     let tiles = ((m.top_k + 1) * inner / (2 * rows) + 1) as u32;
     let mut mid = kernel.launch(
@@ -351,13 +352,14 @@ fn moe_down_launch(
     kernel: &FusedKernel,
     cols: usize,
     m: &Moe,
+    w: RoutedWeights<'_>,
     idx: &MlxArray,
     weight: &MlxArray,
     act: &MlxArray,
     share: &MlxArray,
 ) -> R<MlxArray> {
     let hidden = m.gate.shape()[1];
-    let down = &m.switch.down.w;
+    let down = w.down;
     let shared = &m.shared;
     let slots = (m.top_k + 1) as u32;
     let mut out = kernel.launch(
@@ -385,8 +387,40 @@ fn affine4_shape(l: &QuantLinear, shape: &[usize]) -> bool {
     affine4(l) && l.weight.shape() == shape
 }
 
+/// The routed gate/up/down matrices the expert kernels read: the block's own
+/// `[experts, ...]` tensors, or an expert cache's slot arena with slot ids in
+/// place of expert ids (the kernels address `idx * rows`, so a slot holding
+/// an expert's bytes gives that expert's bits).
+#[derive(Clone, Copy)]
+pub(crate) struct RoutedWeights<'a> {
+    pub gate: &'a QuantLinear,
+    pub up: &'a QuantLinear,
+    pub down: &'a QuantLinear,
+}
+
+impl<'a> RoutedWeights<'a> {
+    pub(crate) fn of(m: &'a Moe) -> Self {
+        Self {
+            gate: &m.switch.gate.w,
+            up: &m.switch.up.w,
+            down: &m.switch.down.w,
+        }
+    }
+}
+
 /// Whether the fused kernels reproduce this block for one position.
 pub(crate) fn moe_supported(m: &Moe) -> bool {
+    moe_supported_with(m, MOE_EXPERTS)
+}
+
+/// [`moe_supported`] for a block whose routed experts live in an expert
+/// cache: the switch holds `[0, ...]` placeholders with the per-expert shapes,
+/// and the expert kernels read a slot arena of the same layout.
+pub(crate) fn moe_cached_supported(m: &Moe) -> bool {
+    m.switch.cache.is_some() && moe_supported_with(m, 0)
+}
+
+fn moe_supported_with(m: &Moe, routed: usize) -> bool {
     let &[experts, hidden] = m.gate.shape().as_slice() else {
         return false;
     };
@@ -399,9 +433,9 @@ pub(crate) fn moe_supported(m: &Moe) -> bool {
         && hidden % MOE_COLS == 0
         && m.cfg.router_precision == RouterPrecision::F32
         && m.cfg.top_k_score_dtype == TopKScoreDtype::F32
-        && affine4_shape(&m.switch.gate.w, &[experts, inner, hidden / 8])
-        && affine4_shape(&m.switch.up.w, &[experts, inner, hidden / 8])
-        && affine4_shape(&m.switch.down.w, &[experts, hidden, inner / 8])
+        && affine4_shape(&m.switch.gate.w, &[routed, inner, hidden / 8])
+        && affine4_shape(&m.switch.up.w, &[routed, inner, hidden / 8])
+        && affine4_shape(&m.switch.down.w, &[routed, hidden, inner / 8])
         && affine4_rows(&m.shared.gate, inner, hidden)
         && affine4_rows(&m.shared.up, inner, hidden)
         && affine4_rows(&m.shared.down, hidden, inner)
@@ -840,8 +874,22 @@ impl Fused {
         idx: &MlxArray,
         weight: &MlxArray,
     ) -> R<MlxArray> {
-        let (act, share) = moe_gate_up_launch(&self.moe_gate_up, GATE_UP_ROWS, m, x, idx)?;
-        moe_down_launch(&self.moe_down, MOE_COLS, m, idx, weight, &act, &share)
+        self.moe_experts_with(m, RoutedWeights::of(m), x, idx, weight)
+    }
+
+    /// [`Self::moe_experts`] over explicit routed matrices: `idx` indexes
+    /// their leading axis (expert ids for the block's own tensors, slots for
+    /// an expert cache's arena).
+    pub(crate) fn moe_experts_with(
+        &self,
+        m: &Moe,
+        w: RoutedWeights<'_>,
+        x: &MlxArray,
+        idx: &MlxArray,
+        weight: &MlxArray,
+    ) -> R<MlxArray> {
+        let (act, share) = moe_gate_up_launch(&self.moe_gate_up, GATE_UP_ROWS, m, w, x, idx)?;
+        moe_down_launch(&self.moe_down, MOE_COLS, m, w, idx, weight, &act, &share)
     }
 
     /// `Moe::forward(x, 1, 1)` for one `[1, 1, hidden]` position.
@@ -971,6 +1019,7 @@ impl Fused {
                     &self.moe_down,
                     MOE_COLS,
                     m,
+                    RoutedWeights::of(m),
                     &i,
                     &w,
                     &a,
@@ -3262,9 +3311,10 @@ struct TqSpin { int iters; };
             let logits = moe_route_launch(route, self.route_rows, m, x)?;
             let (idx, weight) = fused.moe_topk_one(m, &logits)?;
             let gate_up = self.gate_up.as_ref().unwrap_or(&fused.moe_gate_up);
-            let (act, share) = moe_gate_up_launch(gate_up, self.gate_up_rows, m, x, &idx)?;
+            let w = RoutedWeights::of(m);
+            let (act, share) = moe_gate_up_launch(gate_up, self.gate_up_rows, m, w, x, &idx)?;
             let down = self.down.as_ref().unwrap_or(&fused.moe_down);
-            let out = moe_down_launch(down, self.down_cols, m, &idx, &weight, &act, &share)?;
+            let out = moe_down_launch(down, self.down_cols, m, w, &idx, &weight, &act, &share)?;
             Ok([logits, act, share, out])
         }
     }

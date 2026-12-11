@@ -11,6 +11,7 @@
 //! computing dense attention (`TACHYON_DENSE_LONG` lifts that).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -23,7 +24,8 @@ use crate::load::{SanitizeOptions, load_dir, sanitize};
 use super::cache::Cache;
 use super::config::Qwen4Config;
 use super::fused::mixer_supported;
-use super::layers::{DecoderLayer, GatedResidual, HyperState, Mixer, StepToken};
+use super::cache::LayerCache;
+use super::layers::{DecoderLayer, GatedResidual, HyperState, Mixer, MoeStep, StepToken};
 use super::moe::MoeConfig;
 use super::budget::{self, BudgetRequest, ModelSizes, Plan};
 use super::moe_cache::{CacheStats, ExpertCache};
@@ -195,6 +197,17 @@ impl Model {
         }
         if let Some(request) = budget {
             model.fit_budget(request)?;
+        }
+        if let Some(cache) = &model.moe_cache {
+            if std::env::var("TACHYON_MOE_WARM").is_ok_and(|v| v == "1") {
+                let t = std::time::Instant::now();
+                let warmed = cache.borrow_mut().warm()?;
+                eprintln!(
+                    "tachyon: expert cache warmed {warmed} of {} layers in {:.1} s",
+                    model.layers.len(),
+                    t.elapsed().as_secs_f64()
+                );
+            }
         }
         Ok(model)
     }
@@ -753,9 +766,21 @@ impl Model {
                 hyper: h,
                 pending: None,
             };
-            for (index, layer) in self.layers.iter().enumerate() {
-                state =
-                    layer.forward_fused(fused, state, token, &mut cache.layers[index], offset)?;
+            match self.arena_cache() {
+                Some(experts) => {
+                    state = self.layers_from_arenas(fused, &experts, cache, token, state, offset)?;
+                }
+                None => {
+                    for (index, layer) in self.layers.iter().enumerate() {
+                        state = layer.forward_fused(
+                            fused,
+                            state,
+                            token,
+                            &mut cache.layers[index],
+                            offset,
+                        )?;
+                    }
+                }
             }
             let (hidden, normed) = match state.pending {
                 Some((x, inject)) => fused.inject_norm(&self.mixer, &state.hyper, &x, &inject)?,
@@ -766,6 +791,116 @@ impl Model {
             };
             Ok((fused.mix(&self.mixer, &normed)?.0, hidden))
         })
+    }
+
+    /// The expert cache when every layer's routed experts can be read from
+    /// its slot arena through the fused kernels.
+    fn arena_cache(&self) -> Option<Rc<RefCell<ExpertCache>>> {
+        let experts = self.moe_cache.as_ref()?;
+        let top_k = self.layers.first()?.mlp.top_k;
+        let ready = experts.borrow().fused_ready(top_k)
+            && self
+                .layers
+                .iter()
+                .all(|l| super::fused::moe_cached_supported(&l.mlp));
+        ready.then(|| experts.clone())
+    }
+
+    /// The fused layer stack for one position with the routed experts read
+    /// from the expert cache's arenas; bit-identical to the resident stack.
+    ///
+    /// A layer that holds every expert, or whose recent steps hit
+    /// ([`ExpertCache::speculate`]), runs speculatively: its expert ids are
+    /// remapped to slots on the device and read back `spec_lag` layers later.
+    /// A step that routed to a non-resident expert read a wrong slot: it and
+    /// every layer after it are rolled back ([`LayerCache::mark`]), its
+    /// experts are loaded and it runs again. Any other layer reads its ids
+    /// before its experts run and loads the missing ones first.
+    fn layers_from_arenas(
+        &self,
+        fused: &super::fused::Fused,
+        experts: &RefCell<ExpertCache>,
+        cache: &mut Cache,
+        token: StepToken<'_>,
+        mut state: HyperState,
+        offset: usize,
+    ) -> Result<HyperState, Error> {
+        let n = self.layers.len();
+        let lag = experts.borrow().spec_lag();
+        let mut queue: VecDeque<SpecStep> = VecDeque::new();
+        let mut counted: Option<usize> = None;
+        let mut reruns = 0usize;
+        let mut j = 0;
+        loop {
+            while j < n {
+                let layer = &self.layers[j];
+                let (certain, spec) = if reruns > n {
+                    (false, false)
+                } else if counted == Some(j) {
+                    (false, true)
+                } else {
+                    let c = experts.borrow();
+                    let certain = c.certain(j);
+                    (certain, certain || c.speculate(j))
+                };
+                if !spec {
+                    if let Some((step, ids)) = verify_specs(cache, &mut queue, None, experts)? {
+                        state = step.input.clone();
+                        j = rewind(experts, cache, step, &ids)?;
+                        counted = Some(j);
+                        reruns += 1;
+                        continue;
+                    }
+                }
+                let saved = if spec {
+                    Some((state.clone(), cache.layers[j].mark()?))
+                } else {
+                    None
+                };
+                let mode = if spec { MoeStep::Spec } else { MoeStep::Sync };
+                let (next, ids) =
+                    layer.forward_fused_step(fused, state, token, &mut cache.layers[j], offset, mode)?;
+                state = next;
+                if let Some((input, mark)) = saved {
+                    let idx = if certain {
+                        experts.borrow_mut().note_certain(j, layer.mlp.top_k);
+                        None
+                    } else {
+                        let idx = ids.ok_or_else(|| {
+                            Error::InvalidConfig(format!("layer {j}: speculative step without ids"))
+                        })?;
+                        tachyon_mlx::async_eval(&[&idx])?;
+                        Some(idx)
+                    };
+                    queue.push_back(SpecStep {
+                        layer: j,
+                        idx,
+                        counted: counted == Some(j),
+                        input,
+                        mark,
+                    });
+                }
+                if counted == Some(j) {
+                    counted = None;
+                }
+                j += 1;
+                if let Some((step, ids)) = verify_specs(cache, &mut queue, Some((j, lag)), experts)? {
+                    state = step.input.clone();
+                    j = rewind(experts, cache, step, &ids)?;
+                    counted = Some(j);
+                    reruns += 1;
+                }
+            }
+            match verify_specs(cache, &mut queue, None, experts)? {
+                Some((step, ids)) => {
+                    state = step.input.clone();
+                    j = rewind(experts, cache, step, &ids)?;
+                    counted = Some(j);
+                    reruns += 1;
+                }
+                None => return Ok(state),
+            }
+        }
     }
 
     /// The layer stack and the final mixer for a run of positions, the
@@ -920,6 +1055,72 @@ pub(crate) fn dense_long_cap() -> usize {
         Ok(v) => v.parse().unwrap_or(0),
         Err(_) => 0,
     })
+}
+
+
+/// A speculative layer step awaiting verification: its routed ids (`None`
+/// when the layer held every expert, so there is nothing to check), and
+/// what rolls it back.
+struct SpecStep {
+    layer: usize,
+    idx: Option<MlxArray>,
+    counted: bool,
+    input: HyperState,
+    mark: LayerCache,
+}
+
+/// Verify queued speculative steps oldest first: all of them, or with
+/// `Some((next, lag))` those at least `lag` layers before `next`. The first
+/// that routed to a non-resident expert is returned with its ids, after
+/// every later queued layer was rolled back and the commands already
+/// submitted finished (so the arena it fills is free to be written in place).
+fn verify_specs(
+    cache: &mut Cache,
+    queue: &mut VecDeque<SpecStep>,
+    window: Option<(usize, usize)>,
+    experts: &RefCell<ExpertCache>,
+) -> Result<Option<(SpecStep, Vec<i32>)>, Error> {
+    while let Some(front) = queue.front() {
+        let Some(idx) = &front.idx else {
+            queue.pop_front();
+            continue;
+        };
+        if window.is_some_and(|(next, lag)| front.layer + lag >= next) {
+            break;
+        }
+        let ids = idx.read_i32()?;
+        let ok = experts
+            .borrow_mut()
+            .verify_step(front.layer, &ids, front.counted);
+        let step = queue.pop_front().expect("front");
+        if ok {
+            continue;
+        }
+        if let Some(last) = queue.iter().rev().find_map(|s| s.idx.as_ref()) {
+            last.eval()?;
+        }
+        experts.borrow_mut().note_rollback(1 + queue.len());
+        for later in queue.drain(..).rev() {
+            cache.layers[later.layer].rollback(later.mark);
+        }
+        return Ok(Some((step, ids)));
+    }
+    Ok(None)
+}
+
+/// Roll back a missed speculative step and make its routed experts
+/// resident; returns its layer, to run again.
+fn rewind(
+    experts: &RefCell<ExpertCache>,
+    cache: &mut Cache,
+    step: SpecStep,
+    ids: &[i32],
+) -> Result<usize, Error> {
+    let layer = step.layer;
+    cache.layers[layer].rollback(step.mark);
+    drop(step.input);
+    experts.borrow_mut().fill(layer, ids)?;
+    Ok(layer)
 }
 
 #[cfg(test)]

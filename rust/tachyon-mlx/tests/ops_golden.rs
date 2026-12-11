@@ -410,3 +410,21 @@ fn from_bytes_and_dequantize_match_python() {
     assert_eq!(half.to_vec_f32().unwrap(), vec![1.0, -0.5, 0.25]);
     assert!(MlxArray::from_bytes(&[3], DType::F16, &[0, 0]).is_err());
 }
+
+#[test]
+fn read_i32_returns_int_values_of_any_32_bit_integer_array() {
+    let base = MlxArray::from_bytes(
+        &[2, 3],
+        DType::U32,
+        &[7u32, 0, 255, 1, 3, 65_536]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let ids = base.transpose(&[1, 0]).unwrap();
+    tachyon_mlx::async_eval(&[&ids]).unwrap();
+    assert_eq!(ids.read_i32().unwrap(), vec![7, 1, 0, 3, 255, 65_536]);
+    let ints = MlxArray::from_f32(&[3], &[-2.0, 5.0, 9.0]).unwrap().astype(DType::I32).unwrap();
+    assert_eq!(ints.read_i32().unwrap(), vec![-2, 5, 9]);
+}

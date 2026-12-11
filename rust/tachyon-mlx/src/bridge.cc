@@ -732,6 +732,30 @@ Status array_item_i32(const MlxArray& a, int32_t& out) {
   });
 }
 
+Status array_read_i32(const MlxArray& a, rust::Vec<int32_t>& out) {
+  return guarded([&] {
+    out.clear();
+    mx::array handle = get(a);
+    handle.eval();
+    const bool word = handle.dtype() == mx::int32 || handle.dtype() == mx::uint32;
+    if (!word || !handle.flags().row_contiguous) {
+      mx::array i = mx::contiguous(
+          mx::astype(handle, mx::int32, compute_device()), false, compute_device());
+      i.eval();
+      handle = i;
+    }
+    const std::size_t size = handle.size();
+    if (size == 0) {
+      return;
+    }
+    const int32_t* data = handle.data<int32_t>();
+    out.reserve(size);
+    for (std::size_t j = 0; j < size; ++j) {
+      out.push_back(data[j]);
+    }
+  });
+}
+
 Status eval_arrays(rust::Slice<const MlxArray* const> arrays) {
   return guarded([&] {
     std::vector<mx::array> handles;

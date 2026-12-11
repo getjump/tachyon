@@ -135,6 +135,7 @@ mod ffi {
         fn array_copy_bytes(a: &MlxArray, dst: &mut [u8]) -> Status;
         fn array_to_vec_i32(a: &MlxArray, out: &mut Vec<i32>) -> Status;
         fn array_item_i32(a: &MlxArray, out: &mut i32) -> Status;
+        fn array_read_i32(a: &MlxArray, out: &mut Vec<i32>) -> Status;
         fn array_argmax(a: &MlxArray, out: &mut UniquePtr<MlxArray>) -> Status;
         fn array_argmax_axis(a: &MlxArray, axis: i32, out: &mut UniquePtr<MlxArray>) -> Status;
         fn array_argsort(a: &MlxArray, axis: i32, out: &mut UniquePtr<MlxArray>) -> Status;
@@ -1220,6 +1221,16 @@ impl MlxArray {
     pub fn item_i32(&self) -> Result<i32> {
         let mut out = 0i32;
         check(ffi::array_item_i32(&self.inner, &mut out))?;
+        Ok(out)
+    }
+
+    /// The values of a 32-bit integer array as `i32`. Unlike
+    /// [`Self::to_vec_i32`] it queues no new GPU work when the array is
+    /// row-contiguous `int32`/`uint32`: a scheduled array (`async_eval`) waits
+    /// on its own event only, so work submitted after it keeps running.
+    pub fn read_i32(&self) -> Result<Vec<i32>> {
+        let mut out = Vec::new();
+        check(ffi::array_read_i32(&self.inner, &mut out))?;
         Ok(out)
     }
 

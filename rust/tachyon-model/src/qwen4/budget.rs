@@ -119,6 +119,8 @@ pub struct ModelSizes {
     pub total_side: usize,
     pub n_experts: usize,
     pub top_k: usize,
+    /// MoE layers: each holds its own slot arena.
+    pub n_layers: usize,
     pub kv_bytes_per_token: usize,
     pub state_bytes: usize,
     /// The longest context the model accepts without extra flags.
@@ -158,6 +160,7 @@ impl ModelSizes {
             total_side: layout.total_side_bytes()? as usize,
             n_experts: cfg.n_experts,
             top_k: cfg.top_k,
+            n_layers: layout.layers(),
             kv_bytes_per_token,
             state_bytes: linear * gdn + ple,
             context_cap,
@@ -251,8 +254,16 @@ fn union_records(m: &ModelSizes, rows: usize) -> usize {
     m.n_experts.min(rows.saturating_mul(m.top_k)).max(1)
 }
 
+/// Activations plus, for a union step, the stacked union and the copies of
+/// missed experts the cache does not keep (at most one union of each).
 fn scratch_bytes(m: &ModelSizes, rows: usize) -> usize {
-    rows * ACT_BYTES_PER_ROW + union_records(m, rows) * m.record_expert
+    rows * ACT_BYTES_PER_ROW + 2 * union_records(m, rows) * m.record_expert
+}
+
+/// Slots the cache needs: a full top-k in every layer's arena, so that every
+/// one-position step runs on the fused kernels.
+fn min_records(m: &ModelSizes) -> usize {
+    m.n_layers.max(1) * m.top_k.max(1)
 }
 
 /// The longest context a plan must hold ([`ModelSizes::context_cap`]).
@@ -290,7 +301,7 @@ pub fn plan(req: &BudgetRequest, m: &ModelSizes) -> R<Plan> {
 
     let fits = |rows: usize| -> Option<usize> {
         let scratch = scratch_bytes(m, rows);
-        let need = union_records(m, rows) * m.record_expert;
+        let need = min_records(m) * m.record_expert;
         budget
             .checked_sub(fixed + scratch)
             .filter(|&left| left >= need)
@@ -304,7 +315,7 @@ pub fn plan(req: &BudgetRequest, m: &ModelSizes) -> R<Plan> {
         return Err(Error::InvalidConfig(format!(
             "TACHYON_MEM_BUDGET={:.2} GB is too small: host {:.2} + dense {:.2} + state {:.2} (max context {max_context}) \
              + snapshots {:.2} ({prefix_slots} slots) + mlx cache {:.2} + prefetch {:.2} + overhead {:.2} \
-             + scratch {:.2} and a {:.2} GB expert union at chunk {rows} need {:.2} GB; \
+             + scratch {:.2} at chunk {rows} and {:.2} GB of expert slots (top-k per layer) need {:.2} GB; \
              lower TACHYON_MAX_CONTEXT / TACHYON_PREFIX_SLOTS / TACHYON_PREFILL_CHUNK or raise the budget",
             gb(budget),
             gb(m.host),
@@ -315,28 +326,27 @@ pub fn plan(req: &BudgetRequest, m: &ModelSizes) -> R<Plan> {
             gb(prefetch),
             gb(OVERHEAD_BYTES),
             gb(scratch_bytes(m, rows)),
-            gb(union_records(m, rows) * m.record_expert),
-            gb(fixed + scratch_bytes(m, rows) + union_records(m, rows) * m.record_expert),
+            gb(min_records(m) * m.record_expert),
+            gb(fixed + scratch_bytes(m, rows) + min_records(m) * m.record_expert),
         )));
     };
     let scratch = scratch_bytes(m, prefill_chunk);
     let experts = budget - fixed - scratch;
     let union = union_records(m, prefill_chunk);
-    let side_mode = req.side_mode.unwrap_or(if experts >= 2 * m.total_side {
-        SideMode::Layer
-    } else {
-        SideMode::Expert
-    });
-    let (record, pinned) = match side_mode {
-        SideMode::Layer => (m.record_layer, m.total_side),
-        SideMode::Expert => (m.record_expert, 0),
+    // An arena slot holds a whole record either way, so pinned layer sides
+    // only save read bytes, at the cost of slots: opt-in.
+    let side_mode = req.side_mode.unwrap_or(SideMode::Expert);
+    let record = m.record_expert;
+    let pinned = match side_mode {
+        SideMode::Layer => m.total_side,
+        SideMode::Expert => 0,
     };
-    if experts < pinned + union * record {
+    if experts < pinned + min_records(m) * record {
         return Err(Error::InvalidConfig(format!(
-            "TACHYON_MOE_SIDE=layer needs {:.2} GB of side stacks plus a {:.2} GB union; \
+            "TACHYON_MOE_SIDE=layer needs {:.2} GB of side stacks plus {:.2} GB of expert slots; \
              the expert cache has {:.2} GB",
             gb(pinned),
-            gb(union * record),
+            gb(min_records(m) * record),
             gb(experts)
         )));
     }
@@ -373,6 +383,7 @@ mod tests {
             total_side: 40 * 256 * 6 * 32_768,
             n_experts: 256,
             top_k: 8,
+            n_layers: 40,
             kv_bytes_per_token: 10 * 2 * 2 * 256 * 2,
             state_bytes: 30 * (32 * 128 * 128 * 4 + 3 * 8192 * 2),
             context_cap: 2048,
@@ -397,18 +408,23 @@ mod tests {
             let p = plan(&req(gb), &qwen4()).expect("plan");
             eprintln!("{gb} GB: {}", p.summary());
             assert_eq!(total(&p), p.budget, "{}", p.summary());
-            assert!(p.capacity >= p.union, "{}", p.summary());
+            assert!(p.capacity >= min_records(&qwen4()), "{}", p.summary());
         }
     }
 
     #[test]
-    fn small_budgets_stream_sides_per_expert_and_large_ones_pin_them() {
+    fn sides_stream_per_expert_unless_layer_sides_are_asked_for() {
         let small = plan(&req(3.0), &qwen4()).unwrap();
         assert_eq!(small.side_mode, SideMode::Expert, "{}", small.summary());
         let large = plan(&req(16.0), &qwen4()).unwrap();
-        assert_eq!(large.side_mode, SideMode::Layer, "{}", large.summary());
+        assert_eq!(large.side_mode, SideMode::Expert, "{}", large.summary());
         assert_eq!(large.prefill_chunk, 2048);
         assert!(large.capacity > 6000, "{}", large.summary());
+        let mut r = req(16.0);
+        r.side_mode = Some(SideMode::Layer);
+        let pinned = plan(&r, &qwen4()).unwrap();
+        assert_eq!(pinned.side_mode, SideMode::Layer);
+        assert!(pinned.capacity < large.capacity, "{}", pinned.summary());
     }
 
     #[test]

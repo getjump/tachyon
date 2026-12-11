@@ -1659,6 +1659,14 @@ pub struct DecoderLayer {
     pub ablation: Option<LayerAblation>,
 }
 
+/// How [`DecoderLayer::forward_fused_step`] runs a cached switch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MoeStep {
+    Plain,
+    Sync,
+    Spec,
+}
+
 pub enum Mixer {
     Linear(GatedDeltaNet),
     Full(Attention),
@@ -1666,6 +1674,7 @@ pub enum Mixer {
 
 /// The hyper-connection streams between fused layers: `hyper` plus an
 /// injection `(x, inject)` that has not been added yet.
+#[derive(Clone)]
 pub(crate) struct HyperState {
     pub hyper: MlxArray,
     pub pending: Option<(MlxArray, MlxArray)>,
@@ -1816,6 +1825,24 @@ impl DecoderLayer {
         cache: &mut LayerCache,
         offset: usize,
     ) -> R<HyperState> {
+        let (state, _) = self.forward_fused_step(fused, state, token, cache, offset, MoeStep::Plain)?;
+        Ok(state)
+    }
+
+    /// [`Self::forward_fused`] with the routed experts of a cached switch read
+    /// from its slot arena through the fused kernels: `Sync` resolves the
+    /// routing on the host first, `Spec` remaps it on the device and returns
+    /// the routed ids for the caller to verify (see `moe_cache::fused_step`).
+    /// `Plain`, or a switch without a cache, runs the layer as before.
+    pub(crate) fn forward_fused_step(
+        &self,
+        fused: &Fused,
+        state: HyperState,
+        token: StepToken<'_>,
+        cache: &mut LayerCache,
+        offset: usize,
+        moe: MoeStep,
+    ) -> R<(HyperState, Option<MlxArray>)> {
         let (h, normed) = match (&self.ple, state.pending) {
             (None, Some((x, inject))) => {
                 fused.inject_norm(&self.attn_hyper, &state.hyper, &x, &inject)?
@@ -1865,16 +1892,25 @@ impl DecoderLayer {
         let x = self.ablate_attn(x)?;
         let (after_attn, normed) = fused.inject_norm(&self.mlp_hyper, &h, &x, &inject)?;
         let (x, inject) = fused.mix(&self.mlp_hyper, &normed)?;
-        let x = if self.mlp_fused {
-            fused.moe(&self.mlp, &x)?
+        let cached = match moe {
+            MoeStep::Plain => None,
+            MoeStep::Sync | MoeStep::Spec => self.mlp.switch.cache.as_ref(),
+        };
+        let (x, ids) = if self.mlp_fused {
+            (fused.moe(&self.mlp, &x)?, None)
+        } else if let Some(cached) = cached {
+            super::moe_cache::fused_step(fused, &self.mlp, cached, &x, moe == MoeStep::Spec)?
         } else {
-            self.mlp.forward(&x, 1, 1)?
+            (self.mlp.forward(&x, 1, 1)?, None)
         };
         let x = self.ablate_mlp(x)?;
-        Ok(HyperState {
-            hyper: after_attn,
-            pending: Some((x, inject)),
-        })
+        Ok((
+            HyperState {
+                hyper: after_attn,
+                pending: Some((x, inject)),
+            },
+            ids,
+        ))
     }
 
     /// [`Self::forward_cached`] for a run of positions with the mixers fused:
