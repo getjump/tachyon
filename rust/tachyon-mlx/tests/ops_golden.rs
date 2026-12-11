@@ -425,6 +425,9 @@ fn read_i32_returns_int_values_of_any_32_bit_integer_array() {
     let ids = base.transpose(&[1, 0]).unwrap();
     tachyon_mlx::async_eval(&[&ids]).unwrap();
     assert_eq!(ids.read_i32().unwrap(), vec![7, 1, 0, 3, 255, 65_536]);
-    let ints = MlxArray::from_f32(&[3], &[-2.0, 5.0, 9.0]).unwrap().astype(DType::I32).unwrap();
+    let ints = MlxArray::from_f32(&[3], &[-2.0, 5.0, 9.0])
+        .unwrap()
+        .astype(DType::I32)
+        .unwrap();
     assert_eq!(ints.read_i32().unwrap(), vec![-2, 5, 9]);
 }

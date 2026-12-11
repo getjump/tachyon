@@ -82,7 +82,10 @@ pub(crate) fn read_vector_file(dir: &Path, name: &str) -> Result<Vec<f32>, Strin
         .canonicalize()
         .map_err(|e| refuse(&e.to_string()))?;
     if !resolved.starts_with(&root) {
-        return Err(refuse(&format!("resolves outside the data dir to {}", resolved.display())));
+        return Err(refuse(&format!(
+            "resolves outside the data dir to {}",
+            resolved.display()
+        )));
     }
     // A symlink inside the directory may point at another inside file; the
     // target must still be a vector file.
@@ -95,7 +98,10 @@ pub(crate) fn read_vector_file(dir: &Path, name: &str) -> Result<Vec<f32>, Strin
         return Err(refuse("not a regular file"));
     }
     if meta.len() > MAX_VECTOR_FILE {
-        return Err(refuse(&format!("{} bytes exceeds {MAX_VECTOR_FILE}", meta.len())));
+        return Err(refuse(&format!(
+            "{} bytes exceeds {MAX_VECTOR_FILE}",
+            meta.len()
+        )));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_VECTOR_FILE + 1)
@@ -188,7 +194,8 @@ mod tests {
 
     /// `<tmp>/<case>/vectors` (the data dir) next to `<tmp>/<case>/secret.npy`.
     fn layout(case: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("tachyon-vectors-{}-{case}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("tachyon-vectors-{}-{case}", std::process::id()));
         let dir = base.join("vectors");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(base.join("secret.npy"), npy(&[42.0])).unwrap();
@@ -245,7 +252,10 @@ mod tests {
         let inner = dir.join("alias.npy");
         let _ = std::fs::remove_file(&inner);
         std::os::unix::fs::symlink(dir.join("ok.npy"), &inner).unwrap();
-        assert_eq!(read_vector_file(&dir, "alias.npy").unwrap(), vec![1.5, -2.0]);
+        assert_eq!(
+            read_vector_file(&dir, "alias.npy").unwrap(),
+            vec![1.5, -2.0]
+        );
 
         let disguised = dir.join("hosts.npy");
         let _ = std::fs::remove_file(&disguised);

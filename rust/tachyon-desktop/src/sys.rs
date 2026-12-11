@@ -15,11 +15,21 @@ pub fn user_path() -> String {
         dirs.extend(std::env::split_paths(&p).map(|d| d.display().to_string()));
     }
     let home = crate::config::home();
-    for extra in [".local/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin", ".opencode/bin", ".volta/bin"] {
+    for extra in [
+        ".local/bin",
+        ".cargo/bin",
+        ".bun/bin",
+        ".npm-global/bin",
+        ".opencode/bin",
+        ".volta/bin",
+    ] {
         dirs.push(home.join(extra).display().to_string());
     }
     #[cfg(target_os = "macos")]
-    dirs.extend(["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string()]);
+    dirs.extend([
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+    ]);
     #[cfg(unix)]
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
     let mut seen = std::collections::HashSet::new();
@@ -78,7 +88,11 @@ pub fn which(name: &str, path: &str) -> Option<PathBuf> {
     })
 }
 
-pub const CLI_NAME: &str = if cfg!(windows) { "tachyon-cli.exe" } else { "tachyon-cli" };
+pub const CLI_NAME: &str = if cfg!(windows) {
+    "tachyon-cli.exe"
+} else {
+    "tachyon-cli"
+};
 
 /// Finds `tachyon-cli`: the configured path, `$TACHYON_CLI`, next to this
 /// executable, a `target/release` build in a parent folder, the engine the
@@ -148,7 +162,8 @@ impl Probe {
         let server_rss = split.map(|(own, _)| own).or_else(|| {
             server_pid.and_then(|pid| {
                 let pid = sysinfo::Pid::from_u32(pid);
-                self.sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                self.sys
+                    .refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
                 self.sys.process(pid).map(|p| p.memory())
             })
         });
@@ -188,7 +203,10 @@ fn parse_proc_status(status: &str) -> Option<(u64, u64)> {
             v.parse::<u64>().ok().map(|k| k * 1024)
         })
     };
-    Some((kb("RssAnon:")? + kb("RssShmem:").unwrap_or(0), kb("RssFile:").unwrap_or(0)))
+    Some((
+        kb("RssAnon:")? + kb("RssShmem:").unwrap_or(0),
+        kb("RssFile:").unwrap_or(0),
+    ))
 }
 
 pub fn reveal(path: &Path) -> Result<(), String> {
@@ -224,7 +242,11 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     } else if cfg!(windows) {
         &[("clip", &[])]
     } else {
-        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
     };
     for (bin, args) in candidates {
         let Ok(mut child) = std::process::Command::new(bin)
@@ -254,7 +276,10 @@ mod tests {
     fn mapped_checkpoint_pages_are_not_the_servers_own() {
         let status = "Name:\ttachyon-cli\nVmRSS:\t 8132412 kB\nRssAnon:\t  301204 kB\n\
                       RssFile:\t 7830180 kB\nRssShmem:\t    1028 kB\nVmSwap:\t       0 kB\n";
-        assert_eq!(parse_proc_status(status), Some((302_232 * 1024, 7_830_180 * 1024)));
+        assert_eq!(
+            parse_proc_status(status),
+            Some((302_232 * 1024, 7_830_180 * 1024))
+        );
         assert_eq!(parse_proc_status("Name:\tx\nVmRSS:\t 10 kB\n"), None);
     }
 

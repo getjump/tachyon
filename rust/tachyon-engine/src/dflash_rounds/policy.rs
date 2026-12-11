@@ -143,7 +143,10 @@ pub enum Plan {
     /// One plain target step, no draft.
     Plain,
     /// Verify `width` rows: with `copy`, those proposals instead of the draft's.
-    Round { width: usize, copy: Option<Vec<u32>> },
+    Round {
+        width: usize,
+        copy: Option<Vec<u32>>,
+    },
 }
 
 /// What the policy did, for a bench.
@@ -397,9 +400,8 @@ impl RoundPolicy {
             g.win_rounds += 1;
             let slow = g.cfg.loss_ratio > 0.0
                 && g.win_rounds >= g.cfg.min_rounds
-                && g.plain().is_some_and(|p| {
-                    g.win_secs / g.win_tokens as f64 > g.cfg.loss_ratio * p
-                });
+                && g.plain()
+                    .is_some_and(|p| g.win_secs / g.win_tokens as f64 > g.cfg.loss_ratio * p);
             if g.zero_streak >= g.cfg.zero_rounds || slow {
                 g.give_up();
                 self.counters.holds += 1;

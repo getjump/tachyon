@@ -920,7 +920,9 @@ impl PrefixDisk {
     }
 
     pub fn contains(&self, identity: u64, tokens: &[u32], splits: &[usize]) -> bool {
-        self.dir.join(file_name(key_of(identity, tokens, splits))).is_file()
+        self.dir
+            .join(file_name(key_of(identity, tokens, splits)))
+            .is_file()
     }
 
     pub fn budget(&self) -> u64 {

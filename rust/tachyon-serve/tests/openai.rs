@@ -35,7 +35,10 @@ fn app_reasoning(backend: MockBackend, reasoning: ReasoningOutput) -> axum::Rout
 
 #[tokio::test]
 async fn tool_calls_are_parsed_into_structured_calls() {
-    let app = app_reasoning(MockBackend::new().with_script(tool_script()), ReasoningOutput::Field);
+    let app = app_reasoning(
+        MockBackend::new().with_script(tool_script()),
+        ReasoningOutput::Field,
+    );
     let sent = post(&app, "/v1/chat/completions", &chat("")).await;
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
     let body = sent.json();
@@ -48,7 +51,8 @@ async fn tool_calls_are_parsed_into_structured_calls() {
     assert_eq!(call["type"], "function");
     assert!(call["id"].as_str().unwrap().starts_with("call_"));
     assert_eq!(call["function"]["name"], "get_weather");
-    let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
     assert_eq!(args, json!({"city": "Paris", "days": 3}));
 }
 
@@ -57,13 +61,19 @@ async fn inline_reasoning_keeps_think_tags_in_content() {
     let app = app_with(MockBackend::new().with_script(tool_script()));
     let body = post(&app, "/v1/chat/completions", &chat("")).await.json();
     let message = &body["choices"][0]["message"];
-    assert_eq!(message["content"], "\x3cthink\x3eNeed weather.\x3c/think\x3e\n\n");
+    assert_eq!(
+        message["content"],
+        "\x3cthink\x3eNeed weather.\x3c/think\x3e\n\n"
+    );
     assert_eq!(message["tool_calls"][0]["function"]["name"], "get_weather");
 }
 
 #[tokio::test]
 async fn streamed_tool_calls_arrive_as_argument_deltas() {
-    let app = app_reasoning(MockBackend::new().with_script(tool_script()), ReasoningOutput::Hidden);
+    let app = app_reasoning(
+        MockBackend::new().with_script(tool_script()),
+        ReasoningOutput::Hidden,
+    );
     let sent = post(
         &app,
         "/v1/chat/completions",
@@ -81,8 +91,13 @@ async fn streamed_tool_calls_arrive_as_argument_deltas() {
     let mut args = String::new();
     let mut finish = None;
     for c in &chunks {
-        let Some(choice) = c["choices"].get(0) else { continue };
-        assert!(choice["delta"].get("reasoning_content").is_none(), "hidden reasoning leaked");
+        let Some(choice) = c["choices"].get(0) else {
+            continue;
+        };
+        assert!(
+            choice["delta"].get("reasoning_content").is_none(),
+            "hidden reasoning leaked"
+        );
         if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
             for call in calls {
                 assert_eq!(call["index"], 0);
@@ -99,7 +114,10 @@ async fn streamed_tool_calls_arrive_as_argument_deltas() {
     }
     assert_eq!(name.as_deref(), Some("get_weather"));
     assert!(id.unwrap().starts_with("call_"));
-    assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), json!({"city": "Paris", "days": 3}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&args).unwrap(),
+        json!({"city": "Paris", "days": 3})
+    );
     assert_eq!(finish.as_deref(), Some("tool_calls"));
     let usage = chunks.last().unwrap();
     assert_eq!(usage["choices"], json!([]));
@@ -111,7 +129,12 @@ async fn tool_choice_lowers_to_prefill_and_stops() {
     let backend = MockBackend::new();
     let app = app_with(backend.clone());
 
-    post(&app, "/v1/chat/completions", &chat(r#","tool_choice":"required""#)).await;
+    post(
+        &app,
+        "/v1/chat/completions",
+        &chat(r#","tool_choice":"required""#),
+    )
+    .await;
     let req = backend.last_request().unwrap();
     assert_eq!(req.prefill, "<tool_call>\n<function=");
     assert!(!req.thinking.unwrap().enabled);
@@ -126,7 +149,12 @@ async fn tool_choice_lowers_to_prefill_and_stops() {
     assert_eq!(req.prefill, "<tool_call>\n<function=get_weather>\n");
     assert!(req.stop.contains(&"</tool_call>".to_string()));
 
-    post(&app, "/v1/chat/completions", &chat(r#","tool_choice":"none""#)).await;
+    post(
+        &app,
+        "/v1/chat/completions",
+        &chat(r#","tool_choice":"none""#),
+    )
+    .await;
     assert!(backend.last_request().unwrap().tools.is_empty());
 
     post(&app, "/v1/chat/completions", &chat("")).await;
@@ -202,11 +230,15 @@ async fn tool_history_round_trips_to_the_engine() {
 async fn response_format_is_validated_and_forwarded() {
     let backend = MockBackend::new();
     let app = app_with(backend.clone());
-    let base = r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"Hi"}],"response_format":"#;
+    let base =
+        r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"Hi"}],"response_format":"#;
     let ok = format!(
         r#"{base}{{"type":"json_schema","json_schema":{{"name":"x","strict":true,"schema":{{"type":"object","properties":{{"a":{{"type":"integer"}}}},"required":["a"]}}}}}}}}"#
     );
-    assert_eq!(post(&app, "/v1/chat/completions", &ok).await.status, StatusCode::OK);
+    assert_eq!(
+        post(&app, "/v1/chat/completions", &ok).await.status,
+        StatusCode::OK
+    );
     assert_eq!(
         backend.last_request().unwrap().response_format.unwrap()["type"],
         "json_schema"
@@ -276,8 +308,13 @@ async fn logprobs_follow_the_openai_shape() {
     )
     .await
     .json();
-    let content = body["choices"][0]["logprobs"]["content"].as_array().unwrap();
-    let tokens: Vec<&str> = content.iter().map(|t| t["token"].as_str().unwrap()).collect();
+    let content = body["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .unwrap();
+    let tokens: Vec<&str> = content
+        .iter()
+        .map(|t| t["token"].as_str().unwrap())
+        .collect();
     assert_eq!(tokens.concat(), "Hello world");
     for t in content {
         assert_eq!(t["logprob"], -0.25);
@@ -368,7 +405,10 @@ async fn legacy_completions_cover_echo_logprobs_and_batches() {
     assert_eq!(body["object"], "text_completion");
     assert_eq!(body["choices"][0]["text"], "Hello world");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
-    assert_eq!(backend.last_request().unwrap().prompt.as_deref(), Some("Hello world"));
+    assert_eq!(
+        backend.last_request().unwrap().prompt.as_deref(),
+        Some("Hello world")
+    );
 
     let body = post(
         &app,
@@ -426,8 +466,14 @@ async fn legacy_completions_cover_echo_logprobs_and_batches() {
     assert_eq!(text, "Hello world");
 
     for (body, code) in [
-        (r#"{"model":"tachyon-mock","prompt":[1,2,3]}"#, "unsupported_prompt"),
-        (r#"{"model":"tachyon-mock","prompt":"x","suffix":"y"}"#, "unsupported_parameter"),
+        (
+            r#"{"model":"tachyon-mock","prompt":[1,2,3]}"#,
+            "unsupported_prompt",
+        ),
+        (
+            r#"{"model":"tachyon-mock","prompt":"x","suffix":"y"}"#,
+            "unsupported_parameter",
+        ),
         (r#"{"model":"tachyon-mock"}"#, "missing_prompt"),
     ] {
         let sent = post(&app, "/v1/completions", body).await;
@@ -448,8 +494,18 @@ async fn model_lookup_and_embeddings_answer_in_openai_envelopes() {
     assert_eq!(sent.status, StatusCode::NOT_FOUND);
     assert_eq!(sent.json()["error"]["code"], "model_not_found");
 
-    let sent = post(&app, "/v1/embeddings", r#"{"model":"tachyon-mock","input":"hi"}"#).await;
+    let sent = post(
+        &app,
+        "/v1/embeddings",
+        r#"{"model":"tachyon-mock","input":"hi"}"#,
+    )
+    .await;
     assert_eq!(sent.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(sent.json()["error"]["code"], "unsupported_endpoint");
-    assert!(sent.json()["error"]["message"].as_str().unwrap().contains("embedding head"));
+    assert!(
+        sent.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("embedding head")
+    );
 }

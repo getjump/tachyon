@@ -654,6 +654,8 @@ fn dtype_of_name(name: &str) -> R<DType> {
         "float16" => Ok(DType::F16),
         "bfloat16" => Ok(DType::BF16),
         "float32" => Ok(DType::F32),
-        other => Err(Error::InvalidConfig(format!("unsupported activation dtype {other}"))),
+        other => Err(Error::InvalidConfig(format!(
+            "unsupported activation dtype {other}"
+        ))),
     }
 }

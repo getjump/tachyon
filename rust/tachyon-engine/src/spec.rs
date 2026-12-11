@@ -885,7 +885,11 @@ impl CostModel {
         }
         let n = self.verify.len();
         let last = self.verify[n - 1];
-        let slope = if n >= 2 { last - self.verify[n - 2] } else { 1.0 };
+        let slope = if n >= 2 {
+            last - self.verify[n - 2]
+        } else {
+            1.0
+        };
         last + slope.max(0.0) * (k - n) as f64
     }
 
@@ -924,7 +928,10 @@ pub fn choose_gamma(
     }
     (1..=max_gamma.max(1))
         .map(|g| (g, cost.speedup(&p, g)))
-        .fold((1, f64::MIN), |best, cur| if cur.1 > best.1 { cur } else { best })
+        .fold(
+            (1, f64::MIN),
+            |best, cur| if cur.1 > best.1 { cur } else { best },
+        )
 }
 
 #[cfg(test)]

@@ -8,10 +8,10 @@ pub mod dflash_rounds;
 pub mod mtp_rounds;
 pub mod nice;
 pub mod prefill;
-pub mod sample;
 pub mod prefix_obs;
 #[cfg(feature = "mlx")]
 pub mod prefix_store;
+pub mod sample;
 pub mod spec;
 #[cfg(feature = "mlx")]
 pub mod spec_sample;

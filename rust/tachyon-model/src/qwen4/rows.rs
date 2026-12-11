@@ -210,7 +210,9 @@ impl Model {
             return Err(Error::InvalidConfig("nothing to verify".into()));
         }
         if cache.layers.len() != self.layers.len() {
-            return Err(Error::InvalidConfig("cache does not match the model".into()));
+            return Err(Error::InvalidConfig(
+                "cache does not match the model".into(),
+            ));
         }
         let offset = cache.len;
         let total = offset + s;
@@ -268,14 +270,20 @@ impl Model {
             return Ok(());
         }
         let len = verified.offset + keep;
-        for ((lc, tape), layer) in cache.layers.iter_mut().zip(&verified.layers).zip(&self.layers) {
+        for ((lc, tape), layer) in cache
+            .layers
+            .iter_mut()
+            .zip(&verified.layers)
+            .zip(&self.layers)
+        {
             if let Some(kv) = &mut lc.kv {
                 kv.truncate(len);
                 if let (Some(t), Mixer::Full(attn)) = (&tape.attn, &layer.mixer)
                     && let Some(indexer) = &attn.indexer
                 {
                     let width = t.x.shape()[2] as i32;
-                    let x = t.x.slice(&[0, 0, 0], &[1, keep as i32, width], &[1, 1, 1])?;
+                    let x =
+                        t.x.slice(&[0, 0, 0], &[1, keep as i32, width], &[1, 1, 1])?;
                     let mut cache = t.before.try_clone()?;
                     indexer.select(&x, 1, keep, &mut cache, verified.offset)?;
                     kv.indexer = cache;

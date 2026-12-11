@@ -636,7 +636,12 @@ impl HostRows {
     /// memory pressure stretch that past the GPU watchdog.
     pub fn gather_host(&self, rows: &[i32], shape: &[usize]) -> Result<Vec<MlxArray>> {
         let mut out = cxx::UniquePtr::null();
-        check(ffi::host_rows_gather_host(&self.inner, rows, shape, &mut out))?;
+        check(ffi::host_rows_gather_host(
+            &self.inner,
+            rows,
+            shape,
+            &mut out,
+        ))?;
         take_list(out)
     }
 
@@ -707,8 +712,8 @@ pub struct MappedFile {
 impl MappedFile {
     /// Map all of `path` read-only; an empty file is an error.
     pub fn open(path: &std::path::Path) -> Result<Self> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        let file =
+            std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         Self::from_file(&file)
     }
 

@@ -13,9 +13,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use tachyon_engine::worker::PrefixUse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tachyon_engine::worker::PrefixUse;
 
 use crate::backend::{
     BackendError, CancelOnDrop, CancelToken, Delta, FinishReason, GenerateRequest, Message, Role,
@@ -194,7 +194,11 @@ fn validate_chat(
 
     let n = req.n.unwrap_or(1);
     if n == 0 || n > MAX_N {
-        return Err(bad(format!("n must be between 1 and {MAX_N}"), "n", "invalid_n"));
+        return Err(bad(
+            format!("n must be between 1 and {MAX_N}"),
+            "n",
+            "invalid_n",
+        ));
     }
 
     let mut messages = Vec::with_capacity(req.messages.len());
@@ -216,19 +220,17 @@ fn validate_chat(
     }
     let max_tokens = check_max_tokens(state, max_tokens, "max_tokens")?;
 
-    let sampling = sampling(
-        &SamplingIn {
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            min_p: req.min_p,
-            presence_penalty: req.presence_penalty,
-            frequency_penalty: req.frequency_penalty,
-            repetition_penalty: req.repetition_penalty,
-            logit_bias: req.logit_bias.as_ref(),
-            seed: req.seed,
-        },
-    )?;
+    let sampling = sampling(&SamplingIn {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        top_k: req.top_k,
+        min_p: req.min_p,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        repetition_penalty: req.repetition_penalty,
+        logit_bias: req.logit_bias.as_ref(),
+        seed: req.seed,
+    })?;
     let logprobs = match (req.logprobs, req.top_logprobs) {
         (_, Some(k)) if k > 20 => {
             return Err(bad(
@@ -333,14 +335,18 @@ fn chat_message(i: usize, message: ChatMessageIn) -> Result<Message, ApiError> {
             ));
         }
         for (j, call) in calls.iter().enumerate() {
-            tool_calls.push(history_call(call, &format!("messages[{i}].tool_calls[{j}]"))?);
+            tool_calls.push(history_call(
+                call,
+                &format!("messages[{i}].tool_calls[{j}]"),
+            )?);
         }
     }
     let reasoning = message.reasoning_content.or(message.reasoning);
     // An assistant turn cut by max_tokens inside its reasoning has no answer
     // text: an agent sends it back with empty (or no) content and the
     // reasoning. The template renders it as a closed think block.
-    let thought = role == Role::Assistant && reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
+    let thought =
+        role == Role::Assistant && reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
     let content_optional = role == Role::Tool || !tool_calls.is_empty() || thought;
     if !content_optional {
         if !present {
@@ -739,11 +745,7 @@ async fn inner(
     let merged = futures_util::stream::select_all(streams).boxed();
     if validated.stream {
         return Ok(chat_sse(
-            StreamMeta {
-                id,
-                created,
-                model,
-            },
+            StreamMeta { id, created, model },
             choices,
             merged,
             validated.include_usage,
@@ -769,7 +771,10 @@ pub(crate) enum Out {
     Content(String),
     Reasoning(String),
     /// A complete tool call: the function name and its JSON arguments.
-    Tool { name: String, arguments: String },
+    Tool {
+        name: String,
+        arguments: String,
+    },
     Finish(FinishReason, Usage),
 }
 
@@ -821,7 +826,13 @@ pub(crate) fn run_single(
         calls: Vec<(String, String)>,
         ended: bool,
     }
-    let run = Run { choice, merged, queue: VecDeque::new(), calls: Vec::new(), ended: false };
+    let run = Run {
+        choice,
+        merged,
+        queue: VecDeque::new(),
+        calls: Vec::new(),
+        ended: false,
+    };
     let stream = futures_util::stream::unfold(run, |mut run| async move {
         loop {
             if let Some(out) = run.queue.pop_front() {
@@ -838,7 +849,8 @@ pub(crate) fn run_single(
                 }
                 None => {
                     run.ended = true;
-                    let err = ApiError::server_error("engine stream ended without a terminal event");
+                    let err =
+                        ApiError::server_error("engine stream ended without a terminal event");
                     return Some((Err(err), run));
                 }
             };
@@ -867,7 +879,8 @@ pub(crate) fn run_single(
     Ok((model, stream.boxed()))
 }
 
-pub(crate) type Merged = futures_util::stream::BoxStream<'static, (u32, Result<Delta, BackendError>)>;
+pub(crate) type Merged =
+    futures_util::stream::BoxStream<'static, (u32, Result<Delta, BackendError>)>;
 
 /// Start `n` generations of `request` (seeds offset per choice) sharing one
 /// cancel token, so a disconnect stops all of them.
@@ -1580,8 +1593,7 @@ mod split_tests {
     }
 
     fn tokenizer() -> Option<Tokenizer> {
-        let path = tachyon_model::default_checkpoint_dir()
-            .join("tokenizer.json");
+        let path = tachyon_model::default_checkpoint_dir().join("tokenizer.json");
         Tokenizer::from_file(path).ok()
     }
 
@@ -1855,7 +1867,10 @@ mod prefix_use_tests {
     fn the_explicit_header_beats_the_session_id() {
         let h = headers(&[("x-tachyon-prefix", "READ"), ("x-tachyon-session", "abc")]);
         assert_eq!(prefix_use(&h), PrefixUse::ReadOnly);
-        let h = headers(&[("x-tachyon-prefix", "main"), ("x-tachyon-session", "a:side:1")]);
+        let h = headers(&[
+            ("x-tachyon-prefix", "main"),
+            ("x-tachyon-session", "a:side:1"),
+        ]);
         assert_eq!(prefix_use(&h), PrefixUse::Main);
         let h = headers(&[("x-tachyon-prefix", "bogus")]);
         assert_eq!(prefix_use(&h), PrefixUse::Auto);

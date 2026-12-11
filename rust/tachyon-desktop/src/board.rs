@@ -84,35 +84,124 @@ fn metric(key: &str, label: &str, group: &str, unit: &str, source: &str, url: &s
 
 /// Epoch files read, the score column and the factor to percent (0 for Elo).
 const EPOCH: &[(&str, &str, &str, &str, &str, f64)] = &[
-    ("swe_bench_verified", "swe_bench_verified", "mean_score", "SWE-bench Verified", "coding", 100.0),
-    ("terminal_bench", "terminalbench_external", "Accuracy mean", "Terminal-Bench", "agentic", 100.0),
-    ("aider_polyglot", "aider_polyglot_external", "Percent correct", "Aider polyglot", "coding", 1.0),
-    ("webdev_arena", "webdev_arena_external", "Arena Score", "WebDev Arena", "coding", 0.0),
-    ("gpqa_diamond", "gpqa_diamond", "mean_score", "GPQA Diamond", "reasoning", 100.0),
-    ("hle", "hle_external", "Accuracy", "Humanity's Last Exam", "reasoning", 100.0),
-    ("aime", "otis_mock_aime_2024_2025", "mean_score", "AIME (OTIS mock)", "reasoning", 100.0),
-    ("math_level_5", "math_level_5", "mean_score", "MATH level 5", "reasoning", 100.0),
-    ("livebench", "live_bench_external", "Global average", "LiveBench", "reasoning", 1.0),
+    (
+        "swe_bench_verified",
+        "swe_bench_verified",
+        "mean_score",
+        "SWE-bench Verified",
+        "coding",
+        100.0,
+    ),
+    (
+        "terminal_bench",
+        "terminalbench_external",
+        "Accuracy mean",
+        "Terminal-Bench",
+        "agentic",
+        100.0,
+    ),
+    (
+        "aider_polyglot",
+        "aider_polyglot_external",
+        "Percent correct",
+        "Aider polyglot",
+        "coding",
+        1.0,
+    ),
+    (
+        "webdev_arena",
+        "webdev_arena_external",
+        "Arena Score",
+        "WebDev Arena",
+        "coding",
+        0.0,
+    ),
+    (
+        "gpqa_diamond",
+        "gpqa_diamond",
+        "mean_score",
+        "GPQA Diamond",
+        "reasoning",
+        100.0,
+    ),
+    (
+        "hle",
+        "hle_external",
+        "Accuracy",
+        "Humanity's Last Exam",
+        "reasoning",
+        100.0,
+    ),
+    (
+        "aime",
+        "otis_mock_aime_2024_2025",
+        "mean_score",
+        "AIME (OTIS mock)",
+        "reasoning",
+        100.0,
+    ),
+    (
+        "math_level_5",
+        "math_level_5",
+        "mean_score",
+        "MATH level 5",
+        "reasoning",
+        100.0,
+    ),
+    (
+        "livebench",
+        "live_bench_external",
+        "Global average",
+        "LiveBench",
+        "reasoning",
+        1.0,
+    ),
 ];
 
 pub fn metrics() -> Vec<Metric> {
-    let aa = |k, l, g| metric(k, l, g, "index", "Artificial Analysis, via OpenRouter", "https://artificialanalysis.ai");
+    let aa = |k, l, g| {
+        metric(
+            k,
+            l,
+            g,
+            "index",
+            "Artificial Analysis, via OpenRouter",
+            "https://artificialanalysis.ai",
+        )
+    };
     let mut m = vec![
         aa("aa_intelligence", "AA Intelligence", "reasoning"),
         aa("aa_coding", "AA Coding", "coding"),
         aa("aa_agentic", "AA Agentic", "agentic"),
-        metric("arena_text", "LMArena text", "chat", "elo", "LMArena (CC BY 4.0)", "https://lmarena.ai/leaderboard"),
+        metric(
+            "arena_text",
+            "LMArena text",
+            "chat",
+            "elo",
+            "LMArena (CC BY 4.0)",
+            "https://lmarena.ai/leaderboard",
+        ),
     ];
     for (key, _, _, label, group, factor) in EPOCH {
         let unit = if *factor == 0.0 { "elo" } else { "%" };
-        m.push(metric(key, label, group, unit, "Epoch AI (CC BY 4.0)", "https://epoch.ai/benchmarks"));
+        m.push(metric(
+            key,
+            label,
+            group,
+            unit,
+            "Epoch AI (CC BY 4.0)",
+            "https://epoch.ai/benchmarks",
+        ));
     }
     m
 }
 
 /// Lowercase letters and digits only: the join key for display names.
 pub fn norm(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// Drops a reasoning-effort or mode suffix: `_xhigh`, ` (Max)`, ` (thinking)`.
@@ -123,7 +212,12 @@ fn base_name(s: &str) -> &str {
         _ => s,
     };
     match s.rsplit_once('_') {
-        Some((head, tail)) if ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&tail.to_ascii_lowercase().as_str()) => head,
+        Some((head, tail))
+            if ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+                .contains(&tail.to_ascii_lowercase().as_str()) =>
+        {
+            head
+        }
         _ => s,
     }
 }
@@ -183,7 +277,9 @@ impl Join {
         let i = self.models.len();
         let (org, repo) = hf.split_once('/').unwrap_or(("", hf));
         let (params_b, active_b) = params(repo);
-        let serves = org.eq_ignore_ascii_case("qwen") && repo.to_ascii_lowercase().starts_with("qwen4-") && active_b.is_some();
+        let serves = org.eq_ignore_ascii_case("qwen")
+            && repo.to_ascii_lowercase().starts_with("qwen4-")
+            && active_b.is_some();
         self.models.push(Model {
             key: key.clone(),
             hf: Some(hf.to_string()),
@@ -213,7 +309,11 @@ impl Join {
         if hits.len() == 1 {
             return *hits.iter().next().unwrap();
         }
-        let first = names.iter().find(|n| !n.trim().is_empty()).copied().unwrap_or("?");
+        let first = names
+            .iter()
+            .find(|n| !n.trim().is_empty())
+            .copied()
+            .unwrap_or("?");
         let name = base_name(first).to_string();
         let key = format!("name:{}", norm(&name));
         if let Some(&i) = self.by_key.get(&key) {
@@ -221,7 +321,14 @@ impl Join {
         }
         let i = self.models.len();
         let (params_b, active_b) = params(&name);
-        self.models.push(Model { key: key.clone(), name: name.clone(), org: org.to_string(), params_b, active_b, ..Default::default() });
+        self.models.push(Model {
+            key: key.clone(),
+            name: name.clone(),
+            org: org.to_string(),
+            params_b,
+            active_b,
+            ..Default::default()
+        });
         self.by_key.insert(key, i);
         if hits.is_empty() {
             self.index_names(i, &[&name]);
@@ -244,19 +351,29 @@ impl Join {
 fn add_openrouter(j: &mut Join, v: &serde_json::Value) -> usize {
     let mut n = 0;
     for m in v["data"].as_array().into_iter().flatten() {
-        let (Some(true), Some(hf)) = (m["is_open_weight"].as_bool(), m["hugging_face_id"].as_str()) else { continue };
+        let (Some(true), Some(hf)) = (m["is_open_weight"].as_bool(), m["hugging_face_id"].as_str())
+        else {
+            continue;
+        };
         if hf.trim().is_empty() {
             continue;
         }
         let display = m["name"].as_str().unwrap_or(hf);
         let name = display.split_once(": ").map(|(_, r)| r).unwrap_or(display);
-        let id_tail = m["id"].as_str().and_then(|s| s.rsplit('/').next()).unwrap_or("");
+        let id_tail = m["id"]
+            .as_str()
+            .and_then(|s| s.rsplit('/').next())
+            .unwrap_or("");
         let i = j.add_repo(hf, name, &[id_tail]);
         if let Some(c) = m["context_length"].as_u64() {
             j.models[i].context = Some(c);
         }
         let aa = &m["benchmarks"]["artificial_analysis"];
-        for (key, field) in [("aa_intelligence", "intelligence_index"), ("aa_coding", "coding_index"), ("aa_agentic", "agentic_index")] {
+        for (key, field) in [
+            ("aa_intelligence", "intelligence_index"),
+            ("aa_coding", "coding_index"),
+            ("aa_agentic", "agentic_index"),
+        ] {
             if let Some(x) = aa[field].as_f64() {
                 j.score(i, key, x);
             }
@@ -297,12 +414,16 @@ pub fn csv(text: &str) -> Vec<Vec<String>> {
 
 fn records(text: &str) -> Vec<HashMap<String, String>> {
     let mut rows = csv(text).into_iter();
-    let Some(head) = rows.next() else { return Vec::new() };
-    rows.map(|r| head.iter().cloned().zip(r).collect()).collect()
+    let Some(head) = rows.next() else {
+        return Vec::new();
+    };
+    rows.map(|r| head.iter().cloned().zip(r).collect())
+        .collect()
 }
 
 fn add_epoch(j: &mut Join, zip_bytes: &[u8]) -> Result<usize, String> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| format!("Epoch archive: {e}"))?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|e| format!("Epoch archive: {e}"))?;
     let mut read = |name: &str| -> Option<String> {
         use std::io::Read;
         let mut f = zip.by_name(name).ok()?;
@@ -314,18 +435,32 @@ fn add_epoch(j: &mut Join, zip_bytes: &[u8]) -> Result<usize, String> {
     let mut open: HashMap<String, (String, String, String)> = HashMap::new();
     for r in records(&meta) {
         let v = r.get("model_version").cloned().unwrap_or_default();
-        if !v.is_empty() && r.get("accessibility").is_some_and(|a| a.starts_with("Open weights")) {
+        if !v.is_empty()
+            && r.get("accessibility")
+                .is_some_and(|a| a.starts_with("Open weights"))
+        {
             let g = |k: &str| r.get(k).cloned().unwrap_or_default();
             open.insert(v, (g("display_name"), g("model_group"), g("organization")));
         }
     }
     let mut n = 0;
     for (key, file, col, _, _, factor) in EPOCH {
-        let Some(text) = read(&format!("{file}.csv")) else { continue };
+        let Some(text) = read(&format!("{file}.csv")) else {
+            continue;
+        };
         for r in records(&text) {
-            let Some(version) = r.get("Model version") else { continue };
-            let Some((display, group, org)) = open.get(version) else { continue };
-            let Some(v) = r.get(*col).and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok()) else { continue };
+            let Some(version) = r.get("Model version") else {
+                continue;
+            };
+            let Some((display, group, org)) = open.get(version) else {
+                continue;
+            };
+            let Some(v) = r
+                .get(*col)
+                .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
+            else {
+                continue;
+            };
             let org = org.split(',').next().unwrap_or("").trim().to_string();
             let i = j.find(&[version, display, group], &org);
             j.score(i, key, if *factor == 0.0 { v } else { v * factor });
@@ -343,7 +478,9 @@ fn add_arena(j: &mut Join, rows: &[serde_json::Value]) -> usize {
         if license.is_empty() || license.eq_ignore_ascii_case("proprietary") {
             continue;
         }
-        let (Some(name), Some(rating)) = (r["model_name"].as_str(), r["rating"].as_f64()) else { continue };
+        let (Some(name), Some(rating)) = (r["model_name"].as_str(), r["rating"].as_f64()) else {
+            continue;
+        };
         let i = j.find(&[name], r["organization"].as_str().unwrap_or(""));
         j.score(i, "arena_text", rating);
         if j.models[i].license.is_none() {
@@ -364,7 +501,11 @@ fn client() -> reqwest::Client {
 }
 
 async fn get(c: &reqwest::Client, url: &str) -> Result<reqwest::Response, String> {
-    let r = c.get(url).send().await.map_err(|e| format!("cannot reach {url}: {e}"))?;
+    let r = c
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("cannot reach {url}: {e}"))?;
     if !r.status().is_success() {
         return Err(format!("{url}: {}", r.status()));
     }
@@ -376,14 +517,18 @@ async fn get(c: &reqwest::Client, url: &str) -> Result<reqwest::Response, String
 async fn arena_rows(c: &reqwest::Client) -> Result<Vec<serde_json::Value>, String> {
     let mut out = Vec::new();
     for page in 0..10 {
-        let v: serde_json::Value = get(c, &format!("{ARENA_ROWS}&offset={}&length=100", page * 100))
-            .await?
-            .json()
-            .await
-            .map_err(|e| format!("LMArena: {e}"))?;
+        let v: serde_json::Value =
+            get(c, &format!("{ARENA_ROWS}&offset={}&length=100", page * 100))
+                .await?
+                .json()
+                .await
+                .map_err(|e| format!("LMArena: {e}"))?;
         let rows = v["rows"].as_array().cloned().unwrap_or_default();
         let len = rows.len();
-        let overall: Vec<_> = rows.into_iter().filter(|r| r["row"]["category"] == "overall").collect();
+        let overall: Vec<_> = rows
+            .into_iter()
+            .filter(|r| r["row"]["category"] == "overall")
+            .collect();
         let done = overall.len() < len || len < 100;
         out.extend(overall);
         if done {
@@ -404,11 +549,29 @@ pub async fn build() -> Board {
             Ok(n) => (n, None),
             Err(e) => (0, Some(e)),
         };
-        sources.push(Source { name: name.into(), url: url.into(), license: license.into(), rows, error });
+        sources.push(Source {
+            name: name.into(),
+            url: url.into(),
+            license: license.into(),
+            rows,
+            error,
+        });
     };
     let (or, epoch, arena) = tokio::join!(
-        async { get(&c, OPENROUTER).await?.json::<serde_json::Value>().await.map_err(|e| format!("OpenRouter: {e}")) },
-        async { get(&c, EPOCH_ZIP).await?.bytes().await.map_err(|e| format!("Epoch: {e}")) },
+        async {
+            get(&c, OPENROUTER)
+                .await?
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| format!("OpenRouter: {e}"))
+        },
+        async {
+            get(&c, EPOCH_ZIP)
+                .await?
+                .bytes()
+                .await
+                .map_err(|e| format!("Epoch: {e}"))
+        },
         arena_rows(&c),
     );
     // The catalog with repo ids goes first so name-only sources can join it.
@@ -424,9 +587,23 @@ pub async fn build() -> Board {
         "CC BY 4.0",
         epoch.and_then(|b| add_epoch(&mut j, &b)),
     );
-    src("LMArena text leaderboard", "https://lmarena.ai/leaderboard", "CC BY 4.0", arena.map(|rows| add_arena(&mut j, &rows)));
-    let models = j.models.into_iter().filter(|m| !m.scores.is_empty()).collect();
-    Board { at: crate::watch::unix_now(), sources, metrics: metrics(), models }
+    src(
+        "LMArena text leaderboard",
+        "https://lmarena.ai/leaderboard",
+        "CC BY 4.0",
+        arena.map(|rows| add_arena(&mut j, &rows)),
+    );
+    let models = j
+        .models
+        .into_iter()
+        .filter(|m| !m.scores.is_empty())
+        .collect();
+    Board {
+        at: crate::watch::unix_now(),
+        sources,
+        metrics: metrics(),
+        models,
+    }
 }
 
 /// Bytes of a 4-bit MLX quant: 4 bits per weight plus a bf16 scale and bias
@@ -442,7 +619,12 @@ pub fn mark_fit(board: &mut Board, backend: &str, mem_total: u64) {
     for m in &mut board.models {
         m.fit = m.params_b.map(|p| {
             let f = crate::catalog::fit(backend, bytes_at_4bit(p), mem_total);
-            if f == "budget" && !m.serves { "too_big" } else { f }.to_string()
+            if f == "budget" && !m.serves {
+                "too_big"
+            } else {
+                f
+            }
+            .to_string()
         });
     }
 }
@@ -490,7 +672,10 @@ mod tests {
     #[test]
     fn reads_parameters_from_names() {
         assert_eq!(params("Qwen4-35B-A3B"), (Some(35.0), Some(3.0)));
-        assert_eq!(params("Mistral-Large-4-1T-A52B"), (Some(1000.0), Some(52.0)));
+        assert_eq!(
+            params("Mistral-Large-4-1T-A52B"),
+            (Some(1000.0), Some(52.0))
+        );
         assert_eq!(params("LFM3-1.7B"), (Some(1.7), None));
         assert_eq!(params("GLM-5.4"), (None, None));
     }
@@ -510,7 +695,12 @@ mod tests {
         let big = j.add_repo("Qwen/Qwen4-397B-A17B", "Qwen4 397B", &[]);
         let dense = j.add_repo("org/Dense-120B", "Dense 120B", &[]);
         assert!(j.models[q].serves && j.models[big].serves && !j.models[dense].serves);
-        let mut b = Board { at: 0, sources: vec![], metrics: vec![], models: j.models };
+        let mut b = Board {
+            at: 0,
+            sources: vec![],
+            metrics: vec![],
+            models: j.models,
+        };
         mark_fit(&mut b, "mlx", 48_000_000_000);
         let fit: Vec<_> = b.models.iter().map(|m| m.fit.as_deref()).collect();
         assert_eq!(fit, [Some("fits"), Some("too_big"), Some("too_big")]);
@@ -563,10 +753,27 @@ mod tests {
         }
         let with_hf = b.models.iter().filter(|m| m.hf.is_some()).count();
         println!("{} models, {} with a repo", b.models.len(), with_hf);
-        for k in ["aa_intelligence", "gpqa_diamond", "swe_bench_verified", "arena_text"] {
-            let mut top: Vec<_> = b.models.iter().filter_map(|m| m.scores.get(k).map(|v| (*v, m.name.as_str(), m.hf.as_deref()))).collect();
+        for k in [
+            "aa_intelligence",
+            "gpqa_diamond",
+            "swe_bench_verified",
+            "arena_text",
+        ] {
+            let mut top: Vec<_> = b
+                .models
+                .iter()
+                .filter_map(|m| {
+                    m.scores
+                        .get(k)
+                        .map(|v| (*v, m.name.as_str(), m.hf.as_deref()))
+                })
+                .collect();
             top.sort_by(|a, b| b.0.total_cmp(&a.0));
-            println!("{k}: {} rows; top {:?}", top.len(), &top[..top.len().min(5)]);
+            println!(
+                "{k}: {} rows; top {:?}",
+                top.len(),
+                &top[..top.len().min(5)]
+            );
         }
         assert!(with_hf > 50);
     }

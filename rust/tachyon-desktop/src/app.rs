@@ -98,7 +98,12 @@ impl App {
             .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())
     }
 
-    pub fn notify(&self, level: &'static str, text: impl Into<String>, action: Option<&'static str>) {
+    pub fn notify(
+        &self,
+        level: &'static str,
+        text: impl Into<String>,
+        action: Option<&'static str>,
+    ) {
         let id = self.notice_seq.fetch_add(1, Ordering::Relaxed);
         let mut n = self.notices.lock().unwrap();
         n.push(Notice {
@@ -136,9 +141,18 @@ impl App {
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| {
-                let line = String::from_utf8_lossy(&o.stdout).lines().last()?.to_string();
+                let line = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .last()?
+                    .to_string();
                 let v: serde_json::Value = serde_json::from_str(&line).ok()?;
-                Some(v["backends"].as_array()?.iter().filter_map(|b| b.as_str().map(String::from)).collect())
+                Some(
+                    v["backends"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|b| b.as_str().map(String::from))
+                        .collect(),
+                )
             });
         *cache = Some((cli.to_path_buf(), stamp, list.clone()));
         list
@@ -160,7 +174,10 @@ impl App {
         if !remote.is_empty() {
             return remote;
         }
-        format!("http://{}", server::connect_addr(&settings::addr(&cfg.profile())))
+        format!(
+            "http://{}",
+            server::connect_addr(&settings::addr(&cfg.profile()))
+        )
     }
 }
 
@@ -179,7 +196,12 @@ pub fn remote_base(raw: &str) -> String {
 
 /// A notice in the window and, while the window is not in front, a system
 /// notification.
-pub fn alert(app: &AppHandle, level: &'static str, text: impl Into<String>, action: Option<&'static str>) {
+pub fn alert(
+    app: &AppHandle,
+    level: &'static str,
+    text: impl Into<String>,
+    action: Option<&'static str>,
+) {
     let text = text.into();
     app.state::<App>().notify(level, text.clone(), action);
     let front = app
@@ -187,7 +209,12 @@ pub fn alert(app: &AppHandle, level: &'static str, text: impl Into<String>, acti
         .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
     if !front {
         use tauri_plugin_notification::NotificationExt;
-        let _ = app.notification().builder().title("Tachyon").body(text).show();
+        let _ = app
+            .notification()
+            .builder()
+            .title("Tachyon")
+            .body(text)
+            .show();
     }
 }
 
@@ -240,7 +267,12 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         let g = state.guard.lock().unwrap();
         (g.level, g.growth())
     };
-    let share_url = state.share.lock().unwrap().as_ref().and_then(|r| share_url(r.port));
+    let share_url = state
+        .share
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|r| share_url(r.port));
     let update = state.update.lock().unwrap().clone().filter(|u| u.newer);
     let notices = state.notices.lock().unwrap().clone();
     Ok(Snapshot {
@@ -258,8 +290,12 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         version: env!("CARGO_PKG_VERSION"),
         guard,
         swap_growth,
-        idle_left_s: (cfg.idle_stop_min > 0 && state.server.owns_process() && state.server.phase() == Phase::Ready)
-            .then(|| (u64::from(cfg.idle_stop_min) * 60).saturating_sub(state.idle_for().as_secs())),
+        idle_left_s: (cfg.idle_stop_min > 0
+            && state.server.owns_process()
+            && state.server.phase() == Phase::Ready)
+            .then(|| {
+                (u64::from(cfg.idle_stop_min) * 60).saturating_sub(state.idle_for().as_secs())
+            }),
         share_url,
         on_demand: front::door_open(&state),
         client_url: state.base_url(&cfg),
@@ -299,7 +335,10 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
     let cfg = state.store.get();
     let p = cfg.profile();
     if !remote_base(&cfg.remote_url).is_empty() {
-        return Err("A remote server is set in Preferences. Clear it to run a server on this computer.".into());
+        return Err(
+            "A remote server is set in Preferences. Clear it to run a server on this computer."
+                .into(),
+        );
     }
     let errors: Vec<String> = settings::validate(&p)
         .into_iter()
@@ -310,17 +349,20 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         return Err(format!("Fix the profile first: {}", errors.join("; ")));
     }
     let backend = settings::backend(&p);
-    let cli = state
-        .cli(&cfg)
-        .filter(|p| server::executable(p))
-        .ok_or("tachyon-cli not found. Install the engine in Preferences, Engine, or set its path there.")?;
+    let cli = state.cli(&cfg).filter(|p| server::executable(p)).ok_or(
+        "tachyon-cli not found. Install the engine in Preferences, Engine, or set its path there.",
+    )?;
     if let Some(have) = state.cli_backends(&cli)
         && !have.contains(&backend)
     {
         return Err(format!(
             "This tachyon-cli has no {backend} backend (it has {}).{}",
             have.join(", "),
-            if backend == "cpu" { " Build one with the portable feature: cargo build --release -p tachyon-cli --features portable." } else { "" }
+            if backend == "cpu" {
+                " Build one with the portable feature: cargo build --release -p tachyon-cli --features portable."
+            } else {
+                ""
+            }
         ));
     }
     // Behind the front door the server listens on a loopback port of its
@@ -333,7 +375,11 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         front::reconcile(h);
     }
     let door = front::door_open(state);
-    let addr = if door { format!("127.0.0.1:{}", front::free_port()?) } else { settings::addr(&p) };
+    let addr = if door {
+        format!("127.0.0.1:{}", front::free_port()?)
+    } else {
+        settings::addr(&p)
+    };
     if !door && !server::port_free(&addr) {
         return Err(format!(
             "{addr} is in use: another server is listening there. Stop it or change the listen address."
@@ -355,7 +401,10 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         // Only mlx loads the weights into memory it owns; the cpu backend maps
         // the checkpoint and reads what does not fit from disk, so it neither
         // swaps nor takes a memory budget.
-        if backend == "mlx" && settings::value(&p, "TACHYON_MEM_BUDGET").is_none() && settings::mesh_workers(&p).is_empty() {
+        if backend == "mlx"
+            && settings::value(&p, "TACHYON_MEM_BUDGET").is_none()
+            && settings::mesh_workers(&p).is_empty()
+        {
             let sysv = state.probe.lock().unwrap().view(None);
             let margin = 2_000_000_000u64;
             if need + margin > sysv.mem_total {
@@ -434,10 +483,18 @@ pub async fn smoke_test(state: State<'_, App>) -> Res<Smoke> {
         Phase::Ready | Phase::External => state.server.view().base_url,
         _ => return Err("The server is not running.".into()),
     };
-    let base = if base.is_empty() { state.base_url(&cfg) } else { base };
+    let base = if base.is_empty() {
+        state.base_url(&cfg)
+    } else {
+        base
+    };
     let model = {
         let v = state.server.view().model_id;
-        if v.is_empty() { settings::model_id(&cfg.profile()) } else { v }
+        if v.is_empty() {
+            settings::model_id(&cfg.profile())
+        } else {
+            v
+        }
     };
     let body = serde_json::json!({
         "model": model,
@@ -458,10 +515,17 @@ pub async fn smoke_test(state: State<'_, App>) -> Res<Smoke> {
     let status = resp.status();
     let v: serde_json::Value = resp.json().await.map_err(|e| format!("bad reply: {e}"))?;
     if !status.is_success() {
-        return Err(v["error"]["message"].as_str().unwrap_or("request failed").to_string());
+        return Err(v["error"]["message"]
+            .as_str()
+            .unwrap_or("request failed")
+            .to_string());
     }
     Ok(Smoke {
-        text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string(),
+        text: v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         ms: t0.elapsed().as_millis() as u64,
         tokens: v["usage"]["completion_tokens"].as_u64(),
     })
@@ -571,10 +635,18 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
     }
     let trim = |s: Option<String>| s.map(|v| v.trim().to_string());
     state.store.update(|c| {
-        if let Some(v) = trim(prefs.binary) { c.binary = v; }
-        if let Some(v) = trim(prefs.models_dir) { c.models_dir = v; }
-        if let Some(v) = trim(prefs.hf_endpoint) { c.hf_endpoint = v; }
-        if let Some(v) = trim(prefs.hf_token) { c.hf_token = v; }
+        if let Some(v) = trim(prefs.binary) {
+            c.binary = v;
+        }
+        if let Some(v) = trim(prefs.models_dir) {
+            c.models_dir = v;
+        }
+        if let Some(v) = trim(prefs.hf_endpoint) {
+            c.hf_endpoint = v;
+        }
+        if let Some(v) = trim(prefs.hf_token) {
+            c.hf_token = v;
+        }
         if let Some(v) = trim(prefs.remote_url) {
             // A token belongs to the server it was entered for: a new address
             // without a new token drops it rather than send it elsewhere.
@@ -583,15 +655,33 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
             }
             c.remote_url = v;
         }
-        if let Some(v) = trim(prefs.remote_token) { c.remote_token = v; }
-        if let Some(v) = trim(prefs.agent_cwd) { c.agent_cwd = v; }
-        if let Some(v) = prefs.stop_on_quit { c.stop_on_quit = v; }
-        if let Some(v) = prefs.memory_guard { c.memory_guard = v; }
-        if let Some(v) = prefs.idle_stop_min { c.idle_stop_min = v.min(24 * 60); }
-        if let Some(v) = prefs.start_server_on_launch { c.start_server_on_launch = v; }
-        if let Some(v) = trim(prefs.quick_shortcut) { c.quick_shortcut = v; }
-        if let Some(v) = prefs.chat_save { c.chat_save = v; }
-        if let Some(v) = prefs.update_check { c.update_check = v; }
+        if let Some(v) = trim(prefs.remote_token) {
+            c.remote_token = v;
+        }
+        if let Some(v) = trim(prefs.agent_cwd) {
+            c.agent_cwd = v;
+        }
+        if let Some(v) = prefs.stop_on_quit {
+            c.stop_on_quit = v;
+        }
+        if let Some(v) = prefs.memory_guard {
+            c.memory_guard = v;
+        }
+        if let Some(v) = prefs.idle_stop_min {
+            c.idle_stop_min = v.min(24 * 60);
+        }
+        if let Some(v) = prefs.start_server_on_launch {
+            c.start_server_on_launch = v;
+        }
+        if let Some(v) = trim(prefs.quick_shortcut) {
+            c.quick_shortcut = v;
+        }
+        if let Some(v) = prefs.chat_save {
+            c.chat_save = v;
+        }
+        if let Some(v) = prefs.update_check {
+            c.update_check = v;
+        }
         if let Some(v) = prefs.on_demand {
             // Loading on demand without unloading would keep the memory.
             if v && !c.on_demand && c.idle_stop_min == 0 {
@@ -616,7 +706,8 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
 pub async fn autostart_set(app: AppHandle, on: bool) -> Res<()> {
     use tauri_plugin_autostart::ManagerExt;
     let l = app.autolaunch();
-    if on { l.enable() } else { l.disable() }.map_err(|e| format!("cannot change launch at login: {e}"))
+    if on { l.enable() } else { l.disable() }
+        .map_err(|e| format!("cannot change launch at login: {e}"))
 }
 
 #[tauri::command]
@@ -650,13 +741,17 @@ fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileVi
         issues.push(settings::Issue {
             key: "--backend".into(),
             error: true,
-            message: format!("this tachyon-cli has no {backend} backend (it has {})", have.join(", ")),
+            message: format!(
+                "this tachyon-cli has no {backend} backend (it has {})",
+                have.join(", ")
+            ),
         });
     }
     let need = safetensors_bytes(&ckpt);
     let speed = (need > 0 && catalog::supported_architecture(&catalog::architectures(&ckpt)))
         .then(|| {
-            let budget = settings::value(p, "TACHYON_MEM_BUDGET").and_then(|v| v.parse::<f64>().ok());
+            let budget =
+                settings::value(p, "TACHYON_MEM_BUDGET").and_then(|v| v.parse::<f64>().ok());
             let mem_total = state.probe.lock().unwrap().view(None).mem_total;
             catalog::speed(&backend, budget, need, mem_total)
         })
@@ -674,7 +769,12 @@ fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileVi
 #[tauri::command]
 pub async fn profile_get(state: State<'_, App>) -> Res<ProfileView> {
     let cfg = state.store.get();
-    Ok(profile_view(&state, &cfg, &cfg.active_profile.clone(), &cfg.profile()))
+    Ok(profile_view(
+        &state,
+        &cfg,
+        &cfg.active_profile.clone(),
+        &cfg.profile(),
+    ))
 }
 
 #[tauri::command]
@@ -702,10 +802,19 @@ pub async fn profile_save(
         c.profiles.insert(name, Profile { values });
     })?;
     if state.server.owns_process() {
-        state.notify("info", "Saved. Restart the server to apply the new settings.", Some("restart"));
+        state.notify(
+            "info",
+            "Saved. Restart the server to apply the new settings.",
+            Some("restart"),
+        );
     }
     let cfg = state.store.get();
-    Ok(profile_view(&state, &cfg, &cfg.active_profile.clone(), &cfg.profile()))
+    Ok(profile_view(
+        &state,
+        &cfg,
+        &cfg.active_profile.clone(),
+        &cfg.profile(),
+    ))
 }
 
 pub fn select_profile(state: &App, name: &str) -> Res<()> {
@@ -718,7 +827,11 @@ pub fn select_profile(state: &App, name: &str) -> Res<()> {
         }
     })??;
     if state.server.owns_process() {
-        state.notify("info", format!("Profile {name} selected. Restart the server to use it."), Some("restart"));
+        state.notify(
+            "info",
+            format!("Profile {name} selected. Restart the server to use it."),
+            Some("restart"),
+        );
     }
     Ok(())
 }
@@ -786,24 +899,36 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
         .map(|e| {
             let path = catalog::path(&cfg, &e);
             let status = catalog::status(e.kind, &path);
-            let in_use = serves_model && match e.kind.setting() {
-                Some("--model") => state.checkpoint(&cfg, &p) == path,
-                Some(key) => settings::value(&p, key).map(config::expand_home) == Some(path.clone()),
-                _ => false,
-            };
+            let in_use = serves_model
+                && match e.kind.setting() {
+                    Some("--model") => state.checkpoint(&cfg, &p) == path,
+                    Some(key) => {
+                        settings::value(&p, key).map(config::expand_home) == Some(path.clone())
+                    }
+                    _ => false,
+                };
             let architectures = catalog::architectures(&path);
             let supported = match e.kind {
-                Kind::Checkpoint => architectures.is_empty() || catalog::supported_architecture(&architectures),
+                Kind::Checkpoint => {
+                    architectures.is_empty() || catalog::supported_architecture(&architectures)
+                }
                 _ => true,
             };
             let found = if status == Status::Ready {
                 Vec::new()
             } else {
-                crate::caches::find(&e.repo, e.kind).into_iter().filter(|f| f.path != path).collect()
+                crate::caches::find(&e.repo, e.kind)
+                    .into_iter()
+                    .filter(|f| f.path != path)
+                    .collect()
             };
             ModelView {
                 found,
-                on_disk: if status == Status::Missing { 0 } else { catalog::dir_size(&path) },
+                on_disk: if status == Status::Missing {
+                    0
+                } else {
+                    catalog::dir_size(&path)
+                },
                 download: jobs.iter().find(|j| j.id == e.id).cloned(),
                 located: cfg.model_paths.contains_key(&e.id),
                 path: path.display().to_string(),
@@ -823,7 +948,9 @@ pub async fn model_download(state: State<'_, App>, id: String) -> Res<()> {
     let e = catalog::find(&cfg, &id).ok_or("unknown model")?;
     let dest = catalog::path(&cfg, &e);
     let hub = hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token());
-    state.downloads.start(&e.id, &e.repo, &e.revision, dest, hub)
+    state
+        .downloads
+        .start(&e.id, &e.repo, &e.revision, dest, hub)
 }
 
 #[tauri::command]
@@ -859,7 +986,10 @@ pub async fn model_delete(state: State<'_, App>, id: String) -> Res<String> {
 pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
     let cfg = state.store.get();
     let e = catalog::find(&cfg, &id).ok_or("unknown model")?;
-    let key = e.kind.setting().ok_or("This model cannot be served by tachyon.")?;
+    let key = e
+        .kind
+        .setting()
+        .ok_or("This model cannot be served by tachyon.")?;
     let path = catalog::path(&cfg, &e).display().to_string();
     state.store.update(|c| {
         let name = c.active_profile.clone();
@@ -874,7 +1004,11 @@ pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
         }
     })?;
     if state.server.owns_process() {
-        state.notify("info", "Restart the server to switch models.", Some("restart"));
+        state.notify(
+            "info",
+            "Restart the server to switch models.",
+            Some("restart"),
+        );
     }
     Ok(())
 }
@@ -885,8 +1019,13 @@ pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
 pub async fn caches_scan(state: State<'_, App>) -> Res<Vec<crate::caches::Found>> {
     let cfg = state.store.get();
     let known: Vec<String> = catalog::all(&cfg).into_iter().map(|e| e.repo).collect();
-    let all = tauri::async_runtime::spawn_blocking(crate::caches::scan).await.map_err(|e| e.to_string())?;
-    Ok(all.into_iter().filter(|f| !known.contains(&f.repo)).collect())
+    let all = tauri::async_runtime::spawn_blocking(crate::caches::scan)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(all
+        .into_iter()
+        .filter(|f| !known.contains(&f.repo))
+        .collect())
 }
 
 /// Uses a copy another app downloaded where it lies: the catalog entry of
@@ -899,15 +1038,24 @@ pub async fn model_adopt(state: State<'_, App>, repo: String, path: String) -> R
         return Err(format!("{} has no config.json.", dir.display()));
     }
     let cfg = state.store.get();
-    let existing = catalog::all(&cfg).into_iter().find(|e| e.repo == repo).map(|e| e.id);
+    let existing = catalog::all(&cfg)
+        .into_iter()
+        .find(|e| e.repo == repo)
+        .map(|e| e.id);
     if existing.is_none() && !catalog::supported_architecture(&archs) {
-        return Err(format!("{repo} is not a model tachyon serves ({}).", archs.join(", ")));
+        return Err(format!(
+            "{repo} is not a model tachyon serves ({}).",
+            archs.join(", ")
+        ));
     }
     let id = existing.clone().unwrap_or_else(|| repo.clone());
     let path = dir.display().to_string();
     state.store.update(|c| {
         if existing.is_none() {
-            c.custom_models.push(config::CustomModel { repo: repo.clone(), kind: "checkpoint".into() });
+            c.custom_models.push(config::CustomModel {
+                repo: repo.clone(),
+                kind: "checkpoint".into(),
+            });
         }
         c.model_paths.insert(id.clone(), path.clone());
     })?;
@@ -942,9 +1090,11 @@ pub async fn model_add(state: State<'_, App>, repo: String, kind: String) -> Res
         .trim_matches('/')
         .to_string();
     let valid = repo.split('/').count() == 2
-        && repo
-            .split('/')
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+        && repo.split('/').all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        });
     if !valid {
         return Err("Use the Hugging Face id, like org/model-name.".into());
     }
@@ -956,7 +1106,11 @@ pub async fn model_add(state: State<'_, App>, repo: String, kind: String) -> Res
     let conf = hub.config(&repo, "main").await?;
     let architectures: Vec<String> = conf["architectures"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let supported = catalog::supported_architecture(&architectures);
     let kind = match kind.as_str() {
@@ -964,7 +1118,11 @@ pub async fn model_add(state: State<'_, App>, repo: String, kind: String) -> Res
         "auto" => Kind::Other,
         k => Kind::parse(k),
     };
-    let kind_name = serde_json::to_value(kind).unwrap().as_str().unwrap().to_string();
+    let kind_name = serde_json::to_value(kind)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
     state.store.update(|c| {
         c.custom_models.push(config::CustomModel {
             repo: repo.clone(),
@@ -1003,9 +1161,17 @@ fn agent_target(state: &App, cfg: &Config) -> agents::Target {
     };
     agents::Target {
         base: state.base_url(cfg),
-        model_id: if model_id.is_empty() { settings::model_id(&p) } else { model_id },
+        model_id: if model_id.is_empty() {
+            settings::model_id(&p)
+        } else {
+            model_id
+        },
         mcp: settings::switch_on(&p, "--mcp") || settings::switch_on(&p, "--mcp-control"),
-        mcp_token: if foreign { None } else { settings::value(&p, "--mcp-token").map(String::from) },
+        mcp_token: if foreign {
+            None
+        } else {
+            settings::value(&p, "--mcp-token").map(String::from)
+        },
         cli: state
             .cli(cfg)
             .map(|c| c.display().to_string())
@@ -1017,9 +1183,11 @@ fn agent_target(state: &App, cfg: &Config) -> agents::Target {
 pub fn agent_list(state: &App) -> Vec<agents::Agent> {
     let cfg = state.store.get();
     let path = state.path_env();
-    agents::catalog(&agent_target(state, &cfg), &state.data_dir.join("agents/omp"), |b| {
-        sys::which(b, &path).is_some()
-    })
+    agents::catalog(
+        &agent_target(state, &cfg),
+        &state.data_dir.join("agents/omp"),
+        |b| sys::which(b, &path).is_some(),
+    )
 }
 
 #[tauri::command]
@@ -1037,10 +1205,18 @@ pub struct LaunchOutcome {
 
 /// Opens an agent in a terminal. A stopped local server is started first,
 /// and the terminal opens once it is ready.
-pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreign: bool) -> Res<LaunchOutcome> {
+pub fn launch_agent(
+    app: &AppHandle,
+    id: &str,
+    cwd: Option<String>,
+    trust_foreign: bool,
+) -> Res<LaunchOutcome> {
     let state = app.state::<App>();
     let cfg = state.store.get();
-    let done = |message: String| LaunchOutcome { message, confirm: None };
+    let done = |message: String| LaunchOutcome {
+        message,
+        confirm: None,
+    };
     if foreign_server(&state, &cfg) && !trust_foreign {
         return Ok(LaunchOutcome {
             message: String::new(),
@@ -1054,13 +1230,22 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
         .into_iter()
         .find(|a| a.id == id)
         .ok_or("unknown agent")?;
-    let launch = agent.launch.clone().ok_or("This one is set up in its own settings.")?;
+    let launch = agent
+        .launch
+        .clone()
+        .ok_or("This one is set up in its own settings.")?;
     if !agent.installed {
-        return Err(format!("{} is not installed (no `{}` on PATH).", agent.name, launch.program));
+        return Err(format!(
+            "{} is not installed (no `{}` on PATH).",
+            agent.name, launch.program
+        ));
     }
     if id == "omp" {
-        agents::omp_profile(&state.data_dir.join("agents/omp"), &agent_target(&state, &cfg))
-            .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+        agents::omp_profile(
+            &state.data_dir.join("agents/omp"),
+            &agent_target(&state, &cfg),
+        )
+        .map_err(|e| format!("cannot write the omp profile: {e}"))?;
     }
     let cwd = cwd
         .filter(|c| !c.trim().is_empty())
@@ -1083,7 +1268,10 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
             if phase != Phase::Starting {
                 let out = start_server(&state, false)?;
                 if !out.started {
-                    return Err(format!("{} Start the server from the window first.", out.warnings.join(" ")));
+                    return Err(format!(
+                        "{} Start the server from the window first.",
+                        out.warnings.join(" ")
+                    ));
                 }
             }
             let app = app.clone();
@@ -1095,20 +1283,29 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
                 while Instant::now() < deadline {
                     match state.server.phase() {
                         Phase::Ready => {
-                            if let Err(e) = agents::open_in_terminal(&scripts, &id, &cwd, &launch, Some(&path)) {
+                            if let Err(e) =
+                                agents::open_in_terminal(&scripts, &id, &cwd, &launch, Some(&path))
+                            {
                                 state.notify("error", e, None);
                             }
                             return;
                         }
                         Phase::Starting => std::thread::sleep(Duration::from_millis(300)),
                         _ => {
-                            state.notify("error", format!("The server stopped before {name} could start."), None);
+                            state.notify(
+                                "error",
+                                format!("The server stopped before {name} could start."),
+                                None,
+                            );
                             return;
                         }
                     }
                 }
             });
-            Ok(done(format!("Starting the server; {} opens when the model is loaded.", agent.name)))
+            Ok(done(format!(
+                "Starting the server; {} opens when the model is loaded.",
+                agent.name
+            )))
         }
     }
 }
@@ -1135,10 +1332,12 @@ pub fn agent_descriptors(state: &App, trust_foreign: bool) -> Result<serde_json:
         node: sys::which("node", &path),
     };
     if found.omp.is_some() {
-        agents::omp_profile(&omp_dir, &t).map_err(|e| format!("cannot write the omp profile: {e}"))?;
+        agents::omp_profile(&omp_dir, &t)
+            .map_err(|e| format!("cannot write the omp profile: {e}"))?;
     }
     let mut doc = acp::document(&t, &omp_dir, &found);
-    acp::write_launchers(&state.data_dir.join("agents/acp"), &mut doc).map_err(|e| format!("cannot write the agent launchers: {e}"))?;
+    acp::write_launchers(&state.data_dir.join("agents/acp"), &mut doc)
+        .map_err(|e| format!("cannot write the agent launchers: {e}"))?;
     Ok(doc)
 }
 
@@ -1153,10 +1352,18 @@ pub struct TernView {
 fn tern_plan(state: &App) -> (Option<PathBuf>, Vec<serde_json::Value>, Vec<String>) {
     let cfg = state.store.get();
     let path = state.path_env();
-    let tools = tern::Tools { omp: sys::which("omp", &path), node: sys::which("node", &path) };
+    let tools = tern::Tools {
+        omp: sys::which("omp", &path),
+        node: sys::which("node", &path),
+    };
     let dir = tern::dir();
     let (want, missing) = match &dir {
-        Some(d) => tern::entries(d, &agent_target(state, &cfg), &state.data_dir.join("agents/omp"), &tools),
+        Some(d) => tern::entries(
+            d,
+            &agent_target(state, &cfg),
+            &state.data_dir.join("agents/omp"),
+            &tools,
+        ),
         None => (vec![], vec![]),
     };
     (dir, want, missing)
@@ -1165,8 +1372,12 @@ fn tern_plan(state: &App) -> (Option<PathBuf>, Vec<serde_json::Value>, Vec<Strin
 #[tauri::command]
 pub async fn tern_state(state: State<'_, App>) -> Res<TernView> {
     let (dir, want, missing) = tern_plan(&state);
-    let snippet = serde_json::to_string_pretty(&serde_json::json!({ "agents": { "custom": want } })).unwrap();
-    Ok(TernView { state: tern::state(dir.as_deref(), &want, missing), snippet })
+    let snippet =
+        serde_json::to_string_pretty(&serde_json::json!({ "agents": { "custom": want } })).unwrap();
+    Ok(TernView {
+        state: tern::state(dir.as_deref(), &want, missing),
+        snippet,
+    })
 }
 
 /// Adds the tachyon agents to Tern's settings, or removes them.
@@ -1182,15 +1393,26 @@ pub async fn tern_apply(state: State<'_, App>, remove: bool) -> Res<String> {
         return Err("Nothing to add: neither omp nor Tern's Claude Code adapter was found.".into());
     }
     let cfg = state.store.get();
-    agents::omp_profile(&state.data_dir.join("agents/omp"), &agent_target(&state, &cfg))
-        .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+    agents::omp_profile(
+        &state.data_dir.join("agents/omp"),
+        &agent_target(&state, &cfg),
+    )
+    .map_err(|e| format!("cannot write the omp profile: {e}"))?;
     tern::apply(&dir, &want)?;
     let names: Vec<&str> = want.iter().filter_map(|a| a["name"].as_str()).collect();
-    Ok(format!("Added {} to Tern. Pick it in a new agent chat there.", names.join(" and ")))
+    Ok(format!(
+        "Added {} to Tern. Pick it in a new agent chat there.",
+        names.join(" and ")
+    ))
 }
 
 #[tauri::command]
-pub async fn agent_launch(app: AppHandle, id: String, cwd: Option<String>, trust_foreign: Option<bool>) -> Res<LaunchOutcome> {
+pub async fn agent_launch(
+    app: AppHandle,
+    id: String,
+    cwd: Option<String>,
+    trust_foreign: Option<bool>,
+) -> Res<LaunchOutcome> {
     launch_agent(&app, &id, cwd, trust_foreign.unwrap_or(false))
 }
 
@@ -1198,7 +1420,10 @@ pub async fn agent_launch(app: AppHandle, id: String, cwd: Option<String>, trust
 pub async fn connect_list(state: State<'_, App>) -> Res<Vec<connect::Status>> {
     let cfg = state.store.get();
     let t = agent_target(&state, &cfg);
-    Ok(connect::AGENTS.iter().map(|id| connect::status(id, &config::home(), &t, cfg.connected.get(*id))).collect())
+    Ok(connect::AGENTS
+        .iter()
+        .map(|id| connect::status(id, &config::home(), &t, cfg.connected.get(*id)))
+        .collect())
 }
 
 /// Makes an agent use this server by default (`on`), or puts its config back.
@@ -1215,12 +1440,20 @@ pub async fn agent_connect(state: State<'_, App>, id: String, on: bool) -> Res<S
     let record = cfg.connected.get(&id).cloned();
     if on {
         let rec = connect::connect(&id, &home, &agent_target(&state, &cfg), record.as_ref())?;
-        state.store.update(|c| c.connected.insert(id.clone(), rec))?;
-        Ok(format!("{} now uses tachyon by default. Disconnect puts its config back.", connect_name(&id)))
+        state
+            .store
+            .update(|c| c.connected.insert(id.clone(), rec))?;
+        Ok(format!(
+            "{} now uses tachyon by default. Disconnect puts its config back.",
+            connect_name(&id)
+        ))
     } else {
         connect::disconnect(&id, &home, record.as_ref())?;
         state.store.update(|c| c.connected.remove(&id))?;
-        Ok(format!("{} is back on its own settings.", connect_name(&id)))
+        Ok(format!(
+            "{} is back on its own settings.",
+            connect_name(&id)
+        ))
     }
 }
 
@@ -1250,7 +1483,9 @@ pub async fn prefix_clear(state: State<'_, App>) -> Res<String> {
 pub async fn hub_search(state: State<'_, App>, query: String) -> Res<Vec<hf::Found>> {
     let cfg = state.store.get();
     let q = query.trim();
-    hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token()).search(if q.is_empty() { "Qwen4" } else { q }, 20).await
+    hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token())
+        .search(if q.is_empty() { "Qwen4" } else { q }, 20)
+        .await
 }
 
 /// Open-weight models ranked by public benchmarks, cached for a day.
@@ -1283,7 +1518,11 @@ pub async fn hub_probe(state: State<'_, App>, repo: String) -> Res<Probe> {
     let cfg = state.store.get();
     let hub = hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token());
     let (files, conf) = tokio::join!(hub.list(&repo, "main"), hub.config(&repo, "main"));
-    let bytes: u64 = files?.iter().filter(|f| f.path.ends_with(".safetensors")).map(|f| f.size).sum();
+    let bytes: u64 = files?
+        .iter()
+        .filter(|f| f.path.ends_with(".safetensors"))
+        .map(|f| f.size)
+        .sum();
     let conf = conf.ok();
     let quant = conf.as_ref().map(|c| &c["quantization"]);
     let bits = quant.and_then(|q| q["bits"].as_u64());
@@ -1331,7 +1570,11 @@ pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
         running,
         port: cfg.share_port,
         token: cfg.share_token.clone(),
-        qr: url.as_deref().filter(|_| cfg.share).map(share::qr_svg).unwrap_or_default(),
+        qr: url
+            .as_deref()
+            .filter(|_| cfg.share)
+            .map(share::qr_svg)
+            .unwrap_or_default(),
         url,
         error,
         remote: !remote_base(&cfg.remote_url).is_empty(),
@@ -1339,13 +1582,21 @@ pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
 }
 
 #[tauri::command]
-pub async fn share_set(app: AppHandle, state: State<'_, App>, on: bool, port: u16, new_token: bool) -> Res<()> {
+pub async fn share_set(
+    app: AppHandle,
+    state: State<'_, App>,
+    on: bool,
+    port: u16,
+    new_token: bool,
+) -> Res<()> {
     if port < 1024 {
         return Err("Use a port from 1024 up.".into());
     }
     let cfg = state.store.get();
     if on && settings::addr(&cfg.profile()).ends_with(&format!(":{port}")) {
-        return Err(format!("The server itself listens on port {port}; pick another one."));
+        return Err(format!(
+            "The server itself listens on port {port}; pick another one."
+        ));
     }
     state.store.update(|c| {
         c.share = on;
@@ -1364,7 +1615,11 @@ pub async fn clients_get(state: State<'_, App>) -> Res<Vec<front::ClientView>> {
 }
 
 #[tauri::command]
-pub async fn client_add(app: AppHandle, state: State<'_, App>, name: String) -> Res<config::ClientToken> {
+pub async fn client_add(
+    app: AppHandle,
+    state: State<'_, App>,
+    name: String,
+) -> Res<config::ClientToken> {
     let c = front::add(&state, &name)?;
     front::reconcile(&app);
     reconcile_share(&app);
@@ -1386,10 +1641,17 @@ pub async fn client_pin(state: State<'_, App>, name: String, on: bool) -> Res<()
 
 #[tauri::command]
 pub async fn share_discover(state: State<'_, App>) -> Res<Vec<share::Found>> {
-    let own = state.share.lock().unwrap().as_ref().and_then(|r| r.announced().map(String::from));
-    tauri::async_runtime::spawn_blocking(move || share::discover(Duration::from_millis(2500), own.as_deref()))
-        .await
-        .map_err(|e| e.to_string())?
+    let own = state
+        .share
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|r| r.announced().map(String::from));
+    tauri::async_runtime::spawn_blocking(move || {
+        share::discover(Duration::from_millis(2500), own.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Starts, restarts or stops sharing to match the preferences and the
@@ -1398,8 +1660,9 @@ pub fn reconcile_share(app: &AppHandle) {
     let state = app.state::<App>();
     let cfg = state.store.get();
     let model = settings::model_id(&cfg.profile());
-    let want = (cfg.share && remote_base(&cfg.remote_url).is_empty() && !cfg.share_token.is_empty())
-        .then(|| format!("{}|{}", cfg.share_port, model));
+    let want =
+        (cfg.share && remote_base(&cfg.remote_url).is_empty() && !cfg.share_token.is_empty())
+            .then(|| format!("{}|{}", cfg.share_port, model));
     let mut cur = state.share.lock().unwrap();
     if cur.as_ref().map(|r| &r.key) == want.as_ref() {
         if let Some(r) = cur.as_ref() {
@@ -1413,7 +1676,14 @@ pub fn reconcile_share(app: &AppHandle) {
     *state.share_error.lock().unwrap() = None;
     if let Some(key) = want {
         let up = Arc::new(front::Upstream { app: app.clone() });
-        match share::start(key, cfg.share_port, front::access(&cfg, false), up, &model, true) {
+        match share::start(
+            key,
+            cfg.share_port,
+            front::access(&cfg, false),
+            up,
+            &model,
+            true,
+        ) {
             Ok(r) => *cur = Some(r),
             Err(e) => *state.share_error.lock().unwrap() = Some(e),
         }
@@ -1501,7 +1771,12 @@ pub async fn refresh_metrics(state: &App) {
     }
     let cfg = state.store.get();
     let (base, key) = server_endpoint(state, &cfg);
-    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_millis(1500)).build() else { return };
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .build()
+    else {
+        return;
+    };
     read_metrics(state, &http, &base, &key).await;
 }
 
@@ -1548,11 +1823,17 @@ pub async fn poll(app: AppHandle) {
             let n = cfg.idle_stop_min;
             if n > 0 && state.idle_for() >= Duration::from_secs(u64::from(n) * 60) {
                 state.server.stop();
-                let again = if front::door_open(&state) { "The next request starts it again." } else { "The chat and agent launches start it again." };
+                let again = if front::door_open(&state) {
+                    "The next request starts it again."
+                } else {
+                    "The chat and agent launches start it again."
+                };
                 alert(
                     &app,
                     "info",
-                    format!("Stopped the server after {n} min without requests; its memory is free again. {again}"),
+                    format!(
+                        "Stopped the server after {n} min without requests; its memory is free again. {again}"
+                    ),
                     None,
                 );
             }
@@ -1561,7 +1842,12 @@ pub async fn poll(app: AppHandle) {
             let v = state.server.view();
             let sys = state.probe.lock().unwrap().view(v.pid);
             let live = matches!(v.phase, Phase::Ready | Phase::External);
-            let tps = v.metrics.get("tachyon_itl_ms").copied().filter(|i| live && *i > 0.0).map(|i| 1000.0 / i);
+            let tps = v
+                .metrics
+                .get("tachyon_itl_ms")
+                .copied()
+                .filter(|i| live && *i > 0.0)
+                .map(|i| 1000.0 / i);
             state.history.lock().unwrap().push(watch::Sample {
                 t: watch::unix_now(),
                 tps,
@@ -1604,7 +1890,9 @@ pub async fn poll(app: AppHandle) {
                 }
             }
             // Behind the front door the profile's address is this app's own.
-            Phase::Stopped | Phase::Failed if !owned && tick.is_multiple_of(3) && !front::door_open(&state) => {
+            Phase::Stopped | Phase::Failed
+                if !owned && tick.is_multiple_of(3) && !front::door_open(&state) =>
+            {
                 if let Ok(r) = get("/health").await {
                     if r.status().is_success() {
                         state.server.set_external(Some(base.clone()));
@@ -1625,7 +1913,12 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
     let sys = state.probe.lock().unwrap().view(None);
     let (rose, grew) = {
         let mut g = state.guard.lock().unwrap();
-        let rose = g.observe(Instant::now(), sys.swap_used, sys.mem_available, sys.mem_total);
+        let rose = g.observe(
+            Instant::now(),
+            sys.swap_used,
+            sys.mem_available,
+            sys.mem_total,
+        );
         (rose, hf::gb(g.growth()))
     };
     let owned = state.server.owns_process();
@@ -1642,7 +1935,11 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
                 "error",
                 format!(
                     "Stopped the server: swap grew {grew} in a minute and the computer was about to stall.{}",
-                    if budget { " Set a memory budget in Settings before starting it again." } else { " Close other apps before starting it again." }
+                    if budget {
+                        " Set a memory budget in Settings before starting it again."
+                    } else {
+                        " Close other apps before starting it again."
+                    }
                 ),
                 None,
             );
@@ -1650,13 +1947,22 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
         Some(watch::Level::Critical) => alert(
             app,
             "error",
-            format!("Swap grew {grew} in a minute. Stop the server or close other apps now, or the computer may stall."),
+            format!(
+                "Swap grew {grew} in a minute. Stop the server or close other apps now, or the computer may stall."
+            ),
             owned.then_some("stop-server"),
         ),
         Some(watch::Level::Warn) => alert(
             app,
             "warn",
-            format!("Swap grew {grew} in a minute while the server runs. Close other apps{}.", if budget { " or set a memory budget" } else { "" }),
+            format!(
+                "Swap grew {grew} in a minute while the server runs. Close other apps{}.",
+                if budget {
+                    " or set a memory budget"
+                } else {
+                    ""
+                }
+            ),
             None,
         ),
         _ => {}
@@ -1671,7 +1977,10 @@ mod tests {
     fn remote_base_normalizes() {
         assert_eq!(remote_base(""), "");
         assert_eq!(remote_base("mac.local:9000"), "http://mac.local:9000");
-        assert_eq!(remote_base("http://mac.local:9000/v1/"), "http://mac.local:9000");
+        assert_eq!(
+            remote_base("http://mac.local:9000/v1/"),
+            "http://mac.local:9000"
+        );
         assert_eq!(remote_base("https://x.example"), "https://x.example");
     }
 }

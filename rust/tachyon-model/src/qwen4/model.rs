@@ -21,13 +21,13 @@ use tachyon_mlx::MlxArray;
 
 use crate::load::{SanitizeOptions, load_dir, sanitize};
 
+use super::budget::{self, BudgetRequest, ModelSizes, Plan};
 use super::cache::Cache;
+use super::cache::LayerCache;
 use super::config::Qwen4Config;
 use super::fused::mixer_supported;
-use super::cache::LayerCache;
 use super::layers::{DecoderLayer, GatedResidual, HyperState, Mixer, MoeStep, StepToken};
 use super::moe::MoeConfig;
-use super::budget::{self, BudgetRequest, ModelSizes, Plan};
 use super::moe_cache::{CacheStats, ExpertCache};
 use super::ops::{reshape, tile_last};
 use super::weights::{Loader, QuantEmbedding, QuantLinear, i32_array};
@@ -59,8 +59,18 @@ impl Model {
     /// one process).
     /// `TACHYON_MEM_BUDGET` applies only when the cache is on.
     pub fn load_dir_with_moe_cache(dir: impl AsRef<Path>, enabled: bool) -> Result<Self, Error> {
-        let budget = if enabled { BudgetRequest::from_env()? } else { None };
-        Self::load_dir_impl(dir.as_ref(), enabled, budget, env_ablation().as_deref(), None)
+        let budget = if enabled {
+            BudgetRequest::from_env()?
+        } else {
+            None
+        };
+        Self::load_dir_impl(
+            dir.as_ref(),
+            enabled,
+            budget,
+            env_ablation().as_deref(),
+            None,
+        )
     }
 
     /// Load only the decoder layers `span` (global indices) plus the
@@ -79,7 +89,6 @@ impl Model {
         }
         if span != (0..cfg.n_layers) {
             let refused = [
-
                 ("TACHYON_MEM_BUDGET", BudgetRequest::from_env()?.is_some()),
                 ("TACHYON_ANE_PREFILL", super::ane::flag_from_env()),
                 ("TACHYON_ABLATION", env_ablation().is_some()),
@@ -218,15 +227,16 @@ impl Model {
     /// so call it right after the load (and again after loading an MTP head,
     /// see [`Self::refit_budget`]), before any request allocates state.
     pub fn fit_budget(&mut self, request: BudgetRequest) -> Result<Plan, Error> {
-        let cache = self.moe_cache.clone().ok_or_else(|| {
-            Error::InvalidConfig("a memory budget needs the expert cache".into())
-        })?;
+        let cache = self
+            .moe_cache
+            .clone()
+            .ok_or_else(|| Error::InvalidConfig("a memory budget needs the expert cache".into()))?;
         tachyon_mlx::memory_clear_cache();
         let held = cache.borrow().used_bytes();
         let mem = tachyon_mlx::memory();
         let dense = mem.active.saturating_sub(held);
-        let host = budget::process_footprint()
-            .map_or(0, |f| f.saturating_sub(mem.active + mem.cache));
+        let host =
+            budget::process_footprint().map_or(0, |f| f.saturating_sub(mem.active + mem.cache));
         let context_cap =
             budget::context_cap(self.cfg.indexer_budget, dense_long_cap(), self.qsa_active());
         let sizes =
@@ -768,7 +778,8 @@ impl Model {
             };
             match self.arena_cache() {
                 Some(experts) => {
-                    state = self.layers_from_arenas(fused, &experts, cache, token, state, offset)?;
+                    state =
+                        self.layers_from_arenas(fused, &experts, cache, token, state, offset)?;
                 }
                 None => {
                     for (index, layer) in self.layers.iter().enumerate() {
@@ -858,8 +869,14 @@ impl Model {
                     None
                 };
                 let mode = if spec { MoeStep::Spec } else { MoeStep::Sync };
-                let (next, ids) =
-                    layer.forward_fused_step(fused, state, token, &mut cache.layers[j], offset, mode)?;
+                let (next, ids) = layer.forward_fused_step(
+                    fused,
+                    state,
+                    token,
+                    &mut cache.layers[j],
+                    offset,
+                    mode,
+                )?;
                 state = next;
                 if let Some((input, mark)) = saved {
                     let idx = if certain {
@@ -884,7 +901,8 @@ impl Model {
                     counted = None;
                 }
                 j += 1;
-                if let Some((step, ids)) = verify_specs(cache, &mut queue, Some((j, lag)), experts)? {
+                if let Some((step, ids)) = verify_specs(cache, &mut queue, Some((j, lag)), experts)?
+                {
                     state = step.input.clone();
                     j = rewind(experts, cache, step, &ids)?;
                     counted = Some(j);
@@ -1056,7 +1074,6 @@ pub(crate) fn dense_long_cap() -> usize {
         Err(_) => 0,
     })
 }
-
 
 /// A speculative layer step awaiting verification: its routed ids (`None`
 /// when the layer held every expert, so there is nothing to check), and

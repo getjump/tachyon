@@ -252,7 +252,11 @@ impl IoPool {
                 segs.len(),
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("segment names file {} of {}", bad.file, self.shared.files.len()),
+                    format!(
+                        "segment names file {} of {}",
+                        bad.file,
+                        self.shared.files.len()
+                    ),
                 ),
             ));
         }
@@ -427,7 +431,13 @@ mod tests {
 
     #[test]
     fn coalesce_merges_adjacent_and_keeps_order_map() {
-        let segs = [seg(0, 100, 10), seg(0, 0, 50), seg(0, 50, 50), seg(1, 0, 10), seg(0, 300, 10)];
+        let segs = [
+            seg(0, 100, 10),
+            seg(0, 0, 50),
+            seg(0, 50, 50),
+            seg(1, 0, 10),
+            seg(0, 300, 10),
+        ];
         let m = coalesce(&segs, 0, 1 << 20);
         assert_eq!(m.len(), 3);
         assert_eq!(m[0].seg, seg(0, 0, 110));
@@ -455,7 +465,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         let data: Vec<u8> = (0..len).map(|i| (i * 7 % 253) as u8).collect();
-        std::fs::File::create(&path).unwrap().write_all(&data).unwrap();
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
         (path, data)
     }
 
@@ -468,7 +481,10 @@ mod tests {
         // Keep the single worker busy so the low tasks stay queued.
         let busy: Vec<Segment> = (0..32).map(|i| seg(0, (i * ALIGN) as u64, ALIGN)).collect();
         let hold = pool.submit(&busy, Priority::High);
-        let low_a = pool.submit(&[seg(0, 0, 10), seg(0, 2 * ALIGN as u64, 10)], Priority::Low);
+        let low_a = pool.submit(
+            &[seg(0, 0, 10), seg(0, 2 * ALIGN as u64, 10)],
+            Priority::Low,
+        );
         let low_b = pool.submit(&[seg(0, 5, 10)], Priority::Low);
         pool.promote(&low_a);
         // The worker is normally still on the high batch; if it already got
@@ -506,14 +522,20 @@ mod tests {
                 assert_eq!(chunks.len(), segs.len());
                 for (s, c) in segs.iter().zip(&chunks) {
                     let src = if s.file == 0 { &da } else { &db };
-                    assert_eq!(c.as_slice(), &src[s.offset as usize..s.offset as usize + s.len]);
+                    assert_eq!(
+                        c.as_slice(),
+                        &src[s.offset as usize..s.offset as usize + s.len]
+                    );
                 }
             }
             let st = pool.stats();
             assert!(st.reads > 0 && st.bytes >= st.requested / 2);
             assert!(pool.read(&[], Priority::High).unwrap().is_empty());
             assert!(pool.read(&[seg(5, 0, 1)], Priority::High).is_err());
-            assert!(pool.read(&[seg(1, 3 * ALIGN as u64, 1)], Priority::High).is_err());
+            assert!(
+                pool.read(&[seg(1, 3 * ALIGN as u64, 1)], Priority::High)
+                    .is_err()
+            );
         }
     }
 }

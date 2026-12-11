@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::backend::{
-    Sampling,
-    CancelOnDrop, CancelToken, Delta, FinishReason, GenerateRequest, Message, Role, Thinking, Usage,
+    CancelOnDrop, CancelToken, Delta, FinishReason, GenerateRequest, Message, Role, Sampling,
+    Thinking, Usage,
 };
 use crate::error::ApiError;
 use crate::proxy;

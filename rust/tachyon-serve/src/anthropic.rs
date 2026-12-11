@@ -405,10 +405,7 @@ fn validate(mut req: MessagesRequest, state: &AppState) -> Result<ValidatedMessa
             });
         }
     }
-    for (i, message) in std::mem::take(&mut req.messages)
-        .into_iter()
-        .enumerate()
-    {
+    for (i, message) in std::mem::take(&mut req.messages).into_iter().enumerate() {
         lower_message(i, message, &mut messages)?;
     }
 

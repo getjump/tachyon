@@ -587,7 +587,10 @@ mod tests {
             ..params(1.0)
         };
         let plain = draws(&logits, p, 40);
-        assert_eq!(plain, draws(&logits, SampleParams { history: true, ..p }, 40));
+        assert_eq!(
+            plain,
+            draws(&logits, SampleParams { history: true, ..p }, 40)
+        );
     }
 
     #[test]

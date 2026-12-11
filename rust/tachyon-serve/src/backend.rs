@@ -420,7 +420,8 @@ pub struct ControlRequest {
 }
 
 /// Boxed future for [`Backend::control`].
-pub type ControlFuture = Pin<Box<dyn std::future::Future<Output = Result<Value, BackendError>> + Send>>;
+pub type ControlFuture =
+    Pin<Box<dyn std::future::Future<Output = Result<Value, BackendError>> + Send>>;
 
 /// Liveness of the engine behind the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

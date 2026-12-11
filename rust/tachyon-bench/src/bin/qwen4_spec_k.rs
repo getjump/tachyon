@@ -168,7 +168,11 @@ fn probe(model: &Model, prompt: &[u32], steps: usize, ks: &[usize], chunk: usize
                     .map(|(a, b)| (a - b).abs())
                     .fold(0f32, f32::max);
                 compared += 1;
-                if got.iter().zip(reference).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                if got
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                {
                     exact += 1;
                 } else if first_bad.is_none() {
                     first_bad = Some(at + r);
@@ -199,14 +203,22 @@ fn probe(model: &Model, prompt: &[u32], steps: usize, ks: &[usize], chunk: usize
 fn cost(model: &Model, mtp: Option<&Mtp>, prompt: &[u32], ks: &[usize], chunk: usize) {
     use tachyon_model::qwen4::VerifyPath;
     let reps = env_usize("TACHYON_SPEC_COST_REPS", 12);
-    let ks = &env_list("TACHYON_SPEC_COST_KS", &ks.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(","))[..];
+    let ks = &env_list(
+        "TACHYON_SPEC_COST_KS",
+        &ks.iter()
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    )[..];
     let kmax = ks.iter().copied().max().unwrap_or(2);
     let (mut cache, first) = prefill(model, prompt, chunk);
     let mut seq = vec![first];
     {
         let mut c = cache.try_clone().expect("clone");
         for _ in 0..reps + kmax + 4 {
-            let logits = model.forward_cached(&mut c, &[*seq.last().unwrap()]).expect("step");
+            let logits = model
+                .forward_cached(&mut c, &[*seq.last().unwrap()])
+                .expect("step");
             seq.push(argmax_rows(&logits).expect("argmax")[0]);
         }
     }
@@ -247,12 +259,17 @@ fn cost(model: &Model, mtp: Option<&Mtp>, prompt: &[u32], ks: &[usize], chunk: u
         for &ai in &order {
             let (k, path) = arms[ai];
             let ids = &seq[r..r + k];
-            tachyon_model::qwen4::spec::ROWS_ABLATION.store(masks[ai], std::sync::atomic::Ordering::Relaxed);
+            tachyon_model::qwen4::spec::ROWS_ABLATION
+                .store(masks[ai], std::sync::atomic::Ordering::Relaxed);
             let t = Instant::now();
-            let logits = model.verify_via(path, &mut cache, ids).expect("verify").logits;
+            let logits = model
+                .verify_via(path, &mut cache, ids)
+                .expect("verify")
+                .logits;
             let _ = argmax_rows(&logits).expect("argmax");
             let ms = t.elapsed().as_secs_f64() * 1e3;
-            tachyon_model::qwen4::spec::ROWS_ABLATION.store(0, std::sync::atomic::Ordering::Relaxed);
+            tachyon_model::qwen4::spec::ROWS_ABLATION
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             if r >= 3 {
                 times[ai].push(ms);
             }
@@ -272,7 +289,8 @@ fn cost(model: &Model, mtp: Option<&Mtp>, prompt: &[u32], ks: &[usize], chunk: u
         let min = times[ai].iter().cloned().fold(f64::MAX, f64::min);
         println!(
             "cost K={k} path={path:?} abl={} verify_ms={ms:.2} min_ms={min:.2} m={:.3}",
-            masks[ai], ms / plain_ms
+            masks[ai],
+            ms / plain_ms
         );
         if masks[ai] == 0 && matches!(path, VerifyPath::Pair | VerifyPath::Rows) {
             line.push(format!("{:.3}", ms / plain_ms));
@@ -378,7 +396,10 @@ fn main() {
         let mut plain = Vec::new();
         for _ in 0..env_usize("TACHYON_SPEC_PLAIN_REPS", 1).max(1) {
             let (tokens, tps) = generate(&mut graph, prompt, steps);
-            assert!(plain.is_empty() || plain == tokens, "plain greedy is not deterministic");
+            assert!(
+                plain.is_empty() || plain == tokens,
+                "plain greedy is not deterministic"
+            );
             plain = tokens;
             plain_runs.push(tps);
         }
@@ -393,7 +414,10 @@ fn main() {
         println!(
             "spec prompt={i} prompt_tokens={} plain tok_s={plain_tps:.2} runs={:?}",
             prompt.len(),
-            plain_runs.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>()
+            plain_runs
+                .iter()
+                .map(|v| (v * 100.0).round() / 100.0)
+                .collect::<Vec<_>>()
         );
         for &gamma in &gammas {
             graph.set_mtp(mtp, gamma);

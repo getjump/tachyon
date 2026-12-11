@@ -280,7 +280,9 @@ impl MtpRounds {
             let draft = argmax_rows(&logits)?[0];
             drafts.push(draft);
             if j + 1 < gamma {
-                let (l, s) = self.mtp.forward(model, &mut self.cache, &stream, &[draft])?;
+                let (l, s) = self
+                    .mtp
+                    .forward(model, &mut self.cache, &stream, &[draft])?;
                 logits = l;
                 stream = s;
             }

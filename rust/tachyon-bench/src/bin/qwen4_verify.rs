@@ -155,8 +155,11 @@ fn main() {
             let mut c = snapshot.try_clone().expect("clone");
             let t = Instant::now();
             let out = model.verify(&mut c, &tokens[..k]).expect("verify");
-            tachyon_mlx::eval(&[out.logits.try_clone().unwrap(), out.hidden.try_clone().unwrap()])
-                .expect("eval");
+            tachyon_mlx::eval(&[
+                out.logits.try_clone().unwrap(),
+                out.hidden.try_clone().unwrap(),
+            ])
+            .expect("eval");
             if rep >= 2 {
                 times.push(t.elapsed().as_secs_f64() * 1e3);
             }

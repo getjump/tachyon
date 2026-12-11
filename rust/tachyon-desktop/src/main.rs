@@ -81,7 +81,10 @@ fn main() {
     // `tachyon-desktop status` and the other control commands talk to the
     // running app and exit; they never open a window.
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help") {
+    if argv
+        .first()
+        .is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help")
+    {
         std::process::exit(control::client(&argv));
     }
     // Before GTK starts: the window's app id, and an entry for it to name.
@@ -186,7 +189,9 @@ fn main() {
                 state.resolve_path_env();
                 if state.store.get().start_server_on_launch {
                     match app::start_server(&state, false) {
-                        Ok(out) if !out.started => state.notify("warn", out.warnings.join(" "), Some("start-force")),
+                        Ok(out) if !out.started => {
+                            state.notify("warn", out.warnings.join(" "), Some("start-force"))
+                        }
                         Ok(_) => {}
                         Err(e) => state.notify("error", e, None),
                     }
@@ -207,7 +212,12 @@ fn main() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                if !window.app_handle().state::<App>().quitting.load(Ordering::SeqCst) {
+                if !window
+                    .app_handle()
+                    .state::<App>()
+                    .quitting
+                    .load(Ordering::SeqCst)
+                {
                     api.prevent_close();
                     if window.label() == "main" {
                         hide_main(window.app_handle());

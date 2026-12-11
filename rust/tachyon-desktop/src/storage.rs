@@ -39,7 +39,11 @@ pub fn scan(cfg: &Config, data_dir: &Path) -> Storage {
         .into_iter()
         .map(|e| {
             let p = catalog::path(cfg, &e);
-            Item { name: e.name, bytes: catalog::dir_size(&p), path: p.display().to_string() }
+            Item {
+                name: e.name,
+                bytes: catalog::dir_size(&p),
+                path: p.display().to_string(),
+            }
         })
         .filter(|i| i.bytes > 0)
         .collect();
@@ -51,8 +55,16 @@ pub fn scan(cfg: &Config, data_dir: &Path) -> Storage {
         low: models_free.is_some_and(|f| f < LOW_FREE),
         models_free,
         prefix_free: hf::free_space(&prefix),
-        prefix: Item { name: "Prefix snapshots".into(), bytes: catalog::dir_size(&prefix), path: prefix.display().to_string() },
-        app: Item { name: "App data".into(), bytes: catalog::dir_size(data_dir), path: data_dir.display().to_string() },
+        prefix: Item {
+            name: "Prefix snapshots".into(),
+            bytes: catalog::dir_size(&prefix),
+            path: prefix.display().to_string(),
+        },
+        app: Item {
+            name: "App data".into(),
+            bytes: catalog::dir_size(data_dir),
+            path: data_dir.display().to_string(),
+        },
     }
 }
 

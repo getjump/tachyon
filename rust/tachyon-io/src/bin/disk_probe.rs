@@ -84,7 +84,13 @@ fn main() -> io::Result<()> {
             "--pattern" => {
                 patterns = val()
                     .split(',')
-                    .map(|p| if p == "seq" { Pattern::Sequential } else { Pattern::Random })
+                    .map(|p| {
+                        if p == "seq" {
+                            Pattern::Sequential
+                        } else {
+                            Pattern::Random
+                        }
+                    })
                     .collect()
             }
             "--bytes" => bytes = parse_size(&val()),

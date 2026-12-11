@@ -105,7 +105,13 @@ async fn open(app: &Router, token: Option<&str>) -> String {
 }
 
 async fn tool_names(app: &Router, session: &str) -> Vec<String> {
-    let list = rpc(app, Some(session), None, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+    let list = rpc(
+        app,
+        Some(session),
+        None,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
     list.messages[0]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -141,8 +147,14 @@ async fn bearer_token_guards_the_endpoint() {
     });
     let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
-    assert_eq!(rpc(&app, None, None, init.clone()).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(rpc(&app, None, Some("wrong"), init).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        rpc(&app, None, None, init.clone()).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        rpc(&app, None, Some("wrong"), init).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     open(&app, Some("s3cret")).await;
 }
 
@@ -160,7 +172,10 @@ async fn the_api_token_guards_the_endpoint_without_its_own() {
         .router();
     let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
-    assert_eq!(rpc(&app, None, None, init).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        rpc(&app, None, None, init).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     open(&app, Some("api-s3cret")).await;
 }
 
@@ -179,7 +194,10 @@ async fn its_own_token_wins_over_the_api_token() {
         .router();
     let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
-    assert_eq!(rpc(&app, None, Some("api-s3cret"), init).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        rpc(&app, None, Some("api-s3cret"), init).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     open(&app, Some("mcp-s3cret")).await;
 }
 
@@ -191,27 +209,67 @@ async fn read_only_mode_hides_and_refuses_control_tools() {
     });
     let session = open(&app, None).await;
     let names = tool_names(&app, &session).await;
-    for read in ["runtime_stats", "probe", "traces", "tokenize", "generate", "list_weights", "tensor_stats", "tensor_slice"] {
-        assert!(names.iter().any(|n| n == read), "{read} missing from {names:?}");
+    for read in [
+        "runtime_stats",
+        "probe",
+        "traces",
+        "tokenize",
+        "generate",
+        "list_weights",
+        "tensor_stats",
+        "tensor_slice",
+    ] {
+        assert!(
+            names.iter().any(|n| n == read),
+            "{read} missing from {names:?}"
+        );
     }
     assert!(!names.iter().any(|n| n == "add_intervention"));
 
-    let result = call(&app, &session, "add_intervention", json!({"point": "resid_post", "kind": "add", "vector": [1.0]})).await;
+    let result = call(
+        &app,
+        &session,
+        "add_intervention",
+        json!({"point": "resid_post", "kind": "add", "vector": [1.0]}),
+    )
+    .await;
     assert_eq!(result["isError"], true);
-    assert!(result["content"][0]["text"].as_str().unwrap().contains("--mcp-control"));
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--mcp-control")
+    );
 
     let stats = call(&app, &session, "runtime_stats", json!({})).await;
     assert_eq!(stats["isError"], false);
     assert_eq!(stats["structuredContent"]["backend"], "mock");
     assert_eq!(stats["structuredContent"]["op"], "runtime_stats");
 
-    let generated = call(&app, &session, "generate", json!({"prompt": "Hello world", "top_logprobs": 2})).await;
+    let generated = call(
+        &app,
+        &session,
+        "generate",
+        json!({"prompt": "Hello world", "top_logprobs": 2}),
+    )
+    .await;
     assert_eq!(generated["structuredContent"]["text"], "Hello world");
-    assert_eq!(generated["structuredContent"]["tokens"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        generated["structuredContent"]["tokens"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     let weights = call(&app, &session, "list_weights", json!({})).await;
     assert_eq!(weights["isError"], true);
-    assert!(weights["content"][0]["text"].as_str().unwrap().contains("no checkpoint"));
+    assert!(
+        weights["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no checkpoint")
+    );
 }
 
 #[tokio::test]
@@ -223,10 +281,22 @@ async fn control_mode_relays_ops_to_the_engine() {
     });
     let session = open(&app, None).await;
     let names = tool_names(&app, &session).await;
-    for control in ["set_sampling_defaults", "clear_prefix_cache", "toggle", "add_intervention", "clear_interventions"] {
+    for control in [
+        "set_sampling_defaults",
+        "clear_prefix_cache",
+        "toggle",
+        "add_intervention",
+        "clear_interventions",
+    ] {
         assert!(names.iter().any(|n| n == control), "{control} missing");
     }
-    let result = call(&app, &session, "toggle", json!({"name": "prefix_cache", "value": false})).await;
+    let result = call(
+        &app,
+        &session,
+        "toggle",
+        json!({"name": "prefix_cache", "value": false}),
+    )
+    .await;
     assert_eq!(result["structuredContent"]["op"], "toggle");
     assert_eq!(result["structuredContent"]["args"]["value"], false);
 }
@@ -252,19 +322,41 @@ fn safetensors(path: &PathBuf, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
 fn checkpoint() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("tachyon-mcp-ckpt-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let pack = |q: [u32; 8]| q.iter().enumerate().fold(0u32, |w, (i, v)| w | (v << (4 * i)));
-    let words: Vec<u8> = [pack([0, 1, 2, 3, 4, 5, 6, 7]), pack([15, 14, 13, 12, 11, 10, 9, 8])]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
+    let pack = |q: [u32; 8]| {
+        q.iter()
+            .enumerate()
+            .fold(0u32, |w, (i, v)| w | (v << (4 * i)))
+    };
+    let words: Vec<u8> = [
+        pack([0, 1, 2, 3, 4, 5, 6, 7]),
+        pack([15, 14, 13, 12, 11, 10, 9, 8]),
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
     let f16 = |v: &[u16]| v.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
     safetensors(
         &dir.join("model.safetensors"),
         &[
             ("layer.proj.weight", "U32", vec![2, 1], words),
-            ("layer.proj.scales", "F16", vec![2, 2], f16(&[0x3C00, 0x4000, 0x3800, 0x3800])),
-            ("layer.proj.biases", "F16", vec![2, 2], f16(&[0x0000, 0xBC00, 0x0000, 0x0000])),
-            ("norm.weight", "BF16", vec![3], f16(&[0x3F80, 0xC000, 0x3F00])),
+            (
+                "layer.proj.scales",
+                "F16",
+                vec![2, 2],
+                f16(&[0x3C00, 0x4000, 0x3800, 0x3800]),
+            ),
+            (
+                "layer.proj.biases",
+                "F16",
+                vec![2, 2],
+                f16(&[0x0000, 0xBC00, 0x0000, 0x0000]),
+            ),
+            (
+                "norm.weight",
+                "BF16",
+                vec![3],
+                f16(&[0x3F80, 0xC000, 0x3F00]),
+            ),
         ],
     );
     std::fs::write(
@@ -289,13 +381,24 @@ fn weights_dequantize_affine_4bit_rows() {
     let slice = w.slice("layer.proj.weight", 0, 2, 0, 8).unwrap();
     assert_eq!(
         slice["values"],
-        json!([[0.0, 1.0, 2.0, 3.0, 7.0, 9.0, 11.0, 13.0], [7.5, 7.0, 6.5, 6.0, 5.5, 5.0, 4.5, 4.0]])
+        json!([
+            [0.0, 1.0, 2.0, 3.0, 7.0, 9.0, 11.0, 13.0],
+            [7.5, 7.0, 6.5, 6.0, 5.5, 5.0, 4.5, 4.0]
+        ])
     );
     let stats = w.stats("layer.proj.weight", 4, 1 << 20).unwrap();
     assert_eq!(stats["stats"]["count"], 16);
     assert_eq!(stats["stats"]["max"], 13.0);
     assert_eq!(stats["sampled"], false);
-    assert_eq!(stats["histogram"]["bins"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum::<u64>(), 16);
+    assert_eq!(
+        stats["histogram"]["bins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>(),
+        16
+    );
 
     let sampled = w.stats("layer.proj.weight", 4, 8).unwrap();
     assert_eq!(sampled["sampled"], true);
@@ -304,7 +407,11 @@ fn weights_dequantize_affine_4bit_rows() {
     let norm = w.slice("norm.weight", 0, 1, 0, 3).unwrap();
     assert_eq!(norm["values"], json!([[1.0, -2.0, 0.5]]));
     assert!(w.slice("norm.weight", 0, 1, 5, 1).is_err());
-    assert!(w.stats("missing", 4, 16).unwrap_err().contains("list_weights"));
+    assert!(
+        w.stats("missing", 4, 16)
+            .unwrap_err()
+            .contains("list_weights")
+    );
 }
 
 #[tokio::test]
@@ -317,8 +424,20 @@ async fn weight_tools_answer_over_mcp() {
     let session = open(&app, None).await;
     let list = call(&app, &session, "list_weights", json!({"filter": "PROJ"})).await;
     assert_eq!(list["structuredContent"]["matched"], 1);
-    let slice = call(&app, &session, "tensor_slice", json!({"name": "layer.proj.weight", "row": 1, "cols": 2})).await;
+    let slice = call(
+        &app,
+        &session,
+        "tensor_slice",
+        json!({"name": "layer.proj.weight", "row": 1, "cols": 2}),
+    )
+    .await;
     assert_eq!(slice["structuredContent"]["values"], json!([[7.5, 7.0]]));
-    let too_big = call(&app, &session, "tensor_slice", json!({"name": "layer.proj.weight", "rows": 2, "cols": 4096})).await;
+    let too_big = call(
+        &app,
+        &session,
+        "tensor_slice",
+        json!({"name": "layer.proj.weight", "rows": 2, "cols": 4096}),
+    )
+    .await;
     assert_eq!(too_big["isError"], false);
 }

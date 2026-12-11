@@ -255,7 +255,11 @@ mod tests {
                 (0, 3 * ALIGN + 123),
             ] {
                 let c = f.read_at(off, len).unwrap();
-                assert_eq!(c.as_slice(), &data[off as usize..off as usize + len], "{mode:?} {off}+{len}");
+                assert_eq!(
+                    c.as_slice(),
+                    &data[off as usize..off as usize + len],
+                    "{mode:?} {off}+{len}"
+                );
                 let mut dst = vec![0u8; len];
                 f.read_into(off, &mut dst).unwrap();
                 assert_eq!(dst, &data[off as usize..off as usize + len]);

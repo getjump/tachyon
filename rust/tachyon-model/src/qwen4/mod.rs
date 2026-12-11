@@ -75,9 +75,9 @@ pub use ablation::{
 };
 #[cfg(feature = "mlx")]
 pub use cache::Cache;
+pub use config::Qwen4Config;
 #[cfg(feature = "mlx")]
 pub use dflash::{Dflash, DflashCache, DflashConfig, DflashLoad, Proposal, capture_aux};
-pub use config::Qwen4Config;
 #[cfg(feature = "mlx")]
 pub use model::Model;
 #[cfg(feature = "mlx")]
@@ -87,6 +87,6 @@ pub use moe_cache::CacheStats;
 #[cfg(feature = "mlx")]
 pub use rows::RowsVerified;
 #[cfg(feature = "mlx")]
-pub use stage::{StageIo, StagePart};
-#[cfg(feature = "mlx")]
 pub use spec::{Mtp, MtpCache, Verified, VerifyPath, argmax_rows};
+#[cfg(feature = "mlx")]
+pub use stage::{StageIo, StagePart};

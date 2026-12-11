@@ -173,7 +173,8 @@ impl Weights {
         let mut default_quant = None;
         let mut overrides = BTreeMap::new();
         if let Ok(text) = std::fs::read_to_string(dir.join("config.json")) {
-            let root: Value = serde_json::from_str(&text).map_err(|e| format!("config.json: {e}"))?;
+            let root: Value =
+                serde_json::from_str(&text).map_err(|e| format!("config.json: {e}"))?;
             let spec = root
                 .get("quantization")
                 .or_else(|| root.get("quantization_config"));
@@ -258,7 +259,10 @@ impl Weights {
             }
         };
         let cols = *logical.last().expect("non-empty shape");
-        let rows = logical[..logical.len() - 1].iter().product::<usize>().max(1);
+        let rows = logical[..logical.len() - 1]
+            .iter()
+            .product::<usize>()
+            .max(1);
         Ok(Layout {
             info,
             path,
@@ -269,13 +273,23 @@ impl Weights {
         })
     }
 
-    pub fn list(&self, filter: Option<&str>, offset: usize, limit: usize, companions: bool) -> Value {
+    pub fn list(
+        &self,
+        filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+        companions: bool,
+    ) -> Value {
         let filter = filter.map(str::to_lowercase);
         let matched: Vec<&String> = self
             .store
             .raw
             .keys()
-            .filter(|n| filter.as_ref().is_none_or(|f| n.to_lowercase().contains(f.as_str())))
+            .filter(|n| {
+                filter
+                    .as_ref()
+                    .is_none_or(|f| n.to_lowercase().contains(f.as_str()))
+            })
             .filter(|n| companions || !self.is_companion(n))
             .collect();
         let limit = limit.clamp(1, MAX_LIST);
@@ -296,7 +310,8 @@ impl Weights {
                     if let Some(last) = logical.last_mut() {
                         *last = *last * 32 / q.bits.max(1) as usize;
                     }
-                    entry["quant"] = json!({"mode": "affine", "bits": q.bits, "group_size": q.group_size});
+                    entry["quant"] =
+                        json!({"mode": "affine", "bits": q.bits, "group_size": q.group_size});
                     entry["logical_shape"] = json!(logical);
                 }
                 entry
@@ -314,7 +329,13 @@ impl Weights {
         })
     }
 
-    fn read_rows(&self, l: &Layout<'_>, files: &mut Files, row: usize, out: &mut Vec<f32>) -> Result<(), String> {
+    fn read_rows(
+        &self,
+        l: &Layout<'_>,
+        files: &mut Files,
+        row: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), String> {
         match &l.quant {
             None => {
                 let es = l.info.dtype.bytes();
@@ -328,14 +349,15 @@ impl Weights {
                 let mut buf = vec![0u8; words * 4];
                 files.read(l.path, l.info.offset + (row * words * 4) as u64, &mut buf)?;
                 let groups = l.cols.div_ceil(q.group_size);
-                let side = |part: (&TensorInfo, &Path), files: &mut Files| -> Result<Vec<f32>, String> {
-                    let es = part.0.dtype.bytes();
-                    let mut b = vec![0u8; groups * es];
-                    files.read(part.1, part.0.offset + (row * groups * es) as u64, &mut b)?;
-                    let mut v = Vec::with_capacity(groups);
-                    decode(part.0.dtype, &b, &mut v);
-                    Ok(v)
-                };
+                let side =
+                    |part: (&TensorInfo, &Path), files: &mut Files| -> Result<Vec<f32>, String> {
+                        let es = part.0.dtype.bytes();
+                        let mut b = vec![0u8; groups * es];
+                        files.read(part.1, part.0.offset + (row * groups * es) as u64, &mut b)?;
+                        let mut v = Vec::with_capacity(groups);
+                        decode(part.0.dtype, &b, &mut v);
+                        Ok(v)
+                    };
                 let scales = side(parts.scales, files)?;
                 let biases = match parts.biases {
                     Some(b) => side(b, files)?,
@@ -345,7 +367,12 @@ impl Weights {
                 let mask = (1u32 << q.bits) - 1;
                 for j in 0..l.cols {
                     let w = j / per_word;
-                    let word = u32::from_le_bytes([buf[w * 4], buf[w * 4 + 1], buf[w * 4 + 2], buf[w * 4 + 3]]);
+                    let word = u32::from_le_bytes([
+                        buf[w * 4],
+                        buf[w * 4 + 1],
+                        buf[w * 4 + 2],
+                        buf[w * 4 + 3],
+                    ]);
                     let v = (word >> ((j % per_word) as u32 * q.bits)) & mask;
                     let g = j / q.group_size;
                     out.push(scales[g] * v as f32 + biases[g]);
@@ -377,7 +404,11 @@ impl Weights {
         let (lo, hi) = (m.min, m.max);
         let mut hist = vec![0u64; bins];
         if m.finite > 0 {
-            let width = if hi > lo { (hi - lo) / bins as f32 } else { 1.0 };
+            let width = if hi > lo {
+                (hi - lo) / bins as f32
+            } else {
+                1.0
+            };
             for &r in &rows {
                 buf.clear();
                 self.read_rows(&l, &mut files, r, &mut buf)?;
@@ -400,13 +431,21 @@ impl Weights {
             "histogram": {"min": lo, "max": hi, "bins": hist},
         });
         if let Some(parts) = &l.quant {
-            out["quant"] = json!({"mode": "affine", "bits": parts.q.bits, "group_size": parts.q.group_size});
+            out["quant"] =
+                json!({"mode": "affine", "bits": parts.q.bits, "group_size": parts.q.group_size});
         }
         Ok(out)
     }
 
     /// `rows` x `cols` dequantized values starting at (`row`, `col`).
-    pub fn slice(&self, name: &str, row: usize, rows: usize, col: usize, cols: usize) -> Result<Value, String> {
+    pub fn slice(
+        &self,
+        name: &str,
+        row: usize,
+        rows: usize,
+        col: usize,
+        cols: usize,
+    ) -> Result<Value, String> {
         let l = self.layout(name)?;
         if row >= l.rows || col >= l.cols {
             return Err(format!(

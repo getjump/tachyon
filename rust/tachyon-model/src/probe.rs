@@ -405,7 +405,8 @@ fn apply(x: &MlxArray, kind: &EditKind) -> Result<MlxArray, Error> {
             let u: Vec<f32> = direction.iter().map(|v| v / norm).collect();
             let u = MlxArray::from_f32(&[k], &u)?;
             let shape = x.shape();
-            let mut chunked: Vec<i64> = shape[..shape.len() - 1].iter().map(|&v| v as i64).collect();
+            let mut chunked: Vec<i64> =
+                shape[..shape.len() - 1].iter().map(|&v| v as i64).collect();
             chunked.extend([(d / k) as i64, k as i64]);
             let original: Vec<i64> = shape.iter().map(|&v| v as i64).collect();
             let xf = x.astype(DType::F32)?.reshape(&chunked)?;

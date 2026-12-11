@@ -433,35 +433,238 @@ pub(super) struct Variant {
 }
 
 pub(super) const VARIANTS: &[Variant] = &[
-    Variant { name: "tq_s_16x32_1x2", bm: 16, bn: 32, threads: 64, tail: false, list: "" },
-    Variant { name: "tq_s_32x32_1x2", bm: 32, bn: 32, threads: 64, tail: false, list: "" },
-    Variant { name: "tq_s_32x32_2x2", bm: 32, bn: 32, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_64x32_2x2", bm: 64, bn: 32, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_64x32_4x1", bm: 64, bn: 32, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_32x64_2x2", bm: 32, bn: 64, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_64x64_2x2", bm: 64, bn: 64, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_32x32k64_2x2", bm: 32, bn: 32, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_64x32k64_2x2", bm: 64, bn: 32, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_64x64k64_2x2", bm: 64, bn: 64, threads: 128, tail: false, list: "" },
-    Variant { name: "tq_s_128x32_4x2", bm: 128, bn: 32, threads: 256, tail: false, list: "" },
-    Variant { name: "tq_s_128x64_4x2", bm: 128, bn: 64, threads: 256, tail: false, list: "" },
-    Variant { name: "tq_a32p1_32", bm: 32, bn: 32, threads: 64, tail: true, list: "" },
-    Variant { name: "tq_a32p0_64", bm: 32, bn: 64, threads: 64, tail: true, list: "" },
-    Variant { name: "tq_a32p1_64", bm: 32, bn: 64, threads: 64, tail: true, list: "" },
-    Variant { name: "tq_a64p3_32", bm: 64, bn: 32, threads: 64, tail: true, list: "" },
-    Variant { name: "tq_a64p3_64", bm: 64, bn: 64, threads: 64, tail: true, list: "" },
-    Variant { name: "tq_b32p1_32", bm: 32, bn: 32, threads: 128, tail: true, list: "" },
-    Variant { name: "tq_b64p3_32", bm: 64, bn: 32, threads: 128, tail: true, list: "" },
-    Variant { name: "tq_b64p3_64", bm: 64, bn: 64, threads: 128, tail: true, list: "" },
-    Variant { name: "tq_b128p7_32", bm: 128, bn: 32, threads: 128, tail: true, list: "" },
-    Variant { name: "tq_b128p7_64", bm: 128, bn: 64, threads: 128, tail: true, list: "" },
-    Variant { name: "tq_b128p3_32", bm: 128, bn: 32, threads: 128, tail: true, list: "" },
-    Variant { name: "tq_l32p1_32", bm: 32, bn: 32, threads: 64, tail: true, list: "tq_list32p1" },
-    Variant { name: "tq_l32p1_16", bm: 32, bn: 16, threads: 64, tail: true, list: "tq_list32p1" },
-    Variant { name: "tq_l32p1_64", bm: 32, bn: 64, threads: 64, tail: true, list: "tq_list32p1" },
-    Variant { name: "tq_l32p0_64", bm: 32, bn: 64, threads: 64, tail: true, list: "tq_list32p0" },
-    Variant { name: "tq_l64p3_32", bm: 64, bn: 32, threads: 64, tail: true, list: "tq_list64p3" },
-    Variant { name: "tq_l64p3_64", bm: 64, bn: 64, threads: 64, tail: true, list: "tq_list64p3" },
+    Variant {
+        name: "tq_s_16x32_1x2",
+        bm: 16,
+        bn: 32,
+        threads: 64,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_32x32_1x2",
+        bm: 32,
+        bn: 32,
+        threads: 64,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_32x32_2x2",
+        bm: 32,
+        bn: 32,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_64x32_2x2",
+        bm: 64,
+        bn: 32,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_64x32_4x1",
+        bm: 64,
+        bn: 32,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_32x64_2x2",
+        bm: 32,
+        bn: 64,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_64x64_2x2",
+        bm: 64,
+        bn: 64,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_32x32k64_2x2",
+        bm: 32,
+        bn: 32,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_64x32k64_2x2",
+        bm: 64,
+        bn: 32,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_64x64k64_2x2",
+        bm: 64,
+        bn: 64,
+        threads: 128,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_128x32_4x2",
+        bm: 128,
+        bn: 32,
+        threads: 256,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_s_128x64_4x2",
+        bm: 128,
+        bn: 64,
+        threads: 256,
+        tail: false,
+        list: "",
+    },
+    Variant {
+        name: "tq_a32p1_32",
+        bm: 32,
+        bn: 32,
+        threads: 64,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_a32p0_64",
+        bm: 32,
+        bn: 64,
+        threads: 64,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_a32p1_64",
+        bm: 32,
+        bn: 64,
+        threads: 64,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_a64p3_32",
+        bm: 64,
+        bn: 32,
+        threads: 64,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_a64p3_64",
+        bm: 64,
+        bn: 64,
+        threads: 64,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_b32p1_32",
+        bm: 32,
+        bn: 32,
+        threads: 128,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_b64p3_32",
+        bm: 64,
+        bn: 32,
+        threads: 128,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_b64p3_64",
+        bm: 64,
+        bn: 64,
+        threads: 128,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_b128p7_32",
+        bm: 128,
+        bn: 32,
+        threads: 128,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_b128p7_64",
+        bm: 128,
+        bn: 64,
+        threads: 128,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_b128p3_32",
+        bm: 128,
+        bn: 32,
+        threads: 128,
+        tail: true,
+        list: "",
+    },
+    Variant {
+        name: "tq_l32p1_32",
+        bm: 32,
+        bn: 32,
+        threads: 64,
+        tail: true,
+        list: "tq_list32p1",
+    },
+    Variant {
+        name: "tq_l32p1_16",
+        bm: 32,
+        bn: 16,
+        threads: 64,
+        tail: true,
+        list: "tq_list32p1",
+    },
+    Variant {
+        name: "tq_l32p1_64",
+        bm: 32,
+        bn: 64,
+        threads: 64,
+        tail: true,
+        list: "tq_list32p1",
+    },
+    Variant {
+        name: "tq_l32p0_64",
+        bm: 32,
+        bn: 64,
+        threads: 64,
+        tail: true,
+        list: "tq_list32p0",
+    },
+    Variant {
+        name: "tq_l64p3_32",
+        bm: 64,
+        bn: 32,
+        threads: 64,
+        tail: true,
+        list: "tq_list64p3",
+    },
+    Variant {
+        name: "tq_l64p3_64",
+        bm: 64,
+        bn: 64,
+        threads: 64,
+        tail: true,
+        list: "tq_list64p3",
+    },
 ];
 
 /// Compiled kernels of every variant.
@@ -502,7 +705,11 @@ impl Sorted {
         g: &SortedGather,
         x: &MlxArray,
     ) -> R<Option<MlxArray>> {
-        let variant = if variant == AUTO { auto_variant(l) } else { variant };
+        let variant = if variant == AUTO {
+            auto_variant(l)
+        } else {
+            variant
+        };
         let v = VARIANTS[variant];
         let Some(biases) = l.biases else {
             return Ok(None);
@@ -544,7 +751,12 @@ impl Sorted {
         let mut out_shape = shape.clone();
         out_shape[rank - 1] = n;
         self.kernel(variant)?;
-        let cached = g.tiles.borrow().as_ref().filter(|(n, _)| *n == v.list).map(|(_, t)| t.try_clone());
+        let cached = g
+            .tiles
+            .borrow()
+            .as_ref()
+            .filter(|(n, _)| *n == v.list)
+            .map(|(_, t)| t.try_clone());
         let tiles_buf = if v.list.is_empty() {
             None
         } else if let Some(t) = cached {
@@ -576,7 +788,13 @@ impl Sorted {
         };
         let kernels = self.kernels.borrow();
         let mut out = kernels[variant].as_ref().expect("built").launch(
-            &[&x, l.weight, l.scales, biases, tiles_buf.as_ref().unwrap_or(&g.offsets)],
+            &[
+                &x,
+                l.weight,
+                l.scales,
+                biases,
+                tiles_buf.as_ref().unwrap_or(&g.offsets),
+            ],
             &[MetalOutput {
                 shape: out_shape,
                 dtype: DType::BF16,
@@ -593,7 +811,10 @@ impl Sorted {
 const AUTO: usize = 1_000_000;
 
 fn variant_index(name: &str) -> usize {
-    VARIANTS.iter().position(|x| x.name == name).expect("variant")
+    VARIANTS
+        .iter()
+        .position(|x| x.name == name)
+        .expect("variant")
 }
 
 /// Gate/up (`N = 512`, `K = 2048`): 32-column tiles; down (`N = 2048`,
@@ -618,7 +839,10 @@ pub(super) fn active() -> Option<usize> {
         a = match std::env::var("TACHYON_MOE_SORTED") {
             Ok(v) if v == "auto" => AUTO + 1,
             Ok(v) if v != "0" && !v.is_empty() => {
-                match VARIANTS.iter().position(|x| x.name == v || x.name.trim_start_matches("tq_") == v) {
+                match VARIANTS
+                    .iter()
+                    .position(|x| x.name == v || x.name.trim_start_matches("tq_") == v)
+                {
                     Some(i) => i + 1,
                     None => {
                         eprintln!("tachyon: TACHYON_MOE_SORTED={v}: unknown variant, off");
@@ -638,7 +862,10 @@ pub fn set_variant(name: Option<&str>) -> bool {
     let a = match name {
         None => 0,
         Some("auto") => AUTO + 1,
-        Some(n) => match VARIANTS.iter().position(|x| x.name == n || x.name.trim_start_matches("tq_") == n) {
+        Some(n) => match VARIANTS
+            .iter()
+            .position(|x| x.name == n || x.name.trim_start_matches("tq_") == n)
+        {
             Some(i) => i + 1,
             None => return false,
         },
@@ -665,7 +892,10 @@ pub(super) fn dump_routes(idx: &MlxArray, experts: usize) {
     }
     let mut f = DUMP.lock().unwrap();
     let Some(f) = f.as_mut() else { return };
-    let ids = idx.astype(DType::I32).and_then(|a| a.to_vec_i32()).expect("route dump");
+    let ids = idx
+        .astype(DType::I32)
+        .and_then(|a| a.to_vec_i32())
+        .expect("route dump");
     let mut counts = vec![0usize; experts];
     for &i in &ids {
         counts[i as usize] += 1;
@@ -694,7 +924,12 @@ thread_local! {
 /// `moe_qmm`'s own check (another MLX version can change the kernels these
 /// tiles copy).
 fn matches_mlx(s: &Sorted, variant: usize, q: &MoeQmm) -> R<bool> {
-    let seen = CHECKED.with(|c| c.borrow().iter().find(|(v, _)| *v == variant).map(|&(_, ok)| ok));
+    let seen = CHECKED.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(v, _)| *v == variant)
+            .map(|&(_, ok)| ok)
+    });
     if let Some(ok) = seen {
         return Ok(ok);
     }
@@ -754,7 +989,10 @@ mod tests {
             a.astype(DType::F32).unwrap().to_vec_f32().unwrap(),
             b.astype(DType::F32).unwrap().to_vec_f32().unwrap(),
         );
-        a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+        a.iter()
+            .zip(&b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
     }
 
     /// Top-8 of `e` experts for each of `s` positions, sorted; `skew` routes
@@ -765,7 +1003,11 @@ mod tests {
             let mut picked: Vec<u32> = Vec::with_capacity(top_k);
             while picked.len() < top_k {
                 let r = next(seed) as usize;
-                let id = if skew && r % 4 != 0 { (r / 4) % 6 } else { r % e } as u32;
+                let id = if skew && r % 4 != 0 {
+                    (r / 4) % 6
+                } else {
+                    r % e
+                } as u32;
                 if !picked.contains(&id) {
                     picked.push(id);
                 }
@@ -793,8 +1035,8 @@ mod tests {
             return;
         }
         let counts = [
-            0usize, 1, 7, 8, 9, 15, 16, 17, 20, 24, 25, 31, 32, 33, 40, 47, 48, 49, 56, 63, 64, 65, 80, 95, 96,
-            97, 127, 128, 129, 200, 0, 2, 4,
+            0usize, 1, 7, 8, 9, 15, 16, 17, 20, 24, 25, 31, 32, 33, 40, 47, 48, 49, 56, 63, 64, 65,
+            80, 95, 96, 97, 127, 128, 129, 200, 0, 2, 4,
         ];
         let mut seed = 0x5eed_1234_5678_9abcu64;
         with_sorted(|s| {
@@ -804,12 +1046,20 @@ mod tests {
                 let g = moe_qmm::with_shared(|q| q.unwrap().prepare_rows(&case.idx, counts.len()))
                     .unwrap();
                 for (i, v) in VARIANTS.iter().enumerate() {
-                    let got = s.run(i, &(&case.w).into(), &g, &case.x).unwrap().expect("covered");
+                    let got = s
+                        .run(i, &(&case.w).into(), &g, &case.x)
+                        .unwrap()
+                        .expect("covered");
                     assert_eq!(diff(&got, &want), 0, "edges {} N={n} K={k}", v.name);
                 }
                 let (e, top_k) = (256usize, 8usize);
                 let w = random_experts(&mut seed, e, n, k).unwrap();
-                for (rows, skew) in [(128usize, false), (1024, false), (1024, true), (2048, false)] {
+                for (rows, skew) in [
+                    (128usize, false),
+                    (1024, false),
+                    (1024, true),
+                    (2048, false),
+                ] {
                     let ids = routed_ids(&mut seed, rows, e, top_k, skew);
                     let idx = idx_of(&ids, &[1, rows, top_k]);
                     let x = uniform_bf16(&mut seed, &[1, rows, top_k, 1, k], -2.0, 2.0).unwrap();
@@ -817,7 +1067,12 @@ mod tests {
                     let g = moe_qmm::with_shared(|q| q.unwrap().prepare_rows(&idx, e)).unwrap();
                     for (i, v) in VARIANTS.iter().enumerate() {
                         let got = s.run(i, &(&w).into(), &g, &x).unwrap().expect("covered");
-                        assert_eq!(diff(&got, &want), 0, "{} N={n} K={k} s={rows} skew={skew}", v.name);
+                        assert_eq!(
+                            diff(&got, &want),
+                            0,
+                            "{} N={n} K={k} s={rows} skew={skew}",
+                            v.name
+                        );
                     }
                 }
             }
@@ -918,7 +1173,12 @@ mod tests {
             .ok()
             .map(|v| v.split(',').map(str::to_owned).collect());
         let chosen: Vec<usize> = (0..VARIANTS.len())
-            .filter(|&i| only.as_ref().is_none_or(|o| o.iter().any(|n| VARIANTS[i].name.trim_start_matches("tq_") == n)))
+            .filter(|&i| {
+                only.as_ref().is_none_or(|o| {
+                    o.iter()
+                        .any(|n| VARIANTS[i].name.trim_start_matches("tq_") == n)
+                })
+            })
             .collect();
         let real = real_counts();
         let mut seed = 0x5eed_0000_0000_0099u64;
@@ -934,21 +1194,43 @@ mod tests {
                             .collect()
                     };
                     let mut dists: Vec<(String, Vec<Vec<u32>>)> = vec![
-                        ("uniform".into(), vec![routed_ids(&mut seed, sp, e, top_k, false)]),
-                        ("skew".into(), vec![routed_ids(&mut seed, sp, e, top_k, true)]),
+                        (
+                            "uniform".into(),
+                            vec![routed_ids(&mut seed, sp, e, top_k, false)],
+                        ),
+                        (
+                            "skew".into(),
+                            vec![routed_ids(&mut seed, sp, e, top_k, true)],
+                        ),
                         (
                             "balanced".into(),
                             vec![(0..rows).map(|i| (i * e / rows) as u32).collect()],
                         ),
                     ];
-                    let real_s: Vec<&Vec<usize>> = real.iter().filter(|c| c.iter().sum::<usize>() == rows).collect();
+                    let real_s: Vec<&Vec<usize>> = real
+                        .iter()
+                        .filter(|c| c.iter().sum::<usize>() == rows)
+                        .collect();
                     if !real_s.is_empty() {
-                        dists.push(("real-all".into(), real_s.iter().map(|c| ids_of(c)).collect()));
+                        dists.push((
+                            "real-all".into(),
+                            real_s.iter().map(|c| ids_of(c)).collect(),
+                        ));
                         // The same layers, only the experts of one size class.
-                        for (cname, lo, hi) in [("hot>=128", 128usize, usize::MAX), ("mid16-127", 16, 128), ("cold1-15", 1, 16)] {
+                        for (cname, lo, hi) in [
+                            ("hot>=128", 128usize, usize::MAX),
+                            ("mid16-127", 16, 128),
+                            ("cold1-15", 1, 16),
+                        ] {
                             let groups = real_s
                                 .iter()
-                                .map(|c| ids_of(&c.iter().map(|&v| if v >= lo && v < hi { v } else { 0 }).collect()))
+                                .map(|c| {
+                                    ids_of(
+                                        &c.iter()
+                                            .map(|&v| if v >= lo && v < hi { v } else { 0 })
+                                            .collect(),
+                                    )
+                                })
                                 .collect();
                             dists.push((format!("real-{cname}"), groups));
                         }
@@ -962,20 +1244,33 @@ mod tests {
                             .iter()
                             .map(|ids| {
                                 let idx = idx_of(ids, &[ids.len()]);
-                                let x = uniform_bf16(&mut seed, &[ids.len(), 1, k], -2.0, 2.0).unwrap();
-                                tachyon_mlx::eval(&[idx.try_clone().unwrap(), x.try_clone().unwrap()]).unwrap();
+                                let x =
+                                    uniform_bf16(&mut seed, &[ids.len(), 1, k], -2.0, 2.0).unwrap();
+                                tachyon_mlx::eval(&[
+                                    idx.try_clone().unwrap(),
+                                    x.try_clone().unwrap(),
+                                ])
+                                .unwrap();
                                 (idx, x)
                             })
                             .collect();
                         let per = if n_groups > 1 { 1 } else { per };
-                        let flops = 2.0 * groups.iter().map(Vec::len).sum::<usize>() as f64 * n as f64 * k as f64;
+                        let flops = 2.0
+                            * groups.iter().map(Vec::len).sum::<usize>() as f64
+                            * n as f64
+                            * k as f64;
                         let mut labels = vec!["mlx".to_string(), "prod".to_string()];
-                        labels.extend(chosen.iter().map(|&i| VARIANTS[i].name.trim_start_matches("tq_").to_string()));
+                        labels.extend(
+                            chosen
+                                .iter()
+                                .map(|&i| VARIANTS[i].name.trim_start_matches("tq_").to_string()),
+                        );
                         let mut times = vec![Vec::new(); labels.len()];
                         for rep in 0..reps + 3 {
                             for j in 0..labels.len() {
                                 let v = (rep + j) % labels.len();
-                                let skip_mlx = v == 0 && dname.starts_with("real-") && dname != "real-all";
+                                let skip_mlx =
+                                    v == 0 && dname.starts_with("real-") && dname != "real-all";
                                 let t = Instant::now();
                                 let mut outs = Vec::new();
                                 for _ in 0..per {
@@ -986,11 +1281,18 @@ mod tests {
                                         outs.push(match v {
                                             0 => mlx_gather(&w, x, idx, true).unwrap(),
                                             _ => {
-                                                let g = moe_qmm::with_shared(|q| q.unwrap().prepare_rows(idx, e)).unwrap();
+                                                let g = moe_qmm::with_shared(|q| {
+                                                    q.unwrap().prepare_rows(idx, e)
+                                                })
+                                                .unwrap();
                                                 if v == 1 {
-                                                    moe_qmm::forward_default(&(&w).into(), x, &g).unwrap().unwrap()
+                                                    moe_qmm::forward_default(&(&w).into(), x, &g)
+                                                        .unwrap()
+                                                        .unwrap()
                                                 } else {
-                                                    s.run(chosen[v - 2], &(&w).into(), &g, x).unwrap().unwrap()
+                                                    s.run(chosen[v - 2], &(&w).into(), &g, x)
+                                                        .unwrap()
+                                                        .unwrap()
                                                 }
                                             }
                                         });
@@ -1007,7 +1309,10 @@ mod tests {
                         let mut line = format!("{name} s={sp} {dname:<9}:");
                         for (label, t) in labels.iter().zip(times) {
                             let ms = median(t).max(1e-9) * 1e3;
-                            line.push_str(&format!(" {label}={ms:.3}ms/{:.2}TF", flops / (ms * 1e-3) / 1e12));
+                            line.push_str(&format!(
+                                " {label}={ms:.3}ms/{:.2}TF",
+                                flops / (ms * 1e-3) / 1e12
+                            ));
                         }
                         eprintln!("{line}");
                     }

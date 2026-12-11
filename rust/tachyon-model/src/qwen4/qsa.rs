@@ -240,13 +240,18 @@ impl Indexer {
             };
             let mut scores = score(&q)?;
             if probe(PROBE_CHECK_SCORES) {
-                let a = block_scores(&q, block_keys, None, b, 0, n_blocks, d, denom)?.to_vec_f32()?;
+                let a =
+                    block_scores(&q, block_keys, None, b, 0, n_blocks, d, denom)?.to_vec_f32()?;
                 let c = match fused_scores(&q, block_keys, b, n_blocks, d, denom)? {
                     Some(f) => f.to_vec_f32()?,
                     None => vec![f32::NAN; a.len()],
                 };
                 CHECKED.fetch_add(a.len() as u32, Ordering::Relaxed);
-                let bad = a.iter().zip(&c).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let bad = a
+                    .iter()
+                    .zip(&c)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
                 MISMATCH.fetch_add(bad as u32, Ordering::Relaxed);
             }
             if probe(PROBE_DUP_SCORES) {

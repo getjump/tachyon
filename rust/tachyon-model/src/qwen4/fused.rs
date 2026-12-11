@@ -14,10 +14,10 @@ use std::cell::OnceCell;
 use tachyon_core::{DType, Error};
 use tachyon_mlx::{FusedKernel, METAL_PREAMBLE, METAL_QUANTIZED, MathMode, MetalOutput, MlxArray};
 
-use super::rows_ablate as ab;
 use super::config::{NgramConfig, OutputGate};
 use super::layers::{GatedDeltaNet, GatedResidual, Moe};
 use super::moe::{RouterPrecision, TopKScoreDtype};
+use super::rows_ablate as ab;
 use super::weights::QuantLinear;
 
 type R<T> = Result<T, Error>;
@@ -1441,7 +1441,12 @@ pub(crate) mod tests {
         gdn_layer_heads(rng, gate, 16, 32)
     }
 
-    pub(crate) fn gdn_layer_heads(rng: &mut Rng, gate: OutputGate, n_k: usize, n_v: usize) -> GatedDeltaNet {
+    pub(crate) fn gdn_layer_heads(
+        rng: &mut Rng,
+        gate: OutputGate,
+        n_k: usize,
+        n_v: usize,
+    ) -> GatedDeltaNet {
         let (hidden, dk, dv, kernel) = (2048usize, 128usize, 128usize, 4usize);
         let key_dim = n_k * dk;
         let value_dim = n_v * dv;

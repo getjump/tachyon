@@ -616,9 +616,7 @@ impl Attention {
         // cache's preallocated buffers, dropped before the next append.
         let (keys, values) = kv.append(&k, &v)?;
 
-        if super::rows::recording()
-            && self.indexer.is_some()
-        {
+        if super::rows::recording() && self.indexer.is_some() {
             super::rows::put_attn(super::rows::AttnTape {
                 before: kv.indexer.try_clone()?,
                 x: x.try_clone()?,
@@ -627,7 +625,11 @@ impl Attention {
         let selection = match &self.indexer {
             Some(indexer) => {
                 let sel = indexer.select(x, b, s, &mut kv.indexer, offset)?;
-                if super::qsa::probe(super::qsa::PROBE_DENSE) { None } else { sel }
+                if super::qsa::probe(super::qsa::PROBE_DENSE) {
+                    None
+                } else {
+                    sel
+                }
             }
             None => None,
         };
@@ -925,8 +927,7 @@ impl SwitchGlu {
         // The reference passes `sorted_indices=True` whenever it sorts; that
         // selects MLX's MMA gather (`gather_qmm_rhs`) above 4 * experts rows.
 
-        let sorted_qmm =
-            sorted.is_some();
+        let sorted_qmm = sorted.is_some();
         let down = if let Some(cached) = &self.cache {
             // One host read of the router ids per layer; the union of experts
             // that run is stacked and the resident kernels run over it
@@ -952,8 +953,12 @@ impl SwitchGlu {
                 ab::keep(&konst, &[&x_in, gather_idx])?
             } else {
                 let (gate, up) = if policy.fuse_gate_up {
-                    self.fused_gate_up()?
-                        .gate_up_rows(&x_in, gather_idx, sorted_qmm, rows.as_ref())?
+                    self.fused_gate_up()?.gate_up_rows(
+                        &x_in,
+                        gather_idx,
+                        sorted_qmm,
+                        rows.as_ref(),
+                    )?
                 } else {
                     let up = run(&self.up, &x_in)?;
                     let gate = run(&self.gate, &x_in)?;
@@ -1118,7 +1123,10 @@ impl Moe {
             let share = x.slice(&start, &stop, &vec![1; shape.len()])?;
             return Ok((x.try_clone()?, share));
         }
-        Ok((self.shared.forward(x)?, self.shared_gate.forward(x)?.sigmoid()?))
+        Ok((
+            self.shared.forward(x)?,
+            self.shared_gate.forward(x)?.sigmoid()?,
+        ))
     }
 }
 
@@ -1797,7 +1805,8 @@ impl DecoderLayer {
         cache: &mut LayerCache,
         offset: usize,
     ) -> R<HyperState> {
-        let (state, _) = self.forward_fused_step(fused, state, token, cache, offset, MoeStep::Plain)?;
+        let (state, _) =
+            self.forward_fused_step(fused, state, token, cache, offset, MoeStep::Plain)?;
         Ok(state)
     }
 

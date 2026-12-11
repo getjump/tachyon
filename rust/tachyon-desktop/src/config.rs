@@ -131,7 +131,13 @@ pub fn presets() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     // fit in memory from disk and has no prefix slots, so there the profile
     // would be Default under another name.
     if crate::sys::ENGINE_SUPPORTED {
-        out.insert(2, ("Low memory", vec![("TACHYON_MEM_BUDGET", "20"), ("TACHYON_PREFIX_SLOTS", "2")]));
+        out.insert(
+            2,
+            (
+                "Low memory",
+                vec![("TACHYON_MEM_BUDGET", "20"), ("TACHYON_PREFIX_SLOTS", "2")],
+            ),
+        );
     }
     out
 }
@@ -276,11 +282,17 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// anything is written.
 pub fn replace_owner_only(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(tmp)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).map(|m| m.permissions().mode() & 0o700).unwrap_or(0o600);
+        let mode = std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o700)
+            .unwrap_or(0o600);
         f.set_permissions(std::fs::Permissions::from_mode(mode | 0o600))?;
     }
     f.write_all(bytes)?;
@@ -302,7 +314,10 @@ mod tests {
             "TACHYON_IDLE_CLEAR_CACHE",
             "TACHYON_CACHE_LIMIT_MB",
         ];
-        let keys: Vec<&str> = presets().into_iter().flat_map(|(_, v)| v.into_iter().map(|(k, _)| k)).collect();
+        let keys: Vec<&str> = presets()
+            .into_iter()
+            .flat_map(|(_, v)| v.into_iter().map(|(k, _)| k))
+            .collect();
         for key in MLX_ONLY {
             assert_eq!(keys.contains(&key), crate::sys::ENGINE_SUPPORTED, "{key}");
         }
@@ -323,7 +338,12 @@ mod tests {
             .unwrap();
         let again = Store::load(path);
         assert_ne!(again.get().active_profile, "gone");
-        assert!(again.get().profiles.contains_key(&again.get().active_profile));
+        assert!(
+            again
+                .get()
+                .profiles
+                .contains_key(&again.get().active_profile)
+        );
         assert_eq!(again.get().hf_endpoint(), "https://mirror.example");
         let _ = std::fs::remove_dir_all(dir);
     }

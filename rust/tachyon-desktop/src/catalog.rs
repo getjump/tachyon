@@ -175,7 +175,11 @@ const HEADROOM: u64 = 8_000_000_000;
 /// of the weights in memory (on mlx under a memory budget, on cpu from the
 /// mapped checkpoint); else `too_big`.
 pub fn fit(backend: &str, need: u64, mem_total: u64) -> &'static str {
-    let streams = if backend == "cpu" { mem_total } else { mem_total.saturating_sub(HEADROOM) };
+    let streams = if backend == "cpu" {
+        mem_total
+    } else {
+        mem_total.saturating_sub(HEADROOM)
+    };
     if need + HEADROOM <= mem_total {
         "fits"
     } else if need <= 3 * streams {
@@ -240,11 +244,23 @@ fn cpu_speed(need: u64, mem_total: u64) -> Speed {
             gb(mem_total)
         )
     };
-    Speed { low: 0.0, high: 0.0, note, source: "", key: "--backend" }
+    Speed {
+        low: 0.0,
+        high: 0.0,
+        note,
+        source: "",
+        key: "--backend",
+    }
 }
 
 fn mlx_speed(budget_gb: Option<f64>, need: u64, mem_total: u64) -> Speed {
-    let speed = |low: f64, high: f64, note: String| Speed { low, high, note, source: MLX_SOURCE, key: "TACHYON_MEM_BUDGET" };
+    let speed = |low: f64, high: f64, note: String| Speed {
+        low,
+        high,
+        note,
+        source: MLX_SOURCE,
+        key: "TACHYON_MEM_BUDGET",
+    };
     let Some(b) = budget_gb else {
         return if fit("mlx", need, mem_total) == "fits" {
             speed(RESIDENT * 0.9, RESIDENT, "all weights in memory".into())
@@ -261,14 +277,21 @@ fn mlx_speed(budget_gb: Option<f64>, need: u64, mem_total: u64) -> Speed {
         };
     };
     if b < BUDGET_SPEED[0].0 {
-        return speed(0.0, 0.0, "Expect no useful speed: below about 3 GB the budget plan refuses to start".into());
+        return speed(
+            0.0,
+            0.0,
+            "Expect no useful speed: below about 3 GB the budget plan refuses to start".into(),
+        );
     }
     let last = BUDGET_SPEED[BUDGET_SPEED.len() - 1];
     let (low, high) = if b >= last.0 {
         // Past 16 GB the hit rate climbs toward 1.0; the cached path tops out
         // well below the resident one.
         let t = ((b - last.0) / (gb(need).max(last.0 + 1.0) - last.0)).clamp(0.0, 1.0);
-        (last.1 + t * (BUDGET_CEILING.0 - last.1), last.2 + t * (BUDGET_CEILING.1 - last.2))
+        (
+            last.1 + t * (BUDGET_CEILING.0 - last.1),
+            last.2 + t * (BUDGET_CEILING.1 - last.2),
+        )
     } else {
         let i = BUDGET_SPEED.iter().position(|p| p.0 > b).unwrap_or(1);
         let (a, c) = (BUDGET_SPEED[i - 1], BUDGET_SPEED[i]);
@@ -277,9 +300,14 @@ fn mlx_speed(budget_gb: Option<f64>, need: u64, mem_total: u64) -> Speed {
     };
     let mut note = format!("{b:.0} GB budget: cold experts stream from disk");
     if b > gb(mem_total) {
-        note = format!("the budget is larger than this computer's {:.0} GB of memory", gb(mem_total));
+        note = format!(
+            "the budget is larger than this computer's {:.0} GB of memory",
+            gb(mem_total)
+        );
     } else if fit("mlx", need, mem_total) == "fits" {
-        note.push_str(&format!("; without a budget it would run at about {RESIDENT:.0} tok/s"));
+        note.push_str(&format!(
+            "; without a budget it would run at about {RESIDENT:.0} tok/s"
+        ));
     }
     speed(low, high, note)
 }
@@ -329,8 +357,16 @@ mod speed_tests {
     fn cpu_speed_names_the_disk_not_a_budget() {
         let deck = speed("cpu", None, 32 * GB, 15 * GB).unwrap();
         assert_eq!((deck.low, deck.high, deck.key), (0.0, 0.0, "--backend"));
-        assert!(deck.note.contains("from disk on every token"), "{}", deck.note);
-        assert!(!deck.note.contains("budget") && !deck.note.contains("Mac"), "{}", deck.note);
+        assert!(
+            deck.note.contains("from disk on every token"),
+            "{}",
+            deck.note
+        );
+        assert!(
+            !deck.note.contains("budget") && !deck.note.contains("Mac"),
+            "{}",
+            deck.note
+        );
         assert_eq!(speed("cpu", Some(8.0), 32 * GB, 15 * GB).unwrap(), deck);
         let roomy = speed("cpu", None, 32 * GB, 64 * GB).unwrap();
         assert!(roomy.note.contains("fits in 64 GB"), "{}", roomy.note);

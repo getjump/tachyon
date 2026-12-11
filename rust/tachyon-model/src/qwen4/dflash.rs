@@ -189,7 +189,8 @@ impl DflashConfig {
         if raw.use_gemma_norm == Some(true) || raw.attention_bias == Some(true) {
             return refuse("gemma norms and attention biases are not supported");
         }
-        if raw.rope_is_neox_style == Some(false) || raw.partial_rotary_factor.is_some_and(|f| f != 1.0)
+        if raw.rope_is_neox_style == Some(false)
+            || raw.partial_rotary_factor.is_some_and(|f| f != 1.0)
         {
             return refuse("only full neox RoPE is supported");
         }
@@ -201,7 +202,9 @@ impl DflashConfig {
             || d.attention_value_scale.is_some()
             || d.projector_type.is_some()
         {
-            return refuse("softcap, attention sinks, value scale and projectors are not supported");
+            return refuse(
+                "softcap, attention sinks, value scale and projectors are not supported",
+            );
         }
         if d.target_hidden_reduction
             .as_deref()
@@ -474,7 +477,13 @@ impl DraftAttention {
     }
 
     fn rope(&self, x: &MlxArray, pos: usize) -> R<MlxArray> {
-        x.rope(self.head_dim as i32, false, Some(self.theta), 1.0, pos as i32)
+        x.rope(
+            self.head_dim as i32,
+            false,
+            Some(self.theta),
+            1.0,
+            pos as i32,
+        )
     }
 
     /// Keys and values `[1, kv_heads, s, head_dim]` of rows `x` at `pos ..`.
@@ -564,9 +573,13 @@ impl DraftLayer {
         let x = residual.rms_norm(Some(&self.post_norm), self.eps)?;
         let md = self.mlp_conv.deltas(&x, s)?;
         let x = self.mlp_conv.apply(&x, &md, 0, s)?;
-        let m = self
-            .down
-            .forward(&self.gate.forward(&x)?.silu()?.multiply(&self.up.forward(&x)?)?)?;
+        let m = self.down.forward(
+            &self
+                .gate
+                .forward(&x)?
+                .silu()?
+                .multiply(&self.up.forward(&x)?)?,
+        )?;
         let m = self.mlp_conv.apply(&m, &md, 1, s)?;
         Ok((m, residual))
     }
@@ -645,7 +658,11 @@ fn block_mask(cfg: &DflashConfig, len: usize, start: usize) -> Vec<bool> {
     for i in 0..s {
         let q = len + i;
         for j in 0..total {
-            let k = if j < held { start + j } else { len + (j - held) };
+            let k = if j < held {
+                start + j
+            } else {
+                len + (j - held)
+            };
             let visible = if j < held || cfg.causal { k <= q } else { true };
             let in_window = cfg.window.is_none_or(|w| q < k + w);
             m.push(visible && in_window);
@@ -661,7 +678,10 @@ pub fn expected_tensors(cfg: &DflashConfig, vocab: usize) -> Vec<(String, Vec<us
     let (q, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
     let groups = cfg.hidden / cfg.conv_group;
     let mut out = vec![
-        ("fc.weight".to_string(), vec![d, cfg.target_layers.len() * d]),
+        (
+            "fc.weight".to_string(),
+            vec![d, cfg.target_layers.len() * d],
+        ),
         ("hidden_norm.weight".into(), vec![d]),
         ("norm.weight".into(), vec![d]),
         (
@@ -786,7 +806,8 @@ impl Dflash {
             fold_plus_one_norms: false,
             merge_ngram_parts: false,
         };
-        let map = sanitize(&store, &opts).map_err(|e| Error::Io(format!("dflash sanitize: {e}")))?;
+        let map =
+            sanitize(&store, &opts).map_err(|e| Error::Io(format!("dflash sanitize: {e}")))?;
         check_tensors(&cfg, target.vocab, &map)?;
         let l = Loader::new(&store, &map);
         let fc = Lin::load(&l, "fc", bits)?;
@@ -951,18 +972,16 @@ impl Dflash {
         if self.cfg.output_multiplier != 1.0 {
             logits = logits.multiply_scalar(self.cfg.output_multiplier)?;
         }
-        let order = logits.multiply_scalar(-1.0)?.argpartition(k as i32 - 1, -1)?;
+        let order = logits
+            .multiply_scalar(-1.0)?
+            .argpartition(k as i32 - 1, -1)?;
         let cand = order.slice(&[0, 0, 0], &[1, slots as i32, k as i32], &[1, 1, 1])?;
         let unary = logits.take_along_axis(&cand, -1)?;
         let proj = self.selector.proj.forward(&rows)?.astype(DType::F32)?;
         let anchor_ids = i32_array(&[1, 1, k], &vec![anchor as i32; k])?;
         let cand_i32 = cand.astype(DType::I32)?;
         let pred_ids = if slots > 1 {
-            let prev = cand_i32.slice(
-                &[0, 0, 0],
-                &[1, slots as i32 - 1, k as i32],
-                &[1, 1, 1],
-            )?;
+            let prev = cand_i32.slice(&[0, 0, 0], &[1, slots as i32 - 1, k as i32], &[1, 1, 1])?;
             tachyon_mlx::concatenate(&[&anchor_ids, &prev], 1)?
         } else {
             anchor_ids
@@ -1225,7 +1244,11 @@ mod tests {
         let deltas = MlxArray::from_f32(&[1, s, 2, taps, groups], &delta).unwrap();
         let x = MlxArray::from_f32(&[1, s, d], &h).unwrap();
         for side in 0..2 {
-            let got = conv.apply(&x, &deltas, side, s).unwrap().to_vec_f32().unwrap();
+            let got = conv
+                .apply(&x, &deltas, side, s)
+                .unwrap()
+                .to_vec_f32()
+                .unwrap();
             for t in 0..s {
                 for c in 0..d {
                     let mut want = 0f32;
@@ -1234,7 +1257,10 @@ mod tests {
                             + delta[((t * 2 + side) * taps + j) * groups + c / group];
                         want += coef * h[(t - j) * d + c];
                     }
-                    assert!((got[t * d + c] - want).abs() < 1e-5, "side {side} t {t} c {c}");
+                    assert!(
+                        (got[t * d + c] - want).abs() < 1e-5,
+                        "side {side} t {t} c {c}"
+                    );
                 }
             }
         }
@@ -1252,7 +1278,10 @@ mod tests {
         assert_eq!(cfg.capture_layers(), vec![20, 24, 28, 32, 36]);
         assert!(cfg.causal);
         assert_eq!(cfg.window, Some(2048));
-        assert_eq!((cfg.conv_taps, cfg.conv_group, cfg.top_k, cfg.selector_rank), (2, 16, 16, 256));
+        assert_eq!(
+            (cfg.conv_taps, cfg.conv_group, cfg.top_k, cfg.selector_rank),
+            (2, 16, 16, 256)
+        );
         assert_eq!(cfg.mask_token, 248077);
         let mut f = std::fs::File::open(dir.join("model.safetensors")).unwrap();
         let mut len = [0u8; 8];
@@ -1330,15 +1359,28 @@ mod tests {
         // The same rows in two pieces give the same context.
         let mut parts = draft.new_cache();
         let cut = |a: usize, b: usize| {
-            aux.slice(&[0, a as i32, 0], &[1, b as i32, 5 * 2048], &[1, 1, 1]).unwrap()
+            aux.slice(&[0, a as i32, 0], &[1, b as i32, 5 * 2048], &[1, 1, 1])
+                .unwrap()
         };
         draft.append_context(&mut parts, &cut(0, 25)).unwrap();
         draft.append_context(&mut parts, &cut(25, 40)).unwrap();
         let ids = draft.block_ids(1234);
         let embeds = toy_embed(&ids).unwrap();
-        let a = draft.block_hidden(&embeds, &whole).unwrap().to_vec_f32().unwrap();
-        let b = draft.block_hidden(&embeds, &parts).unwrap().to_vec_f32().unwrap();
-        let again = draft.block_hidden(&embeds, &whole).unwrap().to_vec_f32().unwrap();
+        let a = draft
+            .block_hidden(&embeds, &whole)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        let b = draft
+            .block_hidden(&embeds, &parts)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        let again = draft
+            .block_hidden(&embeds, &whole)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
         assert_eq!(a.len(), 8 * 2048);
         assert!(a.iter().all(|v| v.is_finite()), "non-finite draft rows");
         assert!(a.iter().any(|v| v.abs() > 1e-3));
@@ -1346,7 +1388,11 @@ mod tests {
         // bf16 matmuls of different row counts round differently.
         let rel = |x: &[f32], y: &[f32]| {
             let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-            x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max) / top
+            x.iter()
+                .zip(y)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0f32, f32::max)
+                / top
         };
         let split = rel(&a, &b);
         eprintln!("chunked context: relative difference {split}");
@@ -1360,13 +1406,23 @@ mod tests {
             .unwrap()
             .to_vec_f32()
             .unwrap();
-        assert_eq!(&a[..5 * 2048], &moved[..5 * 2048], "an earlier row read a later one");
+        assert_eq!(
+            &a[..5 * 2048],
+            &moved[..5 * 2048],
+            "an earlier row read a later one"
+        );
         assert_ne!(&a[5 * 2048..6 * 2048], &moved[5 * 2048..6 * 2048]);
 
         // A different context changes the block.
         let mut other_ctx = draft.new_cache();
-        draft.append_context(&mut other_ctx, &captures(40, 6).unwrap()).unwrap();
-        let c = draft.block_hidden(&embeds, &other_ctx).unwrap().to_vec_f32().unwrap();
+        draft
+            .append_context(&mut other_ctx, &captures(40, 6).unwrap())
+            .unwrap();
+        let c = draft
+            .block_hidden(&embeds, &other_ctx)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
         assert_ne!(a, c);
 
         // Truncating the context and appending the same rows again.
@@ -1374,9 +1430,16 @@ mod tests {
         draft.append_context(&mut cache, &aux).unwrap();
         cache.truncate(30).unwrap();
         draft.append_context(&mut cache, &cut(30, 40)).unwrap();
-        let t = draft.block_hidden(&embeds, &cache).unwrap().to_vec_f32().unwrap();
+        let t = draft
+            .block_hidden(&embeds, &cache)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
         let split = rel(&a, &t);
-        assert!(split < 0.05, "truncate + re-append changed the context by {split}");
+        assert!(
+            split < 0.05,
+            "truncate + re-append changed the context by {split}"
+        );
 
         let embed = |ids: &[u32]| toy_embed(ids);
         let p1 = draft.propose_with(&embed, &head, &whole, 1234).unwrap();
@@ -1391,7 +1454,13 @@ mod tests {
             u.dedup();
             assert_eq!(u.len(), 16, "candidates repeat");
         }
-        assert_eq!(p1.tokens, walk_path(&p1.scores, 7, 16).iter().enumerate()
-            .map(|(e, &p)| p1.candidates[e][p]).collect::<Vec<_>>());
+        assert_eq!(
+            p1.tokens,
+            walk_path(&p1.scores, 7, 16)
+                .iter()
+                .enumerate()
+                .map(|(e, &p)| p1.candidates[e][p])
+                .collect::<Vec<_>>()
+        );
     }
 }

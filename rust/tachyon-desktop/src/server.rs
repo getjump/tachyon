@@ -167,11 +167,15 @@ impl Server {
 
     pub fn start(self: &Arc<Self>, spec: Spawn) -> Result<(), String> {
         let mut i = self.inner.lock().unwrap();
-        if i.child.is_some() || matches!(i.phase, Phase::Starting | Phase::Ready | Phase::Stopping) {
+        if i.child.is_some() || matches!(i.phase, Phase::Starting | Phase::Ready | Phase::Stopping)
+        {
             return Err("the server is already running".into());
         }
         if i.phase == Phase::External {
-            return Err(format!("a server not started by this app is answering at {}", i.base_url));
+            return Err(format!(
+                "a server not started by this app is answering at {}",
+                i.base_url
+            ));
         }
         let mut lock_held = false;
         if spec.take_lock {
@@ -215,8 +219,20 @@ impl Server {
         i.generation += 1;
         let generation = i.generation;
         for (stream, err) in [
-            (child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), false),
-            (child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), true),
+            (
+                child
+                    .stdout
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                false,
+            ),
+            (
+                child
+                    .stderr
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                true,
+            ),
         ] {
             if let Some(s) = stream {
                 let me = self.clone();
@@ -270,7 +286,9 @@ impl Server {
             if i.generation != generation {
                 return;
             }
-            let Some(child) = i.child.as_mut() else { return };
+            let Some(child) = i.child.as_mut() else {
+                return;
+            };
             let status = match child.try_wait() {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
@@ -301,7 +319,10 @@ impl Server {
                 i.detail = format!("server exited ({status}); see the log");
             }
             drop(i);
-            self.log(format!("server exited: {status}"), !stopping && !status.success() && !nice);
+            self.log(
+                format!("server exited: {status}"),
+                !stopping && !status.success() && !nice,
+            );
             return;
         }
     }
@@ -471,7 +492,10 @@ fn take_lock_at(lock: &Path) -> Result<Option<i32>, String> {
     let reaped = reap_stale_lock(lock);
     match std::fs::create_dir(lock) {
         Ok(()) => {
-            let _ = std::fs::write(lock_owner_path(lock), format!("{} desktop\n", std::process::id()));
+            let _ = std::fs::write(
+                lock_owner_path(lock),
+                format!("{} desktop\n", std::process::id()),
+            );
             Ok(reaped)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(match lock_owner(lock) {
@@ -486,7 +510,10 @@ fn take_lock_at(lock: &Path) -> Result<Option<i32>, String> {
                 lock.display()
             ),
         }),
-        Err(e) => Err(format!("cannot create the model lock {}: {e}", lock.display())),
+        Err(e) => Err(format!(
+            "cannot create the model lock {}: {e}",
+            lock.display()
+        )),
     }
 }
 
@@ -539,11 +566,25 @@ pub struct ClientStats {
 pub fn parse_clients(text: &str) -> BTreeMap<String, ClientStats> {
     let mut out: BTreeMap<String, ClientStats> = BTreeMap::new();
     for l in text.lines().filter(|l| l.starts_with("tachyon_client_")) {
-        let Some((series, value)) = l.rsplit_once(' ') else { continue };
-        let Ok(v) = value.trim().parse::<f64>() else { continue };
-        let Some((name, labels)) = series.split_once('{') else { continue };
-        let Some(client) = labels.strip_prefix("client=\"").and_then(|r| r.strip_suffix("\"}")) else { continue };
-        let client = client.replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\");
+        let Some((series, value)) = l.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(v) = value.trim().parse::<f64>() else {
+            continue;
+        };
+        let Some((name, labels)) = series.split_once('{') else {
+            continue;
+        };
+        let Some(client) = labels
+            .strip_prefix("client=\"")
+            .and_then(|r| r.strip_suffix("\"}"))
+        else {
+            continue;
+        };
+        let client = client
+            .replace("\\\"", "\"")
+            .replace("\\n", "\n")
+            .replace("\\\\", "\\");
         let s = out.entry(client).or_default();
         match name {
             "tachyon_client_requests_total" => s.requests = v,
@@ -592,8 +633,7 @@ pub fn executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        p.is_file()
-            && std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
@@ -607,7 +647,8 @@ mod tests {
 
     #[cfg(unix)]
     fn scratch_lock(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tachyon-lock-test-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-lock-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(dir.join("owner"));
         let _ = std::fs::remove_dir(&dir);
         dir
@@ -706,7 +747,8 @@ mod tests {
     #[test]
     fn supervisor_runs_and_stops_a_process() {
         let server = Server::new();
-        let script = std::env::temp_dir().join(format!("tachyon-desktop-fake-{}.sh", std::process::id()));
+        let script =
+            std::env::temp_dir().join(format!("tachyon-desktop-fake-{}.sh", std::process::id()));
         std::fs::write(
             &script,
             "#!/bin/sh\necho 'tachyon serve: ready on http://127.0.0.1:1/v1 (model m)'\n\
@@ -729,16 +771,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(server.phase(), Phase::Ready);
-        assert!(server.start(Spawn {
-            binary: PathBuf::from("/bin/true"),
-            args: vec![],
-            env: vec![],
-            path_env: None,
-            base_url: String::new(),
-            model_id: String::new(),
-            take_lock: false,
-        })
-        .is_err());
+        assert!(
+            server
+                .start(Spawn {
+                    binary: PathBuf::from("/bin/true"),
+                    args: vec![],
+                    env: vec![],
+                    path_env: None,
+                    base_url: String::new(),
+                    model_id: String::new(),
+                    take_lock: false,
+                })
+                .is_err()
+        );
         server.stop_and_wait(Duration::from_secs(5));
         assert_eq!(server.phase(), Phase::Stopped);
         let (lines, _) = server.logs_since(0);

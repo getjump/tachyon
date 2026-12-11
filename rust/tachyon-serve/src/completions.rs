@@ -135,7 +135,11 @@ async fn inner(
     }
     let mut req: CompletionRequest = parse_body(&body, state.config.max_body_bytes)?;
     let model = req.model.take().filter(|m| !m.is_empty()).ok_or_else(|| {
-        bad("you must provide a model parameter", "model", "missing_model")
+        bad(
+            "you must provide a model parameter",
+            "model",
+            "missing_model",
+        )
     })?;
     check_model(&state, &model)?;
     let prompts = prompts(req.prompt.take())?;
@@ -148,7 +152,11 @@ async fn inner(
     }
     let n = req.n.unwrap_or(1);
     if n == 0 || n > MAX_N {
-        return Err(bad(format!("n must be between 1 and {MAX_N}"), "n", "invalid_n"));
+        return Err(bad(
+            format!("n must be between 1 and {MAX_N}"),
+            "n",
+            "invalid_n",
+        ));
     }
     if req.best_of.is_some_and(|b| b != n) {
         return Err(bad(
@@ -232,7 +240,14 @@ async fn inner(
         model,
     };
     if req.stream.unwrap_or(false) {
-        return Ok(completion_sse(meta, choices, merged, include_usage, echo, n));
+        return Ok(completion_sse(
+            meta,
+            choices,
+            merged,
+            include_usage,
+            echo,
+            n,
+        ));
     }
 
     let mut merged = merged;

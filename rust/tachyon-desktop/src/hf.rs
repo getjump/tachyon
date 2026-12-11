@@ -149,7 +149,9 @@ impl Hub {
         if !resp.status().is_success() {
             return Err(format!("search failed: {}", resp.status()));
         }
-        resp.json().await.map_err(|e| format!("unexpected search reply: {e}"))
+        resp.json()
+            .await
+            .map_err(|e| format!("unexpected search reply: {e}"))
     }
 
     pub async fn config(&self, repo: &str, revision: &str) -> Result<serde_json::Value, String> {
@@ -161,7 +163,9 @@ impl Hub {
         if !resp.status().is_success() {
             return Err(status_error(resp.status().as_u16(), repo));
         }
-        resp.json().await.map_err(|e| format!("{repo}: config.json: {e}"))
+        resp.json()
+            .await
+            .map_err(|e| format!("{repo}: config.json: {e}"))
     }
 }
 
@@ -180,8 +184,12 @@ fn encode_segment(s: &str) -> String {
 fn next_link(header: &str) -> Option<String> {
     header.split(',').find_map(|part| {
         let (url, rest) = part.split_once(';')?;
-        rest.contains("rel=\"next\"")
-            .then(|| url.trim().trim_start_matches('<').trim_end_matches('>').to_string())
+        rest.contains("rel=\"next\"").then(|| {
+            url.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string()
+        })
     })
 }
 
@@ -286,11 +294,19 @@ impl Job {
             let dt = r.at.elapsed().as_secs_f64();
             if dt >= 0.5 {
                 let inst = done.saturating_sub(r.bytes) as f64 / dt;
-                r.bps = if r.bps == 0.0 { inst } else { 0.3 * inst + 0.7 * r.bps };
+                r.bps = if r.bps == 0.0 {
+                    inst
+                } else {
+                    0.3 * inst + 0.7 * r.bps
+                };
                 r.at = Instant::now();
                 r.bytes = done;
             }
-            if phase == Phase::Downloading { r.bps } else { 0.0 }
+            if phase == Phase::Downloading {
+                r.bps
+            } else {
+                0.0
+            }
         };
         let eta_s = (bps > 1.0 && total > done).then(|| ((total - done) as f64 / bps) as u64);
         JobView {
@@ -319,7 +335,14 @@ pub struct Downloads {
 }
 
 impl Downloads {
-    pub fn start(&self, id: &str, repo: &str, revision: &str, dest: PathBuf, hub: Hub) -> Result<(), String> {
+    pub fn start(
+        &self,
+        id: &str,
+        repo: &str,
+        revision: &str,
+        dest: PathBuf,
+        hub: Hub,
+    ) -> Result<(), String> {
         let mut jobs = self.jobs.lock().unwrap();
         if jobs
             .get(id)
@@ -388,7 +411,12 @@ impl Downloads {
     }
 
     pub fn views(&self) -> Vec<JobView> {
-        self.jobs.lock().unwrap().values().map(|j| j.view()).collect()
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|j| j.view())
+            .collect()
     }
 
     pub fn cancel_all(&self) {
@@ -616,7 +644,14 @@ enum Fetch {
     Fatal(String),
 }
 
-async fn fetch(job: &Job, hub: &Hub, url: &str, part: &Path, have: u64, size: u64) -> Result<(), Fetch> {
+async fn fetch(
+    job: &Job,
+    hub: &Hub,
+    url: &str,
+    part: &Path,
+    have: u64,
+    size: u64,
+) -> Result<(), Fetch> {
     let mut req = hub.get(url);
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
@@ -777,7 +812,13 @@ mod tests {
         std::fs::write(dir.join("keep.txt"), "mine").unwrap();
         let mut m = Manifest::default();
         for (n, s) in [("a.bin", 4), ("sub/b.bin", 2)] {
-            m.files.insert(n.into(), FileRecord { size: s, sha256: None });
+            m.files.insert(
+                n.into(),
+                FileRecord {
+                    size: s,
+                    sha256: None,
+                },
+            );
         }
         save_manifest(&dir, &m).unwrap();
         assert_eq!(delete_downloaded(&dir).unwrap(), 7);

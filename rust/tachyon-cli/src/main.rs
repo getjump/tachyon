@@ -72,7 +72,9 @@ fn main() {
         "help" | "--help" | "-h" => usage(),
         "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
-            eprintln!("usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})");
+            eprintln!(
+                "usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
+            );
             std::process::exit(2);
         }
     }
@@ -82,7 +84,12 @@ fn knobs() {
     use tachyon_core::knobs::{Numerics, Stability, all, problems, report};
     let vars = || std::env::vars().filter(|(k, _)| k.starts_with("TACHYON_"));
     let args: Vec<String> = std::env::args().skip(2).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         [] => {
             let set: std::collections::HashMap<String, String> = vars().collect();
             for k in all() {
@@ -101,7 +108,12 @@ fn knobs() {
                 if let Some(live) = &k.live {
                     tags.push(format!("live: {live}"));
                 }
-                println!("{} {value} [{}]\n    {}", k.name, tags.join(", ").to_lowercase(), k.summary);
+                println!(
+                    "{} {value} [{}]\n    {}",
+                    k.name,
+                    tags.join(", ").to_lowercase(),
+                    k.summary
+                );
             }
         }
         ["--json"] => println!(
@@ -312,10 +324,14 @@ fn serve() {
             "--allow-origin" => access
                 .allowed_origins
                 .push(next_arg(&mut args, "--allow-origin")),
-            "--max-queue" => max_queue = positive(&next_arg(&mut args, "--max-queue"), "--max-queue"),
+            "--max-queue" => {
+                max_queue = positive(&next_arg(&mut args, "--max-queue"), "--max-queue")
+            }
             "--max-tokens-limit" => {
-                max_tokens_limit =
-                    positive(&next_arg(&mut args, "--max-tokens-limit"), "--max-tokens-limit")
+                max_tokens_limit = positive(
+                    &next_arg(&mut args, "--max-tokens-limit"),
+                    "--max-tokens-limit",
+                )
             }
             "--max-body-mb" => {
                 max_body_bytes = positive(&next_arg(&mut args, "--max-body-mb"), "--max-body-mb")
@@ -420,8 +436,8 @@ fn serve() {
             if ablation.is_some() {
                 fail("--ablation needs the whole model on one machine; drop --mesh");
             }
-            let backend =
-                mesh::spawn(&model_dir, tokenizer, &model_id, mesh_args).with_queue_limit(max_queue);
+            let backend = mesh::spawn(&model_dir, tokenizer, &model_id, mesh_args)
+                .with_queue_limit(max_queue);
             mcp.model_dir = Some(model_dir.clone());
             AppState::new(backend).with_config(config(mcp))
         }
@@ -609,7 +625,9 @@ fn persist_request(now: bool) -> tachyon_serve::backend::ControlRequest {
 async fn persist_prefix_when_idle(backend: std::sync::Arc<dyn tachyon_serve::Backend>) {
     let idle_clear = tachyon_serve::introspect::idle_clear_cache_enabled();
     if idle_clear {
-        eprintln!("tachyon serve: MLX buffer cache cleared between requests (TACHYON_IDLE_CLEAR_CACHE)");
+        eprintln!(
+            "tachyon serve: MLX buffer cache cleared between requests (TACHYON_IDLE_CLEAR_CACHE)"
+        );
     }
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
