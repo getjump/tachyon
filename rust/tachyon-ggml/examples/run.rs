@@ -24,6 +24,14 @@ fn main() {
     }
     tachyon_ggml::init(std::env::var_os("TACHYON_GGML_VERBOSE").is_some());
     eprintln!("opencl driver: {}", tachyon_ggml::opencl_loaded());
+    if tachyon_ggml::NPU_BUILT {
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join("htp");
+        let t = std::time::Instant::now();
+        match tachyon_ggml::enable_npu(&dir) {
+            Ok(()) => eprintln!("npu ready in {:?}", t.elapsed()),
+            Err(e) => eprintln!("npu: {e}"),
+        }
+    }
     for d in devices() {
         eprintln!("device {} ({}) {}", d.name, d.kind, d.description);
     }

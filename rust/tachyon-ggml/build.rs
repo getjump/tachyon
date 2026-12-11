@@ -29,6 +29,8 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/shim.cpp");
     println!("cargo:rerun-if-changed=src/opencl.c");
+    println!("cargo:rerun-if-changed=src/npu.cpp");
+    println!("cargo::rustc-check-cfg=cfg(tg_npu)");
 
     let vendor = env::var_os("TACHYON_GGML_VENDOR").map(PathBuf::from).unwrap_or_else(|| manifest.join("vendor"));
     let llama = vendor.join("llama.cpp");
@@ -106,6 +108,16 @@ fn main() {
         println!("cargo:rustc-link-lib=static={lib}");
     }
 
+    let npu = android && env::var_os("CARGO_FEATURE_HEXAGON").is_some();
+    let mut htp = String::from("pub static HTP: &[(&str, &[u8])] = &[\n");
+    if npu {
+        for (name, path) in hexagon(&vendor, &llama) {
+            htp += &format!("    ({name:?}, include_bytes!({:?})),\n", path.display().to_string());
+        }
+    }
+    htp += "];\n";
+    std::fs::write(out.join("htp.rs"), htp).unwrap();
+
     let mut shim = cc::Build::new();
     shim.cpp(true)
         .std("c++17")
@@ -119,6 +131,60 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=log");
     }
     shim.compile("tachyon_ggml_shim");
+}
+
+/// Builds the ARM side of ggml's Hexagon backend from the files hexagon.sh
+/// made, and returns the NPU libraries to embed, one per Hexagon version.
+fn hexagon(vendor: &Path, llama: &Path) -> Vec<(String, PathBuf)> {
+    let hex = vendor.join("hexagon");
+    let stub = hex.join("gen/htp_iface_stub.c");
+    let made_for = std::fs::read_to_string(hex.join("llama-commit")).unwrap_or_default();
+    let commit = std::process::Command::new("git")
+        .arg("-C")
+        .arg(llama)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if !stub.exists() || made_for.trim() != commit {
+        panic!("the Hexagon files at {} are missing or were made for other llama.cpp sources: run rust/tachyon-ggml/hexagon.sh", hex.display());
+    }
+    println!("cargo:rerun-if-changed={}", hex.display());
+    let src = llama.join("ggml/src/ggml-hexagon");
+    let includes = [
+        llama.join("ggml/include"),
+        llama.join("ggml/src"),
+        src.clone(),
+        src.join("htp"),
+        hex.join("gen"),
+        hex.join("sdk/incs"),
+        hex.join("sdk/incs/stddef"),
+    ];
+    cc::Build::new()
+        .file(&stub)
+        .includes(&includes)
+        .warnings(false)
+        .compile("tachyon_htp_stub");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .files(["ggml-hexagon.cpp", "htp-drv.cpp", "htp-fusion.cpp", "htp-kparams.cpp", "htp-lower.cpp", "htp-opnode.cpp", "htp-repack.cpp"].map(|f| src.join(f)))
+        .file("src/npu.cpp")
+        .includes(&includes)
+        .define("NDEBUG", None)
+        .cpp_link_stdlib(Some("c++_static"))
+        .warnings(false)
+        .compile("tachyon_hexagon");
+    let mut skels: Vec<(String, PathBuf)> = std::fs::read_dir(hex.join("lib"))
+        .map(|d| d.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
+        .unwrap_or_default();
+    skels.retain(|(n, _)| n.starts_with("libggml-htp-") && n.ends_with(".so"));
+    skels.sort();
+    if skels.is_empty() {
+        panic!("no NPU libraries under {}: run rust/tachyon-ggml/hexagon.sh", hex.join("lib").display());
+    }
+    println!("cargo:rustc-cfg=tg_npu");
+    skels
 }
 
 fn find_lib(root: &Path, name: &str) -> Option<PathBuf> {

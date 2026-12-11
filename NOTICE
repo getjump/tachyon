@@ -60,6 +60,15 @@ OpenCL-Headers - https://github.com/KhronosGroup/OpenCL-Headers
   - headers for the OpenCL backend; rust/tachyon-ggml/src/opencl.c is
     generated from their function prototypes.
 
+Qualcomm Hexagon SDK - https://softwarecenter.qualcomm.com
+  Proprietary, Copyright (c) Qualcomm Technologies, Inc. All rights reserved.
+  - only with the npu feature: rust/tachyon-ggml/hexagon.sh builds ggml's
+    NPU libraries with the SDK's toolchain, from the public Snapdragon
+    toolchain image (ghcr.io/snapdragon-toolchain), and copies the FastRPC
+    headers that ggml's Hexagon backend includes. Neither the headers nor the
+    libraries are in this repository; builds with the feature embed the
+    libraries.
+
 --------------------------------------------------------------------------------
 Methods implemented after other projects
 --------------------------------------------------------------------------------

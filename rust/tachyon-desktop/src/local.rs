@@ -38,7 +38,7 @@ pub const MODEL: Spec = Spec {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Prefs {
-    /// `auto`, or a ggml device name such as `GPUOpenCL` or `CPU`.
+    /// `auto`, or a ggml device name such as `GPUOpenCL`, `HTP0` or `CPU`.
     backend: String,
 }
 
@@ -200,6 +200,12 @@ impl Inner {
         Ok(target)
     }
 
+    /// Where the library that runs on the NPU is written for the NPU to load.
+    #[cfg(feature = "npu")]
+    fn npu_dir(&self) -> PathBuf {
+        self.store.parent().unwrap_or(&self.store).join("npu")
+    }
+
     fn backend(&self) -> String {
         let b = self.prefs.lock().unwrap().backend.clone();
         if b.is_empty() { "auto".into() } else { b }
@@ -232,14 +238,24 @@ fn problem() -> Option<String> {
     }
 }
 
+/// The NPU is listed before it is set up, since setting it up opens a
+/// session on it; that waits until a model loads there.
 fn devices() -> Vec<DeviceView> {
     #[cfg(feature = "ondevice")]
     {
         if tachyon_ggml::cpu_check().is_ok() {
-            return tachyon_ggml::devices()
+            #[cfg_attr(not(feature = "npu"), allow(unused_mut))]
+            let mut list: Vec<DeviceView> = tachyon_ggml::devices()
                 .into_iter()
                 .map(|d| DeviceView { name: d.name, kind: d.kind, description: d.description })
                 .collect();
+            #[cfg(feature = "npu")]
+            if let Some(arch) = tachyon_ggml::npu_arch()
+                && !list.iter().any(|d| d.kind == "npu")
+            {
+                list.push(DeviceView { name: tachyon_ggml::NPU_DEVICE.into(), kind: "npu".into(), description: format!("Hexagon v{arch}") });
+            }
+            return list;
         }
     }
     Vec::new()
@@ -485,28 +501,52 @@ fn options(device: &str) -> tachyon_ggml::Options {
 
 #[cfg(feature = "ondevice")]
 fn gpu() -> Option<String> {
-    tachyon_ggml::devices().into_iter().find(|d| d.kind != "cpu").map(|d| d.name)
+    tachyon_ggml::devices().into_iter().find(|d| d.kind == "gpu" || d.kind == "igpu").map(|d| d.name)
 }
 
-/// `auto` answers on the CPU, which generates fastest, and gives long
-/// prompts to the GPU once its copy has loaded in the background; a named
-/// device runs everything there.
+/// What the app calls a device in its messages.
+#[cfg(feature = "ondevice")]
+fn label(device: &str) -> &'static str {
+    match device {
+        "CPU" => "CPU",
+        d if d.starts_with("HTP") => "NPU",
+        _ => "GPU",
+    }
+}
+
+/// `auto` runs everything on the NPU when the phone has one this build
+/// supports: it reads prompts and generates faster than the CPU and the GPU.
+/// Otherwise it answers on the CPU, which generates faster than the GPU, and
+/// gives long prompts to the GPU once its copy has loaded in the background.
+/// A named device runs everything there.
 #[cfg(feature = "ondevice")]
 fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Event)) -> Res<Loaded> {
     use tachyon_ggml::{Engine, Prefill};
     let gpu = gpu();
+    #[cfg(feature = "npu")]
+    let npu = tachyon_ggml::npu_arch().map(|_| tachyon_ggml::NPU_DEVICE.to_string());
+    #[cfg(not(feature = "npu"))]
+    let npu: Option<String> = None;
     let wanted = match backend {
-        "auto" | "" | "CPU" => "CPU".to_string(),
-        b if Some(b) == gpu.as_deref() => b.to_string(),
+        "auto" | "" => npu.clone().unwrap_or_else(|| "CPU".into()),
+        "CPU" => "CPU".into(),
+        b if Some(b) == gpu.as_deref() || Some(b) == npu.as_deref() => b.to_string(),
         _ => "CPU".into(),
     };
-    let label = if wanted == "CPU" { "CPU" } else { "GPU" };
-    send(Event::Status { text: format!("Loading {} on the {label}...", MODEL.name) });
+    let on = label(&wanted);
+    send(Event::Status { text: format!("Loading {} on the {on}...", MODEL.name) });
     let t0 = Instant::now();
-    let loaded = match Engine::load(path, &options(&wanted)) {
+    let engine = {
+        #[cfg(feature = "npu")]
+        let ready = if on == "NPU" { tachyon_ggml::enable_npu(&local.npu_dir()) } else { Ok(()) };
+        #[cfg(not(feature = "npu"))]
+        let ready: Res<()> = Ok(());
+        ready.and_then(|()| Engine::load(path, &options(&wanted)))
+    };
+    let loaded = match engine {
         Ok(engine) => Loaded { engine, backend: wanted, load_ms: t0.elapsed().as_millis() as u64, prefill_ms: None },
         Err(e) if wanted != "CPU" => {
-            send(Event::Status { text: format!("The GPU failed ({e}); loading on the CPU...") });
+            send(Event::Status { text: format!("The {on} failed ({e}); loading on the CPU...") });
             let t0 = Instant::now();
             let engine = Engine::load(path, &options("CPU"))?;
             Loaded { engine, backend: "CPU".into(), load_ms: t0.elapsed().as_millis() as u64, prefill_ms: None }
@@ -514,6 +554,7 @@ fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Even
         Err(e) => return Err(e),
     };
     if matches!(backend, "auto" | "")
+        && loaded.backend == "CPU"
         && let Some(gpu) = gpu
     {
         let local = local.clone();
@@ -581,8 +622,7 @@ fn answer(
     engine.set_stopper(stop);
     progress.place(match (loaded.backend.as_str(), engine.prefill_device()) {
         ("CPU", Some(_)) => "CPU, GPU for long prompts",
-        ("CPU", None) => "CPU",
-        _ => "GPU",
+        (b, _) => label(b),
     });
     let mut split = Split::new(thinking);
     let result = engine.generate(&prompt, max, &sampling, |piece| {

@@ -592,11 +592,17 @@
 
   function deviceLabel(name) {
     if (!name || name === "auto") {
-      return L.state && L.state.devices.some((d) => d.kind !== "cpu") ? "Fastest: CPU answers, GPU reads long prompts" : "CPU";
+      const kinds = L.state ? L.state.devices.map((d) => d.kind) : [];
+      return kinds.includes("npu") ? "Fastest: NPU"
+        : kinds.some((k) => k !== "cpu") ? "Fastest: CPU answers, GPU reads long prompts" : "CPU";
     }
     if (name === "CPU") return "CPU";
     const d = L.state && L.state.devices.find((x) => x.name === name);
-    return d ? `GPU - ${d.description}` : name;
+    return d ? `${d.kind === "npu" ? "NPU" : "GPU"} - ${d.description}` : name;
+  }
+
+  function unitOf(device) {
+    return device === "CPU" ? "CPU" : device.startsWith("HTP") ? "NPU" : "GPU";
   }
 
   function runsOn(st) {
@@ -624,7 +630,7 @@
     card.hidden = !st || !st.built;
     if (card.hidden) return;
     $("#local-hint").textContent = st.problem
-      || `${st.model} answers on the phone's GPU or CPU, without a computer and, once downloaded, without a network. The model takes ${gb(st.bytes)} GB.`;
+      || `${st.model} answers on the phone's ${st.devices.some((d) => d.kind === "npu") ? "NPU, GPU" : "GPU"} or CPU, without a computer and, once downloaded, without a network. The model takes ${gb(st.bytes)} GB.`;
     const sel = $("#local-backend");
     const opts = ["auto", ...st.devices.map((d) => d.name)];
     sel.innerHTML = opts.map((v) => `<option value="${esc(v)}">${esc(deviceLabel(v))}</option>`).join("");
@@ -713,7 +719,7 @@
     const r = st && st.last;
     $("#l-tps").textContent = fmt(r && r.decode_tps, (v) => v.toFixed(1));
     $("#l-pps").textContent = fmt(r && r.prefill_tps, (v) => Math.round(v));
-    $("#l-pps-on").textContent = r && r.prompt_device ? `tokens/s on ${r.prompt_device === "CPU" ? "CPU" : "GPU"}` : "tokens/s";
+    $("#l-pps-on").textContent = r && r.prompt_device ? `tokens/s on ${unitOf(r.prompt_device)}` : "tokens/s";
     $("#l-ttft").textContent = fmt(r && r.ttft_ms, (v) => Math.round(v));
     $("#l-reused").textContent = fmt(r && r.prompt_tokens ? r.reused / r.prompt_tokens : null, (v) => `${Math.round(v * 100)}%`);
     $("#l-ctx").textContent = fmt(r && r.context ? r.cached / r.context : null, (v) => `${Math.round(v * 100)}%`);

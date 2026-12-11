@@ -2,7 +2,9 @@
 //! statically. On Android the CPU path uses KleidiAI kernels, picked at run
 //! time for the CPU's features (dot product, i8mm, SME), and the GPU path the
 //! OpenCL backend with Adreno kernels; `libOpenCL.so` is opened at run time,
-//! so a phone without it still gets the CPU.
+//! so a phone without it still gets the CPU. With the `hexagon` feature the
+//! Hexagon NPU of Snapdragon phones is a third device, `HTP0`, once
+//! [`enable_npu`] has set it up.
 //!
 //! One [`Engine`] holds a model and one context. It keeps the tokens already
 //! in the context and evaluates only what a new prompt adds to them.
@@ -67,6 +69,12 @@ unsafe extern "C" {
     fn tg_opencl_loaded() -> i32;
 }
 
+#[cfg(tg_npu)]
+unsafe extern "C" {
+    fn tg_npu_arch() -> i32;
+    fn tg_npu_register(err: *mut c_char, err_cap: usize) -> i32;
+}
+
 fn text_of(mut fill: impl FnMut(*mut c_char, i32) -> i32) -> Option<String> {
     let mut cap = 4096;
     loop {
@@ -99,6 +107,78 @@ pub fn set_kernel_cache(dir: &Path) {
     unsafe { std::env::set_var("GGML_OPENCL_KERNEL_CACHE_DIR", dir) };
 }
 
+mod htp {
+    include!(concat!(env!("OUT_DIR"), "/htp.rs"));
+}
+
+/// Whether this build carries the Hexagon NPU backend.
+pub const NPU_BUILT: bool = !htp::HTP.is_empty();
+
+fn htp_library(arch: u32) -> Option<(&'static str, &'static [u8])> {
+    let name = format!("libggml-htp-v{arch}.so");
+    htp::HTP.iter().find(|(n, _)| *n == name).copied()
+}
+
+/// The Hexagon version of this phone's NPU, such as 81, when this build has
+/// the NPU library for it. Asks the driver, without opening a session.
+pub fn npu_arch() -> Option<u32> {
+    static ARCH: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ARCH.get_or_init(|| {
+        #[cfg(tg_npu)]
+        {
+            init(false);
+            let arch = unsafe { tg_npu_arch() };
+            (arch > 0 && htp_library(arch as u32).is_some()).then_some(arch as u32)
+        }
+        #[cfg(not(tg_npu))]
+        {
+            None
+        }
+    })
+}
+
+/// The device name the NPU gets once [`enable_npu`] has set it up.
+pub const NPU_DEVICE: &str = "HTP0";
+
+/// Sets up the Hexagon NPU as the device [`NPU_DEVICE`]: writes the library
+/// that runs on the NPU into `dir`, which the NPU loads it from, and opens a
+/// session. Only the first call does the work; later calls return its
+/// result. The session stays open until the app exits.
+pub fn enable_npu(dir: &Path) -> Result<(), String> {
+    static RESULT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    RESULT
+        .get_or_init(|| {
+            let arch = npu_arch().ok_or("this phone has no Hexagon NPU that this build supports")?;
+            let (name, bytes) = htp_library(arch).ok_or("no NPU library for this phone")?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            let path = dir.join(name);
+            if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+                let tmp = dir.join(format!("{name}.tmp"));
+                std::fs::write(&tmp, bytes)
+                    .and_then(|_| std::fs::rename(&tmp, &path))
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            }
+            unsafe { std::env::set_var("GGML_HEXAGON_LIBHTP_DIR", dir) };
+            register_npu()
+        })
+        .clone()
+}
+
+#[cfg(tg_npu)]
+fn register_npu() -> Result<(), String> {
+    let mut err = vec![0u8; 512];
+    if unsafe { tg_npu_register(err.as_mut_ptr().cast(), err.len()) } == 1 {
+        Ok(())
+    } else {
+        Err(CStr::from_bytes_until_nul(&err).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+}
+
+#[cfg(not(tg_npu))]
+fn register_npu() -> Result<(), String> {
+    Err("this build has no NPU backend".into())
+}
+
 /// Whether the vendor OpenCL driver could be opened (always false off Android).
 pub fn opencl_loaded() -> bool {
     #[cfg(target_os = "android")]
@@ -115,7 +195,7 @@ pub fn opencl_loaded() -> bool {
 pub struct Device {
     /// The ggml name, for example `CPU` or `GPUOpenCL`.
     pub name: String,
-    /// `cpu`, `gpu`, `igpu`, `accel` or `other`.
+    /// `cpu`, `gpu`, `igpu`, `npu`, `accel` or `other`.
     pub kind: String,
     pub description: String,
 }
@@ -127,7 +207,10 @@ pub fn devices() -> Vec<Device> {
     text.lines()
         .filter_map(|l| {
             let mut f = l.splitn(3, '\t');
-            Some(Device { name: f.next()?.to_string(), kind: f.next()?.to_string(), description: f.next().unwrap_or("").to_string() })
+            let name = f.next()?.to_string();
+            let kind = f.next()?;
+            let kind = if name.starts_with("HTP") { "npu" } else { kind }.to_string();
+            Some(Device { name, kind, description: f.next().unwrap_or("").to_string() })
         })
         .collect()
 }

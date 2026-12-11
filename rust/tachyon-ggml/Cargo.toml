@@ -6,6 +6,10 @@ license = "Apache-2.0"
 description = "On-device inference for the phone app: llama.cpp/ggml with KleidiAI on the CPU and OpenCL on Adreno GPUs"
 links = "tachyon_ggml"
 
+[features]
+# The Hexagon NPU on Snapdragon phones; needs the files hexagon.sh makes.
+hexagon = []
+
 [workspace]
 
 [build-dependencies]

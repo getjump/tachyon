@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 ondevice = ["dep:tachyon-ggml"]
+npu = ["ondevice", "tachyon-ggml/hexagon"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
