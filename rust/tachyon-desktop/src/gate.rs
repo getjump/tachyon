@@ -58,10 +58,50 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.lines().skip(1).find_map(|line| {
+    head.split("\r\n").skip(1).find_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
     })
+}
+
+/// Headers the gate decides on; a head with two of one is refused, so the
+/// gate and the server cannot read different values.
+const ONCE: [&str; 5] = ["authorization", "x-api-key", "x-tachyon-client", "content-length", "transfer-encoding"];
+
+/// Whether the gate and the server read `head` the same way: lines end in
+/// CRLF and nowhere else, no folded lines, field names without spaces, one
+/// copy of each header in [`ONCE`], and not both a length and an encoding.
+pub fn well_formed(head: &str) -> bool {
+    let mut lines = head.split("\r\n");
+    if lines.next().is_none_or(|l| l.is_empty() || l.contains(['\r', '\n', '\0'])) {
+        return false;
+    }
+    let mut count = [0u8; ONCE.len()];
+    for line in lines {
+        if line.contains(['\r', '\n', '\0']) || line.starts_with([' ', '\t']) {
+            return false;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            return false;
+        }
+        if let Some(i) = ONCE.iter().position(|h| name.eq_ignore_ascii_case(h)) {
+            count[i] += 1;
+            if count[i] > 1 {
+                return false;
+            }
+        }
+    }
+    !(count[3] > 0 && count[4] > 0)
+}
+
+/// A client name as the gate passes it on: printable ASCII, at most 64.
+fn clean(name: &str) -> Option<String> {
+    let name: String = name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(64).collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The token a request head carries, if any.
@@ -92,11 +132,8 @@ pub fn client(head: &str, access: &Access) -> Option<String> {
     if !access.open {
         return None;
     }
-    let named = header(head, "x-tachyon-client").map(str::to_string);
-    let agent = header(head, "user-agent").and_then(|ua| {
-        let product = ua.split([' ', '/']).next()?.trim();
-        (!product.is_empty()).then(|| product.to_string())
-    });
+    let named = header(head, "x-tachyon-client").and_then(clean);
+    let agent = header(head, "user-agent").and_then(|ua| clean(ua.split([' ', '/']).next()?));
     Some(named.or(agent).unwrap_or_else(|| "local".into()))
 }
 
@@ -136,7 +173,7 @@ pub fn rewrite(head: &str, client: &str) -> String {
         out.push_str("\r\n");
         out.push_str(line);
     }
-    let name: String = client.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(64).collect();
+    let name = clean(client).unwrap_or_else(|| "local".into());
     out.push_str(&format!("\r\nx-tachyon-client: {name}\r\nconnection: close\r\n\r\n"));
     out
 }
@@ -193,7 +230,12 @@ pub async fn handle(mut conn: TcpStream, access: Arc<RwLock<Access>>, up: Arc<dy
             return conn.write_all(&error("431 Request Header Fields Too Large", "invalid_request_error", "request head too large")).await;
         }
     };
-    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    // The head goes on to the server as it came, so it is refused rather
+    // than repaired when the two could read it differently.
+    let head = match std::str::from_utf8(&buf[..end]) {
+        Ok(h) if well_formed(h) => h.to_string(),
+        _ => return conn.write_all(&error("400 Bad Request", "invalid_request_error", "malformed request head")).await,
+    };
     let mut rest = buf.split_off(end + 4);
     let access = access.read().unwrap().clone();
     let Some(name) = client(&head, &access) else {
@@ -293,6 +335,30 @@ mod tests {
         assert_eq!(client(&head("user-agent: opencode/0.9 (darwin)"), &local).as_deref(), Some("opencode"));
         assert_eq!(client(&head("x-tachyon-client: ci\r\nuser-agent: curl/8"), &local).as_deref(), Some("ci"));
         assert_eq!(client(&head("Authorization: Bearer other"), &local).as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn refuses_heads_the_server_could_read_differently() {
+        assert!(well_formed(&head("authorization: Bearer a\r\ncontent-length: 2")));
+        assert!(well_formed("GET /health HTTP/1.1"));
+        // A bare LF would hide a second header from the gate's rewrite.
+        assert!(!well_formed(&head("x-a: 1\nx-tachyon-client: other")));
+        assert!(!well_formed(&head("x-a: 1\rx-b: 2")));
+        assert!(!well_formed(&head("x-a: 1\r\n authorization: Bearer a")));
+        assert!(!well_formed(&head("authorization : Bearer a")));
+        assert!(!well_formed(&head("no colon")));
+        assert!(!well_formed(&head("authorization: Bearer a\r\nAuthorization: Bearer b")));
+        assert!(!well_formed(&head("x-tachyon-client: a\r\nx-tachyon-client: b")));
+        assert!(!well_formed(&head("content-length: 2\r\ntransfer-encoding: chunked")));
+        assert!(!well_formed("\r\nhost: x"));
+    }
+
+    #[test]
+    fn client_names_are_short_and_printable() {
+        let local = Access { clients: vec![], open: true };
+        let long = "a".repeat(5000);
+        assert_eq!(client(&head(&format!("x-tachyon-client: {long}")), &local).map(|n| n.len()), Some(64));
+        assert_eq!(client(&head("x-tachyon-client: \u{7f}\u{1}\r\nuser-agent: omp/1"), &local).as_deref(), Some("omp"));
     }
 
     #[test]

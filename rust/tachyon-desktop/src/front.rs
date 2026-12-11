@@ -28,6 +28,12 @@ use tauri::{AppHandle, Manager};
 const WAKE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Client name the warm-up requests count under.
 pub const WARM_CLIENT: &str = "warm-up";
+/// Most clients counted; past it the least recently used is forgotten. Any
+/// local program can name itself, so the lists must not grow without end.
+const MAX_SEEN: usize = 64;
+/// Most last requests kept for a pin, and their bytes in all.
+const MAX_LAST: usize = 16;
+const LAST_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 struct Seen {
@@ -43,8 +49,38 @@ pub struct Front {
     pub door: Mutex<Option<(String, gate::Listener)>>,
     pub door_error: Mutex<Option<String>>,
     seen: Mutex<HashMap<String, Seen>>,
-    /// The last generation request of each client: path and body.
-    last: Mutex<HashMap<String, (String, Vec<u8>)>>,
+    /// The last generation request of recent clients, oldest first.
+    last: Mutex<Vec<Kept>>,
+}
+
+/// A client's last generation request.
+#[derive(Clone)]
+struct Kept {
+    client: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+/// Counts a request, forgetting the least recently used client when full.
+fn count(seen: &mut HashMap<String, Seen>, client: &str, now: u64) {
+    if !seen.contains_key(client)
+        && seen.len() >= MAX_SEEN
+        && let Some(old) = seen.iter().min_by_key(|(_, s)| s.last_used).map(|(k, _)| k.clone())
+    {
+        seen.remove(&old);
+    }
+    let s = seen.entry(client.to_string()).or_default();
+    s.last_used = now;
+    s.requests += 1;
+}
+
+/// Keeps a client's last request, dropping the oldest ones past the limits.
+fn keep(last: &mut Vec<Kept>, k: Kept) {
+    last.retain(|o| o.client != k.client);
+    last.push(k);
+    while last.len() > MAX_LAST || (last.len() > 1 && last.iter().map(|o| o.body.len()).sum::<usize>() > LAST_BYTES) {
+        last.remove(0);
+    }
 }
 
 /// The access list both proxies use: the named clients, and the share token
@@ -116,13 +152,9 @@ impl gate::Upstream for Upstream {
     fn used(&self, client: &str, path: &str, body: Option<Vec<u8>>) {
         let state = self.app.state::<App>();
         state.touch();
-        let mut seen = state.front.seen.lock().unwrap();
-        let s = seen.entry(client.to_string()).or_default();
-        s.last_used = watch::unix_now();
-        s.requests += 1;
-        drop(seen);
-        if let Some(b) = body {
-            state.front.last.lock().unwrap().insert(client.to_string(), (path.to_string(), b));
+        count(&mut state.front.seen.lock().unwrap(), client, watch::unix_now());
+        if let Some(body) = body {
+            keep(&mut state.front.last.lock().unwrap(), Kept { client: client.into(), path: path.into(), body });
         }
     }
 }
@@ -282,7 +314,7 @@ pub fn list(state: &App) -> Vec<ClientView> {
             }
             c.stats = stats.get(&c.name).cloned();
             c.pinned = pinned(state, &c.name);
-            c.can_pin = last.contains_key(&c.name);
+            c.can_pin = last.iter().any(|k| k.client == c.name);
             c
         })
         .collect();
@@ -319,12 +351,13 @@ pub fn pin(state: &App, name: &str, on: bool) -> Result<(), String> {
             _ => Ok(()),
         };
     }
-    let (path, body) = state
+    let Kept { path, body, .. } = state
         .front
         .last
         .lock()
         .unwrap()
-        .get(name)
+        .iter()
+        .find(|k| k.client == name)
         .cloned()
         .ok_or_else(|| format!("No request from {name} yet: let it send one first."))?;
     let body = String::from_utf8(body).map_err(|_| "The request is not text.".to_string())?;
@@ -336,6 +369,33 @@ pub fn pin(state: &App, name: &str, on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_lists_stay_bounded() {
+        let mut seen = HashMap::new();
+        for i in 0..200u64 {
+            count(&mut seen, &format!("c{i}"), i);
+        }
+        assert_eq!(seen.len(), MAX_SEEN);
+        assert!(seen.contains_key("c199") && !seen.contains_key("c0"));
+        count(&mut seen, "c199", 500);
+        assert_eq!(seen["c199"].requests, 2);
+
+        let mut last = Vec::new();
+        let k = |c: &str, n: usize| Kept { client: c.into(), path: "/v1/chat/completions".into(), body: vec![b'x'; n] };
+        for i in 0..40 {
+            keep(&mut last, k(&format!("c{i}"), 10));
+        }
+        assert_eq!(last.len(), MAX_LAST);
+        assert_eq!(last[0].client, "c24");
+        keep(&mut last, k("c30", 20));
+        assert_eq!((last.len(), last.last().unwrap().body.len()), (MAX_LAST, 20));
+        for i in 0..5 {
+            keep(&mut last, k(&format!("big{i}"), 8 * 1024 * 1024));
+        }
+        assert!(last.iter().map(|o| o.body.len()).sum::<usize>() <= LAST_BYTES);
+        assert_eq!(last.last().unwrap().client, "big4");
+    }
 
     #[test]
     fn warm_body_asks_for_one_token() {
