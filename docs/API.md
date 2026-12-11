@@ -105,12 +105,15 @@ two headers:
   server's own origin, or listed with `--allow-origin`. `Origin: null` is
   refused. SDKs, `curl` and agents send no `Origin` and are not affected.
 - **`Host`** (DNS rebinding). Served: IP literals, `localhost` and
-  `*.localhost`, this computer's own host names (`<name>`, `<name>.local`,
-  the full name), and names given with `--allow-host`. Other single-label and
-  `.local` names need listing too, since anyone on the local network can
-  answer those lookups. A reverse proxy that passes its public name through
-  needs that name in `--allow-host`; the desktop app lists the name its
-  network share announces.
+  `*.localhost`, and names given with `--allow-host`. Every other name needs
+  listing, this computer's own included: others on the network can answer
+  lookups of it (DHCP, mDNS, LLMNR). A request that carries the
+  `--api-token` is served under any name, since a page cannot know the token
+  and browsers never attach it on their own. A reverse proxy that passes its
+  public name through needs that name in `--allow-host` or the token. The
+  desktop app's network share sends requests with a client token on under
+  the server's own address, and passes every other request's `Host` through
+  for this check.
 
 `*` in either list turns that check off.
 

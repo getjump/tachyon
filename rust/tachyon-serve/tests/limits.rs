@@ -60,6 +60,31 @@ async fn clients_without_origin_and_local_pages_are_served() {
 }
 
 #[tokio::test]
+async fn a_request_with_the_api_token_is_served_under_any_name() {
+    let app = AppState::new(MockBackend::new())
+        .with_config(ServerConfig {
+            api_token: Some("s3cret".into()),
+            ..ServerConfig::default()
+        })
+        .router();
+    let named = |auth: &'static str| {
+        let app = app.clone();
+        async move {
+            let mut headers = vec![("host", "studio.local:9000")];
+            if !auth.is_empty() {
+                headers.push(("authorization", auth));
+            }
+            post_with(&app, "/v1/chat/completions", CHAT, &headers).await
+        }
+    };
+    assert_eq!(named("Bearer s3cret").await.status, StatusCode::OK);
+    let wrong = named("Bearer guess").await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+    assert_eq!(wrong.json()["error"]["code"], "host_not_allowed");
+    assert_eq!(named("").await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn listed_hosts_and_origins_are_served() {
     let app = AppState::new(MockBackend::new())
         .with_config(ServerConfig {

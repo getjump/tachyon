@@ -11,11 +11,12 @@ one machine:
 - Web pages the user opens are kept out by a browser guard on every route: a
   request with an `Origin` header is served only from loopback pages, local
   app schemes, the server's own origin or `--allow-origin`, and only `Host`
-  names that are IP literals, loopback, this computer's own names or listed
-  with `--allow-host` are answered (DNS rebinding; other single-label and
-  `.local` names need listing, since anyone on the local network can answer
-  those lookups). `*` turns a check off; do that
-  only behind authentication (`docs/API.md`, "Browser guard").
+  names that are IP literals, loopback or listed with `--allow-host` are
+  answered (DNS rebinding). Others on the network can answer lookups of any
+  other name, this computer's own included (DHCP, mDNS, LLMNR). A request
+  that carries the `--api-token` is answered under any name, since a page
+  cannot know the token. `*` turns a check off; do that only behind
+  authentication (`docs/API.md`, "Browser guard").
 - Request size is bounded: body size (`--max-body-mb`), `max_tokens`
   (`--max-tokens-limit`) and waiting requests (`--max-queue`, then 429).
 - `/mcp` is off unless `--mcp` is given. On a non-loopback address the server

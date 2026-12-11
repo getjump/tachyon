@@ -219,7 +219,7 @@ pub fn now_secs() -> u64 {
 pub fn app(state: AppState) -> Router {
     let mcp = state.config.mcp.enabled.then(|| mcp_router(&state));
     let token: Option<Arc<str>> = state.config.api_token.as_deref().map(Arc::from);
-    let access = state.config.access.clone();
+    let access = (state.config.access.clone(), token.clone());
     let body_limit = state.config.max_body_bytes;
     let api = Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
@@ -304,7 +304,7 @@ async fn require_token(
 /// Whether `headers` carry `expected` as `Authorization: Bearer` or
 /// `x-api-key`. Both are compared, so the time does not tell which matched;
 /// an empty `expected` matches nothing.
-fn token_ok(headers: &HeaderMap, expected: &str) -> bool {
+pub(crate) fn token_ok(headers: &HeaderMap, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }

@@ -38,7 +38,7 @@ disagree.
 | `--mesh-split A..B,...` | split by memory | explicit spans, the first one this machine's: `0..20,20..40` |
 | `--mesh-mem-gb N` | three quarters of RAM | memory this machine offers to the split by memory |
 | `--mesh-balance B` | off: split in proportion to memory | plan by preference from 0 (speed: keep the most layers here, run alone when the model fits) to 1 (economy: keep the fewest); not with `--mesh-split` |
-| `--allow-host HOST` | | extra `Host` name the server answers (repeatable; `--mcp-host` adds to the same list). IP literals, `localhost` and this computer's own host names (`<name>`, `<name>.local`) are always served; other names, single-label and `.local` ones included, need listing; `*` serves any. See `docs/API.md`, "Browser guard" |
+| `--allow-host HOST` | | extra `Host` name the server answers (repeatable; `--mcp-host` adds to the same list). IP literals and `localhost` are always served, and so is any name on a request that carries the `--api-token`; every other name needs listing, this computer's own included; `*` serves any. See `docs/API.md`, "Browser guard" |
 | `--allow-origin ORIGIN` | | extra browser `Origin` allowed to call the API (repeatable), e.g. `https://chat.example.com`; `*` allows any |
 | `--max-queue N` | `64` | generations that may wait for the engine; past it a request gets 429 with `Retry-After` |
 | `--max-tokens-limit N` | `131072` | ceiling on `max_tokens` (`max_output_tokens` on Responses); a larger request gets 400 |

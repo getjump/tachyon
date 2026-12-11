@@ -114,20 +114,24 @@ pub fn token(head: &str) -> Option<&str> {
     header(head, "x-api-key").filter(|t| !t.is_empty())
 }
 
+/// The client whose token a request carries, if the token is known.
+fn known(head: &str, access: &Access) -> Option<String> {
+    let t = token(head)?;
+    // Every token is compared, so the time does not tell which matched.
+    let mut hit = None;
+    for (name, known) in &access.clients {
+        if same(t, known) && hit.is_none() {
+            hit = Some(name.clone());
+        }
+    }
+    hit
+}
+
 /// The name of the client a request comes from, or `None` when it may not
 /// come in.
 pub fn client(head: &str, access: &Access) -> Option<String> {
-    if let Some(t) = token(head) {
-        // Every token is compared, so the time does not tell which matched.
-        let mut hit = None;
-        for (name, known) in &access.clients {
-            if same(t, known) && hit.is_none() {
-                hit = Some(name.clone());
-            }
-        }
-        if hit.is_some() {
-            return hit;
-        }
+    if let Some(name) = known(head, access) {
+        return Some(name);
     }
     if !access.open {
         return None;
@@ -157,8 +161,9 @@ pub fn generation_path(path: &str) -> bool {
 }
 
 /// The head with the client's name set and the connection closed after the
-/// reply; hop-by-hop and spoofed headers are dropped.
-pub fn rewrite(head: &str, client: &str) -> String {
+/// reply; hop-by-hop and spoofed headers are dropped. With `host`, the
+/// `Host` header is replaced by it.
+pub fn rewrite(head: &str, client: &str, host: Option<&str>) -> String {
     let mut lines = head.split("\r\n");
     let mut out = String::with_capacity(head.len() + 64);
     out.push_str(lines.next().unwrap_or(""));
@@ -167,11 +172,15 @@ pub fn rewrite(head: &str, client: &str) -> String {
         if ["connection", "keep-alive", "proxy-connection", "x-tachyon-client"]
             .iter()
             .any(|h| name.eq_ignore_ascii_case(h))
+            || (host.is_some() && name.eq_ignore_ascii_case("host"))
         {
             continue;
         }
         out.push_str("\r\n");
         out.push_str(line);
+    }
+    if let Some(host) = host {
+        out.push_str(&format!("\r\nhost: {host}"));
     }
     let name = clean(client).unwrap_or_else(|| "local".into());
     out.push_str(&format!("\r\nx-tachyon-client: {name}\r\nconnection: close\r\n\r\n"));
@@ -279,7 +288,13 @@ pub async fn handle(mut conn: TcpStream, access: Arc<RwLock<Access>>, up: Arc<dy
         Err(_) => return conn.write_all(&error("502 Bad Gateway", "server_error", "The tachyon server is not running.")).await,
     };
     let _ = server.set_nodelay(true);
-    let mut first = rewrite(&head, &name).into_bytes();
+    // The server answers only IP and loopback names unless told otherwise
+    // (DNS rebinding). A client with a known token is not a rebinding page,
+    // so its request goes on under the server's own address, whatever name
+    // it used for this computer; any other request keeps its `Host` for the
+    // server to check.
+    let proven = known(&head, &access).is_some();
+    let mut first = rewrite(&head, &name, proven.then_some(addr.as_str())).into_bytes();
     first.extend_from_slice(&rest);
     server.write_all(&first).await?;
     if !looking {
@@ -364,10 +379,13 @@ mod tests {
     #[test]
     fn rewrites_the_head_for_one_request_per_connection() {
         let h = head("Connection: keep-alive\r\nX-Tachyon-Client: spoof\r\ncontent-length: 2");
-        let out = rewrite(&h, "laptop");
+        let out = rewrite(&h, "laptop", None);
         assert!(out.starts_with("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n"));
         assert!(out.ends_with("x-tachyon-client: laptop\r\nconnection: close\r\n\r\n"));
         assert!(!out.contains("spoof") && !out.contains("keep-alive"));
+        let moved = rewrite(&head("Host: studio.local:8080\r\ncontent-length: 2"), "laptop", Some("127.0.0.1:9100"));
+        assert_eq!(moved.matches("host:").count() + moved.matches("Host:").count(), 1, "{moved}");
+        assert!(moved.contains("\r\nhost: 127.0.0.1:9100\r\n") && !moved.contains("studio"), "{moved}");
     }
 
     #[test]
@@ -441,7 +459,9 @@ mod tests {
         };
         assert!(ask("").await.starts_with("HTTP/1.1 401"));
         assert!(ask("authorization: Bearer tok\r\n").await.ends_with("ok"));
-        assert!(got.lock().unwrap().contains("x-tachyon-client: laptop\r\nconnection: close\r\n\r\n{}"));
+        let seen = got.lock().unwrap().clone();
+        assert!(seen.contains("x-tachyon-client: laptop\r\nconnection: close\r\n\r\n{}"), "{seen}");
+        assert!(seen.contains(&format!("\r\nhost: {}\r\n", up.addr.as_deref().unwrap())) && !seen.contains("host: x"), "{seen}");
         assert_eq!(up.seen.lock().unwrap()[0], ("laptop".to_string(), Some(b"{}".to_vec())));
         l.stop();
     }
