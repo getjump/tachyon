@@ -34,6 +34,13 @@
 #endif
 #endif
 
+#if defined(TACHYON_TORCH_TK)
+#if !defined(TACHYON_TORCH_CUDA_GRAPH)
+#error "the fused kernels need the graph build"
+#endif
+#include "tk.h"
+#endif
+
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -260,12 +267,22 @@ QLinear make_qlinear(
   return out;
 }
 
+/// A 4-bit weight for the fused kernels (src/tk), in the checkpoint's MLX
+/// layout: q [n, k/8] int32, sb [n, k/64] int32 with the bf16 scale in the
+/// low half and the bf16 bias in the high half.
+struct Q4 {
+  Tensor q;
+  Tensor sb;
+};
+
 struct GatedRes {
   Tensor norm;  // [hc * d] bf16
   QLinear down;
   QLinear up;
   bool combine = true;
   bool down_folded = false;  // `down` already carries the 1 / hc factor
+  Q4 t_down;  // with the 1 / hc factor
+  Q4 t_up;
 };
 
 struct HostTable {
@@ -326,6 +343,14 @@ struct Layer {
   GatedRes attn_hc;
   GatedRes mlp_hc;
   std::optional<PleW> ple;
+  // The fused kernels' weights (TACHYON_TORCH_TK=1). The routed experts live
+  // only here then: gate/up/down and their stacks stay empty.
+  Q4 t_in;   // deltanet qkv | z | b | a, or attention q | k | v
+  Q4 t_out;  // deltanet out_proj or attention o_proj
+  Tensor t_router;  // [E, d] bf16
+  Q4 t_shg;  // shared expert gate, 1 row
+  Q4 t_gate, t_up, t_down;  // routed experts stacked: [E * n, k / 8]
+  Q4 t_sh_gate, t_sh_up, t_sh_down;
 };
 
 /// The multi-token-prediction head: one full decoder layer fed the main
@@ -349,11 +374,14 @@ struct Model::Impl {
   int64_t d = 0, n_layers = 0, n_heads = 0, n_kv = 0, hd = 0, vocab = 0;
   int64_t n_experts = 0, top_k = 0, hc = 0, lowrank = 0;
   int64_t rope_dim = 0, n_k = 0, n_v = 0, dk = 0, dv = 0, conv_k = 0, group = 64;
+  int64_t moe_ff = 0, shared_ff = 0;
   double eps = 1e-6, rope_theta = 1e7;
   bool gate_silu = false;
   bool int4 = true;
   int64_t gdn_chunk = 64;
   bool graph_ok = false;
+  // The single-token decode runs the fused kernels (TACHYON_TORCH_TK=1).
+  bool tk = false;
   std::vector<bool> full;
   std::vector<PleCfg> ple_cfg;
   c10::Device device{at::kCPU};
@@ -363,6 +391,7 @@ struct Model::Impl {
 
   Tensor embed_q, embed_s, embed_b;
   QLinear lm_head;
+  Q4 t_lm_head;
   GatedRes mixer;
   std::vector<Layer> layers;
   MtpHead mtp;
@@ -433,12 +462,87 @@ struct Model::Impl {
     (l.mode == 0 ? n_dense : n_int4) += 1;
   }
 
+  /// The 4-bit weights `prefixes` stacked along the rows for the fused
+  /// kernels (experts [E, n, k/8] become E * n rows), scales and biases times
+  /// `fold` (a power of two, so exact).
+  Q4 q4(const std::vector<std::string>& prefixes, float fold = 1.0f) {
+    std::vector<Tensor> qs, sbs;
+    int64_t k = -1;
+    for (const auto& p : prefixes) {
+      Tensor q = take_raw(p + ".weight");
+      if (!has(p + ".scales")) {
+        fail(p + ": expected a 4-bit quantized weight");
+      }
+      Tensor s = take_raw(p + ".scales");
+      Tensor b = take_raw(p + ".biases");
+      if (q.dim() == 3) {
+        q = q.flatten(0, 1);
+        s = s.flatten(0, 1);
+        b = b.flatten(0, 1);
+      }
+      if (q.scalar_type() != at::kInt || s.scalar_type() != at::kBFloat16 ||
+          b.scalar_type() != at::kBFloat16 || s.size(1) * 8 != q.size(1)) {
+        fail(p + ": the fused kernels need int32 words and bf16 scales per 64 values");
+      }
+      if (k >= 0 && q.size(1) != k) {
+        fail(p + ": rows of different widths stacked");
+      }
+      k = q.size(1);
+      qs.push_back(q);
+      sbs.push_back(pack_sb(s, b, fold));
+    }
+    Q4 out;
+    out.q = (qs.size() == 1 ? qs[0] : at::cat(qs, 0)).contiguous().to(device);
+    out.sb = (sbs.size() == 1 ? sbs[0] : at::cat(sbs, 0)).contiguous().to(device);
+    device_bytes += nbytes(out.q) + nbytes(out.sb);
+    return out;
+  }
+
+  /// scale | bias << 16 per group, both bf16 (times `fold`).
+  static Tensor pack_sb(const Tensor& s, const Tensor& b, float fold) {
+    auto sc = s.contiguous();
+    auto bc = b.contiguous();
+    auto out = at::empty(sc.sizes(), at::TensorOptions().dtype(at::kInt));
+    const auto* ps = static_cast<const uint16_t*>(sc.data_ptr());
+    const auto* pb = static_cast<const uint16_t*>(bc.data_ptr());
+    auto* po = static_cast<uint32_t*>(out.data_ptr());
+    auto scaled = [fold](uint16_t v) -> uint32_t {
+      if (fold == 1.0f) {
+        return v;
+      }
+      const c10::BFloat16 x(v, c10::BFloat16::from_bits());
+      return c10::BFloat16(static_cast<float>(x) * fold).x;
+    };
+    const int64_t n = sc.numel();
+    for (int64_t i = 0; i < n; ++i) {
+      po[i] = scaled(ps[i]) | (scaled(pb[i]) << 16);
+    }
+    return out;
+  }
+
+  /// A dense checkpoint tensor as bf16 on the device; refuses values bf16
+  /// cannot hold exactly.
+  Tensor dev_bf16_exact(const std::string& name) {
+    const auto& r = take_raw(name);
+    auto b = r.to(at::kBFloat16);
+    if (r.scalar_type() != at::kBFloat16 && !at::equal(b.to(r.scalar_type()), r)) {
+      fail(name + ": the fused kernels need it exactly in bf16");
+    }
+    auto t = b.to(device).contiguous();
+    device_bytes += nbytes(t);
+    return t;
+  }
+
   GatedRes gated(const std::string& prefix, bool combine) {
     GatedRes g;
     g.norm = dev(prefix + ".hc_norm.weight", at::kBFloat16);
     g.down = linear(prefix + ".input_mix_weight_down");
     g.up = linear(prefix + ".input_mix_weight_up");
     g.combine = combine;
+    if (tk) {
+      g.t_down = q4({prefix + ".input_mix_weight_down"}, 1.0f / static_cast<float>(hc));
+      g.t_up = q4({prefix + ".input_mix_weight_up"});
+    }
     if (hc > 0 && (hc & (hc - 1)) == 0) {
       const double f = 1.0 / static_cast<double>(hc);
       if (g.down.mode == 0) {
@@ -477,6 +581,10 @@ struct Model::Impl {
       L.o = linear(a + ".o_proj");
       L.q_norm = dev(a + ".q_norm.weight", at::kBFloat16);
       L.k_norm = dev(a + ".k_norm.weight", at::kBFloat16);
+      if (tk) {
+        L.t_in = q4({a + ".q_proj", a + ".k_proj", a + ".v_proj"});
+        L.t_out = q4({a + ".o_proj"});
+      }
     } else {
       const std::string a = p + ".linear_attn";
       L.qkv = linear(a + ".in_proj_qkv");
@@ -489,12 +597,27 @@ struct Model::Impl {
       L.neg_a = -at::exp(L.a_log).unsqueeze(0);
       L.dt_bias = dev(a + ".dt_bias", at::kBFloat16);
       L.gdn_norm = dev(a + ".norm.weight", at::kBFloat16);
+      if (tk) {
+        L.t_in = q4({a + ".in_proj_qkv", a + ".in_proj_z", a + ".in_proj_b", a + ".in_proj_a"});
+        L.t_out = q4({a + ".out_proj"});
+      }
     }
     const std::string m = p + ".mlp";
-    L.router = dev(m + ".gate.weight", at::kFloat);
-    L.gate = experts(m + ".switch_mlp.gate_proj", L.gate_st);
-    L.up = experts(m + ".switch_mlp.up_proj", L.up_st);
-    L.down = experts(m + ".switch_mlp.down_proj", L.down_st);
+    if (tk) {
+      L.t_router = dev_bf16_exact(m + ".gate.weight");
+      L.t_gate = q4({m + ".switch_mlp.gate_proj"});
+      L.t_up = q4({m + ".switch_mlp.up_proj"});
+      L.t_down = q4({m + ".switch_mlp.down_proj"});
+      L.t_shg = q4({m + ".shared_expert_gate"});
+      L.t_sh_gate = q4({m + ".shared_expert.gate_proj"});
+      L.t_sh_up = q4({m + ".shared_expert.up_proj"});
+      L.t_sh_down = q4({m + ".shared_expert.down_proj"});
+    } else {
+      L.router = dev(m + ".gate.weight", at::kFloat);
+      L.gate = experts(m + ".switch_mlp.gate_proj", L.gate_st);
+      L.up = experts(m + ".switch_mlp.up_proj", L.up_st);
+      L.down = experts(m + ".switch_mlp.down_proj", L.down_st);
+    }
     L.sh_gate = linear(m + ".shared_expert.gate_proj");
     L.sh_up = linear(m + ".shared_expert.up_proj");
     L.sh_down = linear(m + ".shared_expert.down_proj");
@@ -511,6 +634,9 @@ struct Model::Impl {
     embed_s = dev("model.embed_tokens.scales", at::kBFloat16);
     embed_b = dev("model.embed_tokens.biases", at::kBFloat16);
     lm_head = linear("lm_head");
+    if (tk) {
+      t_lm_head = q4({"lm_head"});
+    }
     mixer = gated("model.hyper_connection_mixer", false);
 
     std::vector<double> freqs;
@@ -996,7 +1122,12 @@ bool moe_gather_enabled() {
   return on;
 }
 
+Tensor moe_fused(const MI& m, const Layer& L, const Tensor& x);
+
 Tensor moe(const MI& m, const Layer& L, const Tensor& x, bool force_gather = false) {
+  if (m.tk) {
+    return moe_fused(m, L, x);
+  }
   const int64_t S = x.size(0);
   const int64_t k = m.top_k;
   auto logits = at::matmul(x.to(at::kFloat), L.router.t());
@@ -1233,6 +1364,203 @@ void graph_body(const MI& m, State::Impl& st, GraphRun& g) {
 }
 
 
+// ---------------------------------------------------------------------------
+// The fused kernels (src/tk, TACHYON_TORCH_TK=1): the whole single-token decode
+// step in about ten kernels per layer, and the MoE block of any row count.
+
+#if defined(TACHYON_TORCH_TK)
+template <typename T>
+T* tk_ptr(const Tensor& t) {
+  return static_cast<T*>(t.data_ptr());
+}
+
+tk::QW tk_qw(const Q4& w) {
+  return tk::QW{tk_ptr<const uint32_t>(w.q), tk_ptr<const uint32_t>(w.sb)};
+}
+
+void tk_ok(const char* err, const char* what) {
+  if (err != nullptr) {
+    throw std::runtime_error(std::string("fused kernel ") + what + ": " + err);
+  }
+}
+
+void* tk_stream() {
+  return c10::cuda::getCurrentCUDAStream().stream();
+}
+#endif
+
+/// The routed and shared experts of x [S, d] bf16: [S, d] bf16.
+Tensor moe_fused(const MI& m, const Layer& L, const Tensor& x_in) {
+#if defined(TACHYON_TORCH_TK)
+  auto x = x_in.contiguous();
+  const int64_t S = x.size(0);
+  auto out = at::empty({S, m.d}, x.options());
+  void* s = tk_stream();
+  // The kernels take the row count from a grid dimension.
+  constexpr int64_t kChunk = 4096;
+  auto f32 = x.options().dtype(at::kFloat);
+  for (int64_t r0 = 0; r0 < S; r0 += kChunk) {
+    const int64_t R = std::min(kChunk, S - r0);
+    const int rows = static_cast<int>(R);
+    auto xr = x.narrow(0, r0, R);
+    auto logits = at::empty({R, m.n_experts}, f32);
+    auto shg = at::empty({R}, x.options());
+    auto ids = at::empty({R, m.top_k}, x.options().dtype(at::kInt));
+    auto probs = at::empty({R, m.top_k}, f32);
+    auto act = at::empty({R, m.top_k + 1, m.moe_ff}, x.options());
+    tk_ok(tk::moe_router(s, tk_ptr<uint16_t>(L.t_router), tk_qw(L.t_shg), tk_ptr<uint16_t>(xr), rows,
+                         tk_ptr<float>(logits), tk_ptr<uint16_t>(shg)),
+          "moe_router");
+    tk_ok(tk::moe_gate_up(s, tk_qw(L.t_gate), tk_qw(L.t_up), tk_qw(L.t_sh_gate), tk_qw(L.t_sh_up),
+                          tk_ptr<float>(logits), tk_ptr<uint16_t>(xr), rows, tk_ptr<int32_t>(ids),
+                          tk_ptr<float>(probs), tk_ptr<uint16_t>(act)),
+          "moe_gate_up");
+    tk_ok(tk::moe_down(s, tk_qw(L.t_down), tk_qw(L.t_sh_down), tk_ptr<int32_t>(ids), tk_ptr<float>(probs),
+                       tk_ptr<uint16_t>(shg), tk_ptr<uint16_t>(act), rows, nullptr, nullptr,
+                       tk_ptr<uint16_t>(out.narrow(0, r0, R))),
+          "moe_down");
+  }
+  return out;
+#else
+  (void)m;
+  (void)L;
+  (void)x_in;
+  fail("this build has no fused kernels");
+#endif
+}
+
+// graph_body through the fused kernels: the streams h stay one bf16 buffer
+// that every block adds into in place.
+void graph_body_fused(const MI& m, State::Impl& st, GraphRun& g) {
+#if defined(TACHYON_TORCH_TK)
+  void* s = tk_stream();
+  auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
+  auto f32 = bf.dtype(at::kFloat);
+  const float eps = static_cast<float>(m.eps);
+  auto h = at::empty({1, m.hc * m.d}, bf);
+  auto low = at::empty({m.lowrank}, bf);
+  auto inj = at::empty({m.hc}, bf);
+  auto rstd = at::empty({m.hc}, f32);
+  auto mixed = at::empty({1, m.d}, bf);
+  int64_t in_rows = 0;
+  for (const Layer& L : m.layers) {
+    in_rows = std::max(in_rows, L.t_in.q.size(0));
+  }
+  auto proj = at::empty({in_rows}, bf);
+  auto att = at::empty({std::max(m.n_v * m.dv, m.n_heads * m.hd)}, bf);
+  auto scratch = at::empty({m.n_heads, g.cap}, f32);
+  auto logits = at::empty({1, m.n_experts}, f32);
+  auto shg = at::empty({1}, bf);
+  auto ids = at::empty({1, m.top_k}, bf.dtype(at::kInt));
+  auto probs = at::empty({1, m.top_k}, f32);
+  auto act = at::empty({1, m.top_k + 1, m.moe_ff}, bf);
+  auto amax = at::empty({1}, bf.dtype(at::kLong));
+  const auto* ctl = tk_ptr<const int64_t>(g.ctl);
+  auto* hp = tk_ptr<uint16_t>(h);
+
+  tk_ok(tk::embed(s, tk_ptr<const uint32_t>(m.embed_q), tk_ptr<uint16_t>(m.embed_s),
+                  tk_ptr<uint16_t>(m.embed_b), ctl, 1, hp, tk_ptr<unsigned long long>(amax)),
+        "embed");
+  auto mix = [&](const GatedRes& gr) {
+    tk_ok(tk::hc_down(s, tk_qw(gr.t_down), static_cast<int>(gr.t_down.q.size(0)), hp,
+                      tk_ptr<uint16_t>(gr.norm), eps, tk_ptr<uint16_t>(low),
+                      gr.combine ? tk_ptr<uint16_t>(inj) : nullptr, tk_ptr<float>(rstd)),
+          "hc_down");
+    tk_ok(tk::hc_up_mix(s, tk_qw(gr.t_up), tk_ptr<uint16_t>(low), hp, tk_ptr<uint16_t>(gr.norm),
+                        tk_ptr<float>(rstd), tk_ptr<uint16_t>(mixed)),
+          "hc_up_mix");
+  };
+  int64_t ple_at = 0;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    LayerState& ls = st.layers[i];
+    if (L.ple) {
+      const int64_t w = ple_row_width(*L.ple);
+      h.add_(ple_device(m, *L.ple, ls, h, g.ple.narrow(0, ple_at, w).view({1, w})));
+      ple_at += w;
+    }
+    mix(L.attn_hc);
+    if (L.full) {
+      tk_ok(tk::qmv_2048(s, tk_qw(L.t_in), static_cast<int>(L.t_in.q.size(0)), tk_ptr<uint16_t>(mixed),
+                         tk_ptr<uint16_t>(proj)),
+            "qmv_2048");
+      tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(proj), tk_ptr<uint16_t>(L.q_norm), tk_ptr<uint16_t>(L.k_norm),
+                          tk_ptr<uint16_t>(ls.k), tk_ptr<uint16_t>(ls.v), static_cast<int>(g.cap), ctl,
+                          tk_ptr<float>(m.inv_freq), eps, tk_ptr<float>(scratch), tk_ptr<uint16_t>(att)),
+            "attn_core");
+    } else {
+      tk_ok(tk::gdn_in(s, tk_qw(L.t_in), tk_ptr<uint16_t>(mixed), tk_ptr<uint16_t>(ls.conv),
+                       tk_ptr<float>(L.conv), tk_ptr<uint16_t>(proj)),
+            "gdn_in");
+      tk_ok(tk::gdn_rec(s, tk_ptr<uint16_t>(proj), tk_ptr<float>(ls.rec), tk_ptr<float>(L.neg_a),
+                        tk_ptr<uint16_t>(L.dt_bias), tk_ptr<uint16_t>(L.gdn_norm), eps, m.gate_silu ? 1 : 0,
+                        tk_ptr<uint16_t>(att)),
+            "gdn_rec");
+    }
+    tk_ok(tk::out_inject(s, tk_qw(L.t_out), tk_ptr<uint16_t>(att), tk_ptr<uint16_t>(inj), hp), "out_inject");
+    mix(L.mlp_hc);
+    tk_ok(tk::moe_router(s, tk_ptr<uint16_t>(L.t_router), tk_qw(L.t_shg), tk_ptr<uint16_t>(mixed), 1,
+                         tk_ptr<float>(logits), tk_ptr<uint16_t>(shg)),
+          "moe_router");
+    tk_ok(tk::moe_gate_up(s, tk_qw(L.t_gate), tk_qw(L.t_up), tk_qw(L.t_sh_gate), tk_qw(L.t_sh_up),
+                          tk_ptr<float>(logits), tk_ptr<uint16_t>(mixed), 1, tk_ptr<int32_t>(ids),
+                          tk_ptr<float>(probs), tk_ptr<uint16_t>(act)),
+          "moe_gate_up");
+    tk_ok(tk::moe_down(s, tk_qw(L.t_down), tk_qw(L.t_sh_down), tk_ptr<int32_t>(ids), tk_ptr<float>(probs),
+                       tk_ptr<uint16_t>(shg), tk_ptr<uint16_t>(act), 1, tk_ptr<uint16_t>(inj), hp, nullptr),
+          "moe_down");
+  }
+  mix(m.mixer);
+  tk_ok(tk::lm_head(s, tk_qw(m.t_lm_head), static_cast<int>(m.vocab), tk_ptr<uint16_t>(mixed),
+                    tk_ptr<float>(g.logits), tk_ptr<unsigned long long>(amax)),
+        "lm_head");
+  tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), tk_ptr<int64_t>(g.argmax)), "amax_index");
+#else
+  (void)m;
+  (void)st;
+  (void)g;
+  fail("this build has no fused kernels");
+#endif
+}
+
+void run_graph_body(const MI& m, State::Impl& st, GraphRun& g) {
+  if (m.tk) {
+    graph_body_fused(m, st, g);
+  } else {
+    graph_body(m, st, g);
+  }
+}
+
+/// What the fused kernels are compiled for; refuses any other geometry.
+void tk_check_geometry(const MI& m) {
+  std::ostringstream bad;
+  auto need = [&](const char* name, int64_t have, int64_t want) {
+    if (have != want) {
+      bad << " " << name << "=" << have << " (needs " << want << ")";
+    }
+  };
+  need("hidden", m.d, 2048);
+  need("hc", m.hc, 4);
+  need("lowrank", m.lowrank, 256);
+  need("lin_key_heads", m.n_k, 16);
+  need("lin_value_heads", m.n_v, 32);
+  need("lin_key_dim", m.dk, 128);
+  need("lin_value_dim", m.dv, 128);
+  need("lin_conv_kernel", m.conv_k, 4);
+  need("n_heads", m.n_heads, 16);
+  need("n_kv_heads", m.n_kv, 2);
+  need("head_dim", m.hd, 256);
+  need("rope_dim", m.rope_dim, 64);
+  need("n_experts", m.n_experts, 256);
+  need("top_k", m.top_k, 8);
+  need("moe_hidden", m.moe_ff, 512);
+  need("shared_hidden", m.shared_ff, 512);
+  need("group_size", m.group, 64);
+  if (!bad.str().empty()) {
+    fail("TACHYON_TORCH_TK=1: the fused kernels are built for another geometry:" + bad.str());
+  }
+}
+
 // K consecutive tokens at the device positions `posv` ([K] long): the K/V rows
 // are written at those positions and each query row attends to the whole
 // preallocated cache under its own causal bias ([K, cap] f32, 0 or -inf).
@@ -1272,6 +1600,9 @@ Tensor attention_rows(
 // block of the output (the diagonal), so the weights are read once for the
 // pass; without stacked experts each row runs on its own.
 Tensor moe_rows(const MI& m, const Layer& L, const Tensor& x) {
+  if (m.tk) {
+    return moe_fused(m, L, x);
+  }
   const int64_t K = x.size(0);
   if (!L.gate_st.w.defined() || !(m.graph_ok || moe_gather_enabled())) {
     std::vector<Tensor> rows;
@@ -1510,6 +1841,8 @@ Status model_new(const ModelConfig& cfg, rust::Str device, std::unique_ptr<Model
     impl->group = cfg.group_size;
     impl->int4 = cfg.int4;
     impl->gdn_chunk = cfg.gdn_chunk;
+    impl->moe_ff = cfg.moe_hidden;
+    impl->shared_ff = cfg.shared_hidden;
     if (cfg.full_attention.size() != cfg.n_layers) {
       fail("full_attention has " + std::to_string(cfg.full_attention.size()) + " entries for " +
            std::to_string(cfg.n_layers) + " layers");
@@ -1574,10 +1907,23 @@ Status model_finalize(Model& model) {
     if (m.finalized) {
       fail("model already finalized");
     }
+    const char* tk_env = std::getenv("TACHYON_TORCH_TK");
+    m.tk = tk_env != nullptr && std::string(tk_env) == "1";
+    if (m.tk) {
+#if !defined(TACHYON_TORCH_TK)
+      fail("TACHYON_TORCH_TK=1: this build has no fused kernels (it needs nvcc or hipcc next to "
+           "the toolkit of the graph build; see docs/CONFIG.md)");
+#endif
+      if (!m.device.is_cuda()) {
+        fail("TACHYON_TORCH_TK=1 runs on a CUDA or ROCm device, not " + m.device.str());
+      }
+      tk_check_geometry(m);
+    }
     m.build();
     m.graph_ok = false;
     const char* graph_env = std::getenv("TACHYON_TORCH_GRAPH");
-    if (graph_env != nullptr && std::string(graph_env) == "1" && m.device.is_cuda()) {
+    const bool graph = m.tk || (graph_env != nullptr && std::string(graph_env) == "1");
+    if (graph && m.device.is_cuda()) {
 #if defined(TACHYON_TORCH_CUDA_GRAPH)
       bool ok = true;
       std::vector<const Layer*> moe_layers;
@@ -1588,6 +1934,9 @@ Status model_finalize(Model& model) {
         moe_layers.push_back(&m.mtp.layer);
       }
       for (const Layer* L : moe_layers) {
+        if (m.tk) {
+          break;
+        }
         ok = ok && L->gate_st.w.defined() && L->up_st.w.defined() && L->down_st.w.defined() &&
             L->gate.front().npad == L->gate.front().n && L->up.front().npad == L->up.front().n &&
             L->down.front().npad == L->down.front().n;
@@ -1623,7 +1972,8 @@ rust::String model_summary(const Model& model) {
   s << "device=" << m.device.str() << " torch=" << TORCH_VERSION << " layers=" << m.n_layers
     << " int4_linears=" << m.n_int4 << " dense_linears=" << m.n_dense
     << " device_mb=" << (m.device_bytes >> 20) << " host_ple_mb=" << (m.host_bytes >> 20)
-    << " checkpoint_tensors=" << m.unused << " mtp=" << (m.mtp.ok ? 1 : 0);
+    << " checkpoint_tensors=" << m.unused << " mtp=" << (m.mtp.ok ? 1 : 0)
+    << " tk=" << (m.tk ? 1 : 0);
   return rust::String(s.str());
 }
 
@@ -1699,7 +2049,7 @@ void forward_graph(const MI& m, State::Impl& st, uint32_t token, bool want_logit
 
   if (!g.warmed) {
     g.cap = cap;
-    graph_body(m, st, g);
+    run_graph_body(m, st, g);
     g.warmed = true;
   } else {
     if (!g.captured || g.cap != cap || g.kv_ptrs != ptrs) {
@@ -1711,7 +2061,7 @@ void forward_graph(const MI& m, State::Impl& st, uint32_t token, bool want_logit
       {
         c10::cuda::CUDAStreamGuard guard(side);
         g.graph->capture_begin();
-        graph_body(m, st, g);
+        run_graph_body(m, st, g);
         g.graph->capture_end();
       }
       g.captured = true;
@@ -2059,6 +2409,317 @@ Status selftest_int4(rust::Str device) {
     if (!(e4 < 2e-2) || !(ed < 2e-2)) {
       throw std::runtime_error("int4 selftest out of tolerance: " + message);
     }
+  });
+  if (status.code == kOk) {
+    status.message = rust::String(message);
+  }
+  return status;
+}
+
+Status selftest_tk(rust::Str device) {
+  std::string message;
+  auto status = guarded([&] {
+#if defined(TACHYON_TORCH_TK)
+    const auto dev = parse_device(std::string(device));
+    if (!dev.is_cuda()) {
+      fail("the fused kernels run on a CUDA or ROCm device, not " + dev.str());
+    }
+    auto gen = at::make_generator<at::CPUGeneratorImpl>(4321);
+    auto bf = at::TensorOptions().dtype(at::kBFloat16).device(dev);
+    auto f32 = bf.dtype(at::kFloat);
+    auto lng = bf.dtype(at::kLong);
+    const double eps = 1e-6;
+    const float epsf = static_cast<float>(eps);
+    void* s = tk_stream();
+
+    // A random 4-bit weight: the kernels' layout and the host words, scales
+    // and biases (dense rows come from `dense`).
+    struct W {
+      Q4 t;
+      Tensor q, sc, bi;
+      float fold = 1.0f;
+      // Rows r0.. r0 + n as f32 [n, k] on the device.
+      Tensor dense(const c10::Device& d, int64_t r0 = 0, int64_t n = -1) const {
+        if (n < 0) {
+          n = q.size(0) - r0;
+        }
+        return (dequant(q.narrow(0, r0, n), sc.narrow(0, r0, n), bi.narrow(0, r0, n), 64) * fold).to(d);
+      }
+    };
+    auto rand_w = [&](int64_t n, int64_t k, float fold = 1.0f) {
+      W w;
+      w.q = at::randint(std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max(),
+                        {n, k / 8}, gen, at::TensorOptions().dtype(at::kInt));
+      w.sc = (at::rand({n, k / 64}, gen) * 0.02 + 0.001).to(at::kBFloat16);
+      w.bi = (at::randn({n, k / 64}, gen) * 0.05).to(at::kBFloat16);
+      w.fold = fold;
+      w.t.q = w.q.to(dev);
+      w.t.sb = Model::Impl::pack_sb(w.sc, w.bi, fold).to(dev);
+      return w;
+    };
+    auto rnd = [&](std::vector<int64_t> shape, double scale, double shift = 0.0) {
+      return (at::randn(shape, gen) * scale + shift).to(at::kBFloat16).to(dev);
+    };
+    // y = x W^T in f32, rounded to bf16 (what a bf16 linear holds).
+    auto lin = [](const Tensor& x, const Tensor& w) {
+      return at::matmul(x.to(at::kFloat), w.t()).to(at::kBFloat16);
+    };
+
+    std::ostringstream o;
+    std::string bad;
+    auto check = [&](const char* name, const Tensor& got, const Tensor& want, double tol) {
+      c10::cuda::device_synchronize();
+      auto g = got.to(at::kFloat).cpu().reshape({-1});
+      auto w = want.to(at::kFloat).cpu().reshape({-1});
+      const double scale = std::max(w.abs().max().item<double>(), 1e-20);
+      const double e = (g - w).abs().max().item<double>() / scale;
+      o << name << "=" << e << " ";
+      if (!(e < tol)) {
+        bad += std::string(" ") + name;
+      }
+    };
+
+    // embedding
+    {
+      auto w = rand_w(50, 2048);
+      auto ids = at::tensor(std::vector<int64_t>{7, 31}, at::kLong).to(dev);
+      auto h = at::empty({2, 8192}, bf);
+      auto amax = at::full({2}, 5, lng);
+      tk_ok(tk::embed(s, tk_ptr<uint32_t>(w.t.q), tk_ptr<uint16_t>(w.sc.to(dev)), tk_ptr<uint16_t>(w.bi.to(dev)),
+                      tk_ptr<int64_t>(ids), 2, tk_ptr<uint16_t>(h), tk_ptr<unsigned long long>(amax)),
+            "embed");
+      auto e = w.dense(dev).index_select(0, ids).to(at::kBFloat16).repeat({1, 4});
+      check("embed", h, e, 1e-6);
+      check("embed_amax", amax.to(at::kFloat), at::zeros({2}, f32), 1e-6);
+    }
+    // a 2048-wide linear, and the output head with its argmax
+    {
+      auto w = rand_w(300, 2048);
+      auto x = rnd({1, 2048}, 1.0);
+      auto y = at::empty({300}, bf);
+      tk_ok(tk::qmv_2048(s, tk_qw(w.t), 300, tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(y)), "qmv_2048");
+      check("qmv_2048", y, lin(x, w.dense(dev)), 1e-2);
+      auto head = rand_w(1000, 2048);
+      auto logits = at::empty({1000}, f32);
+      auto amax = at::zeros({1}, lng);
+      auto idx = at::zeros({}, lng);
+      tk_ok(tk::lm_head(s, tk_qw(head.t), 1000, tk_ptr<uint16_t>(x), tk_ptr<float>(logits),
+                        tk_ptr<unsigned long long>(amax)),
+            "lm_head");
+      tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), tk_ptr<int64_t>(idx)), "amax_index");
+      auto ref = lin(x, head.dense(dev)).to(at::kFloat).reshape({-1});
+      check("lm_head", logits, ref, 1e-2);
+      // The kernel's own argmax over its own logits.
+      check("argmax", idx.to(at::kFloat), logits.argmax().to(at::kFloat), 1e-9);
+    }
+    // the hyper-connection mix (down with 1/4 folded in, then up)
+    auto h = rnd({1, 8192}, 1.0);
+    {
+      auto norm = rnd({8192}, 0.1, 1.0);
+      auto wd = rand_w(260, 8192, 0.25f);
+      auto wu = rand_w(8192, 256);
+      auto low = at::empty({256}, bf);
+      auto inj = at::empty({4}, bf);
+      auto rstd = at::empty({4}, f32);
+      auto mixed = at::empty({1, 2048}, bf);
+      tk_ok(tk::hc_down(s, tk_qw(wd.t), 260, tk_ptr<uint16_t>(h), tk_ptr<uint16_t>(norm), epsf,
+                        tk_ptr<uint16_t>(low), tk_ptr<uint16_t>(inj), tk_ptr<float>(rstd)),
+            "hc_down");
+      tk_ok(tk::hc_up_mix(s, tk_qw(wu.t), tk_ptr<uint16_t>(low), tk_ptr<uint16_t>(h), tk_ptr<uint16_t>(norm),
+                          tk_ptr<float>(rstd), tk_ptr<uint16_t>(mixed)),
+            "hc_up_mix");
+      auto normed = rms_group(h, norm, 2048, eps);
+      auto down = lin(normed, wd.dense(dev));
+      auto rlow = at::silu(down.narrow(-1, 0, 256));
+      auto rinj = 2 * at::sigmoid(down.narrow(-1, 256, 4));
+      auto wv = at::sigmoid(lin(rlow, wu.dense(dev))).view({1, 4, 2048});
+      auto rmixed = (wv * normed.view({1, 4, 2048})).mean(1);
+      check("hc_low", low, rlow, 1e-2);
+      check("hc_inject", inj, rinj, 1e-2);
+      check("hc_mixed", mixed, rmixed, 2e-2);
+    }
+    // the deltanet step
+    {
+      auto win = rand_w(12352, 2048);
+      auto x = rnd({1, 2048}, 1.0);
+      auto conv_state = rnd({3, 8192}, 1.0);
+      auto conv_w = (at::randn({8192, 4}, gen) * 0.3).to(dev);
+      auto rec = (at::randn({32, 128, 128}, gen) * 0.1).to(dev);
+      auto neg_a = (-at::exp(at::randn({1, 32}, gen) * 0.5)).to(dev);
+      auto dt_bias = rnd({32}, 0.5);
+      auto norm_w = rnd({128}, 0.1, 1.0);
+      auto cs_ref = conv_state.clone();
+      auto rec_ref = rec.clone();
+      auto gin = at::empty({12352}, bf);
+      auto out = at::empty({4096}, bf);
+      tk_ok(tk::gdn_in(s, tk_qw(win.t), tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(conv_state), tk_ptr<float>(conv_w),
+                       tk_ptr<uint16_t>(gin)),
+            "gdn_in");
+      tk_ok(tk::gdn_rec(s, tk_ptr<uint16_t>(gin), tk_ptr<float>(rec), tk_ptr<float>(neg_a),
+                        tk_ptr<uint16_t>(dt_bias), tk_ptr<uint16_t>(norm_w), epsf, 0, tk_ptr<uint16_t>(out)),
+            "gdn_rec");
+      // gdn() for one row with dense weights
+      auto dense = win.dense(dev);
+      auto mixed = lin(x, dense.narrow(0, 0, 8192));
+      auto z = lin(x, dense.narrow(0, 8192, 4096)).view({1, 32, 128});
+      auto b = lin(x, dense.narrow(0, 12288, 32));
+      auto a = lin(x, dense.narrow(0, 12320, 32));
+      auto conv_in = at::cat({cs_ref, mixed}, 0);
+      cs_ref.copy_(conv_in.narrow(0, 1, 3));
+      auto co = at::silu(depthwise(conv_in, conv_w, 1, 1).to(at::kBFloat16));
+      check("gdn_in_z", gin.narrow(0, 8192, 4096), z.reshape({-1}), 1e-2);
+      check("gdn_in_conv", gin.narrow(0, 0, 8192), co.reshape({-1}), 2e-2);
+      check("gdn_conv_state", conv_state, cs_ref, 1e-2);
+      auto q = co.narrow(-1, 0, 2048).reshape({1, 16, 128});
+      auto k = co.narrow(-1, 2048, 2048).reshape({1, 16, 128});
+      auto v = co.narrow(-1, 4096, 4096).reshape({1, 32, 128});
+      const double inv = 1.0 / std::sqrt(128.0);
+      q = rms(q, 1e-6 * inv * inv) * (inv * inv);
+      k = rms(k, 1e-6 * inv * inv) * inv;
+      auto beta = at::sigmoid(b).to(at::kFloat);
+      auto sp = at::softplus((a + dt_bias).to(at::kFloat)).to(at::kBFloat16).to(at::kFloat);
+      auto g = at::exp(neg_a * sp);
+      auto qf = q.repeat_interleave(2, 1).to(at::kFloat);
+      auto kf = k.repeat_interleave(2, 1).to(at::kFloat);
+      auto vf = v.to(at::kFloat);
+      rec_ref.mul_(g[0].view({32, 1, 1}));
+      auto kv_mem = at::bmm(rec_ref, kf[0].unsqueeze(-1)).squeeze(-1);
+      auto delta = (vf[0] - kv_mem) * beta[0].unsqueeze(-1);
+      rec_ref.add_(delta.unsqueeze(-1) * kf[0].unsqueeze(1));
+      auto y = at::bmm(rec_ref, qf[0].unsqueeze(-1)).squeeze(-1).unsqueeze(0).to(at::kBFloat16);
+      auto on = rms_w(y, norm_w, eps);
+      auto ro = (on.to(at::kFloat) * at::sigmoid(z.to(at::kFloat))).to(at::kBFloat16);
+      check("gdn_rec_state", rec, rec_ref, 1e-3);
+      check("gdn_rec_out", out, ro.reshape({-1}), 2e-2);
+    }
+    // a 4096-wide projection added into the four streams
+    {
+      auto w = rand_w(2048, 4096);
+      auto x = rnd({4096}, 1.0);
+      auto inj = rnd({4}, 0.3, 1.0);
+      auto h2 = h.clone();
+      tk_ok(tk::out_inject(s, tk_qw(w.t), tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(inj), tk_ptr<uint16_t>(h2)),
+            "out_inject");
+      auto y = lin(x.view({1, 4096}), w.dense(dev));
+      check("out_inject", h2, h + (y.unsqueeze(1) * inj.view({1, 4, 1})).reshape({1, 8192}), 1e-2);
+    }
+    // single-token attention at position 37 of a 256-row cache
+    {
+      const int64_t cap = 256, pos = 37;
+      auto qkv = rnd({9216}, 1.0);
+      auto qn = rnd({256}, 0.1, 1.0);
+      auto kn = rnd({256}, 0.1, 1.0);
+      auto kc = rnd({2, cap, 256}, 1.0);
+      auto vc = rnd({2, cap, 256}, 1.0);
+      auto kc_ref = kc.clone();
+      auto vc_ref = vc.clone();
+      auto ctl = at::tensor(std::vector<int64_t>{0, pos}, at::kLong).to(dev);
+      std::vector<double> fr;
+      for (int i = 0; i < 32; ++i) {
+        fr.push_back(std::pow(1e7, -2.0 * i / 64));
+      }
+      auto inv_freq = at::tensor(fr, at::kDouble).to(at::kFloat).to(dev);
+      auto scratch = at::empty({16, cap}, f32);
+      auto out = at::empty({4096}, bf);
+      tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(qkv), tk_ptr<uint16_t>(qn), tk_ptr<uint16_t>(kn),
+                          tk_ptr<uint16_t>(kc), tk_ptr<uint16_t>(vc), static_cast<int>(cap), tk_ptr<int64_t>(ctl),
+                          tk_ptr<float>(inv_freq), epsf, tk_ptr<float>(scratch), tk_ptr<uint16_t>(out)),
+            "attn_core");
+      auto rope1 = [&](const Tensor& t) {  // [H, 1, 256] at `pos`
+        auto ang = at::full({1, 1}, static_cast<double>(pos), f32) * inv_freq.unsqueeze(0);
+        auto c = ang.cos();
+        auto sn = ang.sin();
+        auto xr = t.narrow(-1, 0, 64).to(at::kFloat);
+        auto x1 = xr.narrow(-1, 0, 32);
+        auto x2 = xr.narrow(-1, 32, 32);
+        auto r = at::cat({x1 * c - x2 * sn, x1 * sn + x2 * c}, -1).to(at::kBFloat16);
+        return at::cat({r, t.narrow(-1, 64, 192)}, -1);
+      };
+      auto qg = qkv.narrow(0, 0, 8192).view({1, 16, 512});
+      auto q = rope1(rms_w(qg.narrow(-1, 0, 256), qn, eps).transpose(0, 1));
+      auto gate = qg.narrow(-1, 256, 256).reshape({1, 4096});
+      auto k = rope1(rms_w(qkv.narrow(0, 8192, 512).view({1, 2, 256}), kn, eps).transpose(0, 1));
+      auto v = qkv.narrow(0, 8704, 512).view({1, 2, 256}).transpose(0, 1);
+      kc_ref.narrow(1, pos, 1).copy_(k);
+      vc_ref.narrow(1, pos, 1).copy_(v);
+      auto K = kc_ref.narrow(1, 0, pos + 1);
+      auto V = vc_ref.narrow(1, 0, pos + 1);
+      auto scores = at::bmm(q.reshape({2, 8, 256}), K.transpose(1, 2)).to(at::kFloat) * (1.0 / 16.0);
+      auto probs = at::softmax(scores, -1).to(at::kBFloat16);
+      auto att = at::bmm(probs, V).reshape({1, 4096});
+      check("attn_k_cache", kc, kc_ref, 1e-2);
+      check("attn_v_cache", vc, vc_ref, 1e-6);
+      check("attn_out", out, (att * at::sigmoid(gate)).reshape({-1}), 2e-2);
+    }
+    // the MoE block over three rows, then one row added into the streams
+    {
+      const int64_t R = 3;
+      auto router = rnd({256, 2048}, 0.05);
+      auto shg_w = rand_w(1, 2048);
+      auto wg = rand_w(256 * 512, 2048);
+      auto wu = rand_w(256 * 512, 2048);
+      auto wdn = rand_w(256 * 2048, 512);
+      auto sg = rand_w(512, 2048);
+      auto su = rand_w(512, 2048);
+      auto sd = rand_w(2048, 512);
+      auto x = rnd({R, 2048}, 1.0);
+      auto logits = at::empty({R, 256}, f32);
+      auto shg = at::empty({R}, bf);
+      auto ids = at::empty({R, 8}, bf.dtype(at::kInt));
+      auto probs = at::empty({R, 8}, f32);
+      auto act = at::empty({R, 9, 512}, bf);
+      auto out = at::empty({R, 2048}, bf);
+      auto run = [&](int64_t rows, const Tensor& xr, uint16_t* inject, uint16_t* hp, uint16_t* op) {
+        tk_ok(tk::moe_router(s, tk_ptr<uint16_t>(router), tk_qw(shg_w.t), tk_ptr<uint16_t>(xr),
+                             static_cast<int>(rows), tk_ptr<float>(logits), tk_ptr<uint16_t>(shg)),
+              "moe_router");
+        tk_ok(tk::moe_gate_up(s, tk_qw(wg.t), tk_qw(wu.t), tk_qw(sg.t), tk_qw(su.t), tk_ptr<float>(logits),
+                              tk_ptr<uint16_t>(xr), static_cast<int>(rows), tk_ptr<int32_t>(ids),
+                              tk_ptr<float>(probs), tk_ptr<uint16_t>(act)),
+              "moe_gate_up");
+        tk_ok(tk::moe_down(s, tk_qw(wdn.t), tk_qw(sd.t), tk_ptr<int32_t>(ids), tk_ptr<float>(probs),
+                           tk_ptr<uint16_t>(shg), tk_ptr<uint16_t>(act), static_cast<int>(rows), inject, hp, op),
+              "moe_down");
+      };
+      run(R, x, nullptr, nullptr, tk_ptr<uint16_t>(out));
+      auto rl = at::matmul(x.to(at::kFloat), router.to(at::kFloat).t());
+      auto top = rl.topk(8, -1);
+      auto rw = at::softmax(std::get<0>(top), -1);
+      auto rid = std::get<1>(top).cpu();
+      check("moe_router", logits, rl, 1e-4);
+      check("moe_ids", ids.to(at::kFloat), rid.to(at::kFloat), 1e-9);
+      check("moe_probs", probs, rw, 1e-4);
+      auto shared_of = [&](const Tensor& xr) {
+        auto a = at::silu(lin(xr, sg.dense(dev))) * lin(xr, su.dense(dev));
+        return at::sigmoid(lin(xr, shg_w.dense(dev))) * lin(a, sd.dense(dev));
+      };
+      std::vector<Tensor> rows;
+      for (int64_t r = 0; r < R; ++r) {
+        auto xr = x.narrow(0, r, 1);
+        auto acc = at::zeros({1, 2048}, f32);
+        for (int64_t j = 0; j < 8; ++j) {
+          const int64_t e = rid[r][j].item<int64_t>();
+          auto a = at::silu(lin(xr, wg.dense(dev, e * 512, 512))) * lin(xr, wu.dense(dev, e * 512, 512));
+          acc += lin(a, wdn.dense(dev, e * 2048, 2048)).to(at::kFloat) * rw[r][j];
+        }
+        rows.push_back(acc.to(at::kBFloat16) + shared_of(xr));
+      }
+      auto ref = at::cat(rows, 0);
+      check("moe_out", out, ref, 2e-2);
+      auto inj = rnd({4}, 0.3, 1.0);
+      auto h2 = h.clone();
+      run(1, x.narrow(0, 0, 1), tk_ptr<uint16_t>(inj), tk_ptr<uint16_t>(h2), nullptr);
+      check("moe_inject", h2, h + (ref.narrow(0, 0, 1).unsqueeze(1) * inj.view({1, 4, 1})).reshape({1, 8192}),
+            2e-2);
+    }
+    message = o.str();
+    if (!bad.empty()) {
+      throw std::runtime_error("fused kernels out of tolerance:" + bad + " (" + message + ")");
+    }
+#else
+    (void)device;
+    fail("this build has no fused kernels");
+#endif
   });
   if (status.code == kOk) {
     status.message = rust::String(message);

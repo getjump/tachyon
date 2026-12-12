@@ -102,12 +102,24 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_TORCH_MOE_GATHER` | `0` | `1` makes the eager `torch` decode pick the routed experts on the device instead of reading their ids back; the graph decode always does |
 | `TACHYON_TORCH_MTP` | unset | directory of the converted MTP head (`model.safetensors`, `MTP.json`) for the `torch` backend; loaded next to the checkpoint when set |
 | `TACHYON_TORCH_SPEC` | `0` | `1`..`6`: drafts per verify pass of the `torch` backend's greedy decode, drafted by the MTP head (needs `TACHYON_TORCH_MTP`); several tokens per pass, rounding-level differences from plain decode, sampled decode unchanged; pays off with `TACHYON_TORCH_GRAPH=1`, 2 or 3 is the useful range |
+| `TACHYON_TORCH_TK` | `0` | `1` runs the `torch` backend's single-token decode through its own fused CUDA/HIP kernels (about ten per layer) and the MoE block of every pass through them; implies `TACHYON_TORCH_GRAPH=1`. Needs a build that compiled them (below) and the Qwen4-35B-A3B geometry; the routed experts are then kept only in the kernels' layout. Rounding-level differences from the ATen decode (`docs/BACKENDS.md`) |
 | `TACHYON_TORCH_GDN_CHUNK` | `64` | chunk of the `torch` backend's GatedDeltaNet prefill; `0` runs the token recurrence |
 | `TACHYON_QSA` | `1` | sparse (picked-key) attention past the indexer budget, as in the reference; `0` turns it off. Needs Metal and the checkpoint's indexer weights |
 | `TACHYON_DENSE_LONG` | `0` | when QSA is off or unavailable, serve prompts past the indexer budget with dense attention: `1` unlimited, `N` up to N tokens, `0` refuse. Diverges from the reference above the budget |
 | `TACHYON_FUSED` | `1` | `0` runs every model op by op instead of on the fused Metal kernels and traced layers: the reference path for A/B and bug reports (Qwen4 decode and prefill, the expert cache's one-position steps, ZAYA). Always off without Metal |
 | `TACHYON_DEVICE_SAMPLING` | `1` | `0` moves plain sampling (no logprobs, no structured output) from the GPU to the host |
 | `TACHYON_ANE_PREFILL` | `0` | `1` splits prefill between the GPU and the Neural Engine (experimental; needs the Core ML models built by `tools/ane`) |
+
+Build-time variables of the `torch` backend's fused kernels (`src/tk` in
+`tachyon-torch`, compiled on Linux next to the graph build: nvcc from the CUDA
+toolkit, or hipcc from `ROCM_PATH` with `TACHYON_TORCH_HIP_GRAPH=1`):
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_TORCH_CUDA_ARCH` | `native` | nvcc `-arch` of the kernels: `sm_90`, `sm_120`, ...; `native` needs a GPU on the build machine |
+| `TACHYON_TORCH_HIP_ARCH` | `native` | hipcc `--offload-arch`: `gfx942`, `gfx1100`, ... |
+| `TACHYON_TORCH_TK_WARP` | `64` on ROCm | `32` for wave32 targets (RDNA) |
+| `TACHYON_TORCH_TK_BUILD` | `1` | `0` builds without the kernels |
 
 ## Concurrent requests
 

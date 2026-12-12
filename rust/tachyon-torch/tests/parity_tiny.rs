@@ -249,6 +249,21 @@ fn int4_pack_matches_dequantize() {
     }
 }
 
+/// The fused decode kernels against ATen (CUDA or ROCm builds that compiled
+/// them; skipped elsewhere).
+#[test]
+fn fused_kernels_match_aten() {
+    if !tachyon_torch::linked() || !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA device");
+        return;
+    }
+    match tachyon_torch::selftest_tk(Device::Cuda(0)) {
+        Ok(report) => eprintln!("fused kernels: {report}"),
+        Err(e) if e.to_string().contains("no fused kernels") => eprintln!("SKIP: {e}"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
 #[test]
 fn errors_are_reported_not_thrown() {
     if !tachyon_torch::linked() {

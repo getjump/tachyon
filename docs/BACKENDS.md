@@ -169,6 +169,16 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   cannot find `libamdhip64.so.N`, link that soname to the `libamdhip64.so`
   next to libtorch. Kernel launches cost more on AMD than on NVIDIA, so the
   graph matters more there.
+- `TACHYON_TORCH_TK=1` replaces the graph decode's ATen ops with the
+  backend's own kernels (`tachyon-torch/src/tk`, one source for nvcc and
+  hipcc): 4-bit matrix-vector products straight on the checkpoint's MLX
+  layout with the norm, conv, gate and residual steps fused into them, about
+  ten launches per layer instead of about a hundred and fifty. Prefill and
+  verify passes keep ATen except for the MoE block, which runs through the
+  same kernels (the routed experts are stored once, in their layout). The
+  kernels round where the ATen code holds a bf16 tensor, so the difference
+  from the ATen graph is the size of a reduction-order change. Built for the
+  Qwen4-35B-A3B geometry only; another one is refused at load.
 - `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
   instead of seven small ones: far fewer launches per token, rounding-level
   differences from the default (opt-in, like the graph).

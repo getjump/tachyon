@@ -27,4 +27,5 @@ engine = ["dep:tachyon-engine", "dep:tachyon-model"]
 mlx = ["engine", "tachyon-model/mlx"]
 
 [build-dependencies]
+cc = "1"
 cxx-build = "1"

@@ -84,5 +84,6 @@ Status spec_verify(
     SpecOut& out);
 
 Status selftest_int4(rust::Str device);
+Status selftest_tk(rust::Str device);
 
 } // namespace tachyon_torch

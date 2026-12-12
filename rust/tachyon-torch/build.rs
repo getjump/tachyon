@@ -95,6 +95,25 @@ fn main() {
             hip_graph = true;
         }
     }
+    // The fused decode kernels (src/tk) need the device compiler of the
+    // toolkit the graph build uses: nvcc for CUDA, hipcc for ROCm.
+    let tk = if !linux || std::env::var("TACHYON_TORCH_TK_BUILD").is_ok_and(|v| v == "0") {
+        None
+    } else if hip_graph {
+        tk_hipcc().map(Tk::Hip)
+    } else if !torch.hip {
+        cuda_runtime
+            .as_ref()
+            .and_then(|lib| lib.parent())
+            .and_then(tk_nvcc)
+            .map(Tk::Cuda)
+    } else {
+        None
+    };
+    if tk.is_some() {
+        build.include("src/tk");
+        build.define("TACHYON_TORCH_TK", Some("1"));
+    }
     let (c10_gpu, torch_gpu) = if torch.hip {
         ("c10_hip", "torch_hip")
     } else {
@@ -105,6 +124,13 @@ fn main() {
         Some(format!("\"lib{torch_gpu}.so\"").as_str()),
     );
     build.compile("tachyon_torch_bridge");
+    // After the bridge: its archive references the kernels, and a static
+    // library must follow the one that uses it on the link line.
+    match tk {
+        Some(Tk::Cuda(nvcc)) => build_tk_cuda(&nvcc),
+        Some(Tk::Hip(hipcc)) => build_tk_hip(&hipcc),
+        None => {}
+    }
 
     println!("cargo:rustc-link-search=native={}", lib.display());
     if hip_graph {
@@ -151,6 +177,91 @@ fn main() {
     if let Some(dir) = &cuda_runtime_dir {
         println!("cargo::metadata=cuda_libdir={}", dir.display());
     }
+}
+
+/// The device compiler of the fused decode kernels.
+enum Tk {
+    Cuda(PathBuf),
+    Hip(PathBuf),
+}
+
+fn tk_rerun() {
+    for f in ["src/tk/tk_kernels.cu", "src/tk/tk_port.h", "src/tk/tk.h"] {
+        println!("cargo:rerun-if-changed={f}");
+    }
+    for v in [
+        "TACHYON_TORCH_TK_BUILD",
+        "TACHYON_TORCH_CUDA_ARCH",
+        "TACHYON_TORCH_HIP_ARCH",
+        "TACHYON_TORCH_TK_WARP",
+    ] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
+}
+
+fn tk_nvcc(root: &Path) -> Option<PathBuf> {
+    tk_rerun();
+    let nvcc = root.join("bin/nvcc");
+    if nvcc.exists() {
+        Some(nvcc)
+    } else {
+        println!("cargo:warning=tachyon-torch: no {nvcc:?}, building without the fused kernels");
+        None
+    }
+}
+
+fn tk_hipcc() -> Option<PathBuf> {
+    tk_rerun();
+    let rocm = ["ROCM_PATH", "ROCM_HOME"]
+        .iter()
+        .find_map(|v| std::env::var_os(v))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+    let hipcc = rocm.join("bin/hipcc");
+    if hipcc.exists() {
+        Some(hipcc)
+    } else {
+        println!("cargo:warning=tachyon-torch: no {hipcc:?}, building without the fused kernels");
+        None
+    }
+}
+
+/// src/tk with nvcc for `TACHYON_TORCH_CUDA_ARCH` (`sm_120`, `sm_90`, ...;
+/// default `native`: the GPU of the build machine).
+fn build_tk_cuda(nvcc: &Path) {
+    let arch = std::env::var("TACHYON_TORCH_CUDA_ARCH").unwrap_or_else(|_| "native".into());
+    cc::Build::new()
+        .cuda(true)
+        // libcudart comes from the bridge's own link to the toolkit.
+        .cudart("none")
+        .compiler(nvcc)
+        .file("src/tk/tk_kernels.cu")
+        .flag("-O3")
+        .flag("-std=c++17")
+        .flag(format!("-arch={arch}"))
+        .warnings(false)
+        .compile("tachyon_tk");
+}
+
+/// src/tk with hipcc for `TACHYON_TORCH_HIP_ARCH` (`gfx942`, ...; default
+/// `native`). Wave32 targets (RDNA) also set `TACHYON_TORCH_TK_WARP=32`.
+fn build_tk_hip(hipcc: &Path) {
+    let arch = std::env::var("TACHYON_TORCH_HIP_ARCH").unwrap_or_else(|_| "native".into());
+    let mut b = cc::Build::new();
+    b.cpp(true)
+        .compiler(hipcc)
+        .file("src/tk/tk_kernels.cu")
+        .flag("-x")
+        .flag("hip")
+        .flag("-O3")
+        .flag("-std=c++17")
+        .flag(format!("--offload-arch={arch}"))
+        .define("__HIP_PLATFORM_AMD__", Some("1"))
+        .warnings(false);
+    if let Ok(w) = std::env::var("TACHYON_TORCH_TK_WARP") {
+        b.define("TK_WARP", Some(w.as_str()));
+    }
+    b.compile("tachyon_tk");
 }
 
 /// The CUDA toolkit (`include/cuda_runtime_api.h`, `lib64/libcudart`) that

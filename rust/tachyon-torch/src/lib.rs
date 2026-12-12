@@ -164,6 +164,23 @@ pub fn selftest_int4(device: Device) -> Result<String, Error> {
     }
 }
 
+/// Runs each fused decode kernel (`TACHYON_TORCH_TK`) against the ATen ops
+/// it replaces on random weights; returns the measured relative errors. Fails
+/// on a build without the kernels.
+pub fn selftest_tk(device: Device) -> Result<String, Error> {
+    #[cfg(tachyon_torch)]
+    {
+        let status = bridge::selftest_tk(&device.name());
+        let message = status.message.clone();
+        check(status).map(|()| message)
+    }
+    #[cfg(not(tachyon_torch))]
+    {
+        let _ = device;
+        Err(not_linked())
+    }
+}
+
 /// The machine-wide "one 32 GB checkpoint at a time" lock: a directory at
 /// `TACHYON_MODEL_LOCK` (default `/tmp/tachyon-qwen4.lock`), shared with the
 /// MLX lanes. `mkdir` is atomic, so whoever creates it holds it; dropping the

@@ -142,5 +142,9 @@ pub(crate) mod bridge {
         /// Int4 pack vs explicit dequantize on `device`; the message holds the
         /// max relative error.
         fn selftest_int4(device: &str) -> Status;
+
+        /// Each fused kernel against the ATen ops it replaces, on random
+        /// weights of the supported geometry; the message holds the errors.
+        fn selftest_tk(device: &str) -> Status;
     }
 }
