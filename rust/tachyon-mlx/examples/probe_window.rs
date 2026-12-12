@@ -124,7 +124,11 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn main() {
     let dir = std::env::var("MLX_KERNELS_DIR").unwrap_or_else(|_| {
-        concat!(env!("TACHYON_MLX_ROOT"), "/include/mlx/backend/metal/kernels").into()
+        concat!(
+            env!("TACHYON_MLX_ROOT"),
+            "/include/mlx/backend/metal/kernels"
+        )
+        .into()
     });
     let quantized = std::fs::read_to_string(format!("{dir}/quantized.h")).expect("quantized.h");
     let lines: Vec<&str> = quantized.lines().collect();

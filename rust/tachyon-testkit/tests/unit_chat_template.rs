@@ -365,7 +365,9 @@ fn reasoning_renders_as_data_inside_the_thinking_tags() {
     let rendered = qwen()
         .render(&[assistant_with_reasoning("step one", "final")], &[])
         .expect("render reasoning");
-    assert!(rendered.contains("<|im_start|>assistant\n\x3cthink\x3estep one</think>final<|im_end|>\n"));
+    assert!(
+        rendered.contains("<|im_start|>assistant\n\x3cthink\x3estep one</think>final<|im_end|>\n")
+    );
 }
 
 #[test]

@@ -11,19 +11,19 @@ use std::rc::Rc;
 use tachyon_core::{DType, Error};
 use tachyon_mlx::{FusedKernel, METAL_PREAMBLE, METAL_QUANTIZED, MathMode, MetalOutput, MlxArray};
 
+use super::{Verified, concat_rows, row_of, rows_ablation};
+use crate::qwen4::cache::{Cache, GdnState, IndexerCache, KvCache, LayerCache};
 use crate::qwen4::fused::{
     DOWN_ROWS, Fused, GATE_UP_ROWS, GdnProj, MOE_COLS, MOE_EXPERTS, MOE_TOP_K, ROUTE_ROWS, UP_COLS,
     bf16, biases, pack,
 };
-use crate::qwen4::layers::{GatedDeltaNet, GatedResidual, Moe};
-use super::{concat_rows, row_of, rows_ablation, Verified};
-use crate::qwen4::cache::{Cache, GdnState, IndexerCache, KvCache, LayerCache};
 use crate::qwen4::fused::{mixer_pair_supported, qmv_rows_supported};
 use crate::qwen4::layers::{Attention, DecoderLayer, HyperState, Mixer, inject_hyper};
+use crate::qwen4::layers::{GatedDeltaNet, GatedResidual, Moe};
 use crate::qwen4::model::Model;
 use crate::qwen4::ops::{reshape, tile_last};
-use crate::qwen4::weights::i32_array;
 use crate::qwen4::weights::QuantLinear;
+use crate::qwen4::weights::i32_array;
 
 type R<T> = Result<T, Error>;
 
@@ -62,16 +62,16 @@ thread_local! {
 /// Rows per chunk of `rows` positions: the fewest equal chunks of at most
 /// [`CHUNK`].
 fn chunk_of(rows: usize) -> usize {
-    let max = std::env::var("TQ_VCHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK);
+    let max = std::env::var("TQ_VCHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(CHUNK);
     rows.div_ceil(rows.div_ceil(max))
 }
 
 /// The kernels for `rows` positions, compiled on first use, with the shared
 /// one-position kernels.
-pub(crate) fn with_rows<T>(
-    rows: usize,
-    f: impl FnOnce(&Fused, &RowKernels) -> R<T>,
-) -> R<T> {
+pub(crate) fn with_rows<T>(rows: usize, f: impl FnOnce(&Fused, &RowKernels) -> R<T>) -> R<T> {
     if !(2..=MAX_ROWS).contains(&rows) {
         return Err(Error::InvalidConfig(format!(
             "the rows kernels cover 2 to {MAX_ROWS} rows, not {rows}"
@@ -91,12 +91,16 @@ pub(crate) fn with_rows<T>(
 impl RowKernels {
     fn new(rows: usize) -> R<Self> {
         let chunk = chunk_of(rows);
-        let memb: usize = std::env::var("TQ_VMEMB").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let memb: usize = std::env::var("TQ_VMEMB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
         let source = format!(
             "{METAL_PREAMBLE}\n{METAL_QUANTIZED}\n{FUSED_SOURCE}\n#define TQ_ROWS {rows}\n#define TQ_KC {chunk}\n#define TQ_MEMB {memb}\n{ROWS_SOURCE}"
         );
         let library = format!("tachyon_qwen4_verify_{rows}");
-        let kernel = |name: &str| tachyon_mlx::fused_kernel(&library, &source, name, MathMode::Safe);
+        let kernel =
+            |name: &str| tachyon_mlx::fused_kernel(&library, &source, name, MathMode::Safe);
         Ok(Self {
             rows,
             chunk,
@@ -148,7 +152,11 @@ impl RowKernels {
             &[weight, scales, biases, x],
             &[bf16(vec![1, self.rows, n])],
             &pack(&[int(k), int(n), int(self.rows)]),
-            [32 * self.rows.div_ceil(chunk) as u32, 2 * n.div_ceil(8) as u32, 1],
+            [
+                32 * self.rows.div_ceil(chunk) as u32,
+                2 * n.div_ceil(8) as u32,
+                1,
+            ],
             [32, 2, 1],
         )?;
         Ok(out.remove(0))
@@ -291,11 +299,7 @@ impl RowKernels {
                     dtype: DType::F32,
                 }],
                 &params,
-                [
-                    32 * (experts / ROUTE_ROWS) as u32,
-                    self.chunks(),
-                    1,
-                ],
+                [32 * (experts / ROUTE_ROWS) as u32, self.chunks(), 1],
                 [32, 1, 1],
             )?
             .remove(0);
@@ -415,12 +419,11 @@ impl RowKernels {
     }
 }
 
-
 /// Whether [`RowKernels::qmv`] reproduces `l.forward` row by row: MLX takes
 /// `qmv_fast` for one row when the input is a multiple of 512 and the output
 /// of 8.
 pub(crate) fn rows_qmv_supported(l: &QuantLinear) -> bool {
-    qmv_rows_supported(l) && l.weight.shape()[0] % 8 == 0
+    qmv_rows_supported(l) && l.weight.shape()[0].is_multiple_of(8)
 }
 
 /// `l.forward(x)` for `x` `[1, rows, in]`, each row with the one-row bits.
@@ -436,7 +439,8 @@ fn linear_rows(rk: &RowKernels, l: &QuantLinear, x: &MlxArray) -> R<MlxArray> {
 }
 
 #[cfg(test)]
-pub(crate) static ROWS_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static ROWS_PASSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 impl Model {
     /// Whether [`Self::verify_fused_rows`] covers this model: the fused decode
@@ -466,8 +470,9 @@ impl Model {
             hyper: tile_last(&h, 1, rows, self.cfg.hidden, self.cfg.hc)?,
             pending: None,
         };
-        let mut partial: Vec<Vec<LayerCache>> =
-            (1..rows).map(|_| Vec::with_capacity(self.layers.len())).collect();
+        let mut partial: Vec<Vec<LayerCache>> = (1..rows)
+            .map(|_| Vec::with_capacity(self.layers.len()))
+            .collect();
         let (logits, hidden) = with_rows(rows, |fused, rk| {
             for (index, layer) in self.layers.iter().enumerate() {
                 let (next, before) = layer.forward_verify(
@@ -487,7 +492,10 @@ impl Model {
                 Some((x, inject)) => fused.inject_norm(&self.mixer, &state.hyper, &x, &inject)?,
                 None => {
                     let normed = fused.norm(&self.mixer, &state.hyper)?;
-                    (std::mem::replace(&mut state.hyper, MlxArray::zeros(&[1], DType::BF16)?), normed)
+                    (
+                        std::mem::replace(&mut state.hyper, MlxArray::zeros(&[1], DType::BF16)?),
+                        normed,
+                    )
                 }
             };
             let mixed = rk.mix(&self.mixer, &normed)?.0;
@@ -528,8 +536,8 @@ impl Model {
                     && e.mode == "affine"
                     && e.scales.dtype() == "bfloat16"
                     && e.biases.as_ref().is_some_and(|b| b.dtype() == "bfloat16")
-                    && k % 512 == 0
-                    && n % 8 == 0;
+                    && k.is_multiple_of(512)
+                    && n.is_multiple_of(8);
                 if let (true, Some(b)) = (ok, e.biases.as_ref()) {
                     return rk.qmv_arrays(&e.weight, &e.scales, b, mixed);
                 }
@@ -753,7 +761,8 @@ impl Attention {
             .k_norm
             .forward(&reshape(&kp, &[1, rows, self.n_kv_heads, self.head_dim])?)?
             .transpose(&[0, 2, 1, 3])?;
-        let v = reshape(&vp, &[1, rows, self.n_kv_heads, self.head_dim])?.transpose(&[0, 2, 1, 3])?;
+        let v =
+            reshape(&vp, &[1, rows, self.n_kv_heads, self.head_dim])?.transpose(&[0, 2, 1, 3])?;
         let pos = offset as i32;
         let q = q.rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, pos)?;
         let k = k.rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, pos)?;
@@ -762,7 +771,8 @@ impl Attention {
         // from growing, as `forward_cached` does, by evaluating it with this
         // attention.
         let deps = kv.indexer.arrays();
-        let keys = if self.indexer.is_some() && !deps.is_empty() && sels.iter().all(Option::is_none) {
+        let keys = if self.indexer.is_some() && !deps.is_empty() && sels.iter().all(Option::is_none)
+        {
             tachyon_mlx::depends(&[&keys], &deps)?.remove(0)
         } else {
             keys
@@ -790,7 +800,11 @@ impl Attention {
         for (i, b) in before.iter_mut().enumerate() {
             b.kv = Some(KvCache::mark_at(
                 offset + i + 1,
-                index_before.get(i).map(IndexerCache::try_clone).transpose()?.unwrap_or_default(),
+                index_before
+                    .get(i)
+                    .map(IndexerCache::try_clone)
+                    .transpose()?
+                    .unwrap_or_default(),
             ));
         }
         drop((keys, values));
@@ -854,7 +868,11 @@ mod tests {
                 let got = with_rows(rows, |_, rk| rk.qmv(&l, &x)).unwrap();
                 for r in 0..rows {
                     let want = l.forward(&row(&x, r)).unwrap();
-                    assert_eq!(mismatches(&row(&got, r), &want), 0, "n {n} rows {rows} row {r}");
+                    assert_eq!(
+                        mismatches(&row(&got, r), &want),
+                        0,
+                        "n {n} rows {rows} row {r}"
+                    );
                 }
             }
         }
@@ -905,11 +923,7 @@ mod tests {
                             "mixed combine {combine} {rows}/{r}"
                         );
                         if combine {
-                            assert_eq!(
-                                mismatches(&row(&inject, r), &wi),
-                                0,
-                                "inject {rows}/{r}"
-                            );
+                            assert_eq!(mismatches(&row(&inject, r), &wi), 0, "inject {rows}/{r}");
                         }
                     }
                     Ok(())

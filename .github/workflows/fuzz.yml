@@ -1,0 +1,92 @@
+# Weekly fuzzing of everything that parses untrusted bytes: model-file headers
+# (GGUF, safetensors), tokenizer.json and config.json. Each target runs for a
+# fixed time from its checked-in corpus; a crash fails the run and its input is
+# kept as an artifact. Reproduce one locally with
+# `cargo fuzz run <target> <artifact>` in the crate's fuzz/ directory.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "41 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
+  MLX_VERSION: "0.32.5"
+
+jobs:
+  formats:
+    name: formats / ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [gguf_parse, safetensors_parse]
+    defaults:
+      run:
+        working-directory: rust/tachyon-formats/fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: nightly
+      - name: cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo fuzz run "$TARGET" -- -max_total_time="$SECONDS_PER_TARGET" -print_final_stats=1
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-formats-${{ matrix.target }}
+          path: rust/tachyon-formats/fuzz/artifacts/
+          if-no-files-found: ignore
+
+  testkit:
+    name: loader, tokenizer and config (macOS, links MLX)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: MLX into .venv
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check "mlx==$MLX_VERSION"
+          xcrun -sdk macosx metal --version \
+            || { xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal --version; }
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: nightly
+      - name: cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: fuzz
+        env:
+          FUZZ_SECONDS: ${{ env.SECONDS_PER_TARGET }}
+        run: rust/tachyon-testkit/fuzz/fuzz.sh
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-testkit
+          path: rust/tachyon-testkit/fuzz/artifacts/
+          if-no-files-found: ignore

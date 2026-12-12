@@ -54,7 +54,13 @@ follows `--ablation-default`.
   appears in a Chat Completions response is set by `--reasoning`.
 - **Tools.** Tool definitions are rendered into the chat template; tool-call
   markup in the model output comes back as OpenAI `tool_calls` or Anthropic
-  `tool_use` blocks. Tool results are ordinary messages.
+  `tool_use` blocks. Tool results are ordinary messages: `role: "tool"` on
+  Chat Completions, `tool_result` blocks (with `is_error`) on Messages.
+  Messages takes `tool_choice` `auto`, `any`, `tool` (forces that tool; the
+  thinking block is then skipped) and `none`, and
+  `disable_parallel_tool_use`; a streamed `tool_use` block carries its whole
+  input in one `input_json_delta`. Server tools (a `type` other than
+  `custom`) are ignored, and image blocks are refused with 400.
 - **Structured output.** `response_format` with a JSON Schema masks sampling
   so the output stays a valid prefix of a conforming document. Supported
   keywords: `type`, `properties`, `required`, `additionalProperties`,
@@ -65,7 +71,51 @@ follows `--ablation-default`.
   connection cancels it.
 
 The engine runs one generation at a time on its owner thread; concurrent
-requests wait for it.
+requests wait for it, at most `--max-queue` of them (64 by default).
+
+## Limits and errors
+
+| status | code | when |
+|---|---|---|
+| 400 | `invalid_max_tokens` | `max_tokens` (`max_output_tokens` on Responses) above `--max-tokens-limit` (131072 by default) |
+| 400 | `invalid_response_format` | a JSON Schema the structured-output mask cannot follow |
+| 403 | `host_not_allowed`, `origin_not_allowed` | the browser guard refused the request (below) |
+| 413 | `request_too_large` | a body larger than `--max-body-mb` (8 MiB by default) |
+| 429 | `engine_overloaded` | the queue is full; `Retry-After: 1` |
+| 503 | `model_unavailable` | the model is loading, or the engine died; `Retry-After: 1` |
+
+Each error uses the envelope of its protocol: OpenAI `{"error": {...}}`,
+Anthropic `{"type": "error", "error": {...}}` (`rate_limit_error` for 429,
+`overloaded_error` for 503), Ollama `{"error": "..."}`.
+A request cancelled while it waits in the queue never reaches the engine.
+
+If the engine thread panics, the server reports it on stderr, answers every
+waiting and later request with 503 `model_unavailable`, and `serve` exits
+with status 70, so a supervisor can restart it.
+
+### Browser guard
+
+Without `--api-token` the API has no authentication, so any web page the
+user opens could otherwise reach it through the browser. Every route checks
+two headers:
+
+- **`Origin`.** A request that carries one is served only when it is a
+  loopback page (`http://localhost:*`, `http://127.0.0.1:*`), a local app
+  scheme (`app:`, `tauri:`, `vscode-webview:`, `vscode-file:`, `file:`), the
+  server's own origin, or listed with `--allow-origin`. `Origin: null` is
+  refused. SDKs, `curl` and agents send no `Origin` and are not affected.
+- **`Host`** (DNS rebinding). Served: IP literals, `localhost` and
+  `*.localhost`, and names given with `--allow-host`. Every other name needs
+  listing, this computer's own included: others on the network can answer
+  lookups of it (DHCP, mDNS, LLMNR). A request that carries the
+  `--api-token` is served under any name, since a page cannot know the token
+  and browsers never attach it on their own. A reverse proxy that passes its
+  public name through needs that name in `--allow-host` or the token. The
+  desktop app's network share sends requests with a client token on under
+  the server's own address, and passes every other request's `Host` through
+  for this check.
+
+`*` in either list turns that check off.
 
 ## Clients and metrics
 

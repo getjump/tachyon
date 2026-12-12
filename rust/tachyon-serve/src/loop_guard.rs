@@ -503,7 +503,9 @@ mod tests {
         assert_eq!(got[0], (first, LoopAction::Escalate(e)));
         assert_eq!(got[1], (first + WINDOW as u32, LoopAction::Close));
         assert!(got[2..].iter().all(|a| a.1 == LoopAction::Close), "{got:?}");
-        let escalations = got.iter().filter(|a| matches!(a.1, LoopAction::Escalate(_)));
+        let escalations = got
+            .iter()
+            .filter(|a| matches!(a.1, LoopAction::Escalate(_)));
         assert_eq!(escalations.count(), 1);
     }
 
@@ -544,9 +546,8 @@ mod tests {
                 frequency_penalty: 0.0
             })
         );
-        let both = LoopGuardConfig::from_vars(get(
-            r#"{"presence_penalty":1,"frequency_penalty":0.5}"#,
-        ));
+        let both =
+            LoopGuardConfig::from_vars(get(r#"{"presence_penalty":1,"frequency_penalty":0.5}"#));
         assert_eq!(both.escalate.map(|e| e.frequency_penalty), Some(0.5));
         for bad in [
             "",

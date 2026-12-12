@@ -40,7 +40,58 @@ impl Bytes {
             len,
         }
     }
+
+    /// A copy in anonymous process memory. The OS drops a clean page of the
+    /// file mapping under memory pressure and reads it back on the next
+    /// touch; a copy stays (or goes to swap, as any process memory), so the
+    /// weights every step reads are not evicted for experts. Copies of a huge
+    /// page or more ask for transparent huge pages.
+    pub fn resident(&self) -> std::io::Result<Bytes> {
+        if self.len == 0 {
+            return Ok(self.clone());
+        }
+        advise(std::slice::from_ref(self), Access::WillNeed);
+        let mut copy = memmap2::MmapMut::map_anon(self.len)?;
+        #[cfg(target_os = "linux")]
+        if self.len >= HUGE_PAGE {
+            let _ = copy.advise(memmap2::Advice::HugePage);
+        }
+        copy.copy_from_slice(self.as_slice());
+        self.page_out();
+        Ok(Bytes {
+            map: Arc::new(copy.make_read_only()?),
+            start: 0,
+            len: self.len,
+        })
+    }
+
+    /// Drops the whole pages of this range from the page cache now. After a
+    /// copy the file pages are never read again, but the copy touched them,
+    /// so the kernel would keep them ahead of the experts read ahead later
+    /// (which it files as not yet used) and evict those first.
+    #[cfg(target_os = "linux")]
+    fn page_out(&self) {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let at = self.as_slice().as_ptr() as usize;
+        let (start, end) = (at.next_multiple_of(page), (at + self.len) / page * page);
+        if end > start {
+            // SAFETY: a whole-page range inside a live read-only mapping;
+            // MADV_PAGEOUT reclaims clean file pages and changes no contents
+            // (a later read faults them back in). Kernels before 5.4 refuse
+            // it, which leaves the pages to the usual reclaim.
+            unsafe {
+                libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_PAGEOUT);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn page_out(&self) {}
 }
+
+#[cfg(target_os = "linux")]
+const HUGE_PAGE: usize = 2 << 20;
 
 /// How mapped weights will be read: a hint to the OS, a no-op where it has
 /// none (non-Unix).
@@ -116,6 +167,14 @@ pub struct Floats {
 }
 
 impl Floats {
+    /// [`Bytes::resident`] of the values.
+    pub fn resident(&self) -> std::io::Result<Floats> {
+        Ok(Floats {
+            dtype: self.dtype,
+            bytes: self.bytes.resident()?,
+        })
+    }
+
     pub fn new(dtype: DType, bytes: Bytes) -> Result<Self, Error> {
         match dtype {
             DType::BF16 | DType::F16 | DType::F32 => Ok(Self { dtype, bytes }),

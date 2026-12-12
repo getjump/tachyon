@@ -21,7 +21,9 @@ pub const IDENTIFIER: &str = "me.getjump.tachyon";
 const LEGACY_IDENTIFIER: &str = "dev.tachyon.desktop";
 const FILE: &str = "control.json";
 
-pub const COMMANDS: &[&str] = &["status", "start", "stop", "restart", "clients", "bench", "agents", "quit"];
+pub const COMMANDS: &[&str] = &[
+    "status", "start", "stop", "restart", "clients", "bench", "agents", "quit",
+];
 
 const USAGE: &str = "usage: tachyon-desktop <command> [--json]
 
@@ -52,7 +54,11 @@ pub fn migrate_legacy_dirs() {
             && !new.exists()
             && let Err(e) = std::fs::rename(&old, &new)
         {
-            eprintln!("tachyon: could not move {} to {}: {e}", old.display(), new.display());
+            eprintln!(
+                "tachyon: could not move {} to {}: {e}",
+                old.display(),
+                new.display()
+            );
         }
     }
 }
@@ -62,7 +68,12 @@ pub fn serve(app: AppHandle) {
     let dir = app.state::<App>().data_dir.clone();
     let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
-        Err(e) => return app.state::<App>().server.log_line(format!("no control port: {e}")),
+        Err(e) => {
+            return app
+                .state::<App>()
+                .server
+                .log_line(format!("no control port: {e}"));
+        }
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let token = crate::config::random_token();
@@ -72,7 +83,9 @@ pub fn serve(app: AppHandle) {
     }
     let _ = listener.set_nonblocking(true);
     tauri::async_runtime::spawn(async move {
-        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
+        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+            return;
+        };
         while let Ok((sock, _)) = listener.accept().await {
             let (app, token) = (app.clone(), token.clone());
             tokio::spawn(async move {
@@ -96,15 +109,30 @@ async fn session(app: AppHandle, sock: tokio::net::TcpStream, token: &str) -> st
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
     let req: Value = serde_json::from_str(&line).unwrap_or_default();
     let given = req["token"].as_str().unwrap_or("");
-    let ok_token = given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    let ok_token = given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |a, (x, y)| a | (x ^ y))
+            == 0;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let reply = if ok_token {
         let cmd = req["cmd"].as_str().unwrap_or("").to_string();
-        let args: Vec<String> = req["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        let args: Vec<String> = req["args"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
         let step = tx.clone();
-        let run = tokio::spawn(async move { dispatch(&app, &cmd, &args, &move |t: &str| {
-            let _ = step.send(json!({ "step": t }).to_string());
-        }).await });
+        let run = tokio::spawn(async move {
+            dispatch(&app, &cmd, &args, &move |t: &str| {
+                let _ = step.send(json!({ "step": t }).to_string());
+            })
+            .await
+        });
         drop(tx);
         while let Some(s) = rx.recv().await {
             w.write_all(format!("{s}\n").as_bytes()).await?;
@@ -161,13 +189,23 @@ async fn wait_ready(app: &AppHandle) -> Result<Value, String> {
     loop {
         match state.server.phase() {
             Phase::Ready => return Ok(status(app)),
-            Phase::Failed | Phase::Stopped => return Err(format!("the server stopped: {}", state.server.view().detail)),
+            Phase::Failed | Phase::Stopped => {
+                return Err(format!(
+                    "the server stopped: {}",
+                    state.server.view().detail
+                ));
+            }
             _ => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
         }
     }
 }
 
-async fn dispatch(app: &AppHandle, cmd: &str, args: &[String], step: &(dyn Fn(&str) + Send + Sync)) -> Result<Value, String> {
+async fn dispatch(
+    app: &AppHandle,
+    cmd: &str,
+    args: &[String],
+    step: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value, String> {
     let state = app.state::<App>();
     match cmd {
         "status" => {
@@ -178,7 +216,10 @@ async fn dispatch(app: &AppHandle, cmd: &str, args: &[String], step: &(dyn Fn(&s
             let force = args.iter().any(|a| a == "--force");
             let out = app::start_server(&state, force)?;
             if !out.started {
-                return Err(format!("{} Run `start --force` to start anyway.", out.warnings.join(" ")));
+                return Err(format!(
+                    "{} Run `start --force` to start anyway.",
+                    out.warnings.join(" ")
+                ));
             }
             step("loading the model...");
             wait_ready(app).await
@@ -188,9 +229,11 @@ async fn dispatch(app: &AppHandle, cmd: &str, args: &[String], step: &(dyn Fn(&s
                 return Err("No server started by this app is running.".into());
             }
             let server = state.server.clone();
-            tauri::async_runtime::spawn_blocking(move || server.stop_and_wait(std::time::Duration::from_secs(20)))
-                .await
-                .map_err(|e| e.to_string())?;
+            tauri::async_runtime::spawn_blocking(move || {
+                server.stop_and_wait(std::time::Duration::from_secs(20))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             Ok(status(app))
         }
         "restart" => {
@@ -235,7 +278,11 @@ async fn dispatch(app: &AppHandle, cmd: &str, args: &[String], step: &(dyn Fn(&s
 }
 
 fn human(cmd: &str, args: &[String], v: &Value) -> String {
-    let gb = |x: &Value| x.as_f64().map(|b| format!("{:.1} GB", b / 1e9)).unwrap_or_else(|| "-".into());
+    let gb = |x: &Value| {
+        x.as_f64()
+            .map(|b| format!("{:.1} GB", b / 1e9))
+            .unwrap_or_else(|| "-".into())
+    };
     match (cmd, args.first().map(String::as_str)) {
         ("status" | "start" | "stop" | "restart", _) => {
             let mut out = format!(
@@ -244,7 +291,11 @@ fn human(cmd: &str, args: &[String], v: &Value) -> String {
                 v["model"].as_str().unwrap_or(""),
                 v["profile"].as_str().unwrap_or(""),
                 v["url"].as_str().unwrap_or(""),
-                if v["on_demand"] == true { "  (starts on the first request)" } else { "" },
+                if v["on_demand"] == true {
+                    "  (starts on the first request)"
+                } else {
+                    ""
+                },
             );
             if let Some(d) = v["detail"].as_str().filter(|d| !d.is_empty()) {
                 out.push_str(&format!("{d}\n"));
@@ -272,34 +323,65 @@ fn human(cmd: &str, args: &[String], v: &Value) -> String {
             out
         }
         ("clients", None) => {
-            let mut out = format!("{:<20} {:>9} {:>12} {:>7} {:>10}  {}\n", "client", "requests", "prompt", "cached", "first tok", "token");
+            let mut out = format!(
+                "{:<20} {:>9} {:>12} {:>7} {:>10}  {}\n",
+                "client", "requests", "prompt", "cached", "first tok", "token"
+            );
             for c in v.as_array().into_iter().flatten() {
                 let s = &c["stats"];
                 let prompt = s["prompt_tokens"].as_f64().unwrap_or(0.0);
-                let cached = if prompt > 0.0 { format!("{:.0}%", s["cached_tokens"].as_f64().unwrap_or(0.0) * 100.0 / prompt) } else { "-".into() };
+                let cached = if prompt > 0.0 {
+                    format!(
+                        "{:.0}%",
+                        s["cached_tokens"].as_f64().unwrap_or(0.0) * 100.0 / prompt
+                    )
+                } else {
+                    "-".into()
+                };
                 out.push_str(&format!(
                     "{:<20} {:>9} {:>12} {:>7} {:>10}  {}\n",
                     c["name"].as_str().unwrap_or(""),
                     s["requests"].as_f64().unwrap_or(0.0),
                     prompt,
                     cached,
-                    s["ttft_ms"].as_f64().map(|t| format!("{t:.0} ms")).unwrap_or_else(|| "-".into()),
+                    s["ttft_ms"]
+                        .as_f64()
+                        .map(|t| format!("{t:.0} ms"))
+                        .unwrap_or_else(|| "-".into()),
                     if c["token"].is_string() { "yes" } else { "" }
                 ));
             }
             out
         }
-        ("clients", Some("add")) => format!("{}\n{}\n", v["name"].as_str().unwrap_or(""), v["token"].as_str().unwrap_or("")),
+        ("clients", Some("add")) => format!(
+            "{}\n{}\n",
+            v["name"].as_str().unwrap_or(""),
+            v["token"].as_str().unwrap_or("")
+        ),
         ("agents", _) => {
             let mut out = String::new();
             for a in v["agents"].as_array().into_iter().flatten() {
                 let launch = crate::agents::Launch {
                     program: a["command"].as_str().unwrap_or("").to_string(),
-                    args: a["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(),
-                    env: a["env"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), x.as_str().unwrap_or("").to_string())).collect(),
+                    args: a["args"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect(),
+                    env: a["env"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, x)| (k.clone(), x.as_str().unwrap_or("").to_string()))
+                        .collect(),
                     unset: vec![],
                 };
-                out.push_str(&format!("{}\n  {}\n", a["name"].as_str().unwrap_or(""), crate::agents::command_line(&launch)));
+                out.push_str(&format!(
+                    "{}\n  {}\n",
+                    a["name"].as_str().unwrap_or(""),
+                    crate::agents::command_line(&launch)
+                ));
                 if let Some(l) = a["launcher"].as_str() {
                     out.push_str(&format!("  launcher: {l}\n"));
                 }
@@ -324,7 +406,10 @@ fn human(cmd: &str, args: &[String], v: &Value) -> String {
             }
             let a = &v["agent"];
             if a.is_object() {
-                out.push_str(&format!("agent trace, {} prompt tokens: first token cold {} ms, warm {}", a["tokens"], a["cold_ttft_ms"], a["warm_ttft_ms"]));
+                out.push_str(&format!(
+                    "agent trace, {} prompt tokens: first token cold {} ms, warm {}",
+                    a["tokens"], a["cold_ttft_ms"], a["warm_ttft_ms"]
+                ));
                 if let Some(r) = a["cached_ratio"].as_f64() {
                     out.push_str(&format!(" ms, {:.0}% cached", r * 100.0));
                 } else {
@@ -352,7 +437,10 @@ pub fn client(argv: &[String]) -> i32 {
         return 0;
     }
     let args = rest[1..].to_vec();
-    let Some(info) = data_dir().and_then(|d| std::fs::read(d.join(FILE)).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+    let Some(info) = data_dir()
+        .and_then(|d| std::fs::read(d.join(FILE)).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
         eprintln!("Tachyon is not running (no control.json).\n\n{USAGE}");
         return 2;
     };
@@ -368,7 +456,9 @@ pub fn client(argv: &[String]) -> i32 {
     }
     for line in std::io::BufReader::new(sock).lines() {
         let Ok(line) = line else { break };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if let Some(s) = v["step"].as_str() {
             if !json_out {
                 eprintln!("{s}");
@@ -377,7 +467,10 @@ pub fn client(argv: &[String]) -> i32 {
         }
         if v["ok"] == true {
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&v["result"]).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&v["result"]).unwrap_or_default()
+                );
             } else {
                 print!("{}", human(&cmd, &args, &v["result"]));
             }
@@ -396,8 +489,11 @@ mod tests {
 
     #[test]
     fn latency_is_absent_until_measured() {
-        let m: std::collections::BTreeMap<String, f64> =
-            [("tachyon_ttft_ms".to_string(), 0.0), ("tachyon_itl_ms".to_string(), 400.0)].into();
+        let m: std::collections::BTreeMap<String, f64> = [
+            ("tachyon_ttft_ms".to_string(), 0.0),
+            ("tachyon_itl_ms".to_string(), 400.0),
+        ]
+        .into();
         assert_eq!(measured(&m, "tachyon_ttft_ms"), None);
         assert_eq!(measured(&m, "tachyon_itl_ms"), Some(400.0));
         assert_eq!(measured(&m, "tachyon_prefix_hit_ratio"), None);
@@ -427,6 +523,9 @@ mod tests {
             "args": ["--mode", "acp", "--model", "tachyon/m"], "env": { "PI_CODING_AGENT_DIR": "/data/my omp" }, "launcher": "/data/acp/tachyon-omp" }],
             "missing": ["node is not on PATH."] });
         let out = human("agents", &[], &v);
-        assert_eq!(out, "omp (tachyon)\n  PI_CODING_AGENT_DIR='/data/my omp' /bin/omp --mode acp --model tachyon/m\n  launcher: /data/acp/tachyon-omp\nnot available: node is not on PATH.\n");
+        assert_eq!(
+            out,
+            "omp (tachyon)\n  PI_CODING_AGENT_DIR='/data/my omp' /bin/omp --mode acp --model tachyon/m\n  launcher: /data/acp/tachyon-omp\nnot available: node is not on PATH.\n"
+        );
     }
 }

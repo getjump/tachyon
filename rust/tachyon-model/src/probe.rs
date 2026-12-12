@@ -248,7 +248,7 @@ fn tap_slow(point: &'static str, x: &MlxArray) -> Result<(), Error> {
         values: last.iter().take(spec.values).copied().collect(),
         ..Record::default()
     };
-    if spec.streams > 1 && last_dim % spec.streams == 0 {
+    if spec.streams > 1 && last_dim.is_multiple_of(spec.streams) {
         let d = last_dim / spec.streams;
         record.stream_norms = last
             .chunks(d)
@@ -361,7 +361,7 @@ fn tiled(v: &[f32], d: usize) -> Result<Vec<f32>, Error> {
     if v.len() == d {
         return Ok(v.to_vec());
     }
-    if v.is_empty() || d % v.len() != 0 {
+    if v.is_empty() || !d.is_multiple_of(v.len()) {
         return Err(Error::InvalidConfig(format!(
             "vector of {} values does not fit a last axis of {d}",
             v.len()
@@ -393,7 +393,7 @@ fn apply(x: &MlxArray, kind: &EditKind) -> Result<MlxArray, Error> {
             // A direction shorter than the axis is removed from every chunk
             // separately: each hyper-connection stream loses it on its own.
             let k = direction.len();
-            if k == 0 || d % k != 0 {
+            if k == 0 || !d.is_multiple_of(k) {
                 return Err(Error::InvalidConfig(format!(
                     "direction of {k} values does not fit a last axis of {d}"
                 )));
@@ -405,7 +405,8 @@ fn apply(x: &MlxArray, kind: &EditKind) -> Result<MlxArray, Error> {
             let u: Vec<f32> = direction.iter().map(|v| v / norm).collect();
             let u = MlxArray::from_f32(&[k], &u)?;
             let shape = x.shape();
-            let mut chunked: Vec<i64> = shape[..shape.len() - 1].iter().map(|&v| v as i64).collect();
+            let mut chunked: Vec<i64> =
+                shape[..shape.len() - 1].iter().map(|&v| v as i64).collect();
             chunked.extend([(d / k) as i64, k as i64]);
             let original: Vec<i64> = shape.iter().map(|&v| v as i64).collect();
             let xf = x.astype(DType::F32)?.reshape(&chunked)?;

@@ -4,7 +4,7 @@
 //! does not propagate to dependents. Without this, `cargo test -p tachyon-serve`
 //! builds but aborts at startup with `Library not loaded: @rpath/libmlx.dylib`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
@@ -22,7 +22,7 @@ fn main() {
     }
 }
 
-fn default_mlx_root(manifest: &PathBuf) -> Option<PathBuf> {
+fn default_mlx_root(manifest: &Path) -> Option<PathBuf> {
     let repo = manifest.parent()?.parent()?;
     let site = repo.join(".venv/lib");
     let py = std::fs::read_dir(&site)

@@ -307,9 +307,7 @@ impl Introspect for ModelGraph {
                 if !(1..=experts).contains(&k) {
                     return Err(format!("moe_top_k must be within 1..={experts}"));
                 }
-                self.model_mut()
-                    .set_top_k(k)
-                    .map_err(|e| e.to_string())?;
+                self.model_mut().set_top_k(k).map_err(|e| e.to_string())?;
                 self.clear_prefix();
                 Ok(json!({"moe_top_k": k}))
             }

@@ -85,12 +85,22 @@ pub fn document(t: &Target, omp_dir: &Path, found: &Found) -> Value {
 /// on the arguments the host adds.
 pub fn launcher_script(entry: &Value) -> String {
     use crate::settings::shell_quote;
-    let mut s = String::from("#!/bin/sh\n# Written by `tachyon-desktop agents`; rewritten on every run.\n");
+    let mut s =
+        String::from("#!/bin/sh\n# Written by `tachyon-desktop agents`; rewritten on every run.\n");
     for (k, v) in entry["env"].as_object().into_iter().flatten() {
-        s.push_str(&format!("export {k}={}\n", shell_quote(v.as_str().unwrap_or(""))));
+        s.push_str(&format!(
+            "export {k}={}\n",
+            shell_quote(v.as_str().unwrap_or(""))
+        ));
     }
     let mut cmd = vec![shell_quote(entry["command"].as_str().unwrap_or(""))];
-    cmd.extend(entry["args"].as_array().into_iter().flatten().map(|a| shell_quote(a.as_str().unwrap_or(""))));
+    cmd.extend(
+        entry["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| shell_quote(a.as_str().unwrap_or(""))),
+    );
     s.push_str(&format!("exec {} \"$@\"\n", cmd.join(" ")));
     s
 }
@@ -105,7 +115,9 @@ pub fn write_launchers(dir: &Path, doc: &mut Value) -> std::io::Result<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let mut listed = Vec::new();
     for a in doc["agents"].as_array_mut().into_iter().flatten() {
-        let Some(id) = a["id"].as_str().map(String::from) else { continue };
+        let Some(id) = a["id"].as_str().map(String::from) else {
+            continue;
+        };
         let path = dir.join(&id);
         crate::config::write_private(&path, launcher_script(a).as_bytes())?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
@@ -142,15 +154,27 @@ mod tests {
     }
 
     fn found() -> Found {
-        Found { omp: None, claude_acp: None, tern_claude: None, node: None }
+        Found {
+            omp: None,
+            claude_acp: None,
+            tern_claude: None,
+            node: None,
+        }
     }
 
     #[test]
     fn entries_keep_the_documented_fields() {
-        let f = Found { omp: Some("/bin/omp".into()), claude_acp: Some("/bin/claude-agent-acp".into()), ..found() };
+        let f = Found {
+            omp: Some("/bin/omp".into()),
+            claude_acp: Some("/bin/claude-agent-acp".into()),
+            ..found()
+        };
         let doc = document(&target(), Path::new("/data/omp"), &f);
         assert_eq!(doc["version"], 1);
-        assert_eq!(doc["server"], json!({ "url": "http://127.0.0.1:9000/v1", "model": "qwen4-35b" }));
+        assert_eq!(
+            doc["server"],
+            json!({ "url": "http://127.0.0.1:9000/v1", "model": "qwen4-35b" })
+        );
         assert_eq!(doc["missing"], json!([]));
         let agents = doc["agents"].as_array().unwrap();
         assert_eq!(agents.len(), 2);
@@ -159,9 +183,15 @@ mod tests {
             keys.sort_unstable();
             assert_eq!(keys, ["args", "command", "env", "id", "name", "protocol"]);
             assert_eq!(a["protocol"], "acp");
-            assert!(a["env"].as_object().unwrap().values().all(Value::is_string), "{a}");
+            assert!(
+                a["env"].as_object().unwrap().values().all(Value::is_string),
+                "{a}"
+            );
         }
-        assert_eq!(agents[0]["args"], json!(["--mode", "acp", "--model", "tachyon/qwen4-35b"]));
+        assert_eq!(
+            agents[0]["args"],
+            json!(["--mode", "acp", "--model", "tachyon/qwen4-35b"])
+        );
         assert_eq!(agents[0]["env"]["PI_CODING_AGENT_DIR"], "/data/omp");
     }
 
@@ -174,7 +204,13 @@ mod tests {
             ..found()
         };
         let doc = document(&target(), Path::new("/data/omp"), &f);
-        let c = doc["agents"].as_array().unwrap().iter().find(|a| a["id"] == CLAUDE_ID).unwrap().clone();
+        let c = doc["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == CLAUDE_ID)
+            .unwrap()
+            .clone();
         assert_eq!(c["command"], "/bin/claude-agent-acp");
         assert_eq!(c["args"], json!([]));
         assert_eq!(c["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9000");
@@ -186,7 +222,11 @@ mod tests {
     #[test]
     fn launchers_set_the_environment_pass_arguments_and_go_away_when_unlisted() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("tachyon-acp-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "tachyon-acp-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let entry = json!({
             "id": OMP_ID, "name": "probe", "protocol": "acp", "command": "/bin/sh",
             "args": ["-c", "printf '%s|%s|%s' \"$PI_PROBE\" \"$EMPTY_PROBE\" \"$1\"", "sh"],
@@ -199,9 +239,16 @@ mod tests {
 
         let launcher = doc["agents"][0]["launcher"].as_str().unwrap().to_string();
         assert_eq!(Path::new(&launcher), dir.join(OMP_ID));
-        assert_eq!(std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert!(!dir.join(CLAUDE_ID).exists());
-        let out = std::process::Command::new(&launcher).arg("extra").env("EMPTY_PROBE", "from host").output().unwrap();
+        let out = std::process::Command::new(&launcher)
+            .arg("extra")
+            .env("EMPTY_PROBE", "from host")
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a b'c $HOME||extra");
         std::fs::remove_dir_all(&dir).ok();
@@ -209,13 +256,24 @@ mod tests {
 
     #[test]
     fn terns_adapter_runs_with_node_and_notes_explain_the_rest() {
-        let f = Found { tern_claude: Some("/tern/index.js".into()), node: Some("/bin/node".into()), ..found() };
+        let f = Found {
+            tern_claude: Some("/tern/index.js".into()),
+            node: Some("/bin/node".into()),
+            ..found()
+        };
         let doc = document(&target(), Path::new("/data/omp"), &f);
         assert_eq!(doc["agents"][0]["command"], "/bin/node");
         assert_eq!(doc["agents"][0]["args"], json!(["/tern/index.js"]));
         assert_eq!(doc["missing"], json!(["omp is not on PATH."]));
 
-        let doc = document(&target(), Path::new("/data/omp"), &Found { tern_claude: Some("/tern/index.js".into()), ..found() });
+        let doc = document(
+            &target(),
+            Path::new("/data/omp"),
+            &Found {
+                tern_claude: Some("/tern/index.js".into()),
+                ..found()
+            },
+        );
         assert_eq!(doc["agents"], json!([]));
         assert_eq!(doc["missing"].as_array().unwrap().len(), 2);
         assert!(doc["missing"][1].as_str().unwrap().contains("node"));

@@ -65,6 +65,7 @@ fn config(seed: u64) -> Qwen4Config {
 }
 
 /// The qmm-facing table data of every PLE site, in layer order.
+#[allow(clippy::type_complexity)]
 fn tables(cfg: &Qwen4Config) -> Vec<(usize, usize, Vec<usize>, Vec<usize>, Vec<i64>)> {
     cfg.ple
         .iter()

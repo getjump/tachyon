@@ -136,8 +136,9 @@ The decision has six parts.
   them, finish reasons, and metrics. Copying logits out is the only bulk
   movement, and only at the request boundary.
 - Backpressure is the channel bound: the scheduler cannot outrun the worker,
-  so KV admission and queueing stay in the control plane
-  (`rust/tachyon-engine/src/admission.rs`) and never block the worker.
+  so admission and queueing stay in the control plane (the server's bounded
+  request queue, `rust/tachyon-serve/src/engine.rs`) and never block the
+  worker.
 - Cancellation is a command handled at the next step boundary; KV blocks are
   freed in the same step.
 
@@ -180,8 +181,8 @@ worse than 2048.
 - **Operational.** One process per checkpoint; two 32 GB loads at once can
   push macOS into a compressor/watchdog panic. Tests that load
   the checkpoint are opt-in, serialised, and gated on `TACHYON_RUN_QWEN4=1`.
-- **Testing.** Model-free tests exercise the decision layers (commit, spec,
-  admission, cache) as pure functions; the owner-thread rule is checked by
+- **Testing.** Model-free tests exercise the decision layers (speculation
+  policy, sampling, prefix store, queue admission) as pure functions; the owner-thread rule is checked by
   compile-fail/`!Send` assertions in `tachyon-mlx`, not by runtime races.
 
 ## Evidence

@@ -3,18 +3,18 @@ name = "tachyon-engine"
 publish = false
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 tachyon-core.workspace = true
 tachyon-mlx = { workspace = true, optional = true }
 tachyon-model.workspace = true
-tachyon-kernels = { workspace = true, optional = true }
 libc = "0.2"
 
 [features]
 default = ["mlx"]
-mlx = ["dep:tachyon-mlx", "dep:tachyon-kernels", "tachyon-model/mlx"]
+mlx = ["dep:tachyon-mlx", "tachyon-model/mlx"]
 
 [dev-dependencies]
 serde_json = "1"

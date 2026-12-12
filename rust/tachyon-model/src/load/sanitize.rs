@@ -72,7 +72,7 @@ impl TensorView {
             )));
         }
         let n = self.shape[axis];
-        if n == 0 || n % 2 != 0 {
+        if n == 0 || !n.is_multiple_of(2) {
             return Err(LoadError::Layout(format!(
                 "fused axis {axis} length {n} is not even"
             )));
@@ -240,14 +240,14 @@ pub fn sanitize(store: &Store, opts: &SanitizeOptions) -> Result<WeightMap, Load
         source_tensors += 1;
 
         let view = single_segment(info, file);
-        if opts.merge_ngram_parts {
-            if let Some((prefix, part, suffix)) = parse_ngram(raw_name) {
-                groups
-                    .entry((prefix, suffix))
-                    .or_default()
-                    .push((part, view));
-                continue;
-            }
+        if opts.merge_ngram_parts
+            && let Some((prefix, part, suffix)) = parse_ngram(raw_name)
+        {
+            groups
+                .entry((prefix, suffix))
+                .or_default()
+                .push((part, view));
+            continue;
         }
 
         let name = if opts.map_language_prefix {
@@ -301,22 +301,22 @@ fn insert_view(
     view: TensorView,
     opts: &SanitizeOptions,
 ) -> Result<(), LoadError> {
-    if opts.split_gate_up {
-        if let Some((base, suffix)) = split_fused_suffix(&name) {
-            let axis = match view.shape.len() {
-                2 => 0,
-                3 => 1,
-                other => {
-                    return Err(LoadError::Layout(format!(
-                        "{name}: fused gate/up with {other} dims"
-                    )));
-                }
-            };
-            let (gate, up) = view.split_halves(axis)?;
-            insert(tensors, format!("{base}.gate_proj.{suffix}"), gate)?;
-            insert(tensors, format!("{base}.up_proj.{suffix}"), up)?;
-            return Ok(());
-        }
+    if opts.split_gate_up
+        && let Some((base, suffix)) = split_fused_suffix(&name)
+    {
+        let axis = match view.shape.len() {
+            2 => 0,
+            3 => 1,
+            other => {
+                return Err(LoadError::Layout(format!(
+                    "{name}: fused gate/up with {other} dims"
+                )));
+            }
+        };
+        let (gate, up) = view.split_halves(axis)?;
+        insert(tensors, format!("{base}.gate_proj.{suffix}"), gate)?;
+        insert(tensors, format!("{base}.up_proj.{suffix}"), up)?;
+        return Ok(());
     }
 
     if opts.fold_plus_one_norms && is_unit_offset_norm(&name) {

@@ -27,7 +27,10 @@ impl Running {
 
     /// New client tokens take effect at once, without a restart.
     pub fn set_access(&self, access: gate::Access) {
-        *self.listener.access.write().unwrap() = gate::Access { page: true, ..access };
+        *self.listener.access.write().unwrap() = gate::Access {
+            page: true,
+            ..access
+        };
     }
 
     pub fn stop(self) {
@@ -55,23 +58,62 @@ pub fn instance_name() -> String {
 /// responder publishing addresses for it is a name conflict, which macOS
 /// settles by renaming the computer.
 pub fn mdns_host(host: &str) -> String {
-    let label: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let label: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
     format!("tachyon-{}.local.", label.trim_matches('-'))
 }
 
 /// Binds the port and starts serving; `key` identifies the settings it runs
 /// with, so a change restarts it.
-pub fn start(key: String, port: u16, access: gate::Access, up: Arc<dyn gate::Upstream>, model: &str, announce: bool) -> Result<Running, String> {
-    let listener = gate::Listener::bind(&format!("0.0.0.0:{port}"), gate::Access { page: true, ..access }, up)?;
-    let mdns = announce.then(mdns_sd::ServiceDaemon::new).and_then(Result::ok).and_then(|d| {
-        let host = mdns_host(&host_name());
-        let props = [("v", "1"), ("path", "/v1"), ("model", model), ("auth", "bearer")];
-        let info = mdns_sd::ServiceInfo::new(SERVICE, &instance_name(), &host, "", port, &props[..]).ok()?.enable_addr_auto();
-        let name = info.get_fullname().to_string();
-        d.register(info).ok()?;
-        Some((d, name))
-    });
-    Ok(Running { key, port, listener, mdns })
+pub fn start(
+    key: String,
+    port: u16,
+    access: gate::Access,
+    up: Arc<dyn gate::Upstream>,
+    model: &str,
+    announce: bool,
+) -> Result<Running, String> {
+    let listener = gate::Listener::bind(
+        &format!("0.0.0.0:{port}"),
+        gate::Access {
+            page: true,
+            ..access
+        },
+        up,
+    )?;
+    let mdns = announce
+        .then(mdns_sd::ServiceDaemon::new)
+        .and_then(Result::ok)
+        .and_then(|d| {
+            let host = mdns_host(&host_name());
+            let props = [
+                ("v", "1"),
+                ("path", "/v1"),
+                ("model", model),
+                ("auth", "bearer"),
+            ];
+            let info =
+                mdns_sd::ServiceInfo::new(SERVICE, &instance_name(), &host, "", port, &props[..])
+                    .ok()?
+                    .enable_addr_auto();
+            let name = info.get_fullname().to_string();
+            d.register(info).ok()?;
+            Some((d, name))
+        });
+    Ok(Running {
+        key,
+        port,
+        listener,
+        mdns,
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,7 +135,14 @@ pub fn discover(wait: std::time::Duration, own: Option<&str>) -> Result<Vec<Foun
             let addrs = s.get_addresses_v4();
             // Loopback answers only reach this computer.
             let looped = addrs.iter().any(|a| a.is_loopback());
-            let Some(ip) = addrs.iter().find(|a| !a.is_loopback() && !a.is_link_local()).or(addrs.iter().next()).copied() else { continue };
+            let Some(ip) = addrs
+                .iter()
+                .find(|a| !a.is_loopback() && !a.is_link_local())
+                .or(addrs.iter().next())
+                .copied()
+            else {
+                continue;
+            };
             let path = s.get_property_val_str("path").unwrap_or("/v1");
             let url = format!("http://{ip}:{}{path}", s.port);
             let name = mdns_sd::instance_name_unescaped(&s.fullname);
@@ -102,7 +151,12 @@ pub fn discover(wait: std::time::Duration, own: Option<&str>) -> Result<Vec<Foun
                 f.own |= own;
                 continue;
             }
-            out.push(Found { own, model: s.get_property_val_str("model").unwrap_or("").to_string(), name, url });
+            out.push(Found {
+                own,
+                model: s.get_property_val_str("model").unwrap_or("").to_string(),
+                name,
+                url,
+            });
         }
     }
     let _ = d.shutdown();
@@ -142,7 +196,10 @@ mod tests {
 
     #[test]
     fn announces_its_own_host_name() {
-        assert_eq!(mdns_host("Pavels-MacBook-Pro"), "tachyon-pavels-macbook-pro.local.");
+        assert_eq!(
+            mdns_host("Studio-MacBook-Pro"),
+            "tachyon-studio-macbook-pro.local."
+        );
         assert_eq!(mdns_host("My Mac (2)"), "tachyon-my-mac--2.local.");
         assert_ne!(mdns_host("box"), "box.local.");
     }

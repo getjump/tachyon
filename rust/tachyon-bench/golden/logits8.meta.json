@@ -8,8 +8,8 @@
   "byte_order": "little",
   "order": "C",
   "count": 1986560,
-  "min": -14.9375,
-  "max": 9.125,
+  "min": -15.125,
+  "max": 9.1875,
   "prompt_ids": [
     248045,
     8678,
@@ -20,6 +20,6 @@
     369,
     716
   ],
-  "model": "~/.cache/qwen4-35b",
-  "mlx": "0.32.4"
+  "model": "/Users/getjump/.cache/qwen4-35b",
+  "mlx": "0.32.5"
 }

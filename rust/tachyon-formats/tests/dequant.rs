@@ -504,7 +504,7 @@ fn tensor_shape_validation() {
 
 #[test]
 fn tensor_decode_matches_raw_payload_decode() {
-    let mut rng = Rng::new(0x7e57_ed);
+    let mut rng = Rng::new(0x007e_57ed);
     let payload: Vec<u8> = (0..2 * Q4_K_BLOCK_BYTES).map(|_| rng.byte()).collect();
     let raw = dequantize_q4_k(&payload).unwrap();
     let shaped = dequantize_tensor(GgmlType::Q4K, &[2, 256], &payload).unwrap();
@@ -585,7 +585,7 @@ fn random_q4_k_blocks_round_trip() {
 
 #[test]
 fn random_q6_k_blocks_round_trip() {
-    let mut rng = Rng::new(0x4b51_6b);
+    let mut rng = Rng::new(0x004b_516b);
     for case in 0..256 {
         let d_bits = rng.finite_f16();
         let mut sc = [0i8; 16];

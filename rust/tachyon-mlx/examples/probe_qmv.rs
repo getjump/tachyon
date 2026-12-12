@@ -98,7 +98,11 @@ fn bf16(shape: &[usize], rng: &mut Rng, lo: f32, hi: f32) -> MlxArray {
 
 fn main() {
     let dir = std::env::var("MLX_KERNELS_DIR").unwrap_or_else(|_| {
-        concat!(env!("TACHYON_MLX_ROOT"), "/include/mlx/backend/metal/kernels").into()
+        concat!(
+            env!("TACHYON_MLX_ROOT"),
+            "/include/mlx/backend/metal/kernels"
+        )
+        .into()
     });
     let quantized = std::fs::read_to_string(format!("{dir}/quantized.h")).expect("quantized.h");
     let lines: Vec<&str> = quantized.lines().collect();

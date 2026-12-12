@@ -627,8 +627,9 @@ mod tests {
 
     #[test]
     fn formats_rfc3339() {
-        let t = UNIX_EPOCH + std::time::Duration::new(1_797_000_000, 5);
-        assert_eq!(rfc3339(t), "2026-12-11T14:40:00.000000005Z");
+        // 500 ns: Windows keeps SystemTime in 100 ns ticks.
+        let t = UNIX_EPOCH + std::time::Duration::new(1_797_000_000, 500);
+        assert_eq!(rfc3339(t), "2026-12-11T14:40:00.000000500Z");
         assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00.000000000Z");
         let leap = UNIX_EPOCH + std::time::Duration::from_secs(951_782_400);
         assert_eq!(&rfc3339(leap)[..10], "2000-02-29");

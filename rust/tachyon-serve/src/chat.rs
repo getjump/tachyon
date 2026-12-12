@@ -13,9 +13,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use tachyon_engine::worker::PrefixUse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tachyon_engine::worker::PrefixUse;
 
 use crate::backend::{
     BackendError, CancelOnDrop, CancelToken, Delta, FinishReason, GenerateRequest, Message, Role,
@@ -26,7 +26,8 @@ use crate::error::ApiError;
 use crate::output::{OutEvent, OutputParser, THINK_CLOSE, THINK_OPEN, TOOL_CLOSE};
 use crate::proxy;
 use crate::server::{
-    AppState, ReasoningOutput, check_model, default_max_tokens, parse_body, peek_model,
+    AppState, ReasoningOutput, check_max_tokens, check_model, default_max_tokens, parse_body,
+    peek_model,
 };
 use crate::sse;
 use crate::types::{ContentIn, RoleIn, StopSpec, stop_sequences, thinking_from_effort};
@@ -193,7 +194,11 @@ fn validate_chat(
 
     let n = req.n.unwrap_or(1);
     if n == 0 || n > MAX_N {
-        return Err(bad(format!("n must be between 1 and {MAX_N}"), "n", "invalid_n"));
+        return Err(bad(
+            format!("n must be between 1 and {MAX_N}"),
+            "n",
+            "invalid_n",
+        ));
     }
 
     let mut messages = Vec::with_capacity(req.messages.len());
@@ -213,20 +218,19 @@ fn validate_chat(
             "invalid_max_tokens",
         ));
     }
+    let max_tokens = check_max_tokens(state, max_tokens, "max_tokens")?;
 
-    let sampling = sampling(
-        &SamplingIn {
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            min_p: req.min_p,
-            presence_penalty: req.presence_penalty,
-            frequency_penalty: req.frequency_penalty,
-            repetition_penalty: req.repetition_penalty,
-            logit_bias: req.logit_bias.as_ref(),
-            seed: req.seed,
-        },
-    )?;
+    let sampling = sampling(&SamplingIn {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        top_k: req.top_k,
+        min_p: req.min_p,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        repetition_penalty: req.repetition_penalty,
+        logit_bias: req.logit_bias.as_ref(),
+        seed: req.seed,
+    })?;
     let logprobs = match (req.logprobs, req.top_logprobs) {
         (_, Some(k)) if k > 20 => {
             return Err(bad(
@@ -258,7 +262,7 @@ fn validate_chat(
     let response_format = match req.response_format.take() {
         None => None,
         Some(value) => {
-            ResponseFormat::from_wire(&value)
+            ResponseFormat::check_wire(&value)
                 .map_err(|e| bad(e, "response_format", "invalid_response_format"))?;
             Some(value)
         }
@@ -331,14 +335,18 @@ fn chat_message(i: usize, message: ChatMessageIn) -> Result<Message, ApiError> {
             ));
         }
         for (j, call) in calls.iter().enumerate() {
-            tool_calls.push(history_call(call, &format!("messages[{i}].tool_calls[{j}]"))?);
+            tool_calls.push(history_call(
+                call,
+                &format!("messages[{i}].tool_calls[{j}]"),
+            )?);
         }
     }
     let reasoning = message.reasoning_content.or(message.reasoning);
     // An assistant turn cut by max_tokens inside its reasoning has no answer
     // text: an agent sends it back with empty (or no) content and the
     // reasoning. The template renders it as a closed think block.
-    let thought = role == Role::Assistant && reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
+    let thought =
+        role == Role::Assistant && reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
     let content_optional = role == Role::Tool || !tool_calls.is_empty() || thought;
     if !content_optional {
         if !present {
@@ -409,7 +417,7 @@ fn history_call(call: &Value, param: &str) -> Result<ToolCall, ApiError> {
     })
 }
 
-fn chat_tools(raw: Vec<Value>) -> Result<Vec<ToolSpec>, ApiError> {
+pub(crate) fn chat_tools(raw: Vec<Value>) -> Result<Vec<ToolSpec>, ApiError> {
     let mut tools: Vec<ToolSpec> = Vec::with_capacity(raw.len());
     for (i, tool) in raw.iter().enumerate() {
         let param = format!("tools[{i}]");
@@ -701,10 +709,10 @@ async fn inner(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = peek_model(&body, state.config.max_body_bytes)? {
-        if let Some(upstream) = state.upstream_for(&model) {
-            return proxy::forward(upstream, &uri, &headers, body).await;
-        }
+    if let Some(model) = peek_model(&body, state.config.max_body_bytes)?
+        && let Some(upstream) = state.upstream_for(&model)
+    {
+        return proxy::forward(upstream, &uri, &headers, body).await;
     }
     if let Ok(path) = std::env::var("TACHYON_DUMP_REQUEST") {
         let _ = std::fs::write(path, &body);
@@ -737,11 +745,7 @@ async fn inner(
     let merged = futures_util::stream::select_all(streams).boxed();
     if validated.stream {
         return Ok(chat_sse(
-            StreamMeta {
-                id,
-                created,
-                model,
-            },
+            StreamMeta { id, created, model },
             choices,
             merged,
             validated.include_usage,
@@ -767,7 +771,10 @@ pub(crate) enum Out {
     Content(String),
     Reasoning(String),
     /// A complete tool call: the function name and its JSON arguments.
-    Tool { name: String, arguments: String },
+    Tool {
+        name: String,
+        arguments: String,
+    },
     Finish(FinishReason, Usage),
 }
 
@@ -785,13 +792,33 @@ pub(crate) fn single_choice(
     let mut validated = validate_chat(raw, state)?;
     validated.request.prefix_use = prefix_use;
     let id = state.ids.next("chatcmpl-");
-    let mut choice = ChoiceState::new(0, validated.parse_tools.clone(), call_seed(&id), placement);
-    if !validated.request.prefill.is_empty() {
-        let events = choice.parser.push(&validated.request.prefill);
+    run_single(
+        state,
+        validated.request,
+        validated.parse_tools,
+        placement,
+        call_seed(&id),
+    )
+}
+
+/// The output stream of one already validated request: [`single_choice`]
+/// without the chat wire format, for adapters that validate their own
+/// ([`crate::anthropic`]). `parse_tools` are the tools whose calls are parsed
+/// out of the text; `seed` numbers the call ids.
+pub(crate) fn run_single(
+    state: &AppState,
+    request: GenerateRequest,
+    parse_tools: Vec<ToolSpec>,
+    placement: ReasoningOutput,
+    seed: u64,
+) -> Result<(String, OutStream), ApiError> {
+    let mut choice = ChoiceState::new(0, parse_tools, seed, placement);
+    if !request.prefill.is_empty() {
+        let events = choice.parser.push(&request.prefill);
         choice.pending_events.extend(events);
     }
-    let model = validated.request.model.clone();
-    let merged = futures_util::stream::select_all(start_choices(state, &validated.request, 1)?).boxed();
+    let model = request.model.clone();
+    let merged = futures_util::stream::select_all(start_choices(state, &request, 1)?).boxed();
     struct Run {
         choice: ChoiceState,
         merged: Merged,
@@ -799,7 +826,13 @@ pub(crate) fn single_choice(
         calls: Vec<(String, String)>,
         ended: bool,
     }
-    let run = Run { choice, merged, queue: VecDeque::new(), calls: Vec::new(), ended: false };
+    let run = Run {
+        choice,
+        merged,
+        queue: VecDeque::new(),
+        calls: Vec::new(),
+        ended: false,
+    };
     let stream = futures_util::stream::unfold(run, |mut run| async move {
         loop {
             if let Some(out) = run.queue.pop_front() {
@@ -816,7 +849,8 @@ pub(crate) fn single_choice(
                 }
                 None => {
                     run.ended = true;
-                    let err = ApiError::server_error("engine stream ended without a terminal event");
+                    let err =
+                        ApiError::server_error("engine stream ended without a terminal event");
                     return Some((Err(err), run));
                 }
             };
@@ -845,7 +879,8 @@ pub(crate) fn single_choice(
     Ok((model, stream.boxed()))
 }
 
-pub(crate) type Merged = futures_util::stream::BoxStream<'static, (u32, Result<Delta, BackendError>)>;
+pub(crate) type Merged =
+    futures_util::stream::BoxStream<'static, (u32, Result<Delta, BackendError>)>;
 
 /// Start `n` generations of `request` (seeds offset per choice) sharing one
 /// cancel token, so a disconnect stops all of them.
@@ -898,7 +933,7 @@ async fn drain_choices(
     Ok(choices)
 }
 
-fn call_seed(id: &str) -> u64 {
+pub(crate) fn call_seed(id: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in id.bytes() {
         h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
@@ -1558,8 +1593,7 @@ mod split_tests {
     }
 
     fn tokenizer() -> Option<Tokenizer> {
-        let path = tachyon_model::default_checkpoint_dir()
-            .join("tokenizer.json");
+        let path = tachyon_model::default_checkpoint_dir().join("tokenizer.json");
         Tokenizer::from_file(path).ok()
     }
 
@@ -1630,6 +1664,7 @@ mod split_tests {
         chunk: usize,
         prompts: &[Vec<TMessage>],
     ) -> Vec<(usize, usize, usize)> {
+        #[allow(clippy::type_complexity)]
         let mut stored: Vec<(Vec<u32>, Vec<usize>, Vec<std::ops::Range<usize>>)> = Vec::new();
         let mut out = Vec::new();
         for msgs in prompts {
@@ -1833,7 +1868,10 @@ mod prefix_use_tests {
     fn the_explicit_header_beats_the_session_id() {
         let h = headers(&[("x-tachyon-prefix", "READ"), ("x-tachyon-session", "abc")]);
         assert_eq!(prefix_use(&h), PrefixUse::ReadOnly);
-        let h = headers(&[("x-tachyon-prefix", "main"), ("x-tachyon-session", "a:side:1")]);
+        let h = headers(&[
+            ("x-tachyon-prefix", "main"),
+            ("x-tachyon-session", "a:side:1"),
+        ]);
         assert_eq!(prefix_use(&h), PrefixUse::Main);
         let h = headers(&[("x-tachyon-prefix", "bogus")]);
         assert_eq!(prefix_use(&h), PrefixUse::Auto);

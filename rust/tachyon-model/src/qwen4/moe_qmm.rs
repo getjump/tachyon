@@ -449,7 +449,12 @@ impl Case {
     }
 }
 
-pub(super) fn mlx_gather(w: &QuantLinear, x: &MlxArray, idx: &MlxArray, sorted: bool) -> R<MlxArray> {
+pub(super) fn mlx_gather(
+    w: &QuantLinear,
+    x: &MlxArray,
+    idx: &MlxArray,
+    sorted: bool,
+) -> R<MlxArray> {
     tachyon_mlx::gather_qmm(
         x,
         &w.weight,
@@ -550,7 +555,9 @@ pub(crate) fn forward(l: &Quant, x: &MlxArray, g: &SortedGather) -> R<Option<Mlx
                     Ok(Some(y)) => return Ok(Some(y)),
                     Ok(None) => {}
                     Err(err) => {
-                        eprintln!("tachyon: TACHYON_MOE_SORTED kernel failed ({err}); using the short-tile gather");
+                        eprintln!(
+                            "tachyon: TACHYON_MOE_SORTED kernel failed ({err}); using the short-tile gather"
+                        );
                         super::moe_sorted::set_variant(None);
                     }
                 }
@@ -610,7 +617,7 @@ mod tests {
             let mut picked: Vec<u32> = Vec::with_capacity(top_k);
             while picked.len() < top_k {
                 let r = next(seed) as usize;
-                let id = if skew && r % 4 != 0 {
+                let id = if skew && !r.is_multiple_of(4) {
                     (r / 4) % 6
                 } else {
                     r % e

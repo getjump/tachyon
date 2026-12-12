@@ -54,8 +54,10 @@ fn reference() -> Reference {
     let rows = |file: &str| -> Vec<Vec<f32>> {
         let bytes = std::fs::read(dir.join(file)).unwrap();
         let floats: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         floats.chunks(vocab).map(<[f32]>::to_vec).collect()
     };

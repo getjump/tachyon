@@ -65,7 +65,10 @@ struct Kept {
 fn count(seen: &mut HashMap<String, Seen>, client: &str, now: u64) {
     if !seen.contains_key(client)
         && seen.len() >= MAX_SEEN
-        && let Some(old) = seen.iter().min_by_key(|(_, s)| s.last_used).map(|(k, _)| k.clone())
+        && let Some(old) = seen
+            .iter()
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(k, _)| k.clone())
     {
         seen.remove(&old);
     }
@@ -78,7 +81,9 @@ fn count(seen: &mut HashMap<String, Seen>, client: &str, now: u64) {
 fn keep(last: &mut Vec<Kept>, k: Kept) {
     last.retain(|o| o.client != k.client);
     last.push(k);
-    while last.len() > MAX_LAST || (last.len() > 1 && last.iter().map(|o| o.body.len()).sum::<usize>() > LAST_BYTES) {
+    while last.len() > MAX_LAST
+        || (last.len() > 1 && last.iter().map(|o| o.body.len()).sum::<usize>() > LAST_BYTES)
+    {
         last.remove(0);
     }
 }
@@ -86,7 +91,11 @@ fn keep(last: &mut Vec<Kept>, k: Kept) {
 /// The access list both proxies use: the named clients, and the share token
 /// of older versions as `shared`.
 pub fn access(cfg: &Config, open: bool) -> gate::Access {
-    let mut clients: Vec<(String, String)> = cfg.clients.iter().map(|c| (c.name.clone(), c.token.clone())).collect();
+    let mut clients: Vec<(String, String)> = cfg
+        .clients
+        .iter()
+        .map(|c| (c.name.clone(), c.token.clone()))
+        .collect();
     if !cfg.share_token.is_empty() {
         clients.push(("shared".into(), cfg.share_token.clone()));
     }
@@ -103,20 +112,37 @@ pub async fn ensure(app: &AppHandle, wake: bool) -> Result<String, String> {
         let v = state.server.view();
         match v.phase {
             // A server this app did not start: passed on as before.
-            Phase::Ready | Phase::External => return Ok(v.base_url.trim_start_matches("http://").to_string()),
+            Phase::Ready | Phase::External => {
+                return Ok(v.base_url.trim_start_matches("http://").to_string());
+            }
             Phase::Starting | Phase::Stopping => {}
             Phase::Stopped | Phase::Failed if woke => {
-                return Err(if v.detail.is_empty() { "the server stopped while starting".into() } else { v.detail });
+                return Err(if v.detail.is_empty() {
+                    "the server stopped while starting".into()
+                } else {
+                    v.detail
+                });
             }
-            Phase::Stopped | Phase::Failed if !wake => return Err("The tachyon server is not running.".into()),
+            Phase::Stopped | Phase::Failed if !wake => {
+                return Err("The tachyon server is not running.".into());
+            }
             Phase::Stopped | Phase::Failed => match app::start_server(&state, false) {
                 Ok(o) if o.started => {
                     woke = true;
-                    state.server.log_line("starting the server for a request".into());
+                    state
+                        .server
+                        .log_line("starting the server for a request".into());
                 }
-                Ok(o) => return Err(format!("The server was not started: {}", o.warnings.join(" "))),
+                Ok(o) => {
+                    return Err(format!(
+                        "The server was not started: {}",
+                        o.warnings.join(" ")
+                    ));
+                }
                 // Another request started it a moment earlier.
-                Err(_) if matches!(state.server.phase(), Phase::Starting | Phase::Ready) => woke = true,
+                Err(_) if matches!(state.server.phase(), Phase::Starting | Phase::Ready) => {
+                    woke = true
+                }
                 Err(e) => return Err(e),
             },
         }
@@ -152,9 +178,20 @@ impl gate::Upstream for Upstream {
     fn used(&self, client: &str, path: &str, body: Option<Vec<u8>>) {
         let state = self.app.state::<App>();
         state.touch();
-        count(&mut state.front.seen.lock().unwrap(), client, watch::unix_now());
+        count(
+            &mut state.front.seen.lock().unwrap(),
+            client,
+            watch::unix_now(),
+        );
         if let Some(body) = body {
-            keep(&mut state.front.last.lock().unwrap(), Kept { client: client.into(), path: path.into(), body });
+            keep(
+                &mut state.front.last.lock().unwrap(),
+                Kept {
+                    client: client.into(),
+                    path: path.into(),
+                    body,
+                },
+            );
         }
     }
 }
@@ -165,7 +202,8 @@ pub fn reconcile(app: &AppHandle) {
     let _ = state.front.handle.set(app.clone());
     let cfg = state.store.get();
     let addr = settings::addr(&cfg.profile());
-    let want = (cfg.on_demand && app::remote_base(&cfg.remote_url).is_empty()).then(|| addr.clone());
+    let want =
+        (cfg.on_demand && app::remote_base(&cfg.remote_url).is_empty()).then(|| addr.clone());
     let mut door = state.front.door.lock().unwrap();
     if let Some((at, l)) = door.as_ref()
         && Some(at) == want.as_ref()
@@ -182,7 +220,11 @@ pub fn reconcile(app: &AppHandle) {
     match gate::Listener::bind(&addr, access(&cfg, true), up) {
         Ok(l) => *door = Some((addr, l)),
         Err(e) => {
-            let hint = if state.server.owns_process() { " Restart the server to hand the address over." } else { "" };
+            let hint = if state.server.owns_process() {
+                " Restart the server to hand the address over."
+            } else {
+                ""
+            };
             *state.front.door_error.lock().unwrap() = Some(format!("{e}.{hint}"));
         }
     }
@@ -206,7 +248,16 @@ fn pins_dir(state: &App) -> PathBuf {
 
 /// A file name for a client name.
 fn pin_file(state: &App, client: &str) -> PathBuf {
-    let safe: String = client.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let safe: String = client
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     pins_dir(state).join(format!("{safe}.json"))
 }
 
@@ -246,14 +297,27 @@ pub fn warm_body(path: &str, body: &[u8]) -> Option<Vec<u8>> {
 pub async fn warm(app: AppHandle) {
     let state = app.state::<App>();
     let base = state.server.view().base_url;
-    let Ok(rd) = std::fs::read_dir(pins_dir(&state)) else { return };
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().expect("http client");
+    let Ok(rd) = std::fs::read_dir(pins_dir(&state)) else {
+        return;
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .expect("http client");
     let mut done = 0;
     for e in rd.flatten() {
-        let Ok(bytes) = std::fs::read(e.path()) else { continue };
-        let Ok(pin) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
-        let (Some(path), Some(body)) = (pin["path"].as_str(), pin["body"].as_str()) else { continue };
-        let Some(req) = warm_body(path, body.as_bytes()) else { continue };
+        let Ok(bytes) = std::fs::read(e.path()) else {
+            continue;
+        };
+        let Ok(pin) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let (Some(path), Some(body)) = (pin["path"].as_str(), pin["body"].as_str()) else {
+            continue;
+        };
+        let Some(req) = warm_body(path, body.as_bytes()) else {
+            continue;
+        };
         let sent = http
             .post(format!("{base}{path}"))
             .header("content-type", "application/json")
@@ -267,7 +331,9 @@ pub async fn warm(app: AppHandle) {
         }
     }
     if done > 0 {
-        state.server.log_line(format!("warmed {done} pinned prefix(es)"));
+        state
+            .server
+            .log_line(format!("warmed {done} pinned prefix(es)"));
     }
 }
 
@@ -296,14 +362,25 @@ pub fn list(state: &App) -> Vec<ClientView> {
     let stats = state.server.clients();
     let mut out: BTreeMap<String, ClientView> = BTreeMap::new();
     for c in &cfg.clients {
-        out.insert(c.name.clone(), ClientView { name: c.name.clone(), token: Some(c.token.clone()), created: Some(c.created), ..Default::default() });
+        out.insert(
+            c.name.clone(),
+            ClientView {
+                name: c.name.clone(),
+                token: Some(c.token.clone()),
+                created: Some(c.created),
+                ..Default::default()
+            },
+        );
     }
     let names: Vec<String> = seen.keys().chain(stats.keys()).cloned().collect();
     for name in names {
         if name == WARM_CLIENT {
             continue;
         }
-        out.entry(name.clone()).or_insert_with(|| ClientView { name, ..Default::default() });
+        out.entry(name.clone()).or_insert_with(|| ClientView {
+            name,
+            ..Default::default()
+        });
     }
     let mut v: Vec<ClientView> = out
         .into_values()
@@ -318,26 +395,44 @@ pub fn list(state: &App) -> Vec<ClientView> {
             c
         })
         .collect();
-    v.sort_by_key(|c| (c.token.is_none(), std::cmp::Reverse(c.last_used.unwrap_or(0))));
+    v.sort_by_key(|c| {
+        (
+            c.token.is_none(),
+            std::cmp::Reverse(c.last_used.unwrap_or(0)),
+        )
+    });
     v
 }
 
 pub fn add(state: &App, name: &str) -> Result<ClientToken, String> {
     let name = name.trim();
-    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+    {
         return Err("Name a client with up to 64 letters, digits and punctuation.".into());
     }
     let cfg = state.store.get();
-    if cfg.clients.iter().any(|c| c.name.eq_ignore_ascii_case(name)) || name.eq_ignore_ascii_case("shared") || name == WARM_CLIENT {
+    if cfg
+        .clients
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(name))
+        || name.eq_ignore_ascii_case("shared")
+        || name == WARM_CLIENT
+    {
         return Err(format!("There is already a client named {name}."));
     }
-    let c = ClientToken { name: name.into(), token: crate::config::random_token(), created: watch::unix_now() };
+    let c = ClientToken {
+        name: name.into(),
+        token: crate::config::random_token(),
+        created: watch::unix_now(),
+    };
     state.store.update(|cfg| cfg.clients.push(c.clone()))?;
     Ok(c)
 }
 
 pub fn remove(state: &App, name: &str) -> Result<(), String> {
-    state.store.update(|cfg| cfg.clients.retain(|c| c.name != name))?;
+    state
+        .store
+        .update(|cfg| cfg.clients.retain(|c| c.name != name))?;
     let _ = std::fs::remove_file(pin_file(state, name));
     Ok(())
 }
@@ -362,7 +457,8 @@ pub fn pin(state: &App, name: &str, on: bool) -> Result<(), String> {
         .ok_or_else(|| format!("No request from {name} yet: let it send one first."))?;
     let body = String::from_utf8(body).map_err(|_| "The request is not text.".to_string())?;
     std::fs::create_dir_all(pins_dir(state)).map_err(|e| e.to_string())?;
-    let json = serde_json::json!({ "client": name, "path": path, "body": body, "at": watch::unix_now() });
+    let json =
+        serde_json::json!({ "client": name, "path": path, "body": body, "at": watch::unix_now() });
     crate::config::write_private(&file, json.to_string().as_bytes()).map_err(|e| e.to_string())
 }
 
@@ -382,14 +478,21 @@ mod tests {
         assert_eq!(seen["c199"].requests, 2);
 
         let mut last = Vec::new();
-        let k = |c: &str, n: usize| Kept { client: c.into(), path: "/v1/chat/completions".into(), body: vec![b'x'; n] };
+        let k = |c: &str, n: usize| Kept {
+            client: c.into(),
+            path: "/v1/chat/completions".into(),
+            body: vec![b'x'; n],
+        };
         for i in 0..40 {
             keep(&mut last, k(&format!("c{i}"), 10));
         }
         assert_eq!(last.len(), MAX_LAST);
         assert_eq!(last[0].client, "c24");
         keep(&mut last, k("c30", 20));
-        assert_eq!((last.len(), last.last().unwrap().body.len()), (MAX_LAST, 20));
+        assert_eq!(
+            (last.len(), last.last().unwrap().body.len()),
+            (MAX_LAST, 20)
+        );
         for i in 0..5 {
             keep(&mut last, k(&format!("big{i}"), 8 * 1024 * 1024));
         }
@@ -400,11 +503,15 @@ mod tests {
     #[test]
     fn warm_body_asks_for_one_token() {
         let b = br#"{"model":"m","messages":[],"stream":true,"max_completion_tokens":900}"#;
-        let v: serde_json::Value = serde_json::from_slice(&warm_body("/v1/chat/completions", b).unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&warm_body("/v1/chat/completions", b).unwrap()).unwrap();
         assert_eq!(v["max_tokens"], 1);
         assert_eq!(v["stream"], false);
         assert!(v.get("max_completion_tokens").is_none());
-        let v: serde_json::Value = serde_json::from_slice(&warm_body("/api/chat", br#"{"model":"m","messages":[]}"#).unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(
+            &warm_body("/api/chat", br#"{"model":"m","messages":[]}"#).unwrap(),
+        )
+        .unwrap();
         assert_eq!(v["options"]["num_predict"], 1);
         assert!(warm_body("/v1/embeddings", b).is_none());
     }

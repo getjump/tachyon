@@ -7,7 +7,7 @@
 use crate::acp::{self, CLAUDE_ID, OMP_ID};
 use crate::agents::Target;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 const OURS: [&str; 2] = [OMP_ID, CLAUDE_ID];
@@ -15,7 +15,10 @@ const OURS: [&str; 2] = [OMP_ID, CLAUDE_ID];
 /// Tern's data folder: the one holding `settings.json`.
 pub fn dir() -> Option<PathBuf> {
     let base = dirs::config_dir()?;
-    ["Tern", "tern"].iter().map(|n| base.join(n)).find(|d| d.is_dir())
+    ["Tern", "tern"]
+        .iter()
+        .map(|n| base.join(n))
+        .find(|d| d.is_dir())
 }
 
 pub fn app_installed() -> bool {
@@ -29,7 +32,9 @@ pub fn claude_adapter(tern: &Path) -> Option<PathBuf> {
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("bin").and_then(Value::as_str).map(String::from))
-        .unwrap_or_else(|| "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js".into());
+        .unwrap_or_else(|| {
+            "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js".into()
+        });
     let p = root.join(bin);
     p.is_file().then_some(p)
 }
@@ -41,7 +46,12 @@ pub struct Tools {
 
 /// The custom agents for this server, and a note for each one that could not
 /// be made.
-pub fn entries(tern: &Path, t: &Target, omp_dir: &Path, tools: &Tools) -> (Vec<Value>, Vec<String>) {
+pub fn entries(
+    tern: &Path,
+    t: &Target,
+    omp_dir: &Path,
+    tools: &Tools,
+) -> (Vec<Value>, Vec<String>) {
     let mut out = Vec::new();
     let mut missing = Vec::new();
     match &tools.omp {
@@ -49,8 +59,12 @@ pub fn entries(tern: &Path, t: &Target, omp_dir: &Path, tools: &Tools) -> (Vec<V
         None => missing.push("omp is not on PATH.".to_string()),
     }
     match (claude_adapter(tern), &tools.node) {
-        (Some(adapter), Some(node)) => out.push(acp::claude(node, &[adapter.display().to_string()], t)),
-        (None, _) => missing.push("Install the Claude Code adapter on Tern's Agents page first.".to_string()),
+        (Some(adapter), Some(node)) => {
+            out.push(acp::claude(node, &[adapter.display().to_string()], t))
+        }
+        (None, _) => {
+            missing.push("Install the Claude Code adapter on Tern's Agents page first.".to_string())
+        }
         (_, None) => missing.push("node is not on PATH.".to_string()),
     }
     (out, missing)
@@ -59,18 +73,24 @@ pub fn entries(tern: &Path, t: &Target, omp_dir: &Path, tools: &Tools) -> (Vec<V
 fn read(path: &Path) -> Result<Value, String> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(json!({})),
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", path.display())),
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not valid JSON: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }
 
 fn custom(v: &Value) -> Vec<Value> {
-    v.pointer("/agents/custom").and_then(Value::as_array).cloned().unwrap_or_default()
+    v.pointer("/agents/custom")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn is_ours(a: &Value) -> bool {
-    a.get("id").and_then(Value::as_str).is_some_and(|id| OURS.contains(&id))
+    a.get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| OURS.contains(&id))
 }
 
 #[derive(Serialize)]
@@ -86,21 +106,37 @@ pub struct State {
 
 pub fn state(tern: Option<&Path>, want: &[Value], missing: Vec<String>) -> State {
     let Some(tern) = tern else {
-        return State { found: app_installed(), added: vec![], stale: false, missing, error: None };
+        return State {
+            found: app_installed(),
+            added: vec![],
+            stale: false,
+            missing,
+            error: None,
+        };
     };
     match read(&tern.join("settings.json")) {
         Ok(v) => {
             let have: Vec<Value> = custom(&v).into_iter().filter(is_ours).collect();
-            let stale = !have.is_empty() && (have.len() != want.len() || have.iter().any(|h| !want.contains(h)));
+            let stale = !have.is_empty()
+                && (have.len() != want.len() || have.iter().any(|h| !want.contains(h)));
             State {
                 found: true,
-                added: have.iter().filter_map(|a| a.get("name").and_then(Value::as_str).map(String::from)).collect(),
+                added: have
+                    .iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str).map(String::from))
+                    .collect(),
                 stale,
                 missing,
                 error: None,
             }
         }
-        Err(e) => State { found: true, added: vec![], stale: false, missing, error: Some(e) },
+        Err(e) => State {
+            found: true,
+            added: vec![],
+            stale: false,
+            missing,
+            error: Some(e),
+        },
     }
 }
 
@@ -116,18 +152,25 @@ pub fn apply(tern: &Path, want: &[Value]) -> Result<(), String> {
     let mut list: Vec<Value> = custom(&v).into_iter().filter(|a| !is_ours(a)).collect();
     list.extend(want.iter().cloned());
     let root = v.as_object_mut().unwrap();
-    let agents = root.entry("agents").or_insert_with(|| Value::Object(Map::new()));
+    let agents = root
+        .entry("agents")
+        .or_insert_with(|| Value::Object(Map::new()));
     if !agents.is_object() {
         return Err("Tern's `agents` setting is not an object.".into());
     }
-    agents.as_object_mut().unwrap().insert("custom".into(), Value::Array(list));
+    agents
+        .as_object_mut()
+        .unwrap()
+        .insert("custom".into(), Value::Array(list));
     let backup = tern.join("settings.json.before-tachyon");
     if path.exists() && !backup.exists() {
-        std::fs::copy(&path, &backup).map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
+        std::fs::copy(&path, &backup)
+            .map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
     }
     let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
     let tmp = tern.join(".settings.json.tachyon-tmp");
-    crate::config::replace_owner_only(&path, &tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::config::replace_owner_only(&path, &tmp, text.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -146,18 +189,29 @@ mod tests {
     }
 
     fn fixture() -> (PathBuf, Vec<Value>) {
-        let dir = std::env::temp_dir().join(format!("tachyon-tern-{}-{}", std::process::id(), rand_suffix()));
-        let adapter = dir.join("agents/claude/node_modules/@agentclientprotocol/claude-agent-acp/dist");
+        let dir = std::env::temp_dir().join(format!(
+            "tachyon-tern-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let adapter =
+            dir.join("agents/claude/node_modules/@agentclientprotocol/claude-agent-acp/dist");
         std::fs::create_dir_all(&adapter).unwrap();
         std::fs::write(adapter.join("index.js"), "").unwrap();
-        let tools = Tools { omp: Some("/bin/omp".into()), node: Some("/bin/node".into()) };
+        let tools = Tools {
+            omp: Some("/bin/omp".into()),
+            node: Some("/bin/node".into()),
+        };
         let (want, missing) = entries(&dir, &target(), Path::new("/data/omp"), &tools);
         assert!(missing.is_empty(), "{missing:?}");
         (dir, want)
     }
 
     fn rand_suffix() -> u128 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     }
 
     #[test]
@@ -167,13 +221,20 @@ mod tests {
             "theme": "Dark",
             "agents": { "auto_acp": true, "custom": [{ "id": "mine", "name": "Mine", "command": "/x", "args": [], "env": {} }] }
         });
-        std::fs::write(dir.join("settings.json"), serde_json::to_string(&original).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&original).unwrap(),
+        )
+        .unwrap();
 
         apply(&dir, &want).unwrap();
         let v = read(&dir.join("settings.json")).unwrap();
         assert_eq!(v["theme"], "Dark");
         assert_eq!(v["agents"]["auto_acp"], true);
-        let ids: Vec<_> = custom(&v).iter().map(|a| a["id"].as_str().unwrap().to_string()).collect();
+        let ids: Vec<_> = custom(&v)
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_string())
+            .collect();
         assert_eq!(ids, ["mine", OMP_ID, CLAUDE_ID]);
         assert!(dir.join("settings.json.before-tachyon").exists());
         let s = state(Some(&dir), &want, vec![]);
@@ -183,8 +244,19 @@ mod tests {
         apply(&dir, &want).unwrap();
         assert_eq!(custom(&read(&dir.join("settings.json")).unwrap()).len(), 3);
 
-        let moved = entries(&dir, &Target { base: "http://127.0.0.1:9100".into(), ..target() }, Path::new("/data/omp"),
-            &Tools { omp: Some("/bin/omp".into()), node: Some("/bin/node".into()) }).0;
+        let moved = entries(
+            &dir,
+            &Target {
+                base: "http://127.0.0.1:9100".into(),
+                ..target()
+            },
+            Path::new("/data/omp"),
+            &Tools {
+                omp: Some("/bin/omp".into()),
+                node: Some("/bin/node".into()),
+            },
+        )
+        .0;
         assert!(state(Some(&dir), &moved, vec![]).stale);
 
         apply(&dir, &[]).unwrap();
@@ -212,7 +284,10 @@ mod tests {
         let (dir, want) = fixture();
         std::fs::write(dir.join("settings.json"), "{ not json").unwrap();
         assert!(apply(&dir, &want).is_err());
-        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), "{ not json");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json")).unwrap(),
+            "{ not json"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

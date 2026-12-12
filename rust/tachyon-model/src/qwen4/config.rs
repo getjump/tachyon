@@ -297,12 +297,12 @@ fn is_prime(v: usize) -> bool {
     if v < 2 {
         return false;
     }
-    if v % 2 == 0 {
+    if v.is_multiple_of(2) {
         return v == 2;
     }
     let mut d = 3;
     while d * d <= v {
-        if v % d == 0 {
+        if v.is_multiple_of(d) {
             return false;
         }
         d += 2;

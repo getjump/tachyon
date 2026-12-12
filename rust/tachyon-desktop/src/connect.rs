@@ -22,11 +22,23 @@ const PARKED: &str = " # parked by tachyon";
 pub fn file(id: &str, home: &Path) -> Option<PathBuf> {
     match id {
         "claude" => Some(home.join(".claude/settings.json")),
-        "codex" => Some(std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex")).join("config.toml")),
+        "codex" => Some(
+            std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".codex"))
+                .join("config.toml"),
+        ),
         "opencode" => {
-            let dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("opencode");
+            let dir = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("opencode");
             let jsonc = dir.join("opencode.jsonc");
-            Some(if jsonc.exists() && !dir.join("opencode.json").exists() { jsonc } else { dir.join("opencode.json") })
+            Some(if jsonc.exists() && !dir.join("opencode.json").exists() {
+                jsonc
+            } else {
+                dir.join("opencode.json")
+            })
         }
         _ => None,
     }
@@ -50,7 +62,8 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tachyon-tmp");
     let tmp = PathBuf::from(tmp);
-    crate::config::replace_owner_only(path, &tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::config::replace_owner_only(path, &tmp, text.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -79,10 +92,19 @@ fn slot<'a>(root: &'a mut Value, path: &str) -> Option<(&'a mut Map<String, Valu
 /// The JSON values an agent gets, by path.
 fn json_values(id: &str, t: &Target) -> Vec<(String, Value)> {
     match id {
-        "claude" => agents::claude_env(t).into_iter().map(|(k, v)| (format!("/env/{k}"), v)).collect(),
+        "claude" => agents::claude_env(t)
+            .into_iter()
+            .map(|(k, v)| (format!("/env/{k}"), v))
+            .collect(),
         "opencode" => {
             let c = agents::opencode_config(t);
-            let mut v = vec![("/provider/tachyon".to_string(), c["provider"]["tachyon"].clone()), ("/model".into(), c["model"].clone())];
+            let mut v = vec![
+                (
+                    "/provider/tachyon".to_string(),
+                    c["provider"]["tachyon"].clone(),
+                ),
+                ("/model".into(), c["model"].clone()),
+            ];
             if let Some(m) = c.pointer("/mcp/tachyon") {
                 v.push(("/mcp/tachyon".into(), m.clone()));
             }
@@ -93,11 +115,21 @@ fn json_values(id: &str, t: &Target) -> Vec<(String, Value)> {
 }
 
 fn codex_top(t: &Target) -> String {
-    format!("{BEGIN}\nmodel_provider = \"tachyon\"\nmodel = \"{}\"\n{END}\n", t.model_id)
+    format!(
+        "{BEGIN}\nmodel_provider = \"tachyon\"\nmodel = \"{}\"\n{END}\n",
+        t.model_id
+    )
 }
 
 fn codex_table(t: &Target) -> String {
-    let auth = if t.key == "local" { String::new() } else { format!("http_headers = {{ \"Authorization\" = \"Bearer {}\" }}\n", t.key) };
+    let auth = if t.key == "local" {
+        String::new()
+    } else {
+        format!(
+            "http_headers = {{ \"Authorization\" = \"Bearer {}\" }}\n",
+            t.key
+        )
+    };
     format!(
         "{BEGIN}\n[model_providers.tachyon]\nname = \"tachyon\"\nbase_url = \"{}/v1\"\nwire_api = \"responses\"\n{auth}{END}\n",
         t.base
@@ -139,8 +171,14 @@ fn top_key(line: &str) -> Option<&str> {
 
 pub fn codex_apply(text: &str, t: &Target) -> Result<String, String> {
     let clean = codex_strip(text);
-    if clean.lines().any(|l| l.trim() == "[model_providers.tachyon]") {
-        return Err("config.toml already defines [model_providers.tachyon]. Remove it or edit it by hand.".into());
+    if clean
+        .lines()
+        .any(|l| l.trim() == "[model_providers.tachyon]")
+    {
+        return Err(
+            "config.toml already defines [model_providers.tachyon]. Remove it or edit it by hand."
+                .into(),
+        );
     }
     let mut out = codex_top(t);
     let mut top = true;
@@ -163,7 +201,8 @@ pub fn codex_apply(text: &str, t: &Target) -> Result<String, String> {
 }
 
 fn codex_connected(text: &str, t: &Target) -> Option<bool> {
-    text.contains(BEGIN).then(|| text.contains(&codex_top(t)) && text.contains(&codex_table(t)))
+    text.contains(BEGIN)
+        .then(|| text.contains(&codex_top(t)) && text.contains(&codex_table(t)))
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -179,7 +218,13 @@ pub struct Status {
 
 pub fn status(id: &'static str, home: &Path, t: &Target, record: Option<&Value>) -> Status {
     let path = file(id, home).unwrap_or_default();
-    let mut s = Status { id, file: path.display().to_string(), connected: false, stale: false, blocked: None };
+    let mut s = Status {
+        id,
+        file: path.display().to_string(),
+        connected: false,
+        stale: false,
+        blocked: None,
+    };
     if id == "codex" {
         match std::fs::read_to_string(&path) {
             Ok(text) => {
@@ -197,7 +242,9 @@ pub fn status(id: &'static str, home: &Path, t: &Target, record: Option<&Value>)
         Ok(v) => {
             if record.is_some() {
                 s.connected = true;
-                s.stale = json_values(id, t).iter().any(|(p, want)| v.pointer(p) != Some(want));
+                s.stale = json_values(id, t)
+                    .iter()
+                    .any(|(p, want)| v.pointer(p) != Some(want));
             }
         }
         Err(e) => s.blocked = Some(e),
@@ -217,9 +264,12 @@ pub fn connect(id: &str, home: &Path, t: &Target, record: Option<&Value>) -> Res
     if !v.is_object() {
         return Err(format!("{} is not a JSON object.", path.display()));
     }
-    let mut prev: Map<String, Value> = record.and_then(|r| r["prev"].as_object().cloned()).unwrap_or_default();
+    let mut prev: Map<String, Value> = record
+        .and_then(|r| r["prev"].as_object().cloned())
+        .unwrap_or_default();
     for (p, want) in json_values(id, t) {
-        let (obj, key) = slot(&mut v, &p).ok_or_else(|| format!("{} has an unexpected shape at {p}.", path.display()))?;
+        let (obj, key) = slot(&mut v, &p)
+            .ok_or_else(|| format!("{} has an unexpected shape at {p}.", path.display()))?;
         let old = obj.insert(key, want);
         prev.entry(p).or_insert(old.unwrap_or(Value::Null));
     }
@@ -231,11 +281,15 @@ pub fn connect(id: &str, home: &Path, t: &Target, record: Option<&Value>) -> Res
 pub fn disconnect(id: &str, home: &Path, record: Option<&Value>) -> Result<(), String> {
     let path = file(id, home).ok_or("unknown agent")?;
     if id == "codex" {
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         return write(&path, &codex_strip(&text));
     }
     let mut v = read_json(&path)?;
-    let prev = record.and_then(|r| r["prev"].as_object()).cloned().unwrap_or_default();
+    let prev = record
+        .and_then(|r| r["prev"].as_object())
+        .cloned()
+        .unwrap_or_default();
     for (p, old) in prev {
         if let Some((obj, key)) = slot(&mut v, &p) {
             if old.is_null() {
@@ -246,7 +300,10 @@ pub fn disconnect(id: &str, home: &Path, record: Option<&Value>) -> Result<(), S
         }
     }
     for parent in ["/env", "/provider", "/mcp"] {
-        if v.pointer(parent).and_then(Value::as_object).is_some_and(Map::is_empty) {
+        if v.pointer(parent)
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
             v.as_object_mut().map(|o| o.remove(&parent[1..]));
         }
     }
@@ -278,7 +335,10 @@ mod tests {
         assert!(done.contains("[projects.\"/x\"]\nmodel = \"keep\""));
         assert!(done.contains("base_url = \"http://127.0.0.1:9000/v1\""));
         assert_eq!(codex_connected(&done, &t), Some(true));
-        assert_eq!(codex_connected(&done, &target("http://127.0.0.1:9100")), Some(false));
+        assert_eq!(
+            codex_connected(&done, &target("http://127.0.0.1:9100")),
+            Some(false)
+        );
         assert_eq!(codex_apply(&done, &t).unwrap(), done);
         assert_eq!(codex_strip(&done).trim_end(), orig.trim_end());
         assert!(codex_apply("[model_providers.tachyon]\nname = \"x\"\n", &t).is_err());
@@ -299,8 +359,22 @@ mod tests {
         assert_eq!(v["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "qwen4-35b");
         assert_eq!(v["env"]["MINE"], "1");
         assert!(!status("claude", &home, &t, Some(&rec)).stale);
-        assert!(status("claude", &home, &target("http://127.0.0.1:9100"), Some(&rec)).stale);
-        let rec = connect("claude", &home, &target("http://127.0.0.1:9100"), Some(&rec)).unwrap();
+        assert!(
+            status(
+                "claude",
+                &home,
+                &target("http://127.0.0.1:9100"),
+                Some(&rec)
+            )
+            .stale
+        );
+        let rec = connect(
+            "claude",
+            &home,
+            &target("http://127.0.0.1:9100"),
+            Some(&rec),
+        )
+        .unwrap();
         assert_eq!(rec["prev"]["/env/CLAUDE_CODE_SUBAGENT_MODEL"], "sonnet");
         disconnect("claude", &home, Some(&rec)).unwrap();
         assert_eq!(read_json(&path).unwrap(), orig);

@@ -578,23 +578,22 @@ impl SpecPolicy {
                 max_batch: self.config.max_batch,
             });
         }
-        if let Some(tok_per_s) = baseline_tok_per_s {
-            if tok_per_s >= self.config.min_baseline_tok_per_s {
-                return SpecDecision::Disable(DisableReason::FastBaseline {
-                    tok_per_s,
-                    min_tok_per_s: self.config.min_baseline_tok_per_s,
-                });
-            }
+        if let Some(tok_per_s) = baseline_tok_per_s
+            && tok_per_s >= self.config.min_baseline_tok_per_s
+        {
+            return SpecDecision::Disable(DisableReason::FastBaseline {
+                tok_per_s,
+                min_tok_per_s: self.config.min_baseline_tok_per_s,
+            });
         }
-        if stats.steps() >= self.config.min_steps as u64 {
-            if let Some(alpha) = stats.acceptance() {
-                if alpha < self.config.min_acceptance {
-                    return SpecDecision::Disable(DisableReason::LowAcceptance {
-                        alpha,
-                        min_acceptance: self.config.min_acceptance,
-                    });
-                }
-            }
+        if stats.steps() >= self.config.min_steps as u64
+            && let Some(alpha) = stats.acceptance()
+            && alpha < self.config.min_acceptance
+        {
+            return SpecDecision::Disable(DisableReason::LowAcceptance {
+                alpha,
+                min_acceptance: self.config.min_acceptance,
+            });
         }
         SpecDecision::Continue
     }
@@ -885,7 +884,11 @@ impl CostModel {
         }
         let n = self.verify.len();
         let last = self.verify[n - 1];
-        let slope = if n >= 2 { last - self.verify[n - 2] } else { 1.0 };
+        let slope = if n >= 2 {
+            last - self.verify[n - 2]
+        } else {
+            1.0
+        };
         last + slope.max(0.0) * (k - n) as f64
     }
 
@@ -915,16 +918,19 @@ pub fn choose_gamma(
     let mut p = Vec::with_capacity(max_gamma);
     let mut last = prior;
     for j in 0..max_gamma {
-        if stats.reached(j) >= min_reached {
-            if let Some(rate) = stats.conditional(j) {
-                last = rate;
-            }
+        if stats.reached(j) >= min_reached
+            && let Some(rate) = stats.conditional(j)
+        {
+            last = rate;
         }
         p.push(last);
     }
     (1..=max_gamma.max(1))
         .map(|g| (g, cost.speedup(&p, g)))
-        .fold((1, f64::MIN), |best, cur| if cur.1 > best.1 { cur } else { best })
+        .fold(
+            (1, f64::MIN),
+            |best, cur| if cur.1 > best.1 { cur } else { best },
+        )
 }
 
 #[cfg(test)]
@@ -1551,12 +1557,9 @@ mod tests {
             let alpha = stats.acceptance();
             let expected = if baseline >= config.min_baseline_tok_per_s {
                 false
-            } else if stats.steps() >= config.min_steps as u64
-                && alpha.is_some_and(|a| a < config.min_acceptance)
-            {
-                false
             } else {
-                true
+                !(stats.steps() >= config.min_steps as u64
+                    && alpha.is_some_and(|a| a < config.min_acceptance))
             };
             assert_eq!(decision.is_continue(), expected, "stats {stats:?}");
         }

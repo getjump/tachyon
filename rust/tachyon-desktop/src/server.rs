@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LOG_LINES: usize = 4000;
-const STOP_GRACE: Duration = Duration::from_secs(15);
+/// How long a stopping server gets to write its prefix snapshots before
+/// SIGKILL.
+pub const STOP_GRACE: Duration = Duration::from_secs(15);
 #[cfg(unix)]
 pub const MODEL_LOCK: &str = "/tmp/tachyon-qwen4.lock";
 
@@ -174,7 +176,11 @@ impl Server {
     /// The last `n` lines.
     pub fn tail(&self, n: usize) -> Vec<LogLine> {
         let l = self.logs.lock().unwrap();
-        l.lines.iter().skip(l.lines.len().saturating_sub(n)).cloned().collect()
+        l.lines
+            .iter()
+            .skip(l.lines.len().saturating_sub(n))
+            .cloned()
+            .collect()
     }
 
     pub fn logs_since(&self, since: u64) -> (Vec<LogLine>, u64) {
@@ -187,11 +193,15 @@ impl Server {
 
     pub fn start(self: &Arc<Self>, spec: Spawn) -> Result<(), String> {
         let mut i = self.inner.lock().unwrap();
-        if i.child.is_some() || matches!(i.phase, Phase::Starting | Phase::Ready | Phase::Stopping) {
+        if i.child.is_some() || matches!(i.phase, Phase::Starting | Phase::Ready | Phase::Stopping)
+        {
             return Err(format!("the {} is already running", self.noun));
         }
         if i.phase == Phase::External {
-            return Err(format!("a server not started by this app is answering at {}", i.base_url));
+            return Err(format!(
+                "a server not started by this app is answering at {}",
+                i.base_url
+            ));
         }
         let mut lock_held = false;
         if spec.take_lock {
@@ -227,11 +237,28 @@ impl Server {
             }
         };
         let pid = child.id();
+        if lock_held {
+            // The server, not this app, holds the model: if the app dies, the
+            // lock stays valid for as long as the server runs.
+            write_lock_owner(pid);
+        }
         i.generation += 1;
         let generation = i.generation;
         for (stream, err) in [
-            (child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), false),
-            (child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), true),
+            (
+                child
+                    .stdout
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                false,
+            ),
+            (
+                child
+                    .stderr
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                true,
+            ),
         ] {
             if let Some(s) = stream {
                 let me = self.clone();
@@ -290,7 +317,9 @@ impl Server {
             if i.generation != generation {
                 return;
             }
-            let Some(child) = i.child.as_mut() else { return };
+            let Some(child) = i.child.as_mut() else {
+                return;
+            };
             let status = match child.try_wait() {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
@@ -321,7 +350,10 @@ impl Server {
                 i.detail = format!("{} exited ({status}); see the log", self.noun);
             }
             drop(i);
-            self.log(format!("{} exited: {status}", self.noun), !stopping && !status.success() && !nice);
+            self.log(
+                format!("{} exited: {status}", self.noun),
+                !stopping && !status.success() && !nice,
+            );
             return;
         }
     }
@@ -373,12 +405,27 @@ impl Server {
         });
     }
 
-    /// Stops the server and waits for the process to exit.
+    /// Stops the server and waits for the process to exit; one still
+    /// running at `timeout` is killed before this returns, so a caller that
+    /// exits next leaves no server behind.
     pub fn stop_and_wait(self: &Arc<Self>, timeout: Duration) {
         self.stop();
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline && self.owns_process() {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut i = self.inner.lock().unwrap();
+        if let Some(c) = i.child.as_mut()
+            && matches!(c.try_wait(), Ok(None))
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+            if i.lock_held {
+                release_lock();
+                i.lock_held = false;
+            }
+            drop(i);
+            self.log("server did not stop in time; killed", true);
         }
     }
 
@@ -432,23 +479,99 @@ impl Server {
     }
 }
 
+/// The `owner` file in the lock folder: `<pid> <tag>`, the format
+/// `tools/bench-guard.sh` writes and reaps by.
+#[cfg(unix)]
+fn lock_owner_path(lock: &Path) -> PathBuf {
+    lock.join("owner")
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The pid recorded in a lock, if it names one.
+#[cfg(unix)]
+fn lock_owner(lock: &Path) -> Option<i32> {
+    std::fs::read_to_string(lock_owner_path(lock))
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+/// Remove a lock whose recorded owner has exited. A lock without an owner
+/// file (the on-demand launcher's) is never touched.
+#[cfg(unix)]
+fn reap_stale_lock(lock: &Path) -> Option<i32> {
+    let pid = lock_owner(lock)?;
+    if process_alive(pid) {
+        return None;
+    }
+    let _ = std::fs::remove_file(lock_owner_path(lock));
+    let _ = std::fs::remove_dir(lock);
+    Some(pid)
+}
+
+#[cfg(unix)]
+fn take_lock_at(lock: &Path) -> Result<Option<i32>, String> {
+    let reaped = reap_stale_lock(lock);
+    match std::fs::create_dir(lock) {
+        Ok(()) => {
+            let _ = std::fs::write(
+                lock_owner_path(lock),
+                format!("{} desktop\n", std::process::id()),
+            );
+            Ok(reaped)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(match lock_owner(lock) {
+            Some(pid) => format!(
+                "the model lock {} is held by process {pid}, which is still running (another \
+                 tachyon server or a benchmark has the model loaded)",
+                lock.display()
+            ),
+            None => format!(
+                "the model lock {} is held: another tachyon server, the on-demand launcher or a \
+                 benchmark has the model loaded. If none is running, remove that folder.",
+                lock.display()
+            ),
+        }),
+        Err(e) => Err(format!(
+            "cannot create the model lock {}: {e}",
+            lock.display()
+        )),
+    }
+}
+
 fn take_lock() -> Result<(), String> {
     #[cfg(unix)]
-    match std::fs::create_dir(MODEL_LOCK) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-            "the model lock {MODEL_LOCK} is held: another tachyon server, the on-demand launcher \
-             or a benchmark has the model loaded. If none is running, remove that folder."
-        )),
-        Err(e) => Err(format!("cannot create the model lock {MODEL_LOCK}: {e}")),
+    if let Some(pid) = take_lock_at(Path::new(MODEL_LOCK))? {
+        eprintln!("tachyon-desktop: removed the model lock of exited process {pid}");
     }
-    #[cfg(not(unix))]
     Ok(())
+}
+
+fn write_lock_owner(pid: u32) {
+    #[cfg(unix)]
+    let _ = std::fs::write(
+        lock_owner_path(Path::new(MODEL_LOCK)),
+        format!("{pid} tachyon-serve\n"),
+    );
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 fn release_lock() {
     #[cfg(unix)]
-    let _ = std::fs::remove_dir(MODEL_LOCK);
+    {
+        let _ = std::fs::remove_file(lock_owner_path(Path::new(MODEL_LOCK)));
+        let _ = std::fs::remove_dir(MODEL_LOCK);
+    }
 }
 
 pub fn lock_present() -> bool {
@@ -474,11 +597,25 @@ pub struct ClientStats {
 pub fn parse_clients(text: &str) -> BTreeMap<String, ClientStats> {
     let mut out: BTreeMap<String, ClientStats> = BTreeMap::new();
     for l in text.lines().filter(|l| l.starts_with("tachyon_client_")) {
-        let Some((series, value)) = l.rsplit_once(' ') else { continue };
-        let Ok(v) = value.trim().parse::<f64>() else { continue };
-        let Some((name, labels)) = series.split_once('{') else { continue };
-        let Some(client) = labels.strip_prefix("client=\"").and_then(|r| r.strip_suffix("\"}")) else { continue };
-        let client = client.replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\");
+        let Some((series, value)) = l.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(v) = value.trim().parse::<f64>() else {
+            continue;
+        };
+        let Some((name, labels)) = series.split_once('{') else {
+            continue;
+        };
+        let Some(client) = labels
+            .strip_prefix("client=\"")
+            .and_then(|r| r.strip_suffix("\"}"))
+        else {
+            continue;
+        };
+        let client = client
+            .replace("\\\"", "\"")
+            .replace("\\n", "\n")
+            .replace("\\\\", "\\");
         let s = out.entry(client).or_default();
         match name {
             "tachyon_client_requests_total" => s.requests = v,
@@ -527,8 +664,7 @@ pub fn executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        p.is_file()
-            && std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
@@ -539,6 +675,71 @@ pub fn executable(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn scratch_lock(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-lock-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(dir.join("owner"));
+        let _ = std::fs::remove_dir(&dir);
+        dir
+    }
+
+    #[cfg(unix)]
+    fn exited_pid() -> i32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as i32;
+        child.wait().unwrap();
+        pid
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_left_by_an_exited_process_is_reaped() {
+        let lock = scratch_lock("stale");
+        std::fs::create_dir(&lock).unwrap();
+        let dead = exited_pid();
+        std::fs::write(lock.join("owner"), format!("{dead} bench\n")).unwrap();
+        assert_eq!(take_lock_at(&lock), Ok(Some(dead)));
+        assert_eq!(lock_owner(&lock), Some(std::process::id() as i32));
+        let _ = std::fs::remove_file(lock.join("owner"));
+        let _ = std::fs::remove_dir(&lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_held_by_a_live_process_names_it() {
+        let lock = scratch_lock("live");
+        std::fs::create_dir(&lock).unwrap();
+        let me = std::process::id();
+        std::fs::write(lock.join("owner"), format!("{me} bench\n")).unwrap();
+        let err = take_lock_at(&lock).unwrap_err();
+        assert!(err.contains(&format!("process {me}")), "{err}");
+        assert!(lock.is_dir());
+        let _ = std::fs::remove_file(lock.join("owner"));
+        let _ = std::fs::remove_dir(&lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_without_an_owner_is_left_alone() {
+        let lock = scratch_lock("bare");
+        std::fs::create_dir(&lock).unwrap();
+        let err = take_lock_at(&lock).unwrap_err();
+        assert!(err.contains("remove that folder"), "{err}");
+        assert!(lock.is_dir());
+        let _ = std::fs::remove_dir(&lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_free_lock_is_taken_with_this_pid() {
+        let lock = scratch_lock("free");
+        assert_eq!(take_lock_at(&lock), Ok(None));
+        assert_eq!(lock_owner(&lock), Some(std::process::id() as i32));
+        let _ = std::fs::remove_file(lock.join("owner"));
+        let _ = std::fs::remove_dir(&lock);
+    }
 
     #[test]
     fn metrics_parse_skips_comments_and_labels() {
@@ -577,7 +778,8 @@ mod tests {
     #[test]
     fn supervisor_runs_and_stops_a_process() {
         let server = Server::new();
-        let script = std::env::temp_dir().join(format!("tachyon-desktop-fake-{}.sh", std::process::id()));
+        let script =
+            std::env::temp_dir().join(format!("tachyon-desktop-fake-{}.sh", std::process::id()));
         std::fs::write(
             &script,
             "#!/bin/sh\necho 'tachyon serve: ready on http://127.0.0.1:1/v1 (model m)'\n\
@@ -602,18 +804,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(server.phase(), Phase::Ready);
-        assert!(server.start(Spawn {
-            binary: PathBuf::from("/bin/true"),
-            args: vec![],
-            env: vec![],
-            path_env: None,
-            base_url: String::new(),
-            model_id: String::new(),
-            take_lock: false,
-            ready_line: SERVE_READY,
-            on_line: None,
-        })
-        .is_err());
+        assert!(
+            server
+                .start(Spawn {
+                    binary: PathBuf::from("/bin/true"),
+                    args: vec![],
+                    env: vec![],
+                    path_env: None,
+                    base_url: String::new(),
+                    model_id: String::new(),
+                    take_lock: false,
+                    ready_line: SERVE_READY,
+                    on_line: None,
+                })
+                .is_err()
+        );
         server.stop_and_wait(Duration::from_secs(5));
         assert_eq!(server.phase(), Phase::Stopped);
         let (lines, _) = server.logs_since(0);
@@ -652,19 +857,25 @@ mod tests {
         }
         assert_eq!(worker.phase(), Phase::Ready);
         let s = status.lock().unwrap().clone();
-        assert_eq!((s.layers, s.head.as_deref()), (Some((20, 40)), Some("10.0.0.2:5000")));
-        assert!(worker.start(Spawn {
-            binary: PathBuf::from("/bin/true"),
-            args: vec![],
-            env: vec![],
-            path_env: None,
-            base_url: String::new(),
-            model_id: String::new(),
-            take_lock: false,
-            ready_line: SERVE_READY,
-            on_line: None,
-        })
-        .is_err_and(|e| e.contains("worker is already running")));
+        assert_eq!(
+            (s.layers, s.head.as_deref()),
+            (Some((20, 40)), Some("10.0.0.2:5000"))
+        );
+        assert!(
+            worker
+                .start(Spawn {
+                    binary: PathBuf::from("/bin/true"),
+                    args: vec![],
+                    env: vec![],
+                    path_env: None,
+                    base_url: String::new(),
+                    model_id: String::new(),
+                    take_lock: false,
+                    ready_line: SERVE_READY,
+                    on_line: None,
+                })
+                .is_err_and(|e| e.contains("worker is already running"))
+        );
         worker.stop_and_wait(Duration::from_secs(5));
         assert_eq!(worker.phase(), Phase::Stopped);
         assert_eq!(worker.tail(1)[0].text, "worker exited: exit status: 0");

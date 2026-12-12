@@ -126,10 +126,10 @@ impl GatedDeltaNet {
     fn qkv_z(&self, x: &MlxArray) -> R<(MlxArray, MlxArray)> {
         // The rows-ablation probe measures the GPU projections: any probe bit
         // turns the ANE split off.
-        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX)) {
-            if let Some(pair) = ane.qkv_z(x)? {
-                return Ok(pair);
-            }
+        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX))
+            && let Some(pair) = ane.qkv_z(x)?
+        {
+            return Ok(pair);
         }
         Ok((
             ab::proj(&self.in_proj_qkv, x, ab::DENSE_QKV)?,
@@ -138,10 +138,10 @@ impl GatedDeltaNet {
     }
 
     fn out_proj_forward(&self, flat: &MlxArray) -> R<MlxArray> {
-        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX)) {
-            if let Some(y) = ane.single(true, flat)? {
-                return Ok(y);
-            }
+        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX))
+            && let Some(y) = ane.single(true, flat)?
+        {
+            return Ok(y);
         }
         ab::proj(&self.out_proj, flat, ab::DENSE_OUT)
     }
@@ -468,7 +468,7 @@ pub(crate) fn gated_delta_ops(
     for t in 0..s {
         let qt = reshape(&step_slice(&qf, t, b, n_v, dk)?, &[b, n_v, 1, dk])?;
         let kt = reshape(&step_slice(&kf, t, b, n_v, dk)?, &[b, n_v, 1, dk])?;
-        let vt = step_slice(&v, t, b, n_v, dv)?;
+        let vt = step_slice(v, t, b, n_v, dv)?;
         let gt = g.slice(
             &[0, t as i32, 0],
             &[b as i32, t as i32 + 1, n_v as i32],
@@ -616,9 +616,7 @@ impl Attention {
         // cache's preallocated buffers, dropped before the next append.
         let (keys, values) = kv.append(&k, &v)?;
 
-        if super::rows::recording()
-            && self.indexer.is_some()
-        {
+        if super::rows::recording() && self.indexer.is_some() {
             super::rows::put_attn(super::rows::AttnTape {
                 before: kv.indexer.try_clone()?,
                 x: x.try_clone()?,
@@ -627,7 +625,11 @@ impl Attention {
         let selection = match &self.indexer {
             Some(indexer) => {
                 let sel = indexer.select(x, b, s, &mut kv.indexer, offset)?;
-                if super::qsa::probe(super::qsa::PROBE_DENSE) { None } else { sel }
+                if super::qsa::probe(super::qsa::PROBE_DENSE) {
+                    None
+                } else {
+                    sel
+                }
             }
             None => None,
         };
@@ -695,10 +697,10 @@ impl Attention {
         let gated = out.multiply(&gate.sigmoid()?)?;
         // The rows-ablation probe measures the GPU projections: any probe bit
         // turns the ANE split off.
-        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX)) {
-            if let Some(y) = ane.single(true, &gated)? {
-                return Ok(y);
-            }
+        if let Some(ane) = self.ane.as_ref().filter(|_| !ab::on(u32::MAX))
+            && let Some(y) = ane.single(true, &gated)?
+        {
+            return Ok(y);
         }
         ab::proj(&self.o_proj, &gated, ab::DENSE_ATTN)
     }
@@ -756,10 +758,8 @@ impl SwitchLinear {
     /// `mx.gather_qmm(x, w, scales, biases, rhs_indices=idx, transpose=True)`,
     /// with `x` shaped `[B, S, 1, 1, D]` like the reference's `expand_dims(-2, -3)`.
     pub fn forward(&self, x: &MlxArray, idx: &MlxArray, sorted_indices: bool) -> R<MlxArray> {
-        if sorted_indices {
-            if let Some(rows) = super::moe_qmm::prepare(idx, self.experts())? {
-                return self.forward_sorted(x, idx, &rows);
-            }
+        if sorted_indices && let Some(rows) = super::moe_qmm::prepare(idx, self.experts())? {
+            return self.forward_sorted(x, idx, &rows);
         }
         self.forward_mlx(x, idx, sorted_indices)
     }
@@ -925,8 +925,7 @@ impl SwitchGlu {
         // The reference passes `sorted_indices=True` whenever it sorts; that
         // selects MLX's MMA gather (`gather_qmm_rhs`) above 4 * experts rows.
 
-        let sorted_qmm =
-            sorted.is_some();
+        let sorted_qmm = sorted.is_some();
         let down = if let Some(cached) = &self.cache {
             // One host read of the router ids per layer; the union of experts
             // that run is stacked and the resident kernels run over it
@@ -952,8 +951,12 @@ impl SwitchGlu {
                 ab::keep(&konst, &[&x_in, gather_idx])?
             } else {
                 let (gate, up) = if policy.fuse_gate_up {
-                    self.fused_gate_up()?
-                        .gate_up_rows(&x_in, gather_idx, sorted_qmm, rows.as_ref())?
+                    self.fused_gate_up()?.gate_up_rows(
+                        &x_in,
+                        gather_idx,
+                        sorted_qmm,
+                        rows.as_ref(),
+                    )?
                 } else {
                     let up = run(&self.up, &x_in)?;
                     let gate = run(&self.gate, &x_in)?;
@@ -1118,7 +1121,10 @@ impl Moe {
             let share = x.slice(&start, &stop, &vec![1; shape.len()])?;
             return Ok((x.try_clone()?, share));
         }
-        Ok((self.shared.forward(x)?, self.shared_gate.forward(x)?.sigmoid()?))
+        Ok((
+            self.shared.forward(x)?,
+            self.shared_gate.forward(x)?.sigmoid()?,
+        ))
     }
 }
 
@@ -1362,7 +1368,7 @@ impl NGramEmbedding {
         };
         let biases = cols.next();
         let emb = weight.dequantize(&scales, biases.as_ref(), *group_size, *bits, mode)?;
-        Ok(reshape(&emb, &[b, s, self.cfg.heads * self.cfg.head_dim])?)
+        reshape(&emb, &[b, s, self.cfg.heads * self.cfg.head_dim])
     }
 }
 
@@ -1797,7 +1803,8 @@ impl DecoderLayer {
         cache: &mut LayerCache,
         offset: usize,
     ) -> R<HyperState> {
-        let (state, _) = self.forward_fused_step(fused, state, token, cache, offset, MoeStep::Plain)?;
+        let (state, _) =
+            self.forward_fused_step(fused, state, token, cache, offset, MoeStep::Plain)?;
         Ok(state)
     }
 

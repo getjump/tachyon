@@ -10,9 +10,9 @@ use crate::qwen4::layers::{
     Attention, DecoderLayer, GatedDeltaNet, GatedResidual, Mixer, Mlp, Moe, NGramEmbedding,
     NGramTable, PleLayer, RmsNorm, RmsNormGated, SwitchGlu, SwitchLinear,
 };
-use crate::qwen4::spec::Verified;
 use crate::qwen4::model::Model;
 use crate::qwen4::qsa::Indexer;
+use crate::qwen4::spec::Verified;
 use crate::qwen4::weights::{QuantEmbedding, QuantLinear};
 
 const COUNTS: [usize; 8] = [3, 4, 5, 7, 8, 9, 12, 16];
@@ -148,7 +148,12 @@ fn ple(rng: &mut Rng, cfg: &Qwen4Config) -> PleLayer {
     }
 }
 
-pub(crate) fn synthetic_model(kinds: &[Kind], ple_layer: usize, budget: usize, tied: bool) -> Model {
+pub(crate) fn synthetic_model(
+    kinds: &[Kind],
+    ple_layer: usize,
+    budget: usize,
+    tied: bool,
+) -> Model {
     let cfg = config(kinds, ple_layer, budget);
     let mut rng = Rng(0x5EED);
     let layers = kinds
@@ -205,7 +210,9 @@ fn row(a: &MlxArray, r: usize) -> MlxArray {
 }
 
 fn tokens(rng: &mut Rng, n: usize) -> Vec<u32> {
-    (0..n).map(|_| 2 + rng.next() % (VOCAB as u32 - 2)).collect()
+    (0..n)
+        .map(|_| 2 + rng.next() % (VOCAB as u32 - 2))
+        .collect()
 }
 
 fn check_model(model: &Model, label: &str, prefix: usize, counts: &[usize]) {
@@ -233,8 +240,16 @@ fn check_model(model: &Model, label: &str, prefix: usize, counts: &[usize]) {
         let at = format!("{label} prefix {prefix} rows {rows}");
         assert_eq!(out.partial.len(), rows - 1, "{at}");
         for i in 0..rows {
-            assert_eq!(mismatches(&row(&out.logits, i), &want_logits[i]), 0, "logits {at} row {i}");
-            assert_eq!(mismatches(&row(&out.hidden, i), &want_hidden[i]), 0, "hidden {at} row {i}");
+            assert_eq!(
+                mismatches(&row(&out.logits, i), &want_logits[i]),
+                0,
+                "logits {at} row {i}"
+            );
+            assert_eq!(
+                mismatches(&row(&out.hidden, i), &want_hidden[i]),
+                0,
+                "hidden {at} row {i}"
+            );
         }
         assert_eq!(got.len, want.len, "{at}");
         assert_eq!(image(&got), image(&want), "cache {at}");
@@ -258,7 +273,10 @@ fn run(kinds: &[Kind], ple_layer: usize, budget: usize, tied: bool, prefixes: &[
         check_model(&model, &label, prefix, &COUNTS);
     }
     let passes = super::ROWS_PASSES.load(std::sync::atomic::Ordering::Relaxed) - before;
-    assert!(passes >= COUNTS.len() * prefixes.len(), "rows path ran {passes} times");
+    assert!(
+        passes >= COUNTS.len() * prefixes.len(),
+        "rows path ran {passes} times"
+    );
 }
 
 const STACK: [Kind; 4] = [Kind::Gdn, Kind::Gdn, Kind::Full, Kind::Gdn];
@@ -461,10 +479,10 @@ fn stack_of(kinds: &[Kind]) -> Model {
             };
             let mut layer = dup_layer(&seed.layers[from], i == 1);
             layer.index = i;
-            if std::env::var_os("TQ_NO_INDEXER").is_some() {
-                if let Mixer::Full(a) = &mut layer.mixer {
-                    a.indexer = None;
-                }
+            if std::env::var_os("TQ_NO_INDEXER").is_some()
+                && let Mixer::Full(a) = &mut layer.mixer
+            {
+                a.indexer = None;
             }
             layer
         })
@@ -594,11 +612,20 @@ fn verify_rows_latency() {
     let low = |v: &[f64]| v.iter().cloned().fold(f64::MAX, f64::min);
     println!(
         "{:>3} {:>8} {:>9} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>7}",
-        "K", "submit min", "loop min", "loop med", "dev min", "dev med", "wall min", "m loop", "m dev", "m devmed"
+        "K",
+        "submit min",
+        "loop min",
+        "loop med",
+        "dev min",
+        "dev med",
+        "wall min",
+        "m loop",
+        "m dev",
+        "m devmed"
     );
     let (loop1, dev1, devmed1) = (low(&loops[0]), low(&devs[0]), median(devs[0].clone()));
     for (c, &k) in counts.iter().enumerate() {
-        let (b, wm, w, dm, d) = (
+        let (b, _wm, w, dm, d) = (
             low(&builds[c]),
             median(walls[c].clone()),
             low(&walls[c]),
@@ -647,17 +674,28 @@ fn sdpa_rows_submit_cost() {
             for l in 0..layers {
                 for i in 0..rows {
                     let n = (n0 + i) as i32;
-                    let kr = keys[l].slice(&[0, 0, 0, 0], &[1, 2, n, 256], &[1, 1, 1, 1]).unwrap();
-                    let vr = values[l].slice(&[0, 0, 0, 0], &[1, 2, n, 256], &[1, 1, 1, 1]).unwrap();
+                    let kr = keys[l]
+                        .slice(&[0, 0, 0, 0], &[1, 2, n, 256], &[1, 1, 1, 1])
+                        .unwrap();
+                    let vr = values[l]
+                        .slice(&[0, 0, 0, 0], &[1, 2, n, 256], &[1, 1, 1, 1])
+                        .unwrap();
                     let qr = match variant {
                         0 => q
-                            .slice(&[0, 0, i as i32, 0], &[1, 16, i as i32 + 1, 256], &[1, 1, 1, 1])
+                            .slice(
+                                &[0, 0, i as i32, 0],
+                                &[1, 16, i as i32 + 1, 256],
+                                &[1, 1, 1, 1],
+                            )
                             .unwrap(),
                         _ => row(&q.transpose(&[0, 2, 1, 3]).unwrap(), i)
                             .transpose(&[0, 2, 1, 3])
                             .unwrap(),
                     };
-                    outs.push(qr.scaled_dot_product_attention(&kr, &vr, 0.0625, None, "").unwrap());
+                    outs.push(
+                        qr.scaled_dot_product_attention(&kr, &vr, 0.0625, None, "")
+                            .unwrap(),
+                    );
                 }
             }
             let build = t.elapsed().as_secs_f64() * 1e3;
@@ -676,7 +714,10 @@ fn sdpa_rows_submit_cost() {
         }
         samples.sort_by(|a, b| a.2.total_cmp(&b.2));
         let (b, s, w) = samples[0];
-        println!("variant {variant}: build {b:.2} submit {s:.2} wall {w:.2} ms for {} attentions", layers * rows);
+        println!(
+            "variant {variant}: build {b:.2} submit {s:.2} wall {w:.2} ms for {} attentions",
+            layers * rows
+        );
     }
 }
 
@@ -691,13 +732,21 @@ fn rows_parts_latency() {
     use crate::qwen4::fused::tests::{eval_linear, eval_moe};
     use std::time::Instant;
     let mut rng = Rng(21);
-    let layers: Vec<GatedDeltaNet> = (0..4).map(|_| gdn_layer(&mut rng, OutputGate::Sigmoid)).collect();
+    let layers: Vec<GatedDeltaNet> = (0..4)
+        .map(|_| gdn_layer(&mut rng, OutputGate::Sigmoid))
+        .collect();
     let moes: Vec<Moe> = (0..4).map(|_| moe_layer(&mut rng, 256, true)).collect();
     for m in &moes {
         eval_moe(m);
     }
     for l in &layers {
-        for q in [&l.in_proj_qkv, &l.in_proj_z, &l.in_proj_b, &l.in_proj_a, &l.out_proj] {
+        for q in [
+            &l.in_proj_qkv,
+            &l.in_proj_z,
+            &l.in_proj_b,
+            &l.in_proj_a,
+            &l.out_proj,
+        ] {
             eval_linear(q);
         }
     }
@@ -719,7 +768,9 @@ fn rows_parts_latency() {
     for rows in [1usize, 4, 8, 16] {
         let x = rand_bf16(&[1, rows, 2048], &mut rng, -1.0, 1.0);
         let conv = rand_bf16(&[1, 3, 8192], &mut rng, -1.0, 1.0);
-        let state = rand_bf16(&[1, 32, 128, 128], &mut rng, -0.5, 0.5).astype(tachyon_core::DType::F32).unwrap();
+        let state = rand_bf16(&[1, 32, 128, 128], &mut rng, -0.5, 0.5)
+            .astype(tachyon_core::DType::F32)
+            .unwrap();
         tachyon_mlx::eval(&[x.clone(), conv.clone(), state.clone()]).unwrap();
         let mut line = format!("rows {rows:>2}:");
         let run = |fused: &crate::qwen4::fused::Fused, rk: Option<&super::RowKernels>| {
@@ -751,12 +802,27 @@ fn rows_parts_latency() {
             let pre = fused
                 .gdn_pre_rows(&layers[0], &proj.qkv, &proj.b, &proj.a, &conv, 1, rows)
                 .unwrap();
-            tachyon_mlx::eval(&[pre.q.clone(), pre.k.clone(), pre.v.clone(), pre.g.clone(), pre.beta.clone()]).unwrap();
+            tachyon_mlx::eval(&[
+                pre.q.clone(),
+                pre.k.clone(),
+                pre.v.clone(),
+                pre.g.clone(),
+                pre.beta.clone(),
+            ])
+            .unwrap();
             let pre_ms = time(&|| {
                 (0..n)
                     .map(|i| {
                         fused
-                            .gdn_pre_rows(&layers[i % 4], &proj.qkv, &proj.b, &proj.a, &conv, 1, rows)
+                            .gdn_pre_rows(
+                                &layers[i % 4],
+                                &proj.qkv,
+                                &proj.b,
+                                &proj.a,
+                                &conv,
+                                1,
+                                rows,
+                            )
                             .unwrap()
                             .q
                     })
@@ -766,7 +832,10 @@ fn rows_parts_latency() {
                 (0..n)
                     .map(|_| {
                         crate::qwen4::gdn::with_shared(|k| {
-                            k.forward(&pre.q, &pre.k, &pre.v, &pre.g, &pre.beta, &state, 1, rows, 16, 32, 128, 128)
+                            k.forward(
+                                &pre.q, &pre.k, &pre.v, &pre.g, &pre.beta, &state, 1, rows, 16, 32,
+                                128, 128,
+                            )
                         })
                         .unwrap()
                         .0
@@ -807,9 +876,20 @@ fn cat_rows(parts: &[MlxArray]) -> MlxArray {
 
 fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
     assert_eq!(a.shape(), b.shape());
-    let a = a.astype(tachyon_core::DType::F32).unwrap().to_vec_f32().unwrap();
-    let b = b.astype(tachyon_core::DType::F32).unwrap().to_vec_f32().unwrap();
-    a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    let a = a
+        .astype(tachyon_core::DType::F32)
+        .unwrap()
+        .to_vec_f32()
+        .unwrap();
+    let b = b
+        .astype(tachyon_core::DType::F32)
+        .unwrap()
+        .to_vec_f32()
+        .unwrap();
+    a.iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
 }
 
 /// Every fused path a verification takes (K = 1, 2 pairs, 3..=16 rows, and
@@ -837,7 +917,11 @@ fn fused_verify_captures_every_position_once() {
         let mut got_cache = base.try_clone().unwrap();
         let (out, got) = captured(|| model.verify(&mut got_cache, &ids));
         assert_eq!(out.logits.shape()[1], rows);
-        assert_eq!(got.shape(), vec![1, rows, CAPTURE.len() * 2048], "rows {rows}");
+        assert_eq!(
+            got.shape(),
+            vec![1, rows, CAPTURE.len() * 2048],
+            "rows {rows}"
+        );
         assert_eq!(mismatches(&got, &want), 0, "rows {rows}");
     }
 }
@@ -893,7 +977,11 @@ fn fused_rounds_equal_plain_greedy_with_captures() {
     let mut plain: Vec<u32> = Vec::new();
     let mut plain_aux = Vec::new();
     for i in 0..prompt.len() + steps {
-        let id = if i < prompt.len() { prompt[i] } else { plain[i - prompt.len()] };
+        let id = if i < prompt.len() {
+            prompt[i]
+        } else {
+            plain[i - prompt.len()]
+        };
         let (v, aux) = captured(|| model.verify(&mut plain_cache, &[id]));
         plain_aux.push(aux);
         if i + 1 >= prompt.len() {
@@ -918,13 +1006,20 @@ fn fused_rounds_equal_plain_greedy_with_captures() {
         }
         let (v, aux) = captured(|| model.verify(&mut cache, &ids));
         let greedy = argmax_rows(&v.logits).unwrap();
-        let accepted = ids[1..].iter().zip(&greedy).take_while(|(p, g)| p == g).count();
+        let accepted = ids[1..]
+            .iter()
+            .zip(&greedy)
+            .take_while(|(p, g)| p == g)
+            .count();
         let keep = accepted + 1;
         if keep < ids.len() {
             cache.rollback(v.partial[keep - 1].try_clone().unwrap());
         }
         let d = aux.shape()[2] as i32;
-        got_aux.push(aux.slice(&[0, 0, 0], &[1, keep as i32, d], &[1, 1, 1]).unwrap());
+        got_aux.push(
+            aux.slice(&[0, 0, 0], &[1, keep as i32, d], &[1, 1, 1])
+                .unwrap(),
+        );
         out.extend_from_slice(&greedy[..keep]);
         round += 1;
         assert_eq!(cache.len, prompt.len() + out.len() - 1, "round {round}");

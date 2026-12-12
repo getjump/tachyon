@@ -44,7 +44,11 @@ pub fn lm_studio() -> Vec<PathBuf> {
     let setting = std::fs::read(home.join(".lmstudio/settings.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["downloadsFolder"].as_str().map(crate::config::expand_home));
+        .and_then(|v| {
+            v["downloadsFolder"]
+                .as_str()
+                .map(crate::config::expand_home)
+        });
     out.extend(setting);
     out.push(home.join(".lmstudio/models"));
     out.push(home.join(".cache/lm-studio/models"));
@@ -77,7 +81,11 @@ fn read_config(dir: &Path) -> (Vec<String>, Option<u64>) {
         .unwrap_or_default();
     let archs = v["architectures"]
         .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     (archs, v["quantization"]["bits"].as_u64())
 }
@@ -111,7 +119,9 @@ fn found(repo: String, path: PathBuf, source: &'static str, kind: Kind) -> Found
 /// Copies of one repo in the caches under `hub` and `studio`.
 pub fn find_in(repo: &str, kind: Kind, hub: &Path, studio: &[PathBuf]) -> Vec<Found> {
     let mut out = Vec::new();
-    let Some((org, name)) = repo.split_once('/') else { return out };
+    let Some((org, name)) = repo.split_once('/') else {
+        return out;
+    };
     if let Some(snap) = hf_snapshot(&hub.join(format!("models--{org}--{name}"))) {
         out.push(found(repo.into(), snap, HF, kind));
     }
@@ -135,19 +145,31 @@ pub fn scan_in(hub: &Path, studio: &[PathBuf]) -> Vec<Found> {
     if let Ok(rd) = std::fs::read_dir(hub) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            let Some(rest) = n.strip_prefix("models--") else { continue };
-            let Some((org, name)) = rest.split_once("--") else { continue };
+            let Some(rest) = n.strip_prefix("models--") else {
+                continue;
+            };
+            let Some((org, name)) = rest.split_once("--") else {
+                continue;
+            };
             if let Some(snap) = hf_snapshot(&e.path()) {
                 out.push(found(format!("{org}/{name}"), snap, HF, Kind::Checkpoint));
             }
         }
     }
     for root in studio {
-        let Ok(orgs) = std::fs::read_dir(root) else { continue };
+        let Ok(orgs) = std::fs::read_dir(root) else {
+            continue;
+        };
         for org in orgs.flatten().filter(|e| e.path().is_dir()) {
-            let Ok(names) = std::fs::read_dir(org.path()) else { continue };
+            let Ok(names) = std::fs::read_dir(org.path()) else {
+                continue;
+            };
             for name in names.flatten().filter(|e| e.path().is_dir()) {
-                let repo = format!("{}/{}", org.file_name().to_string_lossy(), name.file_name().to_string_lossy());
+                let repo = format!(
+                    "{}/{}",
+                    org.file_name().to_string_lossy(),
+                    name.file_name().to_string_lossy()
+                );
                 out.push(found(repo, name.path(), LM_STUDIO, Kind::Checkpoint));
             }
         }
@@ -179,18 +201,37 @@ mod tests {
         write(&repo_dir.join("refs/main"), "abc\n");
         let snap = repo_dir.join("snapshots/abc");
         let config = r#"{"architectures":["Qwen4MoeForCausalLM"],"quantization":{"bits":4,"group_size":64}}"#;
-        for f in ["config.json", "model.safetensors.index.json", "tokenizer.json", "chat_template.jinja"] {
-            write(&snap.join(f), if f == "config.json" { config } else { "{}" });
+        for f in [
+            "config.json",
+            "model.safetensors.index.json",
+            "tokenizer.json",
+            "chat_template.jinja",
+        ] {
+            write(
+                &snap.join(f),
+                if f == "config.json" { config } else { "{}" },
+            );
         }
         write(&snap.join("model-00001.safetensors"), "1234");
         // An older snapshot that refs/main does not name.
         write(&repo_dir.join("snapshots/old/config.json"), "{}");
         // A bf16 checkpoint of the same architecture: not servable.
-        write(&hub.join("models--Qwen--Qwen4-35B-A3B/snapshots/r/config.json"), r#"{"architectures":["Qwen4MoeForCausalLM"]}"#);
+        write(
+            &hub.join("models--Qwen--Qwen4-35B-A3B/snapshots/r/config.json"),
+            r#"{"architectures":["Qwen4MoeForCausalLM"]}"#,
+        );
         let studio = root.join("lms");
-        write(&studio.join("lmstudio-community/Qwen4-35B-A3B-MLX-4bit/config.json"), config);
+        write(
+            &studio.join("lmstudio-community/Qwen4-35B-A3B-MLX-4bit/config.json"),
+            config,
+        );
 
-        let got = find_in("mlx-community/Qwen4-35B-A3B-4bit", Kind::Checkpoint, &hub, &[studio.clone()]);
+        let got = find_in(
+            "mlx-community/Qwen4-35B-A3B-4bit",
+            Kind::Checkpoint,
+            &hub,
+            &[studio.clone()],
+        );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].path, snap);
         assert_eq!(got[0].source, HF);
@@ -199,7 +240,13 @@ mod tests {
 
         let all = scan_in(&hub, &[studio]);
         let repos: Vec<_> = all.iter().map(|f| (f.repo.as_str(), f.complete)).collect();
-        assert_eq!(repos, [("mlx-community/Qwen4-35B-A3B-4bit", true), ("lmstudio-community/Qwen4-35B-A3B-MLX-4bit", false)]);
+        assert_eq!(
+            repos,
+            [
+                ("mlx-community/Qwen4-35B-A3B-4bit", true),
+                ("lmstudio-community/Qwen4-35B-A3B-MLX-4bit", false)
+            ]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

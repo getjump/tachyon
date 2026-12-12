@@ -16,7 +16,9 @@ HTTP client
 ```
 
 Adapters only translate wire formats; everything below the `Backend` trait is
-protocol-neutral. Model output goes through one streaming parser that splits
+protocol-neutral. The diagram shows the MLX backend; the portable backend
+(`tachyon-portable`) and the mesh head (`tachyon-mesh`) run behind the same
+engine thread, and `--backend mock` implements the trait without a model. Model output goes through one streaming parser that splits
 the reasoning block from the answer and turns Qwen tool-call markup into
 protocol tool calls.
 
@@ -67,8 +69,7 @@ token.
 | `tachyon-core` | shared types: dtypes, configs, quant specs, errors |
 | `tachyon-mlx` | MLX bridge (cxx), direct Metal kernels, device probe |
 | `tachyon-model` | Qwen4 loader, graph, tokenizer, chat template, sampler |
-| `tachyon-kernels` | custom kernels and dispatch buckets |
-| `tachyon-engine` | decode loop, commit policy, prefix store, speculation; also model-free paged-cache, admission and memory-plan layers, tested on their own but not yet used by the decode loop |
+| `tachyon-engine` | decode loop, prefill chunks, prefix store, speculative rounds, nice mode |
 | `tachyon-serve` | HTTP/SSE server, adapters, output parser, MCP |
 | `tachyon-cli` | `probe`, `serve`, `worker`, `mesh-ping`, `mcp`, ablation sidecar tools |
 | `tachyon-mesh` | layer split across machines: wire protocol, authenticated links, worker, pipeline graph, memory planner |
@@ -77,3 +78,5 @@ token.
 | `tachyon-formats` | GGUF parser and reference dequantizers |
 | `tachyon-torch` | libtorch backend (experimental) |
 | `tachyon-io` | file and SSD read helpers |
+| `tachyon-portable` | pure-Rust backend for any OS and CPU (`cpu`, `neon-i8`), with a kernel seam for accelerators (`docs/BACKENDS.md`) |
+| `tachyon-desktop` | Tauri tray app, a workspace of its own: downloads models, starts and stops `serve`, wires agents (macOS is the tested platform) |

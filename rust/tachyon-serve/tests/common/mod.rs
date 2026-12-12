@@ -69,6 +69,25 @@ pub async fn post(app: &Router, path: &str, body: &str) -> Sent {
     send(app, request).await
 }
 
+/// `POST` with extra headers (browser-like `Origin` / `Host`).
+#[allow(dead_code)]
+pub async fn post_with(app: &Router, path: &str, body: &str, headers: &[(&str, &str)]) -> Sent {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    send(
+        app,
+        request
+            .body(Body::from(body.to_string()))
+            .expect("valid request"),
+    )
+    .await
+}
+
 pub async fn get(app: &Router, path: &str) -> Sent {
     let request = Request::builder()
         .method("GET")

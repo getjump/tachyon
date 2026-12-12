@@ -38,6 +38,11 @@ disagree.
 | `--mesh-split A..B,...` | split by memory | explicit spans, the first one this machine's: `0..20,20..40` |
 | `--mesh-mem-gb N` | three quarters of RAM | memory this machine offers to the split by memory |
 | `--mesh-balance B` | off: split in proportion to memory | plan by preference from 0 (speed: keep the most layers here, run alone when the model fits) to 1 (economy: keep the fewest); not with `--mesh-split` |
+| `--allow-host HOST` | | extra `Host` name the server answers (repeatable; `--mcp-host` adds to the same list). IP literals and `localhost` are always served, and so is any name on a request that carries the `--api-token`; every other name needs listing, this computer's own included; `*` serves any. See `docs/API.md`, "Browser guard" |
+| `--allow-origin ORIGIN` | | extra browser `Origin` allowed to call the API (repeatable), e.g. `https://chat.example.com`; `*` allows any |
+| `--max-queue N` | `64` | generations that may wait for the engine; past it a request gets 429 with `Retry-After` |
+| `--max-tokens-limit N` | `131072` | ceiling on `max_tokens` (`max_output_tokens` on Responses); a larger request gets 400 |
+| `--max-body-mb N` | `8` | request body limit in MiB; a larger body gets 413 |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
@@ -83,7 +88,8 @@ without loading anything (`docs/MESH.md`).
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_PORTABLE_CHUNK` | `256` | prefill chunk in tokens; cancellation is checked between chunks |
-| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the weights of the next two layers and the experts a step routed to (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
+| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the experts a step routed to and, after them, the weights of the next two layers (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
+| `TACHYON_PORTABLE_RESIDENT` | `0` | `1` copies the weights every step reads (all but the routed experts, the token embedding and the n-gram tables: about 1.25 GB on the 35B checkpoint) into process memory at load and drops their file pages, so under memory pressure the OS evicts experts instead of them. The process then holds about 1.5 GB on the 35B: for memory caps from 2 GB (docs/BACKENDS.md); Linux drops the file pages, elsewhere the OS evicts them as usual |
 | `RAYON_NUM_THREADS` | all cores | worker threads |
 
 ## ZAYA
@@ -130,7 +136,7 @@ bit for bit; these knobs change only speed and what the cache keeps.
 | `TACHYON_MOE_SPEC_MISS` | `0.8` | miss-rate threshold for `auto` (moving average of a layer's step misses) |
 | `TACHYON_MOE_SPEC_LAG` | `1` | layers between a mapped step and the check of its ids |
 | `TACHYON_MOE_WARM` | `0` | `1` reads at load every expert of the layers whose cache share holds all of them |
-| `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies |
+| `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies; the portable host backends write the same format for every layer step |
 
 ## Prefix reuse
 
@@ -233,6 +239,15 @@ Building the Android app with `--features ondevice` reads these
 | `TACHYON_GGML_VENDOR` | `rust/tachyon-ggml/vendor` | llama.cpp, KleidiAI and OpenCL-Headers sources fetched by `fetch.sh` |
 | `TACHYON_GGML_ARM_ARCH` | `armv8.2-a+dotprod+fp16` | `-march` of ggml's CPU code; the app refuses on-device mode on a CPU without these features |
 | `NDK_HOME`, `ANDROID_NDK_HOME` | unset | the NDK |
+
+## Debugging
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_DUMP_REQUEST` | unset | file the server overwrites with the body of each Chat Completions request |
+| `TACHYON_DUMP_PROMPT` | unset | file the server overwrites with each rendered prompt, the text the model sees |
+
+Both files hold the conversation in clear text.
 
 ## Tests
 

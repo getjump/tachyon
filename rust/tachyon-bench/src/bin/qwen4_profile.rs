@@ -34,7 +34,10 @@ fn main() {
     let model = Model::load_dir(&dir).expect("load Qwen4 checkpoint");
     let prompt = prompt_ids();
     if let Ok(list) = std::env::var("TACHYON_PROFILE_OFFSETS") {
-        let offsets: Vec<usize> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let offsets: Vec<usize> = list
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
         let env = |k: &str, d: usize| {
             std::env::var(k)
                 .ok()
@@ -48,7 +51,9 @@ fn main() {
         let mut state = 0x5eed_0001u64;
         let ids: Vec<u32> = (0..need)
             .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((state >> 33) % 150_000) as u32 + 1000
             })
             .collect();

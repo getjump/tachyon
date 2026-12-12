@@ -14,8 +14,9 @@ pub fn register(app: &AppHandle, accel: &str) -> Result<(), String> {
     if accel.trim().is_empty() {
         return Ok(());
     }
-    gs.register(accel.trim())
-        .map_err(|e| format!("cannot use {accel} as the shortcut: {e}. Another app may already use it."))
+    gs.register(accel.trim()).map_err(|e| {
+        format!("cannot use {accel} as the shortcut: {e}. Another app may already use it.")
+    })
 }
 
 pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -29,7 +30,9 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 pub fn toggle(app: &AppHandle) {
-    let Some(w) = app.get_webview_window(LABEL) else { return };
+    let Some(w) = app.get_webview_window(LABEL) else {
+        return;
+    };
     if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
         hide(app);
     } else {
@@ -45,7 +48,9 @@ pub fn hide(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(LABEL) {
         let _ = w.hide();
     }
-    let main_visible = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
+    let main_visible = app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
     #[cfg(target_os = "macos")]
     if !main_visible {
         let _ = app.hide();

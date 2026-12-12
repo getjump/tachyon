@@ -249,11 +249,11 @@ impl RoundTarget for ModelTarget<'_> {
     }
 
     fn keep(&mut self, keep: usize) -> R<()> {
-        if let Some((block, held)) = self.last {
-            if keep < *held {
-                block.keep(self.model, self.cache, keep, *held)?;
-                *held = keep;
-            }
+        if let Some((block, held)) = self.last
+            && keep < *held
+        {
+            block.keep(self.model, self.cache, keep, *held)?;
+            *held = keep;
         }
         Ok(())
     }
@@ -622,10 +622,10 @@ impl DflashRounds {
     /// round and stop drafting until the next [`Self::prefill`].
     pub fn settle(&mut self, model: &Model, cache: &mut Cache, keep: usize) -> R<()> {
         self.ready = false;
-        if let Some((block, held)) = self.last.take() {
-            if keep < held {
-                block.keep(model, cache, keep, held)?;
-            }
+        if let Some((block, held)) = self.last.take()
+            && keep < held
+        {
+            block.keep(model, cache, keep, held)?;
         }
         Ok(())
     }

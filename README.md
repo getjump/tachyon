@@ -1,10 +1,16 @@
-# tachyon
+<h1><img src="docs/assets/banner.png" alt="tachyon: latency-first LLM inference" width="100%"></h1>
 
-A latency-first LLM inference engine and server for Apple Silicon. The host is
-Rust; the math runs in MLX (C++/Metal) through a thin `cxx` bridge. No Python
-at runtime. A portable backend in plain Rust serves the same model on any OS
-and CPU, slower; it is the reference that accelerator backends (CUDA, ROCm,
-Vulkan, ...) are built and checked against (`docs/BACKENDS.md`).
+[![ci](https://github.com/getjump/tachyon/actions/workflows/ci.yml/badge.svg)](https://github.com/getjump/tachyon/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/getjump/tachyon?include_prereleases&sort=semver)](https://github.com/getjump/tachyon/releases)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+A latency-first LLM inference engine and server in Rust, with no Python at
+runtime. On Apple Silicon the math runs in MLX (C++/Metal) through a thin
+`cxx` bridge: the fast path, and where the numbers below come from. On Linux,
+Windows, Intel Macs and Android a portable backend in plain Rust serves the
+same model on the CPU, slower; it is also the reference that accelerator
+backends (CUDA, ROCm, Vulkan, ...) are built and checked against
+(`docs/BACKENDS.md`).
 
 Status: research-grade. One model family is supported end to end,
 Qwen4-35B-A3B (hybrid gated-delta attention + MoE, 4-bit MLX checkpoint).
@@ -74,15 +80,43 @@ interleaved A/B arms in one process, token-hash parity, no swap.
 
 ## Requirements
 
-- macOS on Apple Silicon. 48 GB of unified memory for the 35B model (it is
-  ~32 GB resident).
+- For the MLX backend: macOS on Apple Silicon, with 48 GB of unified memory
+  for the 35B model (it is ~32 GB resident).
 - Rust (edition 2024) and Python 3 for the MLX library.
-- Elsewhere (Linux, Windows, Intel Macs): Rust only, and the portable
+- Elsewhere (Linux, Windows, Intel Macs, Android): Rust only, and the portable
   backend. It reads the weights through the page cache, so ~32 GB of free RAM
   keeps them resident; with less it runs, reading from disk.
 - The 4-bit MLX checkpoint `mlx-community/Qwen4-35B-A3B-4bit` (affine, group
   64) in `~/.cache/qwen4-35b` or the directory named by `TACHYON_QWEN4_DIR`
   (`docs/RUN.md`).
+
+## Install
+
+Two parts; take either or both. The engine (CLI) is the server everything
+talks to. The desktop app is a tray app that manages models and the server;
+on first start it downloads the engine itself if there is none.
+
+Engine, macOS and Linux:
+
+```bash
+curl -fsSL https://tachyon.getjump.me/install.sh | sh
+# or
+brew install getjump/tap/tachyon
+```
+
+Desktop app, Apple Silicon Mac or x86_64 Linux:
+
+```bash
+curl -fsSL https://tachyon.getjump.me/install.sh | sh -s -- --desktop
+```
+
+Windows, and every file by hand: the
+[latest release](https://github.com/getjump/tachyon/releases/latest) carries
+the engine archives (MLX on Apple Silicon, the CPU backend elsewhere), the
+desktop installers (`.dmg`, `.msi`, `-setup.exe`, `.deb`, `.rpm`,
+`.AppImage`), `SHA256SUMS`, minisign signatures and build provenance.
+[docs/INSTALL.md](docs/INSTALL.md) has the table per platform and the install
+script's options. To build from source instead:
 
 ## Build and run
 
@@ -135,8 +169,7 @@ rust/
   tachyon-core/      shared types: dtypes, configs, quant specs
   tachyon-mlx/       MLX bridge (cxx), direct Metal kernels, probe
   tachyon-model/     Qwen4 loader, graph, tokenizer, sampler
-  tachyon-kernels/   custom Metal kernels and dispatch buckets
-  tachyon-engine/    decode loop, commit policy, prefix store, speculation
+  tachyon-engine/    decode loop, prefill, prefix store, speculation
   tachyon-serve/     HTTP/SSE server, API adapters, MCP
   tachyon-cli/       probe, serve, worker, mcp bridge, ablation sidecar tools
   tachyon-mesh/      layer split across machines: protocol, worker, pipeline
@@ -171,8 +204,14 @@ docs/                user and contributor docs, ADRs
 | `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents; Android app and phone page |
 | `rust/tachyon-ggml/README.md` | the phone's own model: llama.cpp on the CPU and the Adreno GPU |
 | `docs/adr/` | architecture decisions |
+| `docs/ROADMAP.md` | where the project is going |
+| `docs/BRAND.md` | mark, wordmark, colour and type tokens, voice, images |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |
+| `AGENTS.md` | the same rules, written for coding agents |
 | `SECURITY.md` | network exposure, MCP control, reporting issues |
+
+The docs are also published as a site, built from `docs/` with mdBook
+(`mdbook serve docs` previews it locally).
 
 ## Non-goals
 

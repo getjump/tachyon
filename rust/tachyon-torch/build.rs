@@ -94,7 +94,7 @@ fn main() {
 }
 
 /// The MLX rpath for this package's tests and binaries: `tachyon-mlx` records
-/// it for its own targets only (same as `tachyon-kernels/build.rs`).
+/// it for its own targets only (same as `tachyon-engine/build.rs`).
 fn link_mlx_rpath() {
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
     let lib = std::env::var_os("MLX_ROOT")

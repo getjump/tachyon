@@ -212,7 +212,7 @@ impl<'a> GgufFile<'a> {
             let offset = reader.u64("tensor offset")?;
 
             let block = ggml_type.block_size();
-            if n_elements % block != 0 {
+            if !n_elements.is_multiple_of(block) {
                 return Err(GgufError::TensorElementsNotBlockAligned {
                     name: name.to_owned(),
                     nelements: n_elements,

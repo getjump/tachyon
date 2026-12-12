@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or idea
+    url: https://github.com/getjump/tachyon/discussions
+    about: Ask how to run something or discuss an idea before opening an issue.
+  - name: Security vulnerability
+    url: https://github.com/getjump/tachyon/security/advisories/new
+    about: Report it privately, never in a public issue.

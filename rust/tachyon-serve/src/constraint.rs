@@ -67,6 +67,13 @@ impl ResponseFormat {
     }
 
     /// The automaton for this format, `None` for plain text.
+    /// Parse and compile a wire value without keeping the result: what an
+    /// adapter runs before queueing, so a bad schema is a `400`, not an
+    /// engine error.
+    pub fn check_wire(value: &Value) -> Result<(), String> {
+        Self::from_wire(value)?.constraint().map(|_| ())
+    }
+
     pub fn constraint(&self) -> Result<Option<JsonConstraint>, String> {
         match self {
             Self::Text => Ok(None),
@@ -231,7 +238,9 @@ impl Compiled {
         }
         for key in ["anyOf", "oneOf"] {
             if let Some(alts) = map.get(key) {
-                let alts = alts.as_array().ok_or_else(|| format!("{key} must be an array"))?;
+                let alts = alts
+                    .as_array()
+                    .ok_or_else(|| format!("{key} must be an array"))?;
                 if alts.is_empty() {
                     return Err(format!("{key} must not be empty"));
                 }
@@ -277,9 +286,10 @@ impl Compiled {
                 let props = props.as_object().ok_or("properties must be an object")?;
                 for (name, sub) in props {
                     let id = self.compile(root, sub, strict, refs, depth + 1)?;
-                    object
-                        .props
-                        .push((serde_json::to_vec(&Value::String(name.clone())).unwrap(), id));
+                    object.props.push((
+                        serde_json::to_vec(&Value::String(name.clone())).unwrap(),
+                        id,
+                    ));
                 }
             }
             if let Some(required) = map.get("required") {
@@ -593,7 +603,9 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
             buf.push(b);
             if texts.iter().any(|t| t.starts_with(&buf)) {
                 let exact = texts.contains(&buf);
-                let longer = texts.iter().any(|t| t.len() > buf.len() && t.starts_with(&buf));
+                let longer = texts
+                    .iter()
+                    .any(|t| t.len() > buf.len() && t.starts_with(&buf));
                 if !(exact && !longer) {
                     stack.frames.push(Frame::Enum { node, buf });
                 }
@@ -899,7 +911,10 @@ mod tests {
         let mut c = ResponseFormat::JsonObject.constraint().unwrap().unwrap();
         assert!(!c.accepts(b"[1]"));
         assert!(!c.accepts(b"\"x\""));
-        assert!(run(&mut c, "{\"a\": [1, 2.5e3, true, null, {\"b\": \"c\\u00e9\"}]}"));
+        assert!(run(
+            &mut c,
+            "{\"a\": [1, 2.5e3, true, null, {\"b\": \"c\\u00e9\"}]}"
+        ));
         assert!(c.is_complete());
         assert!(c.is_closed());
         assert!(c.accepts(b"\n"));
@@ -973,9 +988,20 @@ mod tests {
     fn wire_shapes_parse() {
         let chat = json!({"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": "object"}, "strict": true}});
         let flat = json!({"type": "json_schema", "name": "n", "schema": {"type": "object"}});
-        assert!(matches!(ResponseFormat::from_wire(&chat), Ok(ResponseFormat::JsonSchema { strict: true, .. })));
-        assert!(matches!(ResponseFormat::from_wire(&flat), Ok(ResponseFormat::JsonSchema { strict: false, .. })));
+        assert!(matches!(
+            ResponseFormat::from_wire(&chat),
+            Ok(ResponseFormat::JsonSchema { strict: true, .. })
+        ));
+        assert!(matches!(
+            ResponseFormat::from_wire(&flat),
+            Ok(ResponseFormat::JsonSchema { strict: false, .. })
+        ));
         assert!(ResponseFormat::from_wire(&json!({"type": "xml"})).is_err());
-        assert!(ResponseFormat::from_wire(&json!({"type": "json_schema", "json_schema": {"schema": {"$ref": "#/nope"}}})).is_err());
+        assert!(
+            ResponseFormat::from_wire(
+                &json!({"type": "json_schema", "json_schema": {"schema": {"$ref": "#/nope"}}})
+            )
+            .is_err()
+        );
     }
 }

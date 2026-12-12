@@ -14,10 +14,10 @@ use std::cell::OnceCell;
 use tachyon_core::{DType, Error};
 use tachyon_mlx::{FusedKernel, METAL_PREAMBLE, METAL_QUANTIZED, MathMode, MetalOutput, MlxArray};
 
-use super::rows_ablate as ab;
 use super::config::{NgramConfig, OutputGate};
 use super::layers::{GatedDeltaNet, GatedResidual, Moe};
 use super::moe::{RouterPrecision, TopKScoreDtype};
+use super::rows_ablate as ab;
 use super::weights::QuantLinear;
 
 type R<T> = Result<T, Error>;
@@ -125,7 +125,7 @@ pub(crate) fn biases(l: &QuantLinear) -> R<&MlxArray> {
 fn positions(m: &GatedResidual, hyper: &MlxArray) -> R<usize> {
     let width = m.hc * m.d;
     let size: usize = hyper.shape().iter().product();
-    if size == 0 || size % width != 0 {
+    if size == 0 || !size.is_multiple_of(width) {
         return Err(Error::InvalidConfig(format!(
             "hyper-connection array of {size} values is not rows of {width}"
         )));
@@ -140,7 +140,7 @@ pub(crate) fn mixer_pair_supported(m: &GatedResidual) -> bool {
 
 /// Whether [`Fused::qmv_rows2`] reproduces `l.forward` row by row.
 pub(crate) fn qmv_rows_supported(l: &QuantLinear) -> bool {
-    affine4(l) && l.weight.shape().len() == 2 && (l.weight.shape()[1] * 8) % 512 == 0
+    affine4(l) && l.weight.shape().len() == 2 && (l.weight.shape()[1] * 8).is_multiple_of(512)
 }
 
 /// Whether the fused kernels reproduce this mixer; other shapes keep the ops path.
@@ -148,13 +148,13 @@ pub(crate) fn mixer_supported(m: &GatedResidual) -> bool {
     let width = m.hc * m.d;
     let rows = m.lowrank + if m.combine { m.hc } else { 0 };
     m.hc == 4
-        && m.d % 128 == 0
+        && m.d.is_multiple_of(128)
         && m.d <= 4096
-        && width % 512 == 0
+        && width.is_multiple_of(512)
         && (4..=32).contains(&(width / 512))
         && m.lowrank == 256
-        && m.lowrank % 64 == 0
-        && m.lowrank % 512 != 0
+        && m.lowrank.is_multiple_of(64)
+        && !m.lowrank.is_multiple_of(512)
         && m.norm.group == Some(m.d)
         && m.norm.weight.dtype() == "bfloat16"
         && m.norm.weight.shape() == [width]
@@ -176,7 +176,7 @@ pub(crate) fn gdn_supported(g: &GatedDeltaNet) -> bool {
     let hidden = packed * 8;
     g.dk == QK_HEAD_DIM
         && g.dv == g.dk
-        && g.n_v % 4 == 0
+        && g.n_v.is_multiple_of(4)
         && g.key_dim == g.n_k * g.dk
         && g.value_dim == g.n_v * g.dv
         && g.conv_dim == 2 * g.key_dim + g.value_dim
@@ -341,7 +341,7 @@ fn moe_supported_with(m: &Moe, routed: usize) -> bool {
         && experts == MOE_EXPERTS
         && m.gate.dtype() == "bfloat16"
         && hidden % 512 == 0
-        && inner % 512 == 0
+        && inner.is_multiple_of(512)
         && hidden % MOE_COLS == 0
         && m.cfg.router_precision == RouterPrecision::F32
         && m.cfg.top_k_score_dtype == TopKScoreDtype::F32
@@ -581,7 +581,7 @@ impl Fused {
     pub fn gdn_out(&self, g: &GatedDeltaNet, y: &MlxArray, z: &MlxArray) -> R<MlxArray> {
         let threads = (g.dv / 4) as u32;
         let size: usize = y.shape().iter().product();
-        if size == 0 || size % g.value_dim != 0 {
+        if size == 0 || !size.is_multiple_of(g.value_dim) {
             return Err(Error::InvalidConfig(format!(
                 "GDN output of {size} values is not rows of {}",
                 g.value_dim
@@ -807,7 +807,7 @@ impl Fused {
             let common = a.iter().filter(|e| b.contains(e)).count() as u64;
             let shared = SHARED.fetch_add(common, Ordering::Relaxed) + common;
             let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-            if calls % 400 == 0 {
+            if calls.is_multiple_of(400) {
                 eprintln!(
                     "OVERLAP calls={calls} common_per_layer={:.3}",
                     shared as f64 / calls as f64
@@ -1441,7 +1441,12 @@ pub(crate) mod tests {
         gdn_layer_heads(rng, gate, 16, 32)
     }
 
-    pub(crate) fn gdn_layer_heads(rng: &mut Rng, gate: OutputGate, n_k: usize, n_v: usize) -> GatedDeltaNet {
+    pub(crate) fn gdn_layer_heads(
+        rng: &mut Rng,
+        gate: OutputGate,
+        n_k: usize,
+        n_v: usize,
+    ) -> GatedDeltaNet {
         let (hidden, dk, dv, kernel) = (2048usize, 128usize, 128usize, 4usize);
         let key_dim = n_k * dk;
         let value_dim = n_v * dv;
@@ -2420,7 +2425,11 @@ struct TqSpin { int iters; };
                 let rows = s * k;
                 let wide: Vec<f32> = (0..rows * d)
                     .map(|_| {
-                        let sign = if rng.next() % 2 == 0 { 1.0 } else { -1.0 };
+                        let sign = if rng.next().is_multiple_of(2) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
                         sign * 10f32.powf(6.0 * rng.unit() - 3.0)
                     })
                     .collect();

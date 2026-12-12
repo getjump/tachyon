@@ -93,7 +93,9 @@ impl BudgetRequest {
             .ok()
             .filter(|g| g.is_finite() && *g > 0.0)
             .ok_or_else(|| {
-                Error::InvalidConfig(format!("TACHYON_MEM_BUDGET={raw} is not a positive GB value"))
+                Error::InvalidConfig(format!(
+                    "TACHYON_MEM_BUDGET={raw} is not a positive GB value"
+                ))
             })?;
         Ok(Some(Self {
             budget: (gb * 1e9) as usize,
@@ -147,7 +149,8 @@ impl ModelSizes {
         // bf16 keys and values, `[1, kv_heads, len, head_dim]` each.
         let kv_bytes_per_token = full * 2 * cfg.n_kv_heads * cfg.head_dim * 2;
         let la = &cfg.linear;
-        let conv_dim = 2 * la.num_key_heads * la.key_head_dim + la.num_value_heads * la.value_head_dim;
+        let conv_dim =
+            2 * la.num_key_heads * la.key_head_dim + la.num_value_heads * la.value_head_dim;
         // f32 `[1, Hv, Dv, Dk]` recurrent state plus the bf16 conv tail.
         let gdn = la.num_value_heads * la.value_head_dim * la.key_head_dim * 4
             + la.conv_kernel_dim.saturating_sub(1) * conv_dim * 2;
@@ -293,7 +296,9 @@ pub fn plan(req: &BudgetRequest, m: &ModelSizes) -> R<Plan> {
     let mlx_cache = req.mlx_cache.unwrap_or((256usize << 20).min(budget / 16));
     // Host read buffers: the prefetch cap in flight plus one group of
     // synchronous misses, which the cache reads in groups of the same size.
-    let prefetch = 2 * req.prefetch.unwrap_or(DEFAULT_PREFETCH_BYTES.min(budget / 32));
+    let prefetch = 2 * req
+        .prefetch
+        .unwrap_or(DEFAULT_PREFETCH_BYTES.min(budget / 32));
     let kv = m.kv_bytes_per_token * max_context;
     let state = 2 * (m.state_bytes + kv);
     let snapshots = prefix_slots * (m.state_bytes + kv);
@@ -399,7 +404,15 @@ mod tests {
     }
 
     fn total(p: &Plan) -> usize {
-        p.host + p.dense + p.state + p.snapshots + p.scratch + p.mlx_cache + p.prefetch + p.overhead + p.experts
+        p.host
+            + p.dense
+            + p.state
+            + p.snapshots
+            + p.scratch
+            + p.mlx_cache
+            + p.prefetch
+            + p.overhead
+            + p.experts
     }
 
     #[test]
@@ -443,7 +456,12 @@ mod tests {
         m.host = 1_000_000_000;
         let with = plan(&req(8.0), &m).unwrap();
         assert_eq!(total(&with), with.budget);
-        assert_eq!(without.experts - with.experts, 1_000_000_000, "{}", with.summary());
+        assert_eq!(
+            without.experts - with.experts,
+            1_000_000_000,
+            "{}",
+            with.summary()
+        );
     }
 
     #[test]
@@ -453,7 +471,10 @@ mod tests {
         assert!(err.contains("dense 1.60"), "{err}");
         let mut r = req(3.0);
         r.max_context = Some(1 << 20);
-        assert!(plan(&r, &qwen4()).is_err(), "a 1M-token KV reserve cannot fit 3 GB");
+        assert!(
+            plan(&r, &qwen4()).is_err(),
+            "a 1M-token KV reserve cannot fit 3 GB"
+        );
     }
 
     #[test]
@@ -472,10 +493,19 @@ mod tests {
             assert_eq!(total(&p), p.budget, "{}", p.summary());
         }
         let long = plan(&req(8.0), &m).unwrap();
-        assert!(long.experts < short.experts, "{} vs {}", long.summary(), short.summary());
+        assert!(
+            long.experts < short.experts,
+            "{} vs {}",
+            long.summary(),
+            short.summary()
+        );
         let mut r = req(8.0);
         r.max_context = Some(2048);
-        assert_eq!(plan(&r, &m).unwrap(), short, "TACHYON_MAX_CONTEXT still wins");
+        assert_eq!(
+            plan(&r, &m).unwrap(),
+            short,
+            "TACHYON_MAX_CONTEXT still wins"
+        );
     }
 
     #[test]

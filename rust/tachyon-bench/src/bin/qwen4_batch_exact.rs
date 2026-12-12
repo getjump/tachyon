@@ -32,7 +32,10 @@ const PROMPTS: &[&str] = &[
 ];
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn prefill(model: &Model, prompt: &[u32], chunk: usize) -> (Cache, u32) {
@@ -41,10 +44,14 @@ fn prefill(model: &Model, prompt: &[u32], chunk: usize) -> (Cache, u32) {
     let mut at = 0;
     while at < head {
         let end = (at + chunk).min(head);
-        model.forward_cached_last(&mut cache, &prompt[at..end]).expect("prefill");
+        model
+            .forward_cached_last(&mut cache, &prompt[at..end])
+            .expect("prefill");
         at = end;
     }
-    let logits = model.forward_cached_last(&mut cache, &prompt[head..]).expect("last");
+    let logits = model
+        .forward_cached_last(&mut cache, &prompt[head..])
+        .expect("last");
     (cache, argmax_rows(&logits).expect("argmax")[0])
 }
 
@@ -75,7 +82,10 @@ fn main() {
     let reps = env_usize("TACHYON_BATCH_REPS", 3);
     let chunk = env_usize("TACHYON_PREFILL_CHUNK", 256);
     let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer");
-    let prompts: Vec<Vec<u32>> = PROMPTS[..b].iter().map(|p| tokenizer.encode_chat_prompt(p)).collect();
+    let prompts: Vec<Vec<u32>> = PROMPTS[..b]
+        .iter()
+        .map(|p| tokenizer.encode_chat_prompt(p))
+        .collect();
     let model = Model::load_dir(&dir).expect("load");
     println!(
         "loaded fused={} batch_supported={} B={b} N={n} prompt_tokens={:?}",
@@ -93,7 +103,9 @@ fn main() {
         let mut toks = vec![*first];
         let mut hashes = Vec::new();
         while toks.len() < n {
-            let logits = model.forward_cached(&mut c, &[*toks.last().unwrap()]).expect("step");
+            let logits = model
+                .forward_cached(&mut c, &[*toks.last().unwrap()])
+                .expect("step");
             hashes.push(row_hash(&logits, 0));
             toks.push(argmax_rows(&logits).expect("argmax")[0]);
         }
@@ -102,7 +114,10 @@ fn main() {
     }
 
     // Exactness: batched decode of the same sessions.
-    let mut caches: Vec<Cache> = base.iter().map(|(c, _)| c.try_clone().expect("clone")).collect();
+    let mut caches: Vec<Cache> = base
+        .iter()
+        .map(|(c, _)| c.try_clone().expect("clone"))
+        .collect();
     let mut toks: Vec<Vec<u32>> = base.iter().map(|(_, f)| vec![*f]).collect();
     let mut hash_bad = 0usize;
     let mut first_bad: Option<(usize, usize)> = None;
@@ -129,7 +144,10 @@ fn main() {
     let mut serial = Vec::new();
     let mut batch = Vec::new();
     for rep in 0..reps + 1 {
-        let mut c: Vec<Cache> = base.iter().map(|(c, _)| c.try_clone().expect("clone")).collect();
+        let mut c: Vec<Cache> = base
+            .iter()
+            .map(|(c, _)| c.try_clone().expect("clone"))
+            .collect();
         let mut t: Vec<u32> = base.iter().map(|(_, f)| *f).collect();
         let start = Instant::now();
         for _ in 0..n - 1 {
@@ -139,7 +157,10 @@ fn main() {
             }
         }
         let ser = (b * (n - 1)) as f64 / start.elapsed().as_secs_f64();
-        let mut c: Vec<Cache> = base.iter().map(|(c, _)| c.try_clone().expect("clone")).collect();
+        let mut c: Vec<Cache> = base
+            .iter()
+            .map(|(c, _)| c.try_clone().expect("clone"))
+            .collect();
         let mut t: Vec<u32> = base.iter().map(|(_, f)| *f).collect();
         let start = Instant::now();
         for _ in 0..n - 1 {
@@ -159,6 +180,9 @@ fn main() {
         v[v.len() / 2]
     };
     let (s, bt) = (med(serial), med(batch));
-    println!("timing B={b} serial_tok_s={s:.2} batch_tok_s={bt:.2} speedup={:.3}", bt / s);
+    println!(
+        "timing B={b} serial_tok_s={s:.2} batch_tok_s={bt:.2} speedup={:.3}",
+        bt / s
+    );
     base.clear();
 }

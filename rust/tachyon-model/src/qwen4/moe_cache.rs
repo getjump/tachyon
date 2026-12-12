@@ -267,9 +267,11 @@ impl ExpertLayout {
             for proj in PROJS {
                 let base = format!("model.layers.{layer}.mlp.switch_mlp.{}", proj_name(proj));
                 let get = |suffix: &str| -> R<TensorView> {
-                    map.get(&format!("{base}.{suffix}")).cloned().ok_or_else(|| {
-                        Error::InvalidConfig(format!("expert cache: missing {base}.{suffix}"))
-                    })
+                    map.get(&format!("{base}.{suffix}"))
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::InvalidConfig(format!("expert cache: missing {base}.{suffix}"))
+                        })
                 };
                 let weight = get("weight")?;
                 let scales = get("scales")?;
@@ -405,7 +407,9 @@ impl ExpertLayout {
         let files = self
             .paths
             .iter()
-            .map(|p| ReadFile::open(p, mode).map_err(|e| io_error(&format!("open {}", p.display()), e)))
+            .map(|p| {
+                ReadFile::open(p, mode).map_err(|e| io_error(&format!("open {}", p.display()), e))
+            })
             .collect::<R<Vec<_>>>()?;
         Ok(IoPool::new(files, threads))
     }
@@ -593,7 +597,10 @@ impl Arena {
                 Some(a.take(&idx, 0)?)
             };
             let pad = if cap > keep.len() {
-                Some(MlxArray::zeros(&with_leading(cap - keep.len(), &tail), dtype)?)
+                Some(MlxArray::zeros(
+                    &with_leading(cap - keep.len(), &tail),
+                    dtype,
+                )?)
             } else {
                 None
             };
@@ -684,12 +691,12 @@ impl LayerSlots {
     }
 
     fn drop_slot(&mut self, slot: usize) {
-        if let Some(e) = self.expert_of.get_mut(slot) {
-            if *e != NONE {
-                self.slot_of[*e as usize] = NONE;
-                *e = NONE;
-                self.table = None;
-            }
+        if let Some(e) = self.expert_of.get_mut(slot)
+            && *e != NONE
+        {
+            self.slot_of[*e as usize] = NONE;
+            *e = NONE;
+            self.table = None;
         }
     }
 
@@ -710,7 +717,14 @@ impl LayerSlots {
     /// Count one step that routed `rows[e]` rows to each expert of `union`
     /// over `positions` positions, at global step `tick`; returns the experts
     /// that were not resident.
-    fn touch(&mut self, union: &[usize], rows: &[u32], positions: usize, tick: u64, policy: Policy) -> u64 {
+    fn touch(
+        &mut self,
+        union: &[usize],
+        rows: &[u32],
+        positions: usize,
+        tick: u64,
+        policy: Policy,
+    ) -> u64 {
         self.clock += positions as u64;
         let mut misses = 0u64;
         for &e in union {
@@ -731,9 +745,17 @@ impl LayerSlots {
     /// first, then residents outside the union, coldest first; the hottest
     /// missed experts claim slots first. Without `force` a resident gives
     /// way only to a hotter expert; the experts left out are used once.
-    fn placement(&self, union: &[usize], missing: &[usize], force: bool, policy: Policy) -> Vec<(usize, usize)> {
+    fn placement(
+        &self,
+        union: &[usize],
+        missing: &[usize],
+        force: bool,
+        policy: Policy,
+    ) -> Vec<(usize, usize)> {
         let cap = self.expert_of.len();
-        let mut free: Vec<usize> = (0..cap).filter(|&slot| self.expert_of[slot] == NONE).collect();
+        let mut free: Vec<usize> = (0..cap)
+            .filter(|&slot| self.expert_of[slot] == NONE)
+            .collect();
         free.reverse();
         let mut victims: Vec<usize> = (0..cap)
             .filter(|&slot| {
@@ -822,7 +844,9 @@ pub fn replay(trace: &[u8], experts: usize, quota: usize, policy: Policy) -> R<R
         let positions = (tagged & !TRACE_FORCED) as usize;
         let forced = tagged & TRACE_FORCED != 0;
         at += 12;
-        let ids = body.get(at..at + 2 * n).ok_or_else(|| bad("truncated ids"))?;
+        let ids = body
+            .get(at..at + 2 * n)
+            .ok_or_else(|| bad("truncated ids"))?;
         at += 2 * n;
         while layers.len() <= layer {
             let mut s = LayerSlots::new(experts);
@@ -830,7 +854,7 @@ pub fn replay(trace: &[u8], experts: usize, quota: usize, policy: Policy) -> R<R
             layers.push(s);
         }
         rows.iter_mut().for_each(|r| *r = 0);
-        for id in ids.chunks_exact(2) {
+        for id in ids.as_chunks::<2>().0 {
             let e = u16::from_le_bytes([id[0], id[1]]) as usize;
             if e < experts {
                 rows[e] += 1;
@@ -1092,7 +1116,11 @@ impl ExpertCache {
         budget: usize,
     ) -> R<Self> {
         let layout = ExpertLayout::from_store(store, map, cfg)?;
-        Self::from_layout(layout, budget, SideMode::from_env().unwrap_or(SideMode::Expert))
+        Self::from_layout(
+            layout,
+            budget,
+            SideMode::from_env().unwrap_or(SideMode::Expert),
+        )
     }
 
     /// `TACHYON_IO_THREADS` readers (default 8),
@@ -1125,8 +1153,7 @@ impl ExpertCache {
         let trace = match std::env::var_os("TACHYON_MOE_TRACE") {
             Some(path) => {
                 let mut f = std::io::BufWriter::new(
-                    std::fs::File::create(&path)
-                        .map_err(|e| io_error("TACHYON_MOE_TRACE", e))?,
+                    std::fs::File::create(&path).map_err(|e| io_error("TACHYON_MOE_TRACE", e))?,
                 );
                 f.write_all(TRACE_MAGIC)
                     .map_err(|e| io_error("TACHYON_MOE_TRACE", e))?;
@@ -1192,7 +1219,9 @@ impl ExpertCache {
     /// Device bytes of one arena slot of `layer`: the expert's packed weights
     /// and its scales/biases (the fused kernels index both by slot).
     fn slot_bytes(&self, layer: usize) -> usize {
-        self.layout.record_bytes(layer, SideMode::Expert).unwrap_or(0)
+        self.layout
+            .record_bytes(layer, SideMode::Expert)
+            .unwrap_or(0)
     }
 
     pub fn side_mode(&self) -> SideMode {
@@ -1364,7 +1393,11 @@ impl ExpertCache {
             SideMode::Layer => self.layout.total_side_bytes().unwrap_or(0) as usize,
             SideMode::Expert => 0,
         };
-        let slot = self.layout.max_record_bytes(SideMode::Expert).unwrap_or(1).max(1);
+        let slot = self
+            .layout
+            .max_record_bytes(SideMode::Expert)
+            .unwrap_or(1)
+            .max(1);
         let total = self.budget.saturating_sub(pinned) / slot;
         let layers = self.layers.max(1);
         let (base, rem) = (total / layers, total % layers);
@@ -1421,10 +1454,9 @@ impl ExpertCache {
 
     /// The arena matrices `[gate, up, down]` of `layer` for the fused kernels.
     pub(crate) fn arena(&self, layer: usize) -> R<Vec<QuantLinear>> {
-        let arena = self.slots[layer]
-            .arena
-            .as_ref()
-            .ok_or_else(|| Error::InvalidConfig(format!("expert cache: layer {layer} has no arena")))?;
+        let arena = self.slots[layer].arena.as_ref().ok_or_else(|| {
+            Error::InvalidConfig(format!("expert cache: layer {layer} has no arena"))
+        })?;
         arena
             .mats
             .iter()
@@ -1496,7 +1528,12 @@ impl ExpertCache {
     /// every routed expert resident (prefetched, then read), and return the
     /// slots of `idx` (`u32`, `idx`'s shape) for the fused kernels. `x` is
     /// the MoE input, for the router lookahead.
-    pub fn step_slots(&mut self, layer: usize, idx: &MlxArray, x: Option<&MlxArray>) -> R<MlxArray> {
+    pub fn step_slots(
+        &mut self,
+        layer: usize,
+        idx: &MlxArray,
+        x: Option<&MlxArray>,
+    ) -> R<MlxArray> {
         self.check_guard(layer)?;
         let shape = idx.shape();
         let (ids, guess, target) = self.read_ids(layer, idx, x)?;
@@ -1513,7 +1550,10 @@ impl ExpertCache {
         let slots: Vec<u8> = ids
             .iter()
             .flat_map(|&e| {
-                let slot = usize::try_from(e).ok().and_then(|e| s.slot_of.get(e)).copied();
+                let slot = usize::try_from(e)
+                    .ok()
+                    .and_then(|e| s.slot_of.get(e))
+                    .copied();
                 slot.filter(|&v| v != NONE).unwrap_or(0).to_le_bytes()
             })
             .collect();
@@ -1639,7 +1679,13 @@ impl ExpertCache {
     /// Count one layer step of routed `ids` covering `positions` positions:
     /// rows, unique hits and misses, the policy's counts, the speculation
     /// miss rate, the lookahead score and the trace. Returns the sorted union.
-    fn count_step(&mut self, layer: usize, ids: &[i32], positions: usize, forced: bool) -> Vec<usize> {
+    fn count_step(
+        &mut self,
+        layer: usize,
+        ids: &[i32],
+        positions: usize,
+        forced: bool,
+    ) -> Vec<usize> {
         let mut rows = vec![0u32; self.experts];
         for &e in ids {
             if e >= 0 && (e as usize) < self.experts {
@@ -1977,11 +2023,9 @@ impl ExpertCache {
     /// The prefetched bytes of `(layer, expert)`, waiting for (and promoting)
     /// its batch if needed.
     fn take_prefetched(&mut self, layer: usize, expert: usize) -> R<Option<Vec<Chunk>>> {
-        let Some(b) = self
-            .prefetch
-            .iter_mut()
-            .find(|b| b.layer == layer && b.experts.contains(&expert) && !b.taken.contains(&expert))
-        else {
+        let Some(b) = self.prefetch.iter_mut().find(|b| {
+            b.layer == layer && b.experts.contains(&expert) && !b.taken.contains(&expert)
+        }) else {
             return Ok(None);
         };
         if b.chunks.is_none() {
@@ -2142,7 +2186,10 @@ impl ExpertCache {
             )?
             .reshape(&[s[1] as i64, s[2] as i64])
         };
-        Ok((row(&side.scales)?, side.biases.as_ref().map(row).transpose()?))
+        Ok((
+            row(&side.scales)?,
+            side.biases.as_ref().map(row).transpose()?,
+        ))
     }
 
     /// One projection of `union` stacked `[union, out, ...]` in union order:
@@ -2162,9 +2209,9 @@ impl ExpertCache {
                 let arena = s.arena.as_ref().expect("resident implies an arena");
                 arena.member(proj, s.slot_of[expert] as usize)?
             } else {
-                let q = &transient
-                    .get(&expert)
-                    .ok_or_else(|| Error::InvalidConfig("expert cache: union member missing".into()))?[proj];
+                let q = &transient.get(&expert).ok_or_else(|| {
+                    Error::InvalidConfig("expert cache: union member missing".into())
+                })?[proj];
                 [
                     Some(with_expert_axis(&q.weight)?),
                     Some(with_expert_axis(&q.scales)?),
@@ -2190,7 +2237,11 @@ impl ExpertCache {
         Ok(QuantLinear {
             weight: cat(&parts[0])?,
             scales: cat(&parts[1])?,
-            biases: if has_biases { Some(cat(&parts[2])?) } else { None },
+            biases: if has_biases {
+                Some(cat(&parts[2])?)
+            } else {
+                None
+            },
             group_size: meta.group_size,
             bits: meta.bits,
             mode: meta.mode.clone(),
@@ -2266,7 +2317,10 @@ pub(crate) fn fused_step(
         let slots = cached.cache.borrow_mut().device_slots(cached.layer, &idx)?;
         (slots, Some(idx))
     } else {
-        let slots = cached.cache.borrow_mut().step_slots(cached.layer, &idx, Some(x))?;
+        let slots = cached
+            .cache
+            .borrow_mut()
+            .step_slots(cached.layer, &idx, Some(x))?;
         (slots, None)
     };
     let mats = cached.cache.borrow().arena(cached.layer)?;
@@ -2288,10 +2342,10 @@ fn union_gather(
     rows: Option<&super::moe_qmm::SortedGather>,
     sorted: bool,
 ) -> R<MlxArray> {
-    if let Some(rows) = rows {
-        if let Some(y) = super::moe_qmm::forward(&q.into(), x, rows)? {
-            return Ok(y);
-        }
+    if let Some(rows) = rows
+        && let Some(y) = super::moe_qmm::forward(&q.into(), x, rows)?
+    {
+        return Ok(y);
     }
     tachyon_mlx::gather_qmm(
         x,
@@ -2433,10 +2487,14 @@ pub(crate) mod tests {
         let mut layers = Vec::new();
         for switch in switches {
             let lins: [&SwitchLinear; 3] = [&switch.gate, &switch.up, &switch.down];
-            let weights: Vec<Segment> =
-                lins.iter().map(|l| write(&host_bytes(&l.w.weight))).collect();
-            let scales: Vec<Segment> =
-                lins.iter().map(|l| write(&host_bytes(&l.w.scales))).collect();
+            let weights: Vec<Segment> = lins
+                .iter()
+                .map(|l| write(&host_bytes(&l.w.weight)))
+                .collect();
+            let scales: Vec<Segment> = lins
+                .iter()
+                .map(|l| write(&host_bytes(&l.w.scales)))
+                .collect();
             let biases: Vec<Option<Segment>> = lins
                 .iter()
                 .map(|l| l.w.biases.as_ref().map(|b| write(&host_bytes(b))))
@@ -2492,8 +2550,17 @@ pub(crate) mod tests {
         resident_with_seed(experts, 0)
     }
 
-    fn cached_layer(cache: &Rc<RefCell<ExpertCache>>, resident: &SwitchGlu, layer: usize) -> SwitchGlu {
-        let placeholder = |proj| cache.borrow().placeholder(layer, proj).expect("placeholder");
+    fn cached_layer(
+        cache: &Rc<RefCell<ExpertCache>>,
+        resident: &SwitchGlu,
+        layer: usize,
+    ) -> SwitchGlu {
+        let placeholder = |proj| {
+            cache
+                .borrow()
+                .placeholder(layer, proj)
+                .expect("placeholder")
+        };
         SwitchGlu {
             gate: SwitchLinear {
                 w: placeholder(PROJ_GATE),
@@ -2567,7 +2634,15 @@ pub(crate) mod tests {
         label: &str,
     ) {
         for side in [SideMode::Layer, SideMode::Expert] {
-            check_parity_side(experts, (b, s, top_k), pool, fuse_gate_up, sort_rows, side, label);
+            check_parity_side(
+                experts,
+                (b, s, top_k),
+                pool,
+                fuse_gate_up,
+                sort_rows,
+                side,
+                label,
+            );
         }
     }
 
@@ -2587,7 +2662,13 @@ pub(crate) mod tests {
         );
         let tag: String = format!("parity-{label}-{side:?}-{fuse_gate_up}-{sort_rows}")
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let cached = cached_glu(&resident, 1 << 30, side, &tag);
         let x = MlxArray::from_f32(&[b, s, 128], &synthetic_values(b * s * 128, 99))
@@ -2621,7 +2702,8 @@ pub(crate) mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert_eq!(
-            bad, 0,
+            bad,
+            0,
             "{label} ({side:?} side, fuse={fuse_gate_up} sort={sort_rows}): {bad} of {} values differ, max abs {diff:e}",
             a.len()
         );
@@ -2673,7 +2755,14 @@ pub(crate) mod tests {
             // Experts 4 and 7 never routed.
             check_parity(8, (1, 48, 2), &some8, fuse, true, "b1 s48 k2 e8 unrouted");
             // 24 rows: resident 24/8 < 4 (per-row gather), union 24/5 >= 4.
-            check_parity(8, (1, 12, 2), &[0, 1, 3, 5, 6], fuse, true, "union tiles, resident does not");
+            check_parity(
+                8,
+                (1, 12, 2),
+                &[0, 1, 3, 5, 6],
+                fuse,
+                true,
+                "union tiles, resident does not",
+            );
             // Several batches.
             check_parity(6, (2, 20, 2), &all6, fuse, true, "b2 s20 k2 e6");
         }
@@ -2707,10 +2796,24 @@ pub(crate) mod tests {
         };
         let p = cfg.policy(64);
         assert!(p.fuse_gate_up && p.sort_rows);
-        check_parity(6, (1, 32, 2), &[0, 1, 2, 3, 4, 5], p.fuse_gate_up, p.sort_rows, "production");
+        check_parity(
+            6,
+            (1, 32, 2),
+            &[0, 1, 2, 3, 4, 5],
+            p.fuse_gate_up,
+            p.sort_rows,
+            "production",
+        );
         let p = cfg.policy(2);
         assert!(p.fuse_gate_up && !p.sort_rows);
-        check_parity(6, (1, 1, 2), &[0, 1, 2, 3, 4, 5], p.fuse_gate_up, p.sort_rows, "production decode");
+        check_parity(
+            6,
+            (1, 1, 2),
+            &[0, 1, 2, 3, 4, 5],
+            p.fuse_gate_up,
+            p.sort_rows,
+            "production decode",
+        );
     }
 
     /// Cost of the union forward for one layer at a prefill chunk, against the
@@ -2755,7 +2858,9 @@ pub(crate) mod tests {
             let up = gather_prepared(&x_in, &p.up, &p.idx)?;
             let gate = gather_prepared(&x_in, &p.gate, &p.idx)?;
             let act = gate.silu()?.multiply(&up)?;
-            gather_prepared(&act, &p.down, &p.idx)?.astype(DType::F32)?.to_vec_f32()
+            gather_prepared(&act, &p.down, &p.idx)?
+                .astype(DType::F32)?
+                .to_vec_f32()
         };
         let new = || -> R<Vec<f32>> {
             forward_union(handle, None, &x_in, &sorted.indices, &policy, true)?
@@ -2842,24 +2947,42 @@ pub(crate) mod tests {
         let record = layout.record_bytes(0, SideMode::Expert).unwrap();
         let side = layout.layer_side_bytes(0).unwrap();
         let budget = side + 2 * record;
-        for policy in [Policy::Lru, Policy::Lfu { half_life: DEFAULT_HALF_LIFE }] {
+        for policy in [
+            Policy::Lru,
+            Policy::Lfu {
+                half_life: DEFAULT_HALF_LIFE,
+            },
+        ] {
             let cached = cached_glu(&resident, budget, SideMode::Layer, "evict");
             let cache = cached.cache.as_ref().expect("cache").cache.clone();
             let mut c = cache.borrow_mut();
             c.set_policy(policy);
-            assert_eq!(c.quotas(), vec![2], "the layer sides are pinned, two slots remain");
+            assert_eq!(
+                c.quotas(),
+                vec![2],
+                "the layer sides are pinned, two slots remain"
+            );
             for e in [0, 1, 0, 2] {
                 let idx = crate::qwen4::weights::i32_array(&[1, 1], &[e]).expect("idx");
                 c.prepare(0, &idx, None).expect("prepare");
             }
             let stats = c.stats();
             assert_eq!(stats.hits, 1, "{policy:?}: a repeated expert is a hit");
-            assert_eq!(stats.evictions, 1, "{policy:?}: only one record left the cache");
-            assert!(c.slots[0].resident(0) && c.slots[0].resident(2), "{policy:?}: 1 was coldest");
+            assert_eq!(
+                stats.evictions, 1,
+                "{policy:?}: only one record left the cache"
+            );
+            assert!(
+                c.slots[0].resident(0) && c.slots[0].resident(2),
+                "{policy:?}: 1 was coldest"
+            );
             assert!(stats.used_bytes <= budget, "never exceeds the hard budget");
             c.set_budget(side + record).expect("shrink");
             assert!(c.used_bytes() <= side + record);
-            assert!(c.slots[0].resident(2) != c.slots[0].resident(0), "one expert stays");
+            assert!(
+                c.slots[0].resident(2) != c.slots[0].resident(0),
+                "one expert stays"
+            );
         }
     }
 
@@ -2871,12 +2994,22 @@ pub(crate) mod tests {
         let layout = file_layout(&[&resident], "lfu-scan");
         let record = layout.record_bytes(0, SideMode::Expert).unwrap();
         let mut rates = Vec::new();
-        for policy in [Policy::Lru, Policy::Lfu { half_life: DEFAULT_HALF_LIFE }] {
-            let mut c = ExpertCache::from_layout(layout.clone(), 2 * record, SideMode::Expert).expect("cache");
+        for policy in [
+            Policy::Lru,
+            Policy::Lfu {
+                half_life: DEFAULT_HALF_LIFE,
+            },
+        ] {
+            let mut c = ExpertCache::from_layout(layout.clone(), 2 * record, SideMode::Expert)
+                .expect("cache");
             c.set_policy(policy);
             let mut trace = TRACE_MAGIC.to_vec();
             for t in 0..40 {
-                let ids: Vec<i32> = if t % 4 == 3 { vec![2 + (t / 4 % 4) as i32] } else { vec![0, 1] };
+                let ids: Vec<i32> = if t % 4 == 3 {
+                    vec![2 + (t / 4 % 4)]
+                } else {
+                    vec![0, 1]
+                };
                 let idx = crate::qwen4::weights::i32_array(&[ids.len()], &ids).expect("idx");
                 c.prepare(0, &idx, None).expect("prepare");
                 for w in [0, 1, ids.len() as u32] {
@@ -2889,10 +3022,19 @@ pub(crate) mod tests {
             assert!(c.used_bytes() <= 2 * record);
             let st = c.stats();
             let r = replay(&trace, 6, 2, policy).expect("replay");
-            assert_eq!((r.hits, r.misses), (st.hits, st.misses), "{policy:?}: the replay is the cache");
+            assert_eq!(
+                (r.hits, r.misses),
+                (st.hits, st.misses),
+                "{policy:?}: the replay is the cache"
+            );
             rates.push(st.hit_rate());
         }
-        assert!(rates[1] > rates[0], "lfu {:.3} vs lru {:.3}", rates[1], rates[0]);
+        assert!(
+            rates[1] > rates[0],
+            "lfu {:.3} vs lru {:.3}",
+            rates[1],
+            rates[0]
+        );
     }
 
     #[test]
@@ -2923,10 +3065,12 @@ pub(crate) mod tests {
         let layout = file_layout(&refs, "cyclic");
         let record = layout.record_bytes(0, SideMode::Expert).unwrap();
         let mut c = ExpertCache::from_layout(layout, 9 * record, SideMode::Expert).expect("cache");
-        c.policy = Policy::Lfu { half_life: DEFAULT_HALF_LIFE };
+        c.policy = Policy::Lfu {
+            half_life: DEFAULT_HALF_LIFE,
+        };
         for t in 0..30 {
             for l in 0..4 {
-                let ids = [0, 1, 2 + (t % 3) as i32];
+                let ids = [0, 1, 2 + (t % 3)];
                 let idx = crate::qwen4::weights::i32_array(&[3], &ids).expect("idx");
                 c.prepare(l, &idx, None).expect("prepare");
             }
@@ -2950,7 +3094,10 @@ pub(crate) mod tests {
         drop(c);
         let streamed = cached_glu(&resident, 16, SideMode::Expert, "tiny");
         forward_both(&resident, &streamed);
-        assert_eq!(streamed.cache.as_ref().unwrap().cache.borrow().used_bytes(), 0);
+        assert_eq!(
+            streamed.cache.as_ref().unwrap().cache.borrow().used_bytes(),
+            0
+        );
     }
 
     #[test]
@@ -2969,14 +3116,20 @@ pub(crate) mod tests {
         c.fill(0, &[2]).expect("evict one");
         let arena = c.slots[0].arena.as_ref().expect("arena");
         assert!(arena.settle(SETTLE).expect("settle"));
-        assert_eq!(arena.mats[PROJ_DOWN].weight.buffer_id().expect("id"), before);
+        assert_eq!(
+            arena.mats[PROJ_DOWN].weight.buffer_id().expect("id"),
+            before
+        );
         assert_eq!(c.stats().arena_copies, 0);
         assert_eq!(c.stats().evictions, 1);
     }
 
     /// A block over an expert cache: the routed matrices are the cache's
     /// placeholders, everything else shares `moe`'s arrays.
-    fn cached_moe(cache: &Rc<RefCell<ExpertCache>>, moe: &super::super::layers::Moe) -> super::super::layers::Moe {
+    fn cached_moe(
+        cache: &Rc<RefCell<ExpertCache>>,
+        moe: &super::super::layers::Moe,
+    ) -> super::super::layers::Moe {
         let lin = |q: &QuantLinear| QuantLinear {
             weight: q.weight.try_clone().unwrap(),
             scales: q.scales.try_clone().unwrap(),
@@ -3023,7 +3176,12 @@ pub(crate) mod tests {
             })
             .collect();
         for side_mode in [SideMode::Expert, SideMode::Layer] {
-            let budget = 12 * record + if side_mode == SideMode::Layer { side } else { 0 };
+            let budget = 12 * record
+                + if side_mode == SideMode::Layer {
+                    side
+                } else {
+                    0
+                };
             for spec in [false, true] {
                 let cache = Rc::new(RefCell::new(
                     ExpertCache::from_layout(layout.clone(), budget, side_mode).expect("cache"),
@@ -3047,8 +3205,15 @@ pub(crate) mod tests {
                                     drop(got);
                                     cache.borrow_mut().fill(0, &routed)?;
                                     let (again, idx) = fused_step(fused, &block, cached, x, true)?;
-                                    assert_eq!(idx.expect("ids").read_i32()?, routed, "{at}: same routing");
-                                    assert!(cache.borrow_mut().verify_step(0, &routed, true), "{at}");
+                                    assert_eq!(
+                                        idx.expect("ids").read_i32()?,
+                                        routed,
+                                        "{at}: same routing"
+                                    );
+                                    assert!(
+                                        cache.borrow_mut().verify_step(0, &routed, true),
+                                        "{at}"
+                                    );
                                     again
                                 }
                             }
@@ -3110,14 +3275,26 @@ pub(crate) mod tests {
         let policy = super::super::moe::RouterPolicy::parity();
         let idx0 = crate::qwen4::weights::i32_array(&[b, s, top_k], &[0, 1, 2, 3]).expect("idx");
         let idx1 = crate::qwen4::weights::i32_array(&[b, s, top_k], &[4, 5, 0, 4]).expect("idx");
-        let (_, _) = c0.forward_rows(&x, &idx0, b, s, top_k, &policy).expect("layer 0");
-        let (got1, _) = c1.forward_rows(&x, &idx1, b, s, top_k, &policy).expect("layer 1");
-        let (want1, _) = r1.forward_rows(&x, &idx1, b, s, top_k, &policy).expect("resident 1");
+        let (_, _) = c0
+            .forward_rows(&x, &idx0, b, s, top_k, &policy)
+            .expect("layer 0");
+        let (got1, _) = c1
+            .forward_rows(&x, &idx1, b, s, top_k, &policy)
+            .expect("layer 1");
+        let (want1, _) = r1
+            .forward_rows(&x, &idx1, b, s, top_k, &policy)
+            .expect("resident 1");
         assert_eq!(got1.to_vec_f32().unwrap(), want1.to_vec_f32().unwrap());
         let st = cache.borrow().stats();
-        assert_eq!(st.prefetch_hits, 3, "layer 1's three experts came from the prefetch");
+        assert_eq!(
+            st.prefetch_hits, 3,
+            "layer 1's three experts came from the prefetch"
+        );
         assert_eq!(st.used_unique, 3);
         assert_eq!(st.predicted_used, 3);
-        assert!(st.prefetch_wasted > 0, "three predicted experts went unused");
+        assert!(
+            st.prefetch_wasted > 0,
+            "three predicted experts went unused"
+        );
     }
 }

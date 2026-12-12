@@ -34,7 +34,10 @@ fn ids(v: &Value, key: &str) -> Vec<u32> {
 fn top5(row: &[f32]) -> Vec<(u32, f32)> {
     let mut idx: Vec<usize> = (0..row.len()).collect();
     idx.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
-    idx.into_iter().take(5).map(|i| (i as u32, row[i])).collect()
+    idx.into_iter()
+        .take(5)
+        .map(|i| (i as u32, row[i]))
+        .collect()
 }
 
 /// `x` rounded to bfloat16 (nearest, ties to even), as mlx_lm's bf16
@@ -55,7 +58,10 @@ fn main() {
     let prompt = ids(&spec, "prompt_ids");
     let want = ids(&spec, "tokens");
     let step = spec["prefill_step_size"].as_u64().unwrap_or(2048) as usize;
-    assert!(prompt.len() >= 2 && !want.is_empty(), "empty prompt or tokens");
+    assert!(
+        prompt.len() >= 2 && !want.is_empty(),
+        "empty prompt or tokens"
+    );
 
     let dir = std::env::var_os("TACHYON_QWEN4_DIR")
         .map(PathBuf::from)
@@ -87,7 +93,10 @@ fn main() {
         // depend on it, the peak memory does.
         let t = Instant::now();
         logits.eval().expect("prefill eval");
-        eprintln!("prefill {at}..{end}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "prefill {at}..{end}: {:.0} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
         at = end;
     }
     let mut logits = model
@@ -109,13 +118,27 @@ fn main() {
             // Bit-exact logits give mlx_lm's log-probabilities up to the f32
             // log-softmax: near-equal greedy tokens alone do not tell dense
             // attention from the indexer past the budget.
-            let row = logits.astype(tachyon_core::DType::F32).expect("f32").to_vec_f32().expect("logits");
+            let row = logits
+                .astype(tachyon_core::DType::F32)
+                .expect("f32")
+                .to_vec_f32()
+                .expect("logits");
             let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let lse = bf16(max + row.iter().map(|v| (v - max).exp()).sum::<f32>().ln());
-            let ids = py.get("top_ids").and_then(Value::as_array).into_iter().flatten();
-            let lps = py.get("top_logprobs").and_then(Value::as_array).into_iter().flatten();
+            let ids = py
+                .get("top_ids")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            let lps = py
+                .get("top_logprobs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
             for (id, lp) in ids.zip(lps) {
-                let (Some(id), Some(lp)) = (id.as_u64(), lp.as_f64()) else { continue };
+                let (Some(id), Some(lp)) = (id.as_u64(), lp.as_f64()) else {
+                    continue;
+                };
                 let ours = f64::from(bf16(row[id as usize] - lse));
                 max_lp_diff = max_lp_diff.max((ours - lp).abs());
                 lp_mismatch += usize::from(ours != lp);
@@ -123,7 +146,10 @@ fn main() {
         }
         if token != want[i] && diverged.is_none() {
             let row = logits.to_vec_f32().expect("logits");
-            eprintln!("diverged at generated token {i}: tachyon {token}, mlx_lm {}", want[i]);
+            eprintln!(
+                "diverged at generated token {i}: tachyon {token}, mlx_lm {}",
+                want[i]
+            );
             eprintln!("  tachyon top5 logits: {:?}", top5(&row));
             let py = &spec["steps"][i];
             eprintln!(

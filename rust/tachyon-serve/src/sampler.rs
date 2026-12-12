@@ -70,9 +70,7 @@ impl SamplerConfig {
     /// repetition penalty, no logit bias): the engine may draw on the device.
     /// Presence and frequency penalties are on the device.
     pub fn is_plain_sampled(&self) -> bool {
-        self.temperature > 0.0
-            && self.repetition_penalty == 1.0
-            && self.logit_bias.is_empty()
+        self.temperature > 0.0 && self.repetition_penalty == 1.0 && self.logit_bias.is_empty()
     }
 
     /// Plain argmax: the engine may use its fused greedy path.
@@ -226,7 +224,11 @@ impl Sampler {
         }
     }
 
-    fn stochastic(&mut self, logits: &mut [f32], allow: &mut dyn FnMut(u32) -> bool) -> Option<u32> {
+    fn stochastic(
+        &mut self,
+        logits: &mut [f32],
+        allow: &mut dyn FnMut(u32) -> bool,
+    ) -> Option<u32> {
         let inv_t = 1.0 / self.cfg.temperature.max(1e-6);
         let max = logits
             .iter()
@@ -472,10 +474,16 @@ mod tests {
                 let (h, v) = (host[i] as f64 / n_host as f64, dev[i] as f64 / n_dev as f64);
                 tv += (h - v).abs() / 2.0;
                 if host[i] == 0 {
-                    assert!(v < 0.003, "case {t} {k} {p} {m}: token {i} is masked on the host");
+                    assert!(
+                        v < 0.003,
+                        "case {t} {k} {p} {m}: token {i} is masked on the host"
+                    );
                 }
                 if h >= 0.01 {
-                    assert!(dev[i] > 0, "case {t} {k} {p} {m}: token {i} missing on device");
+                    assert!(
+                        dev[i] > 0,
+                        "case {t} {k} {p} {m}: token {i} missing on device"
+                    );
                 }
             }
             assert!(tv < 0.04, "case {t} {k} {p} {m}: total variation {tv}");
@@ -529,9 +537,13 @@ mod tests {
                 let tok = host.sample(&mut l, &mut |_| true, None).unwrap().token;
                 host.observe(tok);
                 seq.0.push(tok);
-                seq.1.push(dev.draw(&row).unwrap().item_i32().unwrap() as u32);
+                seq.1
+                    .push(dev.draw(&row).unwrap().item_i32().unwrap() as u32);
             }
-            assert_eq!(seq.0, seq.1, "t={t} presence={presence} frequency={frequency}");
+            assert_eq!(
+                seq.0, seq.1,
+                "t={t} presence={presence} frequency={frequency}"
+            );
             if presence > 0.0 || frequency > 0.0 {
                 let distinct: std::collections::HashSet<_> = seq.0.iter().collect();
                 assert!(distinct.len() > 5, "penalty must spread the draws: {seq:?}");
@@ -671,6 +683,9 @@ mod tests {
             &[],
         );
         let mut logits = vec![10.0, 0.0, -5.0];
-        assert_eq!(s.sample(&mut logits, &mut |t| t == 2, None).unwrap().token, 2);
+        assert_eq!(
+            s.sample(&mut logits, &mut |t| t == 2, None).unwrap().token,
+            2
+        );
     }
 }

@@ -41,17 +41,25 @@ impl AlignedBuf {
                     0,
                 )
             };
-            if raw != libc::MAP_FAILED {
-                if let Some(ptr) = NonNull::new(raw.cast::<u8>()) {
-                    return Self { ptr, len, mapped: true };
-                }
+            if raw != libc::MAP_FAILED
+                && let Some(ptr) = NonNull::new(raw.cast::<u8>())
+            {
+                return Self {
+                    ptr,
+                    len,
+                    mapped: true,
+                };
             }
         }
         let layout = Layout::from_size_align(len, ALIGN).expect("aligned layout");
         // Zeroed so a short read can never expose stale heap bytes.
         let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, len, mapped: false }
+        Self {
+            ptr,
+            len,
+            mapped: false,
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -10,8 +10,8 @@
 //! on (`TACHYON_QSA`, see `super::qsa`) it is updated on every step, below the
 //! key budget too, as the reference does.
 
-use tachyon_core::{DType, Error};
 use tachyon_core::config::LayerType;
+use tachyon_core::{DType, Error};
 use tachyon_mlx::MlxArray;
 
 use super::config::Qwen4Config;
@@ -71,7 +71,12 @@ fn head(buf: &MlxArray, offset: usize) -> R<MlxArray> {
     }
     buf.slice(
         &[0, 0, 0, 0],
-        &[shape[0] as i32, shape[1] as i32, offset as i32, shape[3] as i32],
+        &[
+            shape[0] as i32,
+            shape[1] as i32,
+            offset as i32,
+            shape[3] as i32,
+        ],
         &[1, 1, 1, 1],
     )
 }
@@ -118,7 +123,9 @@ impl KvBuf {
         let shape = x.shape();
         let slack = new_cap - new_len;
         let zeros = match dtype_of(x) {
-            Some(dt) if slack > 0 => Some(MlxArray::zeros(&[shape[0], shape[1], slack, shape[3]], dt)?),
+            Some(dt) if slack > 0 => {
+                Some(MlxArray::zeros(&[shape[0], shape[1], slack, shape[3]], dt)?)
+            }
             _ => None,
         };
         let mut parts: Vec<&MlxArray> = Vec::with_capacity(3);
@@ -220,10 +227,12 @@ impl KvCache {
 
     /// Views over the cached keys and values.
     pub fn views(&self) -> R<Option<(MlxArray, MlxArray)>> {
-        Ok(match (self.keys.view(self.offset)?, self.values.view(self.offset)?) {
-            (Some(k), Some(v)) => Some((k, v)),
-            _ => None,
-        })
+        Ok(
+            match (self.keys.view(self.offset)?, self.values.view(self.offset)?) {
+                (Some(k), Some(v)) => Some((k, v)),
+                _ => None,
+            },
+        )
     }
 
     /// Empty the keys and values and return views over what they held; the
@@ -627,7 +636,8 @@ pub(crate) mod tests {
             assert_eq!(kv.len(), at);
             assert!(kv.capacity() >= at && kv.capacity() - at <= KV_STEP + at / 16);
             assert_eq!(kv.capacity() % KV_STEP, 0);
-            let seen: Vec<(usize, usize)> = chunks.iter().copied().take_while(|c| c.0 <= a).collect();
+            let seen: Vec<(usize, usize)> =
+                chunks.iter().copied().take_while(|c| c.0 <= a).collect();
             assert_eq!(host(&k), host(&concat_ref(&seen, 0.0)));
             assert_eq!(host(&v), host(&concat_ref(&seen, 1.0)));
         }
@@ -666,7 +676,10 @@ pub(crate) mod tests {
         kv.truncate(41);
         assert_eq!(kv.len(), 41);
         let (k, _) = feed(&mut kv, &[(900, 1)]);
-        assert_eq!(host(&k), host(&concat_ref(&[(0, 40), (40, 1), (900, 1)], 0.0)));
+        assert_eq!(
+            host(&k),
+            host(&concat_ref(&[(0, 40), (40, 1), (900, 1)], 0.0))
+        );
     }
 
     #[test]
@@ -754,8 +767,12 @@ pub(crate) mod tests {
         assert_eq!(grown_cap(513, 300), 768);
         for len in [65_537usize, 131_073] {
             let cap = grown_cap(len, 0);
-            assert!(cap >= len && cap % KV_STEP == 0);
-            assert!(cap - len <= KV_GROW_MAX + KV_STEP, "slack {} at {len}", cap - len);
+            assert!(cap >= len && cap.is_multiple_of(KV_STEP));
+            assert!(
+                cap - len <= KV_GROW_MAX + KV_STEP,
+                "slack {} at {len}",
+                cap - len
+            );
         }
         // Decoding 4096 tokens past 64k: one growth instead of sixteen.
         let growths = |from: usize, n: usize| {
@@ -786,7 +803,10 @@ pub(crate) mod tests {
             let cap = (prompt + 64).div_ceil(KV_STEP) * KV_STEP;
             assert_eq!(kv.capacity(), cap, "chunk {chunk}");
             // One growth at the first append, then every chunk writes in place.
-            assert!(ids.iter().all(|&i| i == ids[0]), "chunk {chunk}: prefill copied {ids:?}");
+            assert!(
+                ids.iter().all(|&i| i == ids[0]),
+                "chunk {chunk}: prefill copied {ids:?}"
+            );
             let (k, v) = kv.views().unwrap().unwrap();
             assert_eq!(host(&k), host(&concat_ref(&prefill, 0.0)), "chunk {chunk}");
             assert_eq!(host(&v), host(&concat_ref(&prefill, 1.0)), "chunk {chunk}");
@@ -811,7 +831,10 @@ pub(crate) mod tests {
         assert_eq!(kv.capacity(), 1024);
         let snap = kv.try_clone().unwrap();
         // The snapshot's buffer holds exactly 300 rows and is not the live one.
-        let (sk, sv) = (snap.keys.0.as_ref().unwrap(), snap.values.0.as_ref().unwrap());
+        let (sk, sv) = (
+            snap.keys.0.as_ref().unwrap(),
+            snap.values.0.as_ref().unwrap(),
+        );
         assert_eq!(snap.capacity(), 300);
         assert_eq!(sk.shape()[2], 300);
         // Logical bytes (f32 rows): a contiguous copy owns exactly these.
@@ -821,7 +844,10 @@ pub(crate) mod tests {
         assert_ne!(sk.buffer_id().unwrap(), ids[0]);
         // Live appends neither copy nor touch the snapshot.
         let more = feed_eval(&mut kv, &[(300, 1), (301, 1), (302, 200)]);
-        assert!(more.iter().all(|&i| i == ids[0]), "live append copied after a snapshot");
+        assert!(
+            more.iter().all(|&i| i == ids[0]),
+            "live append copied after a snapshot"
+        );
         let (k, _) = snap.views().unwrap().unwrap();
         assert_eq!(host(&k), host(&concat_ref(&[(0, 300)], 0.0)));
         // A snapshot of an exact-size cache shares its buffer (nothing to pin).
@@ -836,8 +862,14 @@ pub(crate) mod tests {
         kv.reserve(700);
         let ids = feed_eval(&mut kv, &[(0, 300)]);
         let mark = kv.mark().unwrap();
-        let more = feed_eval(&mut kv, &(300..310).map(|p| (p, 1usize)).collect::<Vec<_>>());
-        assert!(more.iter().all(|&i| i == ids[0]), "a mark made appends copy");
+        let more = feed_eval(
+            &mut kv,
+            &(300..310).map(|p| (p, 1usize)).collect::<Vec<_>>(),
+        );
+        assert!(
+            more.iter().all(|&i| i == ids[0]),
+            "a mark made appends copy"
+        );
         kv.rollback(mark);
         assert_eq!(kv.len(), 300);
         let (k, _) = feed(&mut kv, &[(900, 1)]);
@@ -864,11 +896,20 @@ pub(crate) mod tests {
         let ids = feed_eval(&mut restored, &tail);
         assert_eq!(restored.capacity(), 1536);
         assert_ne!(ids[0], kid(&snap), "restored cache aliased the snapshot");
-        assert!(ids.iter().all(|&i| i == ids[0]), "restored prefill copied again");
+        assert!(
+            ids.iter().all(|&i| i == ids[0]),
+            "restored prefill copied again"
+        );
         // Snapshot untouched, restored equals a fresh run.
         let (sk, _) = snap.views().unwrap().unwrap();
         assert_eq!(host(&sk), host(&concat_ref(&[(0, 512)], 0.0)));
-        let all = [(0usize, 512usize), (512, 256), (768, 256), (1024, 1), (1025, 1)];
+        let all = [
+            (0usize, 512usize),
+            (512, 256),
+            (768, 256),
+            (1024, 1),
+            (1025, 1),
+        ];
         let (k, v) = restored.views().unwrap().unwrap();
         assert_eq!(host(&k), host(&concat_ref(&all, 0.0)));
         assert_eq!(host(&v), host(&concat_ref(&all, 1.0)));

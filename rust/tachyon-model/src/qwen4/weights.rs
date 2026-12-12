@@ -124,10 +124,10 @@ impl<'a> Loader<'a> {
                 "{name}: folded norm values are not supported by the Qwen4 sanitize path"
             )));
         }
-        if self.mmap {
-            if let Some(array) = self.try_map(name, view) {
-                return Ok(array);
-            }
+        if self.mmap
+            && let Some(array) = self.try_map(name, view)
+        {
+            return Ok(array);
         }
         let bytes = self
             .store
@@ -147,7 +147,7 @@ impl<'a> Loader<'a> {
         let seg = &view.segments[0];
         let shard = self.store.shards.get(seg.file)?;
         let itemsize = view.dtype.bytes() as u64;
-        let (path, offset, counter) = if seg.offset % itemsize == 0 {
+        let (path, offset, counter) = if seg.offset.is_multiple_of(itemsize) {
             (shard.path.clone(), seg.offset, &self.stats.direct)
         } else {
             let found = self
@@ -550,6 +550,17 @@ pub fn reshape(a: &MlxArray, shape: &[usize]) -> R<MlxArray> {
     a.reshape(&shape_i64(shape))
 }
 
+fn dtype_of_name(name: &str) -> R<DType> {
+    match name {
+        "float16" => Ok(DType::F16),
+        "bfloat16" => Ok(DType::BF16),
+        "float32" => Ok(DType::F32),
+        other => Err(Error::InvalidConfig(format!(
+            "unsupported activation dtype {other}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod requant_tests {
     use super::*;
@@ -646,14 +657,5 @@ mod requant_tests {
             after < 64 * 32 * 4,
             "3-bit g128 packing {after} is not smaller than the 4-bit weight alone"
         );
-    }
-}
-
-fn dtype_of_name(name: &str) -> R<DType> {
-    match name {
-        "float16" => Ok(DType::F16),
-        "bfloat16" => Ok(DType::BF16),
-        "float32" => Ok(DType::F32),
-        other => Err(Error::InvalidConfig(format!("unsupported activation dtype {other}"))),
     }
 }

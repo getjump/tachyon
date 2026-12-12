@@ -146,6 +146,25 @@ pub fn render_chat_prompt_off(user_content: &str) -> String {
     )
 }
 
+/// Inverse of GPT-2's `bytes_to_unicode`: printable bytes map to themselves,
+/// the rest to code points from U+0100 upwards.
+fn byte_decoder() -> std::collections::HashMap<char, u8> {
+    let mut printable: Vec<u8> = (b'!'..=b'~').collect();
+    printable.extend(0xA1u8..=0xAC);
+    printable.extend(0xAEu8..=0xFF);
+    let mut map = std::collections::HashMap::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u8..=255 {
+        if printable.contains(&b) {
+            map.insert(char::from(b), b);
+        } else {
+            map.insert(char::from_u32(256 + extra).unwrap(), b);
+            extra += 1;
+        }
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,25 +215,6 @@ mod tests {
         let Some(tok) = tokenizer() else { return };
         let rendered = render_chat_prompt(USER);
         assert_eq!(tok.decode(tok.encode(&rendered)), rendered);
-        assert_eq!(tok.decode(GOLDEN.to_vec()), rendered);
+        assert_eq!(tok.decode(GOLDEN), rendered);
     }
-}
-
-/// Inverse of GPT-2's `bytes_to_unicode`: printable bytes map to themselves,
-/// the rest to code points from U+0100 upwards.
-fn byte_decoder() -> std::collections::HashMap<char, u8> {
-    let mut printable: Vec<u8> = (b'!'..=b'~').collect();
-    printable.extend(0xA1u8..=0xAC);
-    printable.extend(0xAEu8..=0xFF);
-    let mut map = std::collections::HashMap::with_capacity(256);
-    let mut extra = 0u32;
-    for b in 0u8..=255 {
-        if printable.contains(&b) {
-            map.insert(char::from(b), b);
-        } else {
-            map.insert(char::from_u32(256 + extra).unwrap(), b);
-            extra += 1;
-        }
-    }
-    map
 }

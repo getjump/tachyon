@@ -85,7 +85,7 @@ fn tensor(out: &mut Vec<u8>, name: &str, dims: &[u64], ggml_type: u32, offset: u
 /// Pad the descriptor section to `alignment`, then append the data section.
 fn finish(mut out: Vec<u8>, alignment: usize, data: &[u8]) -> Vec<u8> {
     assert!(alignment > 0, "test fixtures must use positive alignment");
-    while out.len() % alignment != 0 {
+    while !out.len().is_multiple_of(alignment) {
         out.push(0);
     }
     out.extend_from_slice(data);
@@ -219,8 +219,10 @@ fn minimal_fixture_parses_with_exact_layout() {
         .expect("payload in bounds");
     assert_eq!(payload.len(), 16);
     let values: Vec<f32> = payload
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
     assert_eq!(values, [1.0, -2.0, 3.5, 0.25]);
     assert_eq!(file.tensor_data_at(0), Some(payload));
@@ -690,11 +692,11 @@ fn mutated_fixtures_never_panic() {
             let index = (rng.next() as usize) % bytes.len();
             bytes[index] = rng.next() as u8;
         }
-        if rng.next() % 8 == 0 {
+        if rng.next().is_multiple_of(8) {
             let len = (rng.next() as usize) % (bytes.len() + 1);
             bytes.truncate(len);
         }
-        if rng.next() % 16 == 0 {
+        if rng.next().is_multiple_of(16) {
             bytes.extend_from_slice(&[0xAA, 0x55]);
         }
         tachyon_formats::fuzz_parse(&bytes);

@@ -70,7 +70,11 @@ impl RoundTarget for Toy {
         let greedy = (0..ids.len())
             .map(|i| (self.f)(&self.committed[..self.base + i + 1]))
             .collect();
-        let aux = ids.iter().enumerate().map(|(i, &t)| (self.base + i, t)).collect();
+        let aux = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (self.base + i, t))
+            .collect();
         Ok((greedy, aux))
     }
 
@@ -109,7 +113,11 @@ impl RoundDraft<Vec<(usize, u32)>> for ToyDraft {
         let mut out = Vec::new();
         for j in 0..self.block - 1 {
             let right = (self.f)(&h);
-            let t = if (self.script)(self.round, j) { right } else { (right + 1) % VOCAB };
+            let t = if (self.script)(self.round, j) {
+                right
+            } else {
+                (right + 1) % VOCAB
+            };
             out.push(t);
             h.push(t);
         }
@@ -252,7 +260,10 @@ fn assert_matches_plain(run: &Run, eos: Option<u32>, max: usize) {
 
 fn assert_matches_plain_with(f: NextFn, run: &Run, eos: Option<u32>, max: usize) {
     let want = plain_with(f, &PROMPT, eos, max);
-    assert_eq!(run.out, want, "speculative output differs from plain greedy");
+    assert_eq!(
+        run.out, want,
+        "speculative output differs from plain greedy"
+    );
     // The cache holds the prompt and every token the caller passed.
     let mut cache = PROMPT.to_vec();
     cache.extend_from_slice(&want[..want.len() - 1]);
@@ -267,10 +278,7 @@ fn every_accuracy_pattern_equals_plain_greedy() {
         ("first only", Box::new(|_, j| j == 0)),
         ("alternate", Box::new(|r, j| (r + j) % 2 == 0)),
         ("cut at r mod 8", Box::new(|r, j| j < r % 8)),
-        (
-            "hash",
-            Box::new(|r, j| (r * 7 + j * 13 + r * j) % 5 < 3),
-        ),
+        ("hash", Box::new(|r, j| (r * 7 + j * 13 + r * j) % 5 < 3)),
     ];
     for (name, script) in scripts {
         let script = std::rc::Rc::new(script);
@@ -515,7 +523,13 @@ fn zero_accept_rounds_give_way_to_plain_steps_and_probe_again() {
     assert!(run.draft_proposes < 60, "{}", run.draft_proposes);
     assert!(run.draft_proposes >= 4 + 2);
     // Without the guard every token pays a draft.
-    let no = run_with(next_token, RoundPolicy::fixed(8), 200, |_| 1.0, |_, _| false);
+    let no = run_with(
+        next_token,
+        RoundPolicy::fixed(8),
+        200,
+        |_| 1.0,
+        |_, _| false,
+    );
     assert_eq!(no.draft_proposes, 199);
 }
 
@@ -602,7 +616,10 @@ fn a_probe_that_accepts_nothing_returns_to_plain_at_once_with_a_longer_hold() {
     }
     assert!(matches!(p.begin(1), Plan::Round { .. }));
     p.after_round(&ids, 2, false, 0.05);
-    assert!(matches!(p.begin(1), Plan::Round { .. }), "an accepting probe resumes");
+    assert!(
+        matches!(p.begin(1), Plan::Round { .. }),
+        "an accepting probe resumes"
+    );
 }
 
 #[test]
@@ -620,9 +637,18 @@ fn copy_chains_skip_the_draft_when_the_text_repeats() {
     assert_matches_plain_with(cyclic_token, &run, None, 90);
     let c = run.policy.counters();
     assert!(c.copy_rounds > 0, "{c:?}");
-    assert_eq!(c.copy_accepted, c.copy_proposed, "a periodic text is copied exactly");
+    assert_eq!(
+        c.copy_accepted, c.copy_proposed,
+        "a periodic text is copied exactly"
+    );
     assert_eq!(run.draft_proposes as u64, c.drafted_rounds);
-    let plain_draft = run_with(cyclic_token, RoundPolicy::fixed(8), 90, |_| 1.0, |_, _| false);
+    let plain_draft = run_with(
+        cyclic_token,
+        RoundPolicy::fixed(8),
+        90,
+        |_| 1.0,
+        |_, _| false,
+    );
     assert!(run.draft_proposes < plain_draft.draft_proposes);
     assert!(run.rounds < plain_draft.rounds);
 }

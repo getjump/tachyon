@@ -59,6 +59,25 @@ impl Linear {
             Weights::Dense(f) => vec![f.bytes.clone()],
         }
     }
+
+    /// The same layer with its weights copied into process memory
+    /// ([`Bytes::resident`]).
+    pub fn resident(&self) -> std::io::Result<Linear> {
+        let weights = match &self.weights {
+            Weights::Quantized(q) => Weights::Quantized(QuantWeights {
+                bits: q.bits,
+                group: q.group,
+                packed: q.packed.resident()?,
+                scales: q.scales.resident()?,
+                biases: q.biases.resident()?,
+            }),
+            Weights::Dense(f) => Weights::Dense(f.resident()?),
+        };
+        Ok(Linear {
+            weights,
+            ..self.clone()
+        })
+    }
 }
 
 /// One linear of a batch handed to [`Kernels::linears`]: `y = x W^T` with
@@ -161,6 +180,7 @@ impl Kernels for Cpu {
 
 /// Kernel sets compiled into this build.
 pub fn available() -> Vec<&'static str> {
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut sets = vec!["cpu"];
     #[cfg(target_arch = "aarch64")]
     if crate::neon::supported() {

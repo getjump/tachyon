@@ -1,5 +1,14 @@
 //! Qwen4 graph, loader, tokenizer, sampler.
 
+// Kernel and graph code: wide signatures mirror the kernels, index loops walk
+// several arrays in step, and `!(a < b)` keeps NaN on the intended side.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::type_complexity
+)]
+
 use std::path::PathBuf;
 
 pub fn default_checkpoint_dir() -> PathBuf {

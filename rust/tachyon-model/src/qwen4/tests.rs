@@ -31,7 +31,9 @@ fn golden_logits() -> Option<Vec<f32>> {
     let bytes = std::fs::read(path).ok()?;
     Some(
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
     )
@@ -135,7 +137,9 @@ fn hidden_states_match_python_capture() {
         let path = capture.join(format!("layer{index}.out.f32"));
         let bytes = std::fs::read(&path).expect("layer capture");
         let want: Vec<f32> = bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let got = state.to_vec_f32().expect("hidden to f32");
@@ -163,10 +167,16 @@ fn layer0_gdn_matches_python_on_captured_input() {
     let read = |name: &str| -> Vec<f32> {
         std::fs::read(cap.join(name))
             .expect("stage capture")
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     };
+    if !cap.join("l0_attn_in.f32").is_file() {
+        eprintln!("qwen4 gdn: no capture at {}, skipped", cap.display());
+        return;
+    }
     let input = read("l0_attn_in.f32");
     let want = read("l0_attn_out.f32");
     let _guard = model_guard();
@@ -203,10 +213,16 @@ fn layer0_moe_matches_python_on_captured_input() {
     let read = |name: &str| -> Vec<f32> {
         std::fs::read(cap.join(name))
             .expect("stage capture")
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     };
+    if !cap.join("l0_mlp_in.f32").is_file() {
+        eprintln!("qwen4 moe: no capture at {}, skipped", cap.display());
+        return;
+    }
     let input = read("l0_mlp_in.f32");
     let want = read("l0_mlp_out.f32");
     let _guard = model_guard();
@@ -244,10 +260,16 @@ fn layer0_stages_match_python_capture() {
     let read = |name: &str| -> Vec<f32> {
         std::fs::read(cap.join(name))
             .expect("stage capture")
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     };
+    if !cap.join("l0_attn.f32").is_file() {
+        eprintln!("qwen4 stages: no capture at {}, skipped", cap.display());
+        return;
+    }
     let want_attn = read("l0_attn.f32");
     let want_mlp = read("l0_mlp.f32");
 
@@ -310,7 +332,9 @@ fn read_f32(path: &Path) -> Option<Vec<f32>> {
     let bytes = std::fs::read(path).ok()?;
     Some(
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
     )
@@ -605,7 +629,9 @@ fn cached_step_matches_dense_prefill_and_python_cache() {
         return;
     };
     let want: Vec<f32> = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let rows = want.len() / vocab;
