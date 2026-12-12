@@ -8,4 +8,8 @@
    `decode_median_tok_s`, `wall_s`, `loops`.
 
 Identical contexts for every engine (recorded assistant turns), greedy, `--max-tokens` output budget.
+The proxy also keeps `x-tachyon-session` and `x-tachyon-prefix` and the replay sends them back: they
+decide which requests may evict prefix snapshots (an agent's side requests only read them), so a
+replay without them measures a different cache policy than the live session. Recordings made before
+the headers were kept replay without them.
 Sessions contain prompts and file contents from the harness: keep them local (`sessions/` is gitignored).

@@ -9,7 +9,9 @@ body in order, so the same session can be replayed against other engines with
     python3 proxy.py --listen 127.0.0.1:9100 --upstream http://127.0.0.1:9000 --out sessions/omp-01
     # point the harness at http://127.0.0.1:9100/v1 and work as usual
 
-Saved: <out>/0001.json = {"path", "t", "body"}; nothing else (no headers, no keys).
+Saved: <out>/0001.json = {"path", "t", "headers", "body"}. Only the headers that
+change how a server treats the request are kept (`KEEP`: the session and prefix
+declarations tachyon's snapshot store uses); never keys or cookies.
 """
 import argparse
 import http.client
@@ -22,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 GENERATION = ("/chat/completions", "/completions", "/responses", "/messages")
 HOP = {"connection", "keep-alive", "transfer-encoding", "host", "content-length", "accept-encoding"}
+KEEP = ("x-tachyon-session", "x-tachyon-prefix")
 
 
 class State:
@@ -31,7 +34,7 @@ class State:
     upstream = urllib.parse.urlsplit("http://127.0.0.1:9000")
 
 
-def save(path, body):
+def save(path, headers, body):
     with State.lock:
         State.seq += 1
         n = State.seq
@@ -39,7 +42,8 @@ def save(path, body):
         parsed = json.loads(body)
     except ValueError:
         return
-    rec = {"path": path, "t": time.time(), "body": parsed}
+    kept = {k.lower(): v for k, v in headers.items() if k.lower() in KEEP}
+    rec = {"path": path, "t": time.time(), "headers": kept, "body": parsed}
     tmp = os.path.join(State.out, f".{n:04d}.json")
     with open(tmp, "w") as f:
         json.dump(rec, f)
@@ -56,7 +60,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         if self.command == "POST" and self.path.split("?")[0].endswith(GENERATION):
-            save(self.path, body)
+            save(self.path, self.headers, body)
         up = State.upstream
         conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(up.hostname, up.port or (443 if up.scheme == "https" else 80), timeout=3600)

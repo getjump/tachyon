@@ -2,7 +2,8 @@
 """Replays a recorded agent session against one OpenAI-compatible server (stdlib only).
 
 Every engine gets the same request sequence with identical contexts (the recorded
-assistant turns, not its own outputs), back to back, greedy, a fixed output budget:
+assistant turns, not its own outputs) and the recorded session headers, back to
+back, greedy, a fixed output budget:
 
     python3 replay.py --dir sessions/omp-01 --url http://127.0.0.1:9000 --model qwen4-35b --label tachyon
     python3 replay.py --dir sessions/omp-01 --url http://127.0.0.1:8080 --model <name> --label splash
@@ -40,8 +41,9 @@ def run(url, rec, model, max_tokens):
     body["max_tokens"] = max_tokens
     for k in ("top_p", "top_k", "seed", "n"):
         body.pop(k, None)
+    headers = {**rec.get("headers", {}), "Content-Type": "application/json"}
     req = urllib.request.Request(url.rstrip("/") + rec["path"], data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers=headers)
     t0 = time.perf_counter()
     t_first = t_last = None
     usage = None
