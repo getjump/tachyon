@@ -80,6 +80,23 @@ it serves one sequence at a time and may change or go away.
 Speed claims that compare two arms follow the rules in `CONTRIBUTING.md`:
 interleaved A/B arms in one process, token-hash parity, no swap.
 
+## Report your hardware
+
+The table above covers the machines we have. One command measures yours and
+writes a report we can tune against: per-phase timings, a timeline that opens
+in Perfetto, the machine's CPU, GPU, memory, power and thermal state, and on
+`mlx` a per-op profile of a decode step. It holds no user, host or path names.
+
+```bash
+cd rust && cargo build --release -p tachyon-cli
+./target/release/tachyon-cli report    # off Apple Silicon: --backend cpu
+```
+
+It takes a few minutes and ends with a link to a pre-filled
+[device report](https://github.com/getjump/tachyon/issues/new?template=device-report.yml)
+issue: attach the `.json` and submit. Every report helps, an already listed
+machine included. Presets, fields and privacy: `docs/REPORT.md`.
+
 ## Requirements
 
 - macOS on Apple Silicon. 48 GB of unified memory for the 35B model (it is
@@ -180,6 +197,7 @@ docs/                user and contributor docs, ADRs
 | `docs/BACKENDS.md` | backends, build matrix, adding an accelerator |
 | `docs/ZAYA.md` | ZAYA1.5-8B: architecture as implemented, decode path, parity |
 | `docs/MESH.md` | splitting a model across machines |
+| `docs/REPORT.md` | device reports: run the workload, what the file holds, how to share it |
 | `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents; Android app and phone page |
 | `rust/tachyon-ggml/README.md` | the phone's own model: llama.cpp on the CPU and the Adreno GPU |
 | `docs/adr/` | architecture decisions |

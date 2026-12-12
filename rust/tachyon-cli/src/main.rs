@@ -17,6 +17,7 @@ use tachyon_serve::{AppState, McpConfig, MockBackend, ReasoningOutput, ServerCon
 
 #[cfg(feature = "mesh")]
 mod mesh;
+mod report;
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
 const DEFAULT_ADDR: &str = "127.0.0.1:9000";
@@ -50,7 +51,7 @@ fn main() {
     #[cfg(feature = "mlx")]
     default_mlx_buffer_caps();
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
-    if matches!(cmd.as_str(), "probe" | "serve" | "ablate" | "worker") {
+    if matches!(cmd.as_str(), "probe" | "serve" | "ablate" | "worker" | "report") {
         for problem in tachyon_core::knobs::problems(std::env::vars()) {
             eprintln!("tachyon: {problem}");
         }
@@ -59,6 +60,7 @@ fn main() {
         "probe" => probe(),
         "knobs" => knobs(),
         "serve" => serve(),
+        "report" => report::run(),
         #[cfg(feature = "mlx")]
         "ablate" => ablate(),
         #[cfg(feature = "mesh")]
@@ -68,7 +70,9 @@ fn main() {
         "mcp" => mcp_bridge(),
         "help" | "--help" | "-h" => usage(),
         other => {
-            eprintln!("usage: tachyon-cli [probe|serve|worker|mesh-ping|ablate|mcp|knobs] (got {other})");
+            eprintln!(
+                "usage: tachyon-cli [probe|serve|report|worker|mesh-ping|ablate|mcp|knobs] (got {other})"
+            );
             std::process::exit(2);
         }
     }
@@ -165,6 +169,9 @@ fn usage() {
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
          \x20                       [--mesh-balance 0..1]\n\
+         \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
+         \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
+         \x20                        [--sustain SECS] [--no-profile] [--sample-ms MS]\n\
          \x20      tachyon-cli worker [--listen HOST:PORT] [--model DIR] [--layers A..B] [--mem-gb N]\n\
          \x20      tachyon-cli mesh-ping HOST:PORT [--bytes N] [--count N]\n\
          \x20      tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token TOKEN]\n\
@@ -192,6 +199,12 @@ fn usage() {
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
          bridges MCP stdio to that endpoint; it never loads a model.\n\
+         \n\
+         report runs a fixed workload on this machine (warmup, prefill at several lengths with\n\
+         decode at that depth, a long decode, optionally a sustained run and an op profile) and\n\
+         writes tachyon-report-*.json (a Chrome trace with the report inside; it opens in\n\
+         ui.perfetto.dev) and a Markdown summary, then prints a link to share them\n\
+         (docs/REPORT.md).\n\
          \n\
          knobs lists every TACHYON_* variable with its kind, default and current value\n\
          (--json for tools: schema 1, secrets shown only as set); --check reports unknown,\n\
@@ -382,60 +395,6 @@ fn serve() {
         fail("--mesh runs on --backend mlx");
     }
     let state = match backend_kind.as_str() {
-        "mock" => {
-            eprintln!("tachyon serve: mock backend (echo), model {model_id}");
-            AppState::new(MockBackend::new().with_models([model_id.clone()]))
-                .with_config(config(mcp))
-        }
-        #[cfg(not(feature = "torch"))]
-        "torch" => fail(format!(
-            "the torch backend is not built into this binary (build with --features torch); \
-             this build has: {}",
-            backends().join(", ")
-        )),
-        #[cfg(feature = "torch")]
-        "torch" => {
-            if ablation.is_some() {
-                fail("--ablation needs --backend mlx");
-            }
-            if !tachyon_torch::linked() {
-                fail(
-                    "this binary was built without libtorch (install torch, then rebuild with \
-                     TORCH_ROOT or TACHYON_TORCH_PYTHON set)",
-                );
-            }
-            let tokenizer = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            if !model_dir.join("config.json").is_file() {
-                fail(format!(
-                    "checkpoint absent at {} (pass --model)",
-                    model_dir.display()
-                ));
-            }
-            if !tokenizer.is_file() {
-                fail(format!(
-                    "tokenizer absent at {} (pass --tokenizer)",
-                    tokenizer.display()
-                ));
-            }
-            let device = tachyon_torch::Device::from_env()
-                .unwrap_or_else(|e| fail(format!("TACHYON_TORCH_DEVICE: {e}")));
-            eprintln!(
-                "tachyon serve: loading {} as {model_id} on the torch backend ({device}) ...",
-                model_dir.display()
-            );
-            let dir = model_dir.clone();
-            let backend = EngineBackend::spawn_graph(
-                move || tachyon_torch::TorchGraph::load(&dir, device),
-                tokenizer,
-                vec![model_id.clone()],
-            );
-            if !backend.wait_ready(LOAD_TIMEOUT) {
-                eprintln!("tachyon serve: model load failed or timed out");
-                std::process::exit(1);
-            }
-            mcp.model_dir = Some(model_dir.clone());
-            AppState::new(backend).with_config(config(mcp))
-        }
         #[cfg(feature = "mesh")]
         "mlx" if mesh_on => {
             if ablation.is_some() {
@@ -445,88 +404,20 @@ fn serve() {
             mcp.model_dir = Some(model_dir.clone());
             AppState::new(backend).with_config(config(mcp))
         }
-        #[cfg(feature = "mlx")]
-        "mlx" => {
-            let tokenizer = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            if !model_dir.join("model.safetensors.index.json").is_file() {
-                fail(format!(
-                    "checkpoint absent at {} (pass --model)",
-                    model_dir.display()
-                ));
-            }
-            if !tokenizer.is_file() {
-                fail(format!(
-                    "tokenizer absent at {} (pass --tokenizer)",
-                    tokenizer.display()
-                ));
-            }
-            eprintln!(
-                "tachyon serve: loading {} as {model_id} ...",
-                model_dir.display()
-            );
-            let zaya = tachyon_model::zaya::ZayaConfig::is_zaya_dir(&model_dir);
-            if zaya && ablation.is_some() {
-                fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
-            }
-            let backend = if zaya {
-                eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
-                EngineBackend::spawn_zaya(model_dir.clone(), tokenizer, model_id.clone())
-            } else {
-                EngineBackend::spawn_qwen4(
-                    model_dir.clone(),
-                    tokenizer,
-                    model_id.clone(),
-                    ablation.clone(),
-                    ablation_default,
-                )
-            };
-            if !backend.wait_ready(LOAD_TIMEOUT) {
-                eprintln!("tachyon serve: model load failed or timed out");
-                std::process::exit(1);
-            }
-            mcp.model_dir = Some(model_dir.clone());
-            AppState::new(backend).with_config(config(mcp))
-        }
-        #[cfg(feature = "portable")]
-        name if tachyon_portable::available().contains(&name) => {
-            if ablation.is_some() {
-                fail("--ablation needs --backend mlx");
-            }
-            let tokenizer = tokenizer.unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            if !model_dir.join("config.json").is_file() {
-                fail(format!(
-                    "checkpoint absent at {} (pass --model)",
-                    model_dir.display()
-                ));
-            }
-            if !tokenizer.is_file() {
-                fail(format!(
-                    "tokenizer absent at {} (pass --tokenizer)",
-                    tokenizer.display()
-                ));
-            }
-            eprintln!(
-                "tachyon serve: loading {} as {model_id} on the portable backend ({name}) ...",
-                model_dir.display()
-            );
-            let dir = model_dir.clone();
-            let name = name.to_string();
-            let backend = EngineBackend::spawn_graph(
-                move || tachyon_portable::PortableGraph::load(&dir, &name),
+        kind => {
+            let backend = load_backend(&Load {
+                kind: kind.to_string(),
+                model_dir: model_dir.clone(),
                 tokenizer,
-                vec![model_id.clone()],
-            );
-            if !backend.wait_ready(LOAD_TIMEOUT) {
-                eprintln!("tachyon serve: model load failed or timed out");
-                std::process::exit(1);
+                model_id: model_id.clone(),
+                ablation: ablation.clone(),
+                ablation_default,
+            });
+            if kind != "mock" {
+                mcp.model_dir = Some(model_dir.clone());
             }
-            mcp.model_dir = Some(model_dir.clone());
-            AppState::new(backend).with_config(config(mcp))
+            AppState::from_arc(backend).with_config(config(mcp))
         }
-        other => fail(format!(
-            "unknown backend {other:?} (this build has: {})",
-            backends().join(", ")
-        )),
     };
     match &ablation {
         Some(path) => eprintln!(
@@ -585,6 +476,174 @@ fn serve() {
     if let Err(err) = result {
         eprintln!("tachyon serve: {err}");
         std::process::exit(1);
+    }
+}
+
+/// The model one `serve` or `report` process runs on this machine.
+struct Load {
+    kind: String,
+    model_dir: PathBuf,
+    tokenizer: Option<PathBuf>,
+    model_id: String,
+    ablation: Option<PathBuf>,
+    ablation_default: Option<bool>,
+}
+
+/// Start the backend `load.kind` names and wait for its weights; any problem
+/// ends the process with a message, as `serve` always did.
+#[cfg_attr(
+    not(any(feature = "mlx", feature = "portable", feature = "torch")),
+    allow(unused_variables)
+)]
+fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
+    let Load {
+        kind,
+        model_dir,
+        tokenizer,
+        model_id,
+        ablation,
+        ablation_default,
+    } = load;
+    let (model_dir, model_id) = (model_dir.clone(), model_id.clone());
+    match kind.as_str() {
+        "mock" => {
+            eprintln!("tachyon serve: mock backend (echo), model {model_id}");
+            std::sync::Arc::new(MockBackend::new().with_models([model_id]))
+        }
+        #[cfg(not(feature = "torch"))]
+        "torch" => fail(format!(
+            "the torch backend is not built into this binary (build with --features torch); \
+             this build has: {}",
+            backends().join(", ")
+        )),
+        #[cfg(feature = "torch")]
+        "torch" => {
+            if ablation.is_some() {
+                fail("--ablation needs --backend mlx");
+            }
+            if !tachyon_torch::linked() {
+                fail(
+                    "this binary was built without libtorch (install torch, then rebuild with \
+                     TORCH_ROOT or TACHYON_TORCH_PYTHON set)",
+                );
+            }
+            let tokenizer = tokenizer
+                .clone()
+                .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+            if !model_dir.join("config.json").is_file() {
+                fail(format!(
+                    "checkpoint absent at {} (pass --model)",
+                    model_dir.display()
+                ));
+            }
+            if !tokenizer.is_file() {
+                fail(format!(
+                    "tokenizer absent at {} (pass --tokenizer)",
+                    tokenizer.display()
+                ));
+            }
+            let device = tachyon_torch::Device::from_env()
+                .unwrap_or_else(|e| fail(format!("TACHYON_TORCH_DEVICE: {e}")));
+            eprintln!(
+                "tachyon serve: loading {} as {model_id} on the torch backend ({device}) ...",
+                model_dir.display()
+            );
+            let dir = model_dir;
+            let backend = EngineBackend::spawn_graph(
+                move || tachyon_torch::TorchGraph::load(&dir, device),
+                tokenizer,
+                vec![model_id],
+            );
+            if !backend.wait_ready(LOAD_TIMEOUT) {
+                eprintln!("tachyon serve: model load failed or timed out");
+                std::process::exit(1);
+            }
+            std::sync::Arc::new(backend)
+        }
+        #[cfg(feature = "mlx")]
+        "mlx" => {
+            let tokenizer = tokenizer
+                .clone()
+                .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+            if !model_dir.join("model.safetensors.index.json").is_file() {
+                fail(format!(
+                    "checkpoint absent at {} (pass --model)",
+                    model_dir.display()
+                ));
+            }
+            if !tokenizer.is_file() {
+                fail(format!(
+                    "tokenizer absent at {} (pass --tokenizer)",
+                    tokenizer.display()
+                ));
+            }
+            eprintln!(
+                "tachyon serve: loading {} as {model_id} ...",
+                model_dir.display()
+            );
+            let zaya = tachyon_model::zaya::ZayaConfig::is_zaya_dir(&model_dir);
+            if zaya && ablation.is_some() {
+                fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
+            }
+            let backend = if zaya {
+                eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
+                EngineBackend::spawn_zaya(model_dir, tokenizer, model_id)
+            } else {
+                EngineBackend::spawn_qwen4(
+                    model_dir,
+                    tokenizer,
+                    model_id,
+                    ablation.clone(),
+                    *ablation_default,
+                )
+            };
+            if !backend.wait_ready(LOAD_TIMEOUT) {
+                eprintln!("tachyon serve: model load failed or timed out");
+                std::process::exit(1);
+            }
+            std::sync::Arc::new(backend)
+        }
+        #[cfg(feature = "portable")]
+        name if tachyon_portable::available().contains(&name) => {
+            if ablation.is_some() {
+                fail("--ablation needs --backend mlx");
+            }
+            let tokenizer = tokenizer
+                .clone()
+                .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+            if !model_dir.join("config.json").is_file() {
+                fail(format!(
+                    "checkpoint absent at {} (pass --model)",
+                    model_dir.display()
+                ));
+            }
+            if !tokenizer.is_file() {
+                fail(format!(
+                    "tokenizer absent at {} (pass --tokenizer)",
+                    tokenizer.display()
+                ));
+            }
+            eprintln!(
+                "tachyon serve: loading {} as {model_id} on the portable backend ({name}) ...",
+                model_dir.display()
+            );
+            let name = name.to_string();
+            let dir = model_dir;
+            let backend = EngineBackend::spawn_graph(
+                move || tachyon_portable::PortableGraph::load(&dir, &name),
+                tokenizer,
+                vec![model_id],
+            );
+            if !backend.wait_ready(LOAD_TIMEOUT) {
+                eprintln!("tachyon serve: model load failed or timed out");
+                std::process::exit(1);
+            }
+            std::sync::Arc::new(backend)
+        }
+        other => fail(format!(
+            "unknown backend {other:?} (this build has: {})",
+            backends().join(", ")
+        )),
     }
 }
 

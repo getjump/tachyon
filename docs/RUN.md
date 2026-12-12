@@ -153,6 +153,20 @@ after 15 idle minutes so the 32 GB are free the rest of the time.
 `harness/ondemand/install.sh` builds, pins the binary and loads the agent;
 `--uninstall` removes it.
 
+## Device report
+
+`tachyon-cli report` runs a fixed workload on the backend `serve` would use
+and writes a report of this machine: per-phase timings, a Perfetto timeline,
+system readings and, on `mlx`, an op profile. Share it through the link it
+prints; that is how tachyon gets tuned for hardware we do not have
+(`docs/REPORT.md`).
+
+```bash
+cd rust
+./target/release/tachyon-cli report            # --quick for a short run, --full for a long one
+./target/release/tachyon-cli report --backend cpu
+```
+
 ## Troubleshooting
 
 - `checkpoint absent`: pass `--model DIR` or set `TACHYON_QWEN4_DIR`.

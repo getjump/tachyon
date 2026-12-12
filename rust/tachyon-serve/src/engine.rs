@@ -1254,6 +1254,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 Ok(json!({"count": ids.len(), "tokens": shown, "truncated": ids.len() > 512}))
             }
             "probe" => self.probe(args),
+            "profile" => self.graph.profile(args),
             "get_sampling_defaults" => Ok(sampler_json(&self.defaults)),
             "set_sampling_defaults" => {
                 let mut cfg = self.defaults.clone();
