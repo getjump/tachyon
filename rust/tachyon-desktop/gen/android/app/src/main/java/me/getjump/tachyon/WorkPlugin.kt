@@ -1,4 +1,4 @@
-package dev.tachyon.mobile
+package me.getjump.tachyon
 
 import android.Manifest
 import android.app.Activity

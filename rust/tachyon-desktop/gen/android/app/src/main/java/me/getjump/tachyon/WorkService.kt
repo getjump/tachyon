@@ -1,4 +1,4 @@
-package dev.tachyon.mobile
+package me.getjump.tachyon
 
 import android.Manifest
 import android.app.Notification
@@ -50,7 +50,7 @@ class WorkService : Service() {
   companion object {
     private const val ID = 7301
     private const val CHANNEL = "answers"
-    private const val ACTION_STOP = "dev.tachyon.mobile.STOP"
+    private const val ACTION_STOP = "me.getjump.tachyon.STOP"
 
     @Volatile private var title = ""
     @Volatile private var text = ""

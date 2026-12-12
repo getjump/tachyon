@@ -1,4 +1,4 @@
-package dev.tachyon.mobile
+package me.getjump.tachyon
 
 import android.net.wifi.WifiManager
 import android.os.Bundle
