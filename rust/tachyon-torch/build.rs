@@ -110,7 +110,14 @@ fn main() {
     } else {
         None
     };
-    if tk.is_some() {
+    // Compiled before the bridge, so that a compiler failure only leaves the
+    // bridge without them; linked after it (below).
+    let tk_lib = match tk {
+        Some(Tk::Cuda(nvcc)) => build_tk_cuda(&nvcc),
+        Some(Tk::Hip(hipcc)) => build_tk_hip(&hipcc),
+        None => None,
+    };
+    if tk_lib.is_some() {
         build.include("src/tk");
         build.define("TACHYON_TORCH_TK", Some("1"));
     }
@@ -126,10 +133,9 @@ fn main() {
     build.compile("tachyon_torch_bridge");
     // After the bridge: its archive references the kernels, and a static
     // library must follow the one that uses it on the link line.
-    match tk {
-        Some(Tk::Cuda(nvcc)) => build_tk_cuda(&nvcc),
-        Some(Tk::Hip(hipcc)) => build_tk_hip(&hipcc),
-        None => {}
+    if let Some(dir) = tk_lib {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=tachyon_tk");
     }
 
     println!("cargo:rustc-link-search=native={}", lib.display());
@@ -228,7 +234,7 @@ fn tk_hipcc() -> Option<PathBuf> {
 
 /// src/tk with nvcc for `TACHYON_TORCH_CUDA_ARCH` (`sm_120`, `sm_90`, ...;
 /// default `native`: the GPU of the build machine).
-fn build_tk_cuda(nvcc: &Path) {
+fn build_tk_cuda(nvcc: &Path) -> Option<PathBuf> {
     let arch = std::env::var("TACHYON_TORCH_CUDA_ARCH").unwrap_or_else(|_| "native".into());
     let args = vec![
         "-O3".to_string(),
@@ -237,12 +243,12 @@ fn build_tk_cuda(nvcc: &Path) {
         "-Xcompiler".into(),
         "-fPIC".into(),
     ];
-    tk_compile(nvcc, &args, "TACHYON_TORCH_CUDA_ARCH");
+    tk_compile(nvcc, &args, "TACHYON_TORCH_CUDA_ARCH")
 }
 
 /// src/tk with hipcc for `TACHYON_TORCH_HIP_ARCH` (`gfx942`, ...; default
 /// `native`). Wave32 targets (RDNA) also set `TACHYON_TORCH_TK_WARP=32`.
-fn build_tk_hip(hipcc: &Path) {
+fn build_tk_hip(hipcc: &Path) -> Option<PathBuf> {
     let arch = std::env::var("TACHYON_TORCH_HIP_ARCH").unwrap_or_else(|_| "native".into());
     let mut args = vec![
         "-x".to_string(),
@@ -256,15 +262,25 @@ fn build_tk_hip(hipcc: &Path) {
     if let Ok(w) = std::env::var("TACHYON_TORCH_TK_WARP") {
         args.push(format!("-DTK_WARP={w}"));
     }
-    tk_compile(hipcc, &args, "TACHYON_TORCH_HIP_ARCH");
+    tk_compile(hipcc, &args, "TACHYON_TORCH_HIP_ARCH")
 }
 
 /// Compiles src/tk/tk_kernels.cu with the device compiler (which takes its
-/// own flags, not a host compiler's) into libtachyon_tk.a and links it.
-fn tk_compile(compiler: &Path, args: &[String], arch_var: &str) {
+/// own flags, not a host compiler's) into libtachyon_tk.a in OUT_DIR. The
+/// kernels are optional: on a failure the build goes on without them, with a
+/// warning.
+fn tk_compile(compiler: &Path, args: &[String], arch_var: &str) -> Option<PathBuf> {
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let obj = out.join("tk_kernels.o");
     let lib = out.join("libtachyon_tk.a");
+    let skip = |what: String| {
+        println!(
+            "cargo:warning=tachyon-torch: {what}; building without the fused kernels \
+             (TACHYON_TORCH_TK=1 will refuse to load). Set {arch_var} on a build machine \
+             without the GPU, or TACHYON_TORCH_TK_BUILD=0 to skip them"
+        );
+        None
+    };
     let status = Command::new(compiler)
         .args(args)
         .arg("-c")
@@ -273,20 +289,18 @@ fn tk_compile(compiler: &Path, args: &[String], arch_var: &str) {
         .arg(&obj)
         .status();
     if !status.is_ok_and(|s| s.success()) {
-        panic!(
-            "tachyon-torch: {} failed on src/tk/tk_kernels.cu; set {arch_var} for a build \
-             machine without the GPU, or TACHYON_TORCH_TK_BUILD=0 to build without the fused kernels",
+        return skip(format!(
+            "{} failed on src/tk/tk_kernels.cu",
             compiler.display()
-        );
+        ));
     }
     let _ = std::fs::remove_file(&lib);
     let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
     let status = Command::new(&ar).arg("crs").arg(&lib).arg(&obj).status();
     if !status.is_ok_and(|s| s.success()) {
-        panic!("tachyon-torch: {ar} could not archive {}", obj.display());
+        return skip(format!("{ar} could not archive {}", obj.display()));
     }
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=tachyon_tk");
+    Some(out)
 }
 
 /// The CUDA toolkit (`include/cuda_runtime_api.h`, `lib64/libcudart`) that

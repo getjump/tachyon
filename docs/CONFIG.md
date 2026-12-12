@@ -112,7 +112,8 @@ without loading anything (`docs/MESH.md`).
 
 Build-time variables of the `torch` backend's fused kernels (`src/tk` in
 `tachyon-torch`, compiled on Linux next to the graph build: nvcc from the CUDA
-toolkit, or hipcc from `ROCM_PATH` with `TACHYON_TORCH_HIP_GRAPH=1`):
+toolkit, or hipcc from `ROCM_PATH` with `TACHYON_TORCH_HIP_GRAPH=1`). If the
+compiler fails on them, the build warns and goes on without them:
 
 | variable | default | meaning |
 |---|---|---|
