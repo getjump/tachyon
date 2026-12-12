@@ -195,6 +195,13 @@ pub struct Plan {
     pub union: usize,
     /// Expert records the cache holds at most.
     pub capacity: usize,
+    /// MoE layers and routed experts per layer: the cache holds every expert
+    /// when `capacity >= layers * layer_experts`.
+    pub layers: usize,
+    pub layer_experts: usize,
+    /// The budget at which, with the other parts unchanged, every expert
+    /// gets a slot.
+    pub full_budget: usize,
 }
 
 /// This process's physical footprint (macOS `ri_phys_footprint`): what the
@@ -250,6 +257,47 @@ impl Plan {
     /// prefetch is MLX memory.
     pub fn guard(&self) -> usize {
         self.budget
+    }
+
+    /// Every layer's share holds all its experts: the cache can be filled at
+    /// load (`TACHYON_MOE_WARM`) and decoding never waits for the disk.
+    pub fn holds_all(&self) -> bool {
+        self.capacity >= self.layers * self.layer_experts
+    }
+
+    /// The plan's MLX (GPU) memory: the budget less the host part and the
+    /// host read buffers.
+    pub fn gpu_bytes(&self) -> usize {
+        self.budget.saturating_sub(self.host + self.prefetch)
+    }
+
+    /// Problems of this plan worth a line in the log at load. `working_set`
+    /// is the GPU memory Metal recommends for the device
+    /// (`tachyon_mlx::recommended_working_set`), `None` elsewhere.
+    pub fn warnings(&self, working_set: Option<usize>) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.holds_all() {
+            let all = self.layers * self.layer_experts;
+            out.push(format!(
+                "the expert cache holds {} of {all} experts ({} of {} a layer): a routed expert \
+                 that is not resident is read from disk in the step that needs it, so decoding \
+                 is bound by the disk; TACHYON_MEM_BUDGET={:.1} holds them all",
+                self.capacity,
+                self.capacity / self.layers.max(1),
+                self.layer_experts,
+                (gb(self.full_budget) * 10.0).ceil() / 10.0,
+            ));
+        }
+        if let Some(ws) = working_set.filter(|&ws| self.gpu_bytes() > ws) {
+            out.push(format!(
+                "the plan keeps {:.2} GB in GPU memory, more than the {:.2} GB Metal recommends \
+                 for this device: past that the GPU can slow down, more so when other apps \
+                 need memory; a smaller TACHYON_MEM_BUDGET stays under it",
+                gb(self.gpu_bytes()),
+                gb(ws),
+            ));
+        }
+        out
     }
 }
 
@@ -372,6 +420,9 @@ pub fn plan(req: &BudgetRequest, m: &ModelSizes) -> R<Plan> {
         max_context,
         union,
         capacity: (experts - pinned) / record.max(1),
+        layers: m.n_layers,
+        layer_experts: m.n_experts,
+        full_budget: budget - experts + pinned + m.n_layers * m.n_experts * record,
     })
 }
 
@@ -462,6 +513,47 @@ mod tests {
             "{}",
             with.summary()
         );
+    }
+
+    #[test]
+    fn the_full_budget_holds_every_expert() {
+        let m = qwen4();
+        let part = plan(&req(16.0), &m).unwrap();
+        assert!(!part.holds_all(), "{}", part.summary());
+        assert!(part.full_budget > part.budget, "{}", part.summary());
+        let full = plan(
+            &BudgetRequest {
+                budget: part.full_budget,
+                ..Default::default()
+            },
+            &m,
+        )
+        .unwrap();
+        assert!(full.holds_all(), "{}", full.summary());
+        assert_eq!(full.full_budget, part.full_budget);
+        let less = plan(
+            &BudgetRequest {
+                budget: part.full_budget - m.record_expert,
+                ..Default::default()
+            },
+            &m,
+        )
+        .unwrap();
+        assert!(!less.holds_all(), "{}", less.summary());
+    }
+
+    #[test]
+    fn warnings_name_experts_on_disk_and_gpu_memory_past_the_working_set() {
+        let part = plan(&req(16.0), &qwen4()).unwrap();
+        let w = part.warnings(None);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("TACHYON_MEM_BUDGET="), "{w:?}");
+        let full = plan(&req(30.0), &qwen4()).unwrap();
+        assert!(full.warnings(None).is_empty());
+        assert!(full.warnings(Some(full.gpu_bytes())).is_empty());
+        let w = full.warnings(Some(full.gpu_bytes() - 1));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Metal recommends"), "{w:?}");
     }
 
     #[test]

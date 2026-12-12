@@ -208,14 +208,19 @@ size_t memory_set_cache_limit(size_t bytes) {
   return mx::set_cache_limit(bytes);
 }
 
+size_t recommended_working_set() try {
+  const auto& info = mx::device_info();
+  auto it = info.find("max_recommended_working_set_size");
+  if (it == info.end()) return 0;
+  if (const auto* v = std::get_if<size_t>(&it->second)) return *v;
+  return 0;
+} catch (...) {
+  return 0;
+}
+
 size_t memory_set_wired_limit(size_t bytes) {
   if (bytes == SIZE_MAX) {
-    const auto& info = mx::device_info();
-    auto it = info.find("max_recommended_working_set_size");
-    bytes = 0;
-    if (it != info.end()) {
-      if (const auto* v = std::get_if<size_t>(&it->second)) bytes = *v;
-    }
+    bytes = recommended_working_set();
   }
   return mx::set_wired_limit(bytes);
 }

@@ -110,6 +110,7 @@ rust::String mlx_version();
 DeviceInfo device_info();
 MemoryStats memory_stats();
 size_t memory_set_cache_limit(size_t bytes);
+size_t recommended_working_set();
 size_t memory_set_wired_limit(size_t bytes);
 size_t memory_locked_bytes();
 void memory_clear_cache();

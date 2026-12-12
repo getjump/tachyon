@@ -185,6 +185,11 @@ With `TACHYON_MEM_BUDGET`, the routed experts that do not fit the budget stay
 on disk and a per-layer cache holds the rest. Outputs match the resident model
 bit for bit; these knobs change only speed and what the cache keeps.
 
+The load logs the plan (`tachyon: fat-free budget ...`) and a
+`fat-free warning` when the budget leaves experts on disk, with the budget
+that would hold them all, or when the plan's GPU memory exceeds what Metal
+recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
+
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_IO_THREADS` | `8` | reader threads for expert reads from disk |

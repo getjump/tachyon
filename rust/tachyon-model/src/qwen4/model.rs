@@ -251,6 +251,9 @@ impl Model {
         }
         tachyon_mlx::memory_set_cache_limit(plan.mlx_cache);
         eprintln!("tachyon: fat-free {}", plan.summary());
+        for warning in plan.warnings(tachyon_mlx::recommended_working_set()) {
+            eprintln!("tachyon: fat-free warning: {warning}");
+        }
         self.fat_free = Some((request, plan.clone()));
         Ok(plan)
     }

@@ -71,6 +71,7 @@ mod ffi {
         fn device_info() -> DeviceInfo;
         fn memory_stats() -> MemoryStats;
         fn memory_set_cache_limit(bytes: usize) -> usize;
+        fn recommended_working_set() -> usize;
         fn memory_set_wired_limit(bytes: usize) -> usize;
         fn memory_locked_bytes() -> usize;
         fn memory_clear_cache();
@@ -762,6 +763,12 @@ pub fn snapshot_maps_live() -> u64 {
 
 pub fn memory_set_cache_limit(bytes: usize) -> usize {
     ffi::memory_set_cache_limit(bytes)
+}
+
+/// Metal's `recommendedMaxWorkingSetSize`: how much memory the GPU can use
+/// without affecting its performance. `None` without a Metal device.
+pub fn recommended_working_set() -> Option<usize> {
+    Some(ffi::recommended_working_set()).filter(|&b| b > 0)
 }
 
 /// Keeps up to `bytes` of MLX buffers resident (macOS 15+); `usize::MAX`
