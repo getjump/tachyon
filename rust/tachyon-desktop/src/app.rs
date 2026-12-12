@@ -209,6 +209,7 @@ pub struct Snapshot {
     system: sys::SystemView,
     cli: Option<String>,
     cli_found: bool,
+    engine_installable: bool,
     profile: String,
     profiles: Vec<String>,
     remote: String,
@@ -248,6 +249,7 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         system,
         cli_found: cli.as_deref().is_some_and(server::executable),
         cli: cli.map(|p| p.display().to_string()),
+        engine_installable: crate::engine::available(),
         profile: cfg.active_profile.clone(),
         profiles: cfg.profiles.keys().cloned().collect(),
         remote: remote_base(&cfg.remote_url),
@@ -311,7 +313,7 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
     let cli = state
         .cli(&cfg)
         .filter(|p| server::executable(p))
-        .ok_or("tachyon-cli not found. Build it with `cargo build --release -p tachyon-cli` or set its path in Preferences.")?;
+        .ok_or("tachyon-cli not found. Install the engine in Preferences, Engine, or set its path there.")?;
     if let Some(have) = state.cli_backends(&cli)
         && !have.contains(&backend)
     {
@@ -1419,8 +1421,8 @@ pub fn reconcile_share(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub async fn update_check(state: State<'_, App>) -> Res<update::Update> {
-    let u = update::check().await;
+pub async fn update_check(app: AppHandle, state: State<'_, App>) -> Res<update::Update> {
+    let u = update::check(&app).await;
     *state.update.lock().unwrap() = Some(u.clone());
     Ok(u)
 }
@@ -1575,7 +1577,7 @@ pub async fn poll(app: AppHandle) {
         if cfg.update_check && update::repo().is_some() && (tick == 20 || tick % 86_400 == 0) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let u = update::check().await;
+                let u = update::check(&app).await;
                 let prev = app.state::<App>().update.lock().unwrap().replace(u.clone());
                 if u.newer && prev.and_then(|p| p.latest) != u.latest {
                     alert(&app, "info", u.message.clone(), Some("update"));

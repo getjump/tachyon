@@ -196,9 +196,20 @@ function renderChrome() {
   const banner = $("#banner");
   let msg = "";
   if (s.remote) msg = `Connected to a remote server at ${esc(s.remote)}. Start and stop it on that machine.`;
+  else if (!s.cli_found && s.engine_installable) msg = `The engine is not installed. <a data-act="banner-engine">Install engine ${esc(s.version)}</a>, or set the path to an existing tachyon-cli in Preferences.`;
   else if (!s.cli_found) msg = `tachyon-cli was not found${s.cli ? ` at ${esc(s.cli)}` : ""}. Build it with <code>cargo build --release -p tachyon-cli</code> or set its path in Preferences.`;
   banner.hidden = !msg;
   if (msg && banner.dataset.msg !== msg) { banner.innerHTML = msg; banner.dataset.msg = msg; }
+  if (!banner.dataset.wired) {
+    banner.dataset.wired = "1";
+    banner.addEventListener("click", (e) => {
+      if (e.target.closest("[data-act=banner-engine]")) {
+        go("prefs");
+        setTimeout(() => prefsPage.engine(), 300);
+        run(() => invoke("engine_install"), "Engine installed.").then(() => prefsPage.engine());
+      }
+    });
+  }
   renderToasts();
 }
 
@@ -1332,9 +1343,32 @@ const prefsPage = {
         <button class="btn primary">Save</button></div>
     </form>
     <div class="card stack" id="share-card"></div>
+    <div class="card stack" id="engine-card"></div>
     <div class="card stack" id="update-card"></div>`;
     this.share();
+    this.engine();
     this.updates();
+  },
+  async engine() {
+    let e;
+    try { e = await invoke("engine_get"); } catch { return; }
+    const pr = e.progress;
+    const busy = ["downloading", "checking", "unpacking"].includes(pr.phase);
+    const mb = (n) => `${Math.round(n / 1048576)} MB`;
+    const state = busy
+      ? `${pr.phase === "downloading" ? `Downloading ${mb(pr.done)}${pr.total ? ` of ${mb(pr.total)}` : ""}` : pr.phase === "checking" ? "Checking the signature" : "Unpacking"}...`
+      : e.cli ? `<span class="mono selectable">${esc(e.cli)}</span>` : "No tachyon-cli found on this computer.";
+    const own = e.managed_version;
+    const action = !e.available || busy ? ""
+      : !e.cli ? `Install engine ${esc(e.version)}`
+      : own && own !== e.version ? `Update engine to ${esc(e.version)}` : "";
+    morph($("#engine-card"), `<div class="row"><h3>Engine</h3><span class="spacer"></span>
+        ${action ? `<button class="btn primary" data-act="engine-install">${action}</button>` : ""}</div>
+      <div class="small muted">${state}</div>
+      ${pr.phase === "failed" && pr.error ? `<div class="small" style="color:var(--signal-err)">${esc(pr.error)}</div>` : ""}
+      ${!e.cli && !e.available ? `<div class="small muted">Install tachyon-cli from the release page or with the install script, or set its path above.</div>` : ""}`);
+    clearTimeout(this.engineTimer);
+    if (busy) this.engineTimer = setTimeout(() => this.engine(), 1000);
   },
   async share() {
     let sh;
@@ -1363,7 +1397,9 @@ const prefsPage = {
         ${p.releases ? `<label class="row small muted">Check daily <span class="switch"><input type="checkbox" id="update-daily" ${p.update_check ? "checked" : ""}><span></span></span></label>
         <button class="btn" data-act="update-now">Check now</button>` : ""}</div>
       <div class="small muted">${p.releases ? (u ? esc(u.message) : `Tachyon ${esc(S.snap?.version || "")}. Releases come from ${esc(p.releases)}.`) : "This build has no release channel."}</div>
-      ${u?.newer ? `${u.notes ? `<pre class="cmd selectable">${esc(u.notes)}</pre>` : ""}<div class="row"><span class="spacer"></span><button class="btn primary" data-act="update-open">Open the release page</button></div>` : ""}`);
+      ${u?.newer ? `${u.notes ? `<pre class="cmd selectable">${esc(u.notes)}</pre>` : ""}<div class="row"><span class="spacer"></span>${u.installable
+        ? `<button class="btn ghost" data-act="update-open">Release page</button><button class="btn primary" data-act="update-install">Install and restart</button>`
+        : `<button class="btn primary" data-act="update-open">Open the release page</button>`}</div>` : ""}`);
     this.updateResult = u;
   },
 };
@@ -1425,6 +1461,15 @@ prefsPage.el.addEventListener("click", async (e) => {
       return prefsPage.updates(u);
     }
     case "update-open": return run(() => invoke("open_url", { url: prefsPage.updateResult.url }));
+    case "update-install":
+      if (!(await ask({ title: `Install ${prefsPage.updateResult.latest}?`, body: "Tachyon stops a server it started, installs the update and restarts.", ok: "Install and restart" }))) return;
+      b.disabled = true;
+      return run(() => invoke("update_install"));
+    case "engine-install":
+      b.disabled = true;
+      setTimeout(() => prefsPage.engine(), 300);
+      await run(() => invoke("engine_install"), "Engine installed.");
+      return prefsPage.engine();
   }
 });
 
