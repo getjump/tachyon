@@ -7,11 +7,11 @@ and CPU, slower; it is the reference that accelerator backends (CUDA, ROCm,
 Vulkan, ...) are built and checked against (`docs/BACKENDS.md`).
 
 Status: research-grade. One model family is supported end to end,
-Qwen4-35B-A3B (hybrid gated-delta attention + MoE, 4-bit MLX checkpoint), and
-the numbers below come from one machine, an M4 Pro with 48 GB. ZAYA1.5-8B
-also loads and serves, without prefix reuse or speculative decoding
-(`docs/ZAYA.md`). APIs, flags and
-on-disk formats can change without notice.
+Qwen4-35B-A3B (hybrid gated-delta attention + MoE, 4-bit MLX checkpoint).
+ZAYA1.5-8B also loads and serves, without prefix reuse or speculative
+decoding (`docs/ZAYA.md`). Models, backends and measured speed are listed in
+[Models and speed](#models-and-speed). APIs, flags and on-disk formats can
+change without notice.
 
 ## What it does
 
@@ -45,22 +45,32 @@ on-disk formats can change without notice.
 - **Experimental.** A libtorch backend crate (library only, not wired into
   the CLI) and a GPU + ANE prefill split (`TACHYON_ANE_PREFILL`).
 
-## Measured
+## Models and speed
 
-Qwen4-35B-A3B 4-bit, M4 Pro 48 GB, MLX 0.32.5, greedy decode with
-`qwen4_speed` (short prompt) and real coding-agent turns (long contexts):
+| model | checkpoint | backends | not supported |
+|---|---|---|---|
+| Qwen4-35B-A3B | `mlx-community/Qwen4-35B-A3B-4bit`: affine 4-bit, group 64, 32 GB | `mlx`; `cpu` and `neon-i8` (portable); split across machines (`docs/MESH.md`) | on `cpu` and `neon-i8`: speculative decoding, prefix snapshots, probes, steering, ablation |
+| ZAYA1.5-8B | `Zyphra/ZAYA1.5-8B-Diffusion`: bf16, 18 GB, quantized to 8 bits at load (9.4 GB resident) | `mlx` | prefix reuse, speculative decoding, the diffusion canvas (`docs/ZAYA.md`) |
 
-| context | decode ms/token | decode tok/s |
-|---:|---:|---:|
-| 34 tokens | 11.5-12.0 | 84-87 |
-| 18.4k | 14.1 | ~71 |
-| 33k-42k | 17.3-19.2 | 52-58 |
+Speed at batch 1, greedy, speculative decoding off:
 
-The short-prompt rows were taken while other processes were swapping, so
-they do not meet the benchmark rules below; treat them as +-5%.
+| model | backend | hardware | decode tok/s | prefill | how measured |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B | `mlx` | M4 Pro 48 GB | 84-87 at a 34-token prompt, ~71 at 18.4k, 52-58 at 33k-42k | 8.7k tokens in 10.4 s (~840 tok/s) | `qwen4_speed` (short prompt); coding-agent turns through `serve` (long contexts) |
+| Qwen4-35B-A3B | `mlx`, `TACHYON_MEM_BUDGET` 3 / 8 / 16 GB | M4 Pro 48 GB | ~5 / 9-14 / 14-17, cold | | routed experts that do not fit the budget are read from the SSD |
+| Qwen4-35B-A3B | `mlx` on layers 0..36 + `neon-i8` worker on 36..40 | one M4 Pro 48 GB | 43.8 | | `docs/MESH.md`, three chat requests |
+| Qwen4-35B-A3B | `neon-i8` | Apple silicon CPU, all cores | 12-14.5 (69-83 ms/token) | 23-31 tok/s | `tachyon-portable-run`, prompts of 8 and 128 tokens (`docs/BACKENDS.md`) |
+| Qwen4-35B-A3B | `cpu` | Apple silicon CPU, all cores | 6.3-8 (125-158 ms/token) | 13-25 tok/s | same |
+| Qwen4-35B-A3B | `cpu` | 4-core Zen 2 APU, 14 GB, NVMe SSD | 2.6 warm; 0.7 in a 1 GB memory cap | 32 tokens in 5.9 s, warm | `docs/BACKENDS.md` |
+| ZAYA1.5-8B, 8-bit | `mlx` | M4 Pro 48 GB | ~108 | 1k tokens at ~2,800 tok/s | engine lookahead test (`docs/ZAYA.md`), idle machine |
 
-Speed claims follow the rules in `CONTRIBUTING.md`: interleaved A/B arms in
-one process, token-hash parity, no swap.
+The short-prompt Qwen4 `mlx` numbers were taken while other processes were
+swapping; treat them as +-5%. Not in the table: speculative decoding (MTP
+head, DFlash draft), whose gain depends on the prompt, and the libtorch
+backend, which the CLI does not run yet.
+
+Speed claims that compare two arms follow the rules in `CONTRIBUTING.md`:
+interleaved A/B arms in one process, token-hash parity, no swap.
 
 ## Requirements
 
