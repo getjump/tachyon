@@ -29,7 +29,7 @@ Run from the repo root:
 |---|---:|---|---|
 | `prompt_ids.json` | 273 | `8089367bcbd194e0d05dd7ec63cd73ce82034a9e55133ce0af76c23f287f2a08` | 34 chat-template token ids |
 | `logits8.f32` | 7946240 | `acd50f39291114a3c1247bd1d8d0146ac5be5ea3d3de8cc10c67798161fed240` | fp32 logits, shape `[8, 248320]`, C order, little-endian |
-| `logits8.meta.json` | 349 | `3d38694a014c7f93c881bff6640ee7f85a21ecdd2f731c96356ea3c9932d7d02` | shape / dtype / min / max / input ids |
+| `logits8.meta.json` | 336 | `71422acf55730195d4a5e3e2037ba15d17eb5514c46783e74837c41e8b87346e` | shape / dtype / min / max / input ids |
 | `tokens128.json` | 962 | `123b92f2d9ce92d9d7d88084173e93d8b7a51b3ee3a20aa1ce91a68843e8da6f` | 128 greedy token ids |
 
 `logits8.f32` is one row per prompt position `i in [0, 8)` for
