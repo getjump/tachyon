@@ -214,7 +214,7 @@ fn tk_hipcc() -> Option<PathBuf> {
     tk_rerun();
     let rocm = ["ROCM_PATH", "ROCM_HOME"]
         .iter()
-        .find_map(|v| std::env::var_os(v))
+        .find_map(std::env::var_os)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
     let hipcc = rocm.join("bin/hipcc");
