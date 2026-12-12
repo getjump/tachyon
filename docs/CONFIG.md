@@ -109,6 +109,27 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_DEVICE_SAMPLING` | `1` | `0` moves plain sampling (no logprobs, no structured output) from the GPU to the host |
 | `TACHYON_ANE_PREFILL` | `0` | `1` splits prefill between the GPU and the Neural Engine (experimental; needs the Core ML models built by `tools/ane`) |
 
+## Concurrent requests
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_BATCH` | `0` | `1` decodes concurrent requests together instead of one after another. Each request gets the tokens it would get served alone |
+| `TACHYON_BATCH_MAX` | `4` | most requests decoded together, at most 16 |
+| `TACHYON_BATCH_TOKENS` | `65536` | most tokens (prompts plus tokens generated so far) the requests decoded together may hold; a request whose prompt would pass it waits. A request alone is never refused for its size |
+
+Batching covers greedy and plain sampled requests (the GPU sampler, with
+presence and frequency penalties) on the `mlx` backend. Requests that ask for
+logprobs, structured output or interventions, requests on an ablated model id,
+and every request while DFlash or MTP rounds are on run one at a time, after
+the requests being decoded finish. Requests wait in arrival order: a request
+that does not fit waits for room, and the requests behind it wait too. Waiting
+requests count toward `--max-queue`.
+
+With four concurrent 256-token requests on an M4 Pro, batching took the
+aggregate decode from about 75 to about 130 tok/s and the worst time to first
+token from about 10 s to under 1 s; a single request decodes at the same
+speed with it on or off.
+
 ## Portable backend
 
 | variable | default | meaning |

@@ -532,7 +532,7 @@ impl Model {
 
     /// A cached step reaching `total` tokens: past the indexer budget it needs
     /// QSA or the bounded dense fallback.
-    pub(crate) fn check_length(&self, total: usize) -> Result<(), Error> {
+    pub fn check_length(&self, total: usize) -> Result<(), Error> {
         if total > self.cfg.indexer_budget && total > dense_long_cap() && !self.qsa_active() {
             return Err(Error::Mlx(format!(
                 "prompt length {total} exceeds the indexer budget {}: sparse \

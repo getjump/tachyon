@@ -15,7 +15,8 @@ Rust sources at run time, so compare engines on the same checkout: a changed
 tree changes the prompt text and its token count.
 
 usage: http_bench.py --base-url http://127.0.0.1:9000/v1 --model qwen4-35b \
-         --label tachyon --out DIR [--arms decode,ttft,agent,concurrent,long] \
+         --label tachyon --out DIR \
+         [--arms decode,decode_sampled,decode_code,ttft,agent,concurrent,long] \
          [--server-pid PID]
 """
 
@@ -36,6 +37,53 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ESSAY = (
     "Write a long, detailed essay about the history of the printing press, "
     "from woodblock printing to modern offset presses. Use many paragraphs."
+)
+
+
+CODE = '''\
+use std::collections::VecDeque;
+
+pub struct RateLimiter {
+    window_ms: u64,
+    limit: usize,
+    hits: VecDeque<u64>,
+}
+
+impl RateLimiter {
+    pub fn new(window_ms: u64, limit: usize) -> Self {
+        Self { window_ms, limit, hits: VecDeque::with_capacity(limit) }
+    }
+
+    pub fn allow(&mut self, now_ms: u64) -> bool {
+        while let Some(&t) = self.hits.front() {
+            if now_ms.saturating_sub(t) >= self.window_ms {
+                self.hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.hits.len() < self.limit {
+            self.hits.push_back(now_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.limit - self.hits.len()
+    }
+
+    pub fn reset(&mut self) {
+        self.hits.clear();
+    }
+}
+'''
+
+CODE_TASK = (
+    "Rewrite the following Rust code with a doc comment on the struct and on "
+    "every method. Return the complete file in one code block and nothing "
+    "else.\n\n```rust\n" + CODE + "```"
 )
 
 
@@ -236,11 +284,11 @@ def nonce():
     return f"Session {uuid.uuid4().hex[:12]}."
 
 
-def arm_decode(c, greedy, reps):
+def arm_decode(c, greedy, reps, task=ESSAY):
     rows = []
     for i in range(reps + 1):
         r = c.chat([{"role": "system", "content": nonce()},
-                    {"role": "user", "content": ESSAY}], 256, greedy=greedy)
+                    {"role": "user", "content": task}], 256, greedy=greedy)
         r["rep"] = "warmup" if i == 0 else i
         rows.append(r)
     return rows
@@ -325,6 +373,7 @@ def main():
     arms = {
         "decode": lambda: arm_decode(c, True, a.reps),
         "decode_sampled": lambda: arm_decode(c, False, a.reps),
+        "decode_code": lambda: arm_decode(c, True, a.reps, CODE_TASK),
         "ttft": lambda: arm_ttft(c, [1800, 7200, 28800], 2),
         "agent": lambda: arm_agent(c, 21600, a.reps),
         "concurrent": lambda: arm_concurrent(c, 4, 2),

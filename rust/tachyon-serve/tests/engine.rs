@@ -66,14 +66,18 @@ fn scripted(chunks: &[&str]) -> (EngineBackend, Arc<AtomicU32>) {
     (backend, runs)
 }
 
+/// Polls until `condition` holds. A wall-clock deadline, not a count of
+/// sleeps: on a loaded CI runner the engine thread can be scheduled late, and
+/// a condition that never holds still fails, only later.
 async fn wait_until(mut condition: impl FnMut() -> bool) {
-    for _ in 0..1000 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
         if condition() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    panic!("condition was not met in time");
+    assert!(condition(), "condition was not met within 10 s");
 }
 
 fn app_with(backend: impl Backend) -> Router {

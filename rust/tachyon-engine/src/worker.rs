@@ -88,6 +88,67 @@ pub trait DecodeGraph {
     fn decode_token_last(&mut self, token: u32) -> Result<u32, Error> {
         self.decode_token(token)
     }
+
+    /// Whether the request just prefilled with [`Self::prefill_token`] or
+    /// [`Self::prefill_token_sampled`] can be [parked](Self::park) and decoded
+    /// together with other parked requests.
+    fn batch_supported(&self) -> bool {
+        false
+    }
+
+    /// Move the request just prefilled aside (its cache, sequence, device
+    /// sampler and any step submitted ahead), leaving the graph free for the
+    /// next prefill. Returns the parked request's id.
+    fn park(&mut self) -> Result<u64, Error> {
+        Err(Error::InvalidConfig(
+            "batching is not supported by this graph".into(),
+        ))
+    }
+
+    /// Whether parked request `feed.id` can take the step consuming
+    /// `feed.token`: `Err` with the error [`Self::decode_token`] would give it
+    /// alone (its context past what the model serves). The caller fails that
+    /// request by itself and leaves it out of [`Self::decode_parked`], which
+    /// would otherwise fail for every request in the batch.
+    fn check_parked(&self, _feed: &Feed) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// One step of every parked request in `feeds`, all computed together:
+    /// `result[i]` is the token [`Self::decode_token`] (or
+    /// [`Self::decode_token_last`] without `more`) gives `feeds[i].token`
+    /// when that request decodes alone. On error the requests in `feeds` are
+    /// dropped.
+    fn decode_parked(&mut self, _feeds: &[Feed]) -> Result<Vec<u32>, Error> {
+        Err(Error::InvalidConfig(
+            "batching is not supported by this graph".into(),
+        ))
+    }
+
+    /// [`Self::set_sampling_penalties`] for parked request `id`.
+    fn set_parked_penalties(
+        &mut self,
+        _id: u64,
+        _presence: f32,
+        _frequency: f32,
+    ) -> Result<(), Error> {
+        Err(Error::InvalidConfig(
+            "batching is not supported by this graph".into(),
+        ))
+    }
+
+    /// Drop parked request `id` and its cache.
+    fn release(&mut self, _id: u64) {}
+}
+
+/// The token a parked request consumes in [`DecodeGraph::decode_parked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Feed {
+    /// The id [`DecodeGraph::park`] returned.
+    pub id: u64,
+    pub token: u32,
+    /// Another token will be asked for after this one.
+    pub more: bool,
 }
 
 pub struct Worker<G> {
