@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 fn main() {
+    build_info();
     if std::env::var_os("CARGO_FEATURE_MLX").is_none() {
         return;
     }
@@ -23,4 +24,39 @@ fn main() {
     };
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// Commit, compiler and target of this build, for `tachyon-cli report`.
+/// Outside a git checkout (a source tarball) the commit is left out.
+fn build_info() {
+    if let Some(rev) = git(&["rev-parse", "--short=12", "HEAD"]) {
+        println!("cargo:rustc-env=BUILD_GIT_REV={rev}");
+        for path in ["HEAD", "packed-refs"] {
+            if let Some(p) = git(&["rev-parse", "--git-path", path]) {
+                println!("cargo:rerun-if-changed={p}");
+            }
+        }
+        if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"])
+            && let Some(p) = git(&["rev-parse", "--git-path", &head])
+        {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    if let Ok(out) = std::process::Command::new(rustc).arg("--version").output() {
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !v.is_empty() {
+            println!("cargo:rustc-env=BUILD_RUSTC={v}");
+        }
+    }
+    if let Ok(target) = std::env::var("TARGET") {
+        println!("cargo:rustc-env=BUILD_TARGET={target}");
+    }
+    println!("cargo:rerun-if-changed=build.rs");
 }

@@ -16,6 +16,7 @@ tachyon-core.workspace = true
 tachyon-serve.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }
 serde_json = "1"
+futures-util = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
