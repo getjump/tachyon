@@ -24,6 +24,12 @@ on:
 permissions:
   contents: read
 
+# Windows runners default to PowerShell, which does not expand $VAR from the
+# environment; every step here is written for bash.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
