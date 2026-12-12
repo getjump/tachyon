@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[cfg(feature = "mlx")]
 use tachyon_engine::decode::ModelGraph;
@@ -106,9 +106,6 @@ fn utc_timestamp(now: std::time::Duration) -> String {
     )
 }
 
-/// Deltas buffered between the inference thread and a slow consumer before
-/// `blocking_send` stalls decoding; cancellation does not wait for the buffer.
-const STREAM_CAPACITY: usize = 256;
 const STATUS_LOADING: u8 = 0;
 const STATUS_READY: u8 = 1;
 const STATUS_DEAD: u8 = 2;
@@ -183,13 +180,22 @@ pub enum Admission {
 
 /// The stream of one request: deltas go to its HTTP response until the client
 /// is gone or the request is cancelled.
+///
+/// The channel is unbounded, so the engine thread never waits for a client.
+/// With a bound, a client that stops reading without disconnecting would stall
+/// decoding for every request batched with it (and, served alone, the whole
+/// queue). Its deltas wait in memory instead, about one per generated token,
+/// until it reads them or disconnects.
 pub struct Sink {
-    out: mpsc::Sender<Result<Delta, BackendError>>,
+    out: StreamSender,
     cancel: CancelToken,
 }
 
+/// The engine's end of one request's stream.
+pub type StreamSender = mpsc::UnboundedSender<Result<Delta, BackendError>>;
+
 impl Sink {
-    pub fn new(out: mpsc::Sender<Result<Delta, BackendError>>, cancel: CancelToken) -> Self {
+    pub fn new(out: StreamSender, cancel: CancelToken) -> Self {
         Self { out, cancel }
     }
 
@@ -198,12 +204,12 @@ impl Sink {
         if self.cancel.is_cancelled() {
             return false;
         }
-        self.out.blocking_send(Ok(delta)).is_ok()
+        self.out.send(Ok(delta)).is_ok()
     }
 
     /// End the stream with `err`.
     pub fn fail(&mut self, err: BackendError) {
-        let _ = self.out.blocking_send(Err(err));
+        let _ = self.out.send(Err(err));
     }
 }
 
@@ -213,7 +219,7 @@ impl Drop for Sink {
     /// ends.
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let _ = self.out.try_send(Err(BackendError::Unavailable(
+            let _ = self.out.send(Err(BackendError::Unavailable(
                 "engine_dead: the engine panicked".to_string(),
             )));
         }
@@ -226,7 +232,7 @@ impl Drop for Sink {
 enum Command {
     Generate {
         request: EngineRequest,
-        out: mpsc::Sender<Result<Delta, BackendError>>,
+        out: StreamSender,
     },
     Control {
         request: ControlRequest,
@@ -281,7 +287,7 @@ fn refuse(command: Command, pending: &AtomicUsize, err: &BackendError) {
     match command {
         Command::Generate { out, .. } => {
             pending.fetch_sub(1, Ordering::SeqCst);
-            let _ = out.blocking_send(Err(err.clone()));
+            let _ = out.send(Err(err.clone()));
         }
         Command::Control { out, .. } => {
             let _ = out.send(Err(err.clone()));
@@ -486,7 +492,7 @@ impl Backend for EngineBackend {
         if req.request_id.is_empty() {
             req.request_id = format!("r{}", self.next_request.fetch_add(1, Ordering::Relaxed));
         }
-        let (out, rx) = mpsc::channel(STREAM_CAPACITY);
+        let (out, rx) = mpsc::unbounded_channel();
         if self
             .commands
             .send(Command::Generate { request: req, out })
@@ -497,7 +503,7 @@ impl Backend for EngineBackend {
                 "engine worker stopped".to_string(),
             ));
         }
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
 
     /// Control operations queue behind running generations on the engine

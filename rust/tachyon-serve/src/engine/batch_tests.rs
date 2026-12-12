@@ -7,6 +7,85 @@ use std::collections::HashMap;
 use super::*;
 use crate::backend::{CancelToken, Sampling};
 
+/// The words the tests' prompts and scripts use, one token each, with a
+/// leading space where they follow another word.
+const WORDS: &[&str] = &[
+    "Once",
+    " upon",
+    " a",
+    " time",
+    "The",
+    " quick",
+    " brown",
+    " fox",
+    "In",
+    " distant",
+    " galaxy",
+    " far",
+    " away",
+    ",",
+    " long",
+    " ago",
+    " there",
+    " lived",
+    "With",
+    " logprobs",
+    "a",
+    " enough",
+    " prompt",
+    " for",
+    " the",
+    " budget",
+    "another",
+    " alpha",
+    " beta",
+    " gamma",
+    " delta",
+    " river",
+    " stone",
+    " cloud",
+];
+
+/// A word-level tokenizer over [`WORDS`] (byte-level pieces, so a leading
+/// space is part of its token, as in the Qwen vocabulary) plus the chat
+/// specials. Built here so the tests run without a checkpoint.
+fn tokenizer() -> Tokenizer {
+    let piece = |w: &str| w.replace(' ', "\u{120}");
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<unk>".into(), json!(0));
+    for (i, w) in WORDS.iter().enumerate() {
+        vocab.insert(piece(w), json!(i + 1));
+    }
+    let added: Vec<Value> = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+        .iter()
+        .enumerate()
+        .map(|(i, content)| {
+            json!({"id": WORDS.len() + 1 + i, "content": content, "single_word": false,
+                   "lstrip": false, "rstrip": false, "normalized": false, "special": true})
+        })
+        .collect();
+    let doc = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+    });
+    let dir = std::env::temp_dir().join(format!("tachyon-batch-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = dir.join(format!(
+        "tokenizer-{}.json",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, doc.to_string()).unwrap();
+    Tokenizer::from_file(&path).expect("synthetic tokenizer")
+}
+
 /// A graph whose next token is a function of the whole sequence, so a
 /// request's tokens depend only on its own history: alone or parked, the
 /// same sequence gives the same token.
@@ -110,9 +189,8 @@ impl DecodeGraph for Script {
 
 impl Introspect for Script {}
 
-fn engine(batch: Option<BatchConfig>) -> Option<GraphEngine<Script>> {
-    let path = tachyon_model::default_checkpoint_dir().join("tokenizer.json");
-    let tokenizer = Tokenizer::from_file(path).ok()?;
+fn engine(batch: Option<BatchConfig>) -> GraphEngine<Script> {
+    let tokenizer = tokenizer();
     let words: Vec<u32> = [
         " alpha", " beta", " gamma", " delta", " river", " stone", " cloud",
     ]
@@ -122,15 +200,13 @@ fn engine(batch: Option<BatchConfig>) -> Option<GraphEngine<Script>> {
         (ids.len() == 1).then(|| ids[0])
     })
     .collect();
-    assert!(words.len() >= 4, "single-token words");
-    Some(
-        GraphEngine::new(Script::new(words), tokenizer)
-            .with_batching(batch)
-            .with_loop_guard(LoopGuardConfig {
-                enabled: false,
-                ..LoopGuardConfig::from_env()
-            }),
-    )
+    assert_eq!(words.len(), 7, "single-token words");
+    GraphEngine::new(Script::new(words), tokenizer)
+        .with_batching(batch)
+        .with_loop_guard(LoopGuardConfig {
+            enabled: false,
+            ..LoopGuardConfig::from_env()
+        })
 }
 
 fn request(prompt: &str, max_tokens: usize, stop: &[&str]) -> GenerateRequest {
@@ -152,7 +228,7 @@ struct Seen {
     error: bool,
 }
 
-fn drain(rx: &mut mpsc::Receiver<Result<Delta, BackendError>>) -> Seen {
+fn drain(rx: &mut Stream) -> Seen {
     let mut seen = Seen {
         text: String::new(),
         finish: None,
@@ -177,17 +253,14 @@ fn drain(rx: &mut mpsc::Receiver<Result<Delta, BackendError>>) -> Seen {
 }
 
 fn alone(e: &mut GraphEngine<Script>, req: GenerateRequest) -> Seen {
-    let (tx, mut rx) = mpsc::channel(STREAM_CAPACITY);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = Sink::new(tx, req.cancel.clone());
     e.generate(req, &mut |d| sink.emit(d)).unwrap();
     drain(&mut rx)
 }
 
-fn admit(
-    e: &mut GraphEngine<Script>,
-    req: GenerateRequest,
-) -> (mpsc::Receiver<Result<Delta, BackendError>>, bool) {
-    let (tx, rx) = mpsc::channel(STREAM_CAPACITY);
+fn admit(e: &mut GraphEngine<Script>, req: GenerateRequest) -> (Stream, bool) {
+    let (tx, rx) = mpsc::unbounded_channel();
     let sink = Sink::new(tx, req.cancel.clone());
     let taken = matches!(e.admit(req, sink), Admission::Taken);
     (rx, taken)
@@ -203,10 +276,7 @@ fn requests() -> Vec<GenerateRequest> {
 
 #[test]
 fn batched_requests_see_what_they_see_alone() {
-    let Some(mut solo) = engine(None) else {
-        eprintln!("qwen4 tokenizer absent, skipped");
-        return;
-    };
+    let mut solo = engine(None);
     let want: Vec<Seen> = requests()
         .into_iter()
         .map(|r| alone(&mut solo, r))
@@ -216,7 +286,7 @@ fn batched_requests_see_what_they_see_alone() {
             .all(|s| s.finish.is_some() && !s.text.is_empty())
     );
 
-    let mut e = engine(Some(BatchConfig::DEFAULT)).unwrap();
+    let mut e = engine(Some(BatchConfig::DEFAULT));
     let mut reqs = requests().into_iter();
     // The first decodes alone for a few steps, the others join mid-decode.
     let (mut rx0, taken) = admit(&mut e, reqs.next().unwrap());
@@ -248,9 +318,7 @@ fn batched_requests_see_what_they_see_alone() {
 
 #[test]
 fn a_cancelled_request_leaves_the_batch_at_the_next_step() {
-    let Some(mut e) = engine(Some(BatchConfig::DEFAULT)) else {
-        return;
-    };
+    let mut e = engine(Some(BatchConfig::DEFAULT));
     let a = request("Once upon a time", 40, &[]);
     let mut b = request("The quick brown fox", 40, &[]);
     let cancel = CancelToken::new();
@@ -277,12 +345,10 @@ fn a_cancelled_request_leaves_the_batch_at_the_next_step() {
 
 #[test]
 fn a_request_past_the_length_limit_fails_alone() {
-    let Some(mut solo) = engine(None) else {
-        return;
-    };
+    let mut solo = engine(None);
     let short = || request("Once upon a time", 30, &[]);
     let want = alone(&mut solo, short());
-    let mut e = engine(Some(BatchConfig::DEFAULT)).unwrap();
+    let mut e = engine(Some(BatchConfig::DEFAULT));
     let (mut rx_long, _) = admit(
         &mut e,
         request(
@@ -312,21 +378,19 @@ fn a_request_past_the_length_limit_fails_alone() {
 
 #[test]
 fn requests_wait_for_room_and_unbatchable_ones_run_alone() {
-    let Some(mut e) = engine(Some(BatchConfig {
+    let mut e = engine(Some(BatchConfig {
         max: 2,
         tokens: 1 << 20,
-    })) else {
-        return;
-    };
+    }));
     let (_ra, a) = admit(&mut e, request("Once upon a time", 30, &[]));
     let (_rb, b) = admit(&mut e, request("The quick brown fox", 30, &[]));
     assert!(a && b);
-    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let c = request("In a distant galaxy", 30, &[]);
     let sink = Sink::new(tx, c.cancel.clone());
     assert!(matches!(e.admit(c, sink), Admission::Wait(..)));
 
-    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let mut d = request("With logprobs", 5, &[]);
     d.logprobs = Some(2);
     let sink = Sink::new(tx, d.cancel.clone());
@@ -334,15 +398,13 @@ fn requests_wait_for_room_and_unbatchable_ones_run_alone() {
 
     // A batch over its token budget takes nothing more, but a request alone
     // is admitted whatever its size.
-    let Some(mut small) = engine(Some(BatchConfig { max: 4, tokens: 8 })) else {
-        return;
-    };
+    let mut small = engine(Some(BatchConfig { max: 4, tokens: 8 }));
     let (_r1, first) = admit(
         &mut small,
         request("a long enough prompt for the budget", 5, &[]),
     );
     assert!(first);
-    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let next = request("another prompt", 5, &[]);
     let sink = Sink::new(tx, next.cancel.clone());
     assert!(matches!(small.admit(next, sink), Admission::Wait(..)));
@@ -350,10 +412,8 @@ fn requests_wait_for_room_and_unbatchable_ones_run_alone() {
 
 #[test]
 fn batching_off_hands_every_request_back() {
-    let Some(mut e) = engine(None) else {
-        return;
-    };
-    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let mut e = engine(None);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let r = request("Once upon a time", 5, &[]);
     let sink = Sink::new(tx, r.cancel.clone());
     assert!(matches!(e.admit(r, sink), Admission::Alone(..)));
@@ -361,9 +421,7 @@ fn batching_off_hands_every_request_back() {
 
 #[test]
 fn sampled_requests_batch_with_greedy_ones() {
-    let Some(mut e) = engine(Some(BatchConfig::DEFAULT)) else {
-        return;
-    };
+    let mut e = engine(Some(BatchConfig::DEFAULT));
     let mut s = request("Once upon a time", 6, &[]);
     s.sampling = Sampling {
         temperature: Some(0.7),
@@ -381,6 +439,39 @@ fn sampled_requests_batch_with_greedy_ones() {
     assert!(
         paths.contains(&"sampled-fast") && paths.contains(&"greedy-fast"),
         "{paths:?}"
+    );
+}
+
+#[test]
+fn a_client_that_stops_reading_does_not_stall_the_batch() {
+    // More deltas than a client would usually buffer: the stalled client's
+    // stream keeps them while its neighbour decodes to the end. Run on a
+    // thread so a regression fails the test instead of hanging it.
+    let n = 600;
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut e = engine(Some(BatchConfig::DEFAULT));
+        let (stalled, a) = admit(&mut e, request("Once upon a time", n, &[]));
+        let (mut reading, b) = admit(&mut e, request("The quick brown fox", n, &[]));
+        assert!(a && b);
+        let mut seen = drain(&mut reading);
+        while e.held() > 0 {
+            e.step();
+            let more = drain(&mut reading);
+            seen.text.push_str(&more.text);
+            seen.finish = seen.finish.or(more.finish);
+            seen.output_tokens = seen.output_tokens.max(more.output_tokens);
+        }
+        let _ = done.send((seen, stalled.len()));
+    });
+    let (seen, waiting) = finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the batch stalled behind a client that stopped reading");
+    assert_eq!(seen.finish, Some(FinishReason::Length), "{seen:?}");
+    assert_eq!(seen.output_tokens, n as u32);
+    assert!(
+        waiting > 256,
+        "the stalled stream holds its deltas: {waiting}"
     );
 }
 
@@ -454,7 +545,7 @@ impl Engine for Order {
 fn the_scheduler_keeps_controls_and_lone_requests_in_order() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let generate = |id: &str, logprobs: bool| {
-        let (out, _rx) = mpsc::channel(STREAM_CAPACITY);
+        let (out, _rx) = mpsc::unbounded_channel();
         std::mem::forget(_rx);
         Command::Generate {
             request: GenerateRequest {
@@ -507,10 +598,10 @@ fn the_scheduler_keeps_controls_and_lone_requests_in_order() {
     assert_eq!(pending.load(Ordering::SeqCst), 0);
 }
 
-type Stream = mpsc::Receiver<Result<Delta, BackendError>>;
+type Stream = mpsc::UnboundedReceiver<Result<Delta, BackendError>>;
 
 fn generate(id: &str, logprobs: bool, cancel: CancelToken) -> (Command, Stream) {
-    let (out, rx) = mpsc::channel(STREAM_CAPACITY);
+    let (out, rx) = mpsc::unbounded_channel();
     let request = GenerateRequest {
         request_id: id.into(),
         logprobs: logprobs.then_some(1),
