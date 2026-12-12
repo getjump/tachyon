@@ -8,6 +8,7 @@
 // deltanet, 16/2 heads of 256 for attention, 256 experts, top 8, 512 wide).
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace tk {
@@ -65,11 +66,16 @@ const char* qmv_2048(void* stream, QW w, int n, const uint16_t* x, uint16_t* y);
 /// Single-token attention for 16 query heads over 2 KV heads of 256: q/k RMS
 /// norm, RoPE on the first 64 lanes at position ctl[1], the new K/V row
 /// written at that position of the caches [2, cap, 256], softmax over
-/// positions 0..pos, output times sigmoid(gate): out [4096]. scratch [16, cap].
+/// positions 0..pos, output times sigmoid(gate): out [4096]. Split over
+/// chunks of 128 positions; cap is a multiple of 128 and scratch holds
+/// attn_scratch_floats(cap) floats.
 const char* attn_core(
     void* stream, const uint16_t* qkv, const uint16_t* qn, const uint16_t* kn,
     uint16_t* kc, uint16_t* vc, int cap, const int64_t* ctl, const float* inv_freq,
     float eps, float* scratch, uint16_t* out);
+
+/// The scratch attn_core needs for a cache of cap rows, in floats.
+size_t attn_scratch_floats(int cap);
 
 /// Router logits [rows, 256] (f32, bf16 weights) and the shared expert gate
 /// shg [rows] (bf16) of x [rows, 2048].

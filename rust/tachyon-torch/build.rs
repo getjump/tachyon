@@ -230,38 +230,63 @@ fn tk_hipcc() -> Option<PathBuf> {
 /// default `native`: the GPU of the build machine).
 fn build_tk_cuda(nvcc: &Path) {
     let arch = std::env::var("TACHYON_TORCH_CUDA_ARCH").unwrap_or_else(|_| "native".into());
-    cc::Build::new()
-        .cuda(true)
-        // libcudart comes from the bridge's own link to the toolkit.
-        .cudart("none")
-        .compiler(nvcc)
-        .file("src/tk/tk_kernels.cu")
-        .flag("-O3")
-        .flag("-std=c++17")
-        .flag(format!("-arch={arch}"))
-        .warnings(false)
-        .compile("tachyon_tk");
+    let args = vec![
+        "-O3".to_string(),
+        "-std=c++17".into(),
+        format!("-arch={arch}"),
+        "-Xcompiler".into(),
+        "-fPIC".into(),
+    ];
+    tk_compile(nvcc, &args, "TACHYON_TORCH_CUDA_ARCH");
 }
 
 /// src/tk with hipcc for `TACHYON_TORCH_HIP_ARCH` (`gfx942`, ...; default
 /// `native`). Wave32 targets (RDNA) also set `TACHYON_TORCH_TK_WARP=32`.
 fn build_tk_hip(hipcc: &Path) {
     let arch = std::env::var("TACHYON_TORCH_HIP_ARCH").unwrap_or_else(|_| "native".into());
-    let mut b = cc::Build::new();
-    b.cpp(true)
-        .compiler(hipcc)
-        .file("src/tk/tk_kernels.cu")
-        .flag("-x")
-        .flag("hip")
-        .flag("-O3")
-        .flag("-std=c++17")
-        .flag(format!("--offload-arch={arch}"))
-        .define("__HIP_PLATFORM_AMD__", Some("1"))
-        .warnings(false);
+    let mut args = vec![
+        "-x".to_string(),
+        "hip".into(),
+        "-O3".into(),
+        "-std=c++17".into(),
+        format!("--offload-arch={arch}"),
+        "-fPIC".into(),
+        "-D__HIP_PLATFORM_AMD__=1".into(),
+    ];
     if let Ok(w) = std::env::var("TACHYON_TORCH_TK_WARP") {
-        b.define("TK_WARP", Some(w.as_str()));
+        args.push(format!("-DTK_WARP={w}"));
     }
-    b.compile("tachyon_tk");
+    tk_compile(hipcc, &args, "TACHYON_TORCH_HIP_ARCH");
+}
+
+/// Compiles src/tk/tk_kernels.cu with the device compiler (which takes its
+/// own flags, not a host compiler's) into libtachyon_tk.a and links it.
+fn tk_compile(compiler: &Path, args: &[String], arch_var: &str) {
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let obj = out.join("tk_kernels.o");
+    let lib = out.join("libtachyon_tk.a");
+    let status = Command::new(compiler)
+        .args(args)
+        .arg("-c")
+        .arg("src/tk/tk_kernels.cu")
+        .arg("-o")
+        .arg(&obj)
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        panic!(
+            "tachyon-torch: {} failed on src/tk/tk_kernels.cu; set {arch_var} for a build \
+             machine without the GPU, or TACHYON_TORCH_TK_BUILD=0 to build without the fused kernels",
+            compiler.display()
+        );
+    }
+    let _ = std::fs::remove_file(&lib);
+    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
+    let status = Command::new(&ar).arg("crs").arg(&lib).arg(&obj).status();
+    if !status.is_ok_and(|s| s.success()) {
+        panic!("tachyon-torch: {ar} could not archive {}", obj.display());
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=tachyon_tk");
 }
 
 /// The CUDA toolkit (`include/cuda_runtime_api.h`, `lib64/libcudart`) that

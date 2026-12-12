@@ -2293,7 +2293,6 @@ dependencies = [
 name = "tachyon-torch"
 version = "0.0.1"
 dependencies = [
- "cc",
  "cxx",
  "cxx-build",
  "memmap2",

@@ -1448,7 +1448,7 @@ void graph_body_fused(const MI& m, State::Impl& st, GraphRun& g) {
   }
   auto proj = at::empty({in_rows}, bf);
   auto att = at::empty({std::max(m.n_v * m.dv, m.n_heads * m.hd)}, bf);
-  auto scratch = at::empty({m.n_heads, g.cap}, f32);
+  auto scratch = at::empty({static_cast<int64_t>(tk::attn_scratch_floats(static_cast<int>(g.cap)))}, f32);
   auto logits = at::empty({1, m.n_experts}, f32);
   auto shg = at::empty({1}, bf);
   auto ids = at::empty({1, m.top_k}, bf.dtype(at::kInt));
@@ -2603,9 +2603,15 @@ Status selftest_tk(rust::Str device) {
       auto y = lin(x.view({1, 4096}), w.dense(dev));
       check("out_inject", h2, h + (y.unsqueeze(1) * inj.view({1, 4, 1})).reshape({1, 8192}), 1e-2);
     }
-    // single-token attention at position 37 of a 256-row cache
-    {
-      const int64_t cap = 256, pos = 37;
+    // single-token attention at position 37 of a 256-row cache and at
+    // position 4100 of an 8192-row one
+    struct AttnCase {
+      int64_t cap, pos;
+      const char* tag;
+    };
+    for (const AttnCase& ac : {AttnCase{256, 37, ""}, AttnCase{8192, 4100, "_long"}}) {
+      const int64_t cap = ac.cap, pos = ac.pos;
+      auto name = [&](const char* what) { return std::string(what) + ac.tag; };
       auto qkv = rnd({9216}, 1.0);
       auto qn = rnd({256}, 0.1, 1.0);
       auto kn = rnd({256}, 0.1, 1.0);
@@ -2619,7 +2625,7 @@ Status selftest_tk(rust::Str device) {
         fr.push_back(std::pow(1e7, -2.0 * i / 64));
       }
       auto inv_freq = at::tensor(fr, at::kDouble).to(at::kFloat).to(dev);
-      auto scratch = at::empty({16, cap}, f32);
+      auto scratch = at::empty({static_cast<int64_t>(tk::attn_scratch_floats(static_cast<int>(cap)))}, f32);
       auto out = at::empty({4096}, bf);
       tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(qkv), tk_ptr<uint16_t>(qn), tk_ptr<uint16_t>(kn),
                           tk_ptr<uint16_t>(kc), tk_ptr<uint16_t>(vc), static_cast<int>(cap), tk_ptr<int64_t>(ctl),
@@ -2647,9 +2653,9 @@ Status selftest_tk(rust::Str device) {
       auto scores = at::bmm(q.reshape({2, 8, 256}), K.transpose(1, 2)).to(at::kFloat) * (1.0 / 16.0);
       auto probs = at::softmax(scores, -1).to(at::kBFloat16);
       auto att = at::bmm(probs, V).reshape({1, 4096});
-      check("attn_k_cache", kc, kc_ref, 1e-2);
-      check("attn_v_cache", vc, vc_ref, 1e-6);
-      check("attn_out", out, (att * at::sigmoid(gate)).reshape({-1}), 2e-2);
+      check(name("attn_k_cache").c_str(), kc, kc_ref, 1e-2);
+      check(name("attn_v_cache").c_str(), vc, vc_ref, 1e-6);
+      check(name("attn_out").c_str(), out, (att * at::sigmoid(gate)).reshape({-1}), 2e-2);
     }
     // the MoE block over three rows, then one row added into the streams
     {

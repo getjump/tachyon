@@ -502,33 +502,50 @@ __device__ __forceinline__ void ld_bf(const uint16_t* p, float (&v)[DPL]) {
   }
 }
 
-// One block per query head; thread t holds dimension t of q/k/v.
-__global__ __launch_bounds__(kBlock) void k_attn_core(
+// Single-token attention split over positions (flash decoding): grid (head,
+// chunk of kAttnChunk positions), one thread per head dimension. The scratch
+// holds the raw scores [NH, cap], each chunk's (max, sum of exp) [NH, nsplit, 2]
+// and each chunk's weighted values [NH, nsplit, HDIM]. The softmax weights are
+// rounded to bf16 over the global max and sum, as ATen's softmax would.
+constexpr int kAttnChunk = 128;
+
+__device__ __forceinline__ float* attn_ml(float* scratch, int cap) {
+  return scratch + (size_t)NH * cap;
+}
+
+__device__ __forceinline__ float* attn_o(float* scratch, int cap) {
+  return scratch + (size_t)NH * cap + (size_t)NH * (cap / kAttnChunk) * 2;
+}
+
+// q/k norm and RoPE, the new K/V row into the caches (chunk 0 of the first
+// head of each KV group), the chunk's scores and its (max, sum of exp).
+__global__ __launch_bounds__(kBlock) void k_attn_scores(
     const uint16_t* qkv, const uint16_t* qn, const uint16_t* kn, uint16_t* kc,
     uint16_t* vc, int cap, const int64_t* ctl, const float* inv_freq, float eps,
-    float* scratch, uint16_t* out) {
+    float* scratch) {
   constexpr int DPL = HDIM / TK_WARP;
   static_assert(kBlock == HDIM, "one thread per head dimension");
   __shared__ float sx[HDIM];
   __shared__ float sq[HDIM];
   __shared__ float sk[HDIM];
-  __shared__ float sv[HDIM];
   __shared__ float red[kWarps];
-  __shared__ float part[kWarps][HDIM];
   const int hq = bidx();
+  const int sp = bidy();
   const int g = hq / (NH / NKV);
   const int t = tid();
   const int pos = (int)ctl[1];
+  const int p0 = sp * kAttnChunk;
+  if (p0 > pos) {
+    return;
+  }
   const float posf = (float)pos;
 
   sq[t] = norm_rope(bf(qkv[hq * QW_ROW + t]), qn, eps, posf, inv_freq, sx, red);
   const float kt = norm_rope(bf(qkv[ATT_K + g * HDIM + t]), kn, eps, posf, inv_freq, sx, red);
   sk[t] = kt;
-  const float vt = bf(qkv[ATT_V + g * HDIM + t]);
-  sv[t] = vt;
-  if (hq % (NH / NKV) == 0) {
+  if (sp == 0 && hq % (NH / NKV) == 0) {
     kc[((size_t)g * cap + pos) * HDIM + t] = tobf(kt);
-    vc[((size_t)g * cap + pos) * HDIM + t] = tobf(vt);
+    vc[((size_t)g * cap + pos) * HDIM + t] = tobf(bf(qkv[ATT_V + g * HDIM + t]));
   }
   sync();
 
@@ -540,9 +557,10 @@ __global__ __launch_bounds__(kBlock) void k_attn_core(
     qd[i] = sq[lane * DPL + i];
   }
   const float scale = 0.0625f;  // 1 / sqrt(256)
+  const int p1 = pos + 1 < p0 + kAttnChunk ? pos + 1 : p0 + kAttnChunk;
   float* sc = scratch + (size_t)hq * cap;
   float mx = neg_inf();
-  for (int p = warp; p <= pos; p += kWarps) {
+  for (int p = p0 + warp; p < p1; p += kWarps) {
     float kd[DPL];
     if (p == pos) {
 #pragma unroll
@@ -566,29 +584,59 @@ __global__ __launch_bounds__(kBlock) void k_attn_core(
   }
   const float m = block_max(mx, red);
   float esum = 0.0f;
-  for (int p = t; p <= pos; p += kBlock) {
-    const float e = ex(sc[p] - m);
-    sc[p] = e;
-    esum += e;
+  for (int p = p0 + t; p < p1; p += kBlock) {
+    esum += ex(sc[p] - m);
   }
   const float l = block_sum(esum, red);
+  if (t == 0) {
+    float* ml = attn_ml(scratch, cap) + ((size_t)hq * (cap / kAttnChunk) + sp) * 2;
+    ml[0] = m;
+    ml[1] = l;
+  }
+}
 
+// The chunk's softmax weights over the global max and sum, times V.
+__global__ __launch_bounds__(kBlock) void k_attn_values(
+    const uint16_t* vc, int cap, const int64_t* ctl, float* scratch) {
+  constexpr int DPL = HDIM / TK_WARP;
+  __shared__ float red[kWarps];
+  __shared__ float part[kWarps][HDIM];
+  const int hq = bidx();
+  const int sp = bidy();
+  const int nsplit = cap / kAttnChunk;
+  const int g = hq / (NH / NKV);
+  const int t = tid();
+  const int pos = (int)ctl[1];
+  const int p0 = sp * kAttnChunk;
+  if (p0 > pos) {
+    return;
+  }
+  const int used = pos / kAttnChunk + 1;
+  const float* ml = attn_ml(scratch, cap) + (size_t)hq * nsplit * 2;
+  float mloc = neg_inf();
+  for (int i = t; i < used; i += kBlock) {
+    mloc = ml[2 * i] > mloc ? ml[2 * i] : mloc;
+  }
+  const float gm = block_max(mloc, red);
+  float lsum = 0.0f;
+  for (int i = t; i < used; i += kBlock) {
+    lsum += ml[2 * i + 1] * ex(ml[2 * i] - gm);
+  }
+  const float gl = block_sum(lsum, red);
+
+  const int warp = t / TK_WARP;
+  const int lane = t % TK_WARP;
+  const int p1 = pos + 1 < p0 + kAttnChunk ? pos + 1 : p0 + kAttnChunk;
+  const float* sc = scratch + (size_t)hq * cap;
   float acc[DPL];
 #pragma unroll
   for (int i = 0; i < DPL; ++i) {
     acc[i] = 0.0f;
   }
-  for (int p = warp; p <= pos; p += kWarps) {
-    const float pr = rbf(sc[p] / l);
+  for (int p = p0 + warp; p < p1; p += kWarps) {
+    const float pr = rbf(ex(sc[p] - gm) / gl);
     float vd[DPL];
-    if (p == pos) {
-#pragma unroll
-      for (int i = 0; i < DPL; ++i) {
-        vd[i] = sv[lane * DPL + i];
-      }
-    } else {
-      ld_bf<DPL>(vc + ((size_t)g * cap + p) * HDIM + lane * DPL, vd);
-    }
+    ld_bf<DPL>(vc + ((size_t)g * cap + p) * HDIM + lane * DPL, vd);
 #pragma unroll
     for (int i = 0; i < DPL; ++i) {
       acc[i] += pr * vd[i];
@@ -603,6 +651,20 @@ __global__ __launch_bounds__(kBlock) void k_attn_core(
 #pragma unroll
   for (int w = 0; w < kWarps; ++w) {
     o += part[w][t];
+  }
+  attn_o(scratch, cap)[((size_t)hq * nsplit + sp) * HDIM + t] = o;
+}
+
+// The chunks summed, times sigmoid(gate): grid (head).
+__global__ __launch_bounds__(kBlock) void k_attn_out(
+    const uint16_t* qkv, int cap, const int64_t* ctl, float* scratch, uint16_t* out) {
+  const int hq = bidx();
+  const int t = tid();
+  const int used = (int)ctl[1] / kAttnChunk + 1;
+  const float* po = attn_o(scratch, cap) + (size_t)hq * (cap / kAttnChunk) * HDIM;
+  float o = 0.0f;
+  for (int i = 0; i < used; ++i) {
+    o += po[(size_t)i * HDIM + t];
   }
   const float gate = rbf(sigmoid(bf(qkv[hq * QW_ROW + HDIM + t])));
   out[hq * HDIM + t] = tobf(rbf(o) * gate);
@@ -969,8 +1031,18 @@ const char* attn_core(
     void* stream, const uint16_t* qkv, const uint16_t* qn, const uint16_t* kn, uint16_t* kc,
     uint16_t* vc, int cap, const int64_t* ctl, const float* inv_freq, float eps, float* scratch,
     uint16_t* out) {
-  TK_LAUNCH(k_attn_core, (Dim{NH, 1, 1}), stream, qkv, qn, kn, kc, vc, cap, ctl, inv_freq, eps, scratch, out);
+  if (cap <= 0 || cap % kAttnChunk != 0) {
+    return "attn_core: cap must be a positive multiple of 128";
+  }
+  const unsigned ns = (unsigned)(cap / kAttnChunk);
+  TK_LAUNCH(k_attn_scores, (Dim{NH, ns, 1}), stream, qkv, qn, kn, kc, vc, cap, ctl, inv_freq, eps, scratch);
+  TK_LAUNCH(k_attn_values, (Dim{NH, ns, 1}), stream, vc, cap, ctl, scratch);
+  TK_LAUNCH(k_attn_out, (Dim{NH, 1, 1}), stream, qkv, cap, ctl, scratch, out);
   return status();
+}
+
+size_t attn_scratch_floats(int cap) {
+  return (size_t)NH * cap + (size_t)NH * (cap / kAttnChunk) * (2 + HDIM);
 }
 
 const char* moe_router(
