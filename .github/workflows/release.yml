@@ -1,18 +1,20 @@
-# Builds release archives and desktop bundles for a version tag and drafts a
-# GitHub release.
+# Builds release archives, desktop bundles and the Android APK for a version
+# tag and drafts a GitHub release.
 #
 # Push a tag that matches the workspace version (rust/Cargo.toml,
 # [workspace.package] version, and rust/tachyon-desktop/Cargo.toml), e.g.
 # v0.1.0. The workflow builds every target, checks that each packaged binary
-# starts, signs the archives and app bundles with the release key, writes the
-# updater feed (latest.json), attaches everything with SHA256SUMS and
-# build-provenance attestations, and leaves the release as a draft: a
-# maintainer reviews the notes and publishes it. Publishing is what makes the
-# release reach the in-app updater and distribute.yml (docs/RELEASING.md).
+# starts, signs the APK with the Android release keystore and every file with
+# the release key, writes the updater feed (latest.json), attaches everything
+# with SHA256SUMS and build-provenance attestations, and leaves the release as
+# a draft: a maintainer reviews the notes and publishes it. Publishing is what
+# makes the release reach the in-app updater and distribute.yml
+# (docs/RELEASING.md).
 #
 # Supply chain: no job here restores a cache, so nothing a pull request wrote
 # into the Actions cache can reach a release binary. Only the publish job
-# holds the signing key and can write to the repository; it runs in the
+# holds the signing keys and can write to the repository: the APK is built
+# unsigned and signed there with apksigner. The publish job runs in the
 # `release` environment, which deploys only from v* tags (and a tag ruleset
 # lets only maintainers create them).
 name: release
@@ -54,8 +56,9 @@ jobs:
             echo "::error::tag $TAG does not match the workspace version $crate and the desktop version $desktop"
             exit 1
           fi
-          [ -s tools/release/release-key.pub ] \
-            || { echo "::error::tools/release/release-key.pub is missing (docs/RELEASING.md)"; exit 1; }
+          for f in tools/release/release-key.pub tools/release/android-cert.sha256; do
+            [ -s "$f" ] || { echo "::error::$f is missing (docs/RELEASING.md)"; exit 1; }
+          done
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
@@ -206,9 +209,64 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  android:
+    name: android / arm64
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ANDROID_FEATURES: npu
+      NDK_VERSION: "30.0.16248370"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: disk space for the Hexagon SDK image
+        if: contains(env.ANDROID_FEATURES, 'npu')
+        run: |
+          df -h /
+          if [ "$(df --output=avail -k / | tail -n 1)" -lt $((25 * 1024 * 1024)) ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL \
+              /usr/share/swift /usr/local/share/boost
+            df -h /
+          fi
+      - name: llama.cpp sources
+        run: rust/tachyon-ggml/fetch.sh
+      - name: NPU libraries
+        if: contains(env.ANDROID_FEATURES, 'npu')
+        run: |
+          rust/tachyon-ggml/hexagon.sh
+          docker image prune -af > /dev/null
+          df -h /
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - name: NDK and JDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+      - name: Tauri CLI
+        run: cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+      - name: unsigned APK
+        working-directory: rust/tachyon-desktop
+        run: |
+          cargo tauri android build --ci --apk --target aarch64 --features "$ANDROID_FEATURES" \
+            --config "{\"version\": \"$VERSION\"}"
+      - name: collect
+        run: |
+          tools/release/android-collect.sh --version "$VERSION" --features "$ANDROID_FEATURES" --out dist \
+            --apk rust/tachyon-desktop/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-arm64
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: draft the release
-    needs: [version, build, desktop]
+    needs: [version, build, desktop, android]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -233,6 +291,13 @@ jobs:
           cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
+      - name: sign the APK with the Android release keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: tools/release/android-sign.sh tools/release/android-cert.sha256 dist
       - name: sign with the release key
         working-directory: dist
         env:
@@ -259,7 +324,9 @@ jobs:
             echo "Archives: aarch64-apple-darwin bundles MLX $MLX_VERSION and runs the mlx and cpu backends;"
             echo "the other targets carry the portable cpu backend. The desktop app is optional and"
             echo "installs the engine of its own version when none is found; macOS builds are not"
-            echo "notarized. Verify with SHA256SUMS, the .sig files (minisign, release key in"
+            echo "notarized. The Android APK is for 64-bit ARM phones with Android 7 or newer;"
+            echo "its signing certificate's SHA-256 is in tools/release/android-cert.sha256."
+            echo "Verify with SHA256SUMS, the .sig files (minisign, release key in"
             echo "tools/release/release-key.pub) or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
           } > notes.md
           cat notes.md
