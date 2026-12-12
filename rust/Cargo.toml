@@ -33,3 +33,4 @@ tachyon-serve = { path = "tachyon-serve", default-features = false }
 tachyon-io = { path = "tachyon-io" }
 tachyon-mesh = { path = "tachyon-mesh", default-features = false }
 tachyon-portable = { path = "tachyon-portable" }
+tachyon-torch = { path = "tachyon-torch", default-features = false }

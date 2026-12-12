@@ -289,3 +289,256 @@ fn decode_graph_trait_drives_the_backend() {
     let got = greedy(&mut graph, &reference.prompt, reference.greedy.len());
     assert_eq!(got, reference.greedy);
 }
+
+/// Greedy tokens from the prompt, one decode step each.
+fn plain_stream(graph: &mut TorchGraph, prompt: &[u32], n: usize) -> Vec<u32> {
+    let mut out = vec![graph.prefill_token(prompt).unwrap()];
+    while out.len() < n {
+        let next = graph.decode_token(*out.last().unwrap()).unwrap();
+        out.push(next);
+    }
+    out
+}
+
+/// The same stream through verify passes of `drafts_per_round + 1` rows;
+/// `draft(i, plain)` proposes the drafts that follow the i-th token. Returns
+/// the stream and how many drafts were accepted.
+fn verify_stream(
+    graph: &mut TorchGraph,
+    prompt: &[u32],
+    n: usize,
+    drafts_per_round: usize,
+    plain: &[u32],
+    draft: &dyn Fn(usize, &[u32], usize) -> Vec<u32>,
+) -> (Vec<u32>, usize) {
+    let mut out = vec![graph.prefill_token(prompt).unwrap()];
+    let mut accepted = 0;
+    while out.len() < n {
+        let cur = *out.last().unwrap();
+        let drafts = draft(out.len() - 1, plain, drafts_per_round);
+        let committed = graph.verify(cur, &drafts).unwrap();
+        assert!(!committed.is_empty() && committed.len() <= drafts.len() + 1);
+        accepted += committed.len() - 1;
+        out.extend(committed);
+    }
+    out.truncate(n);
+    (out, accepted)
+}
+
+/// How far a speculative stream's token may sit below plain decode's choice at
+/// the first place they differ. A pass over several rows runs other kernels
+/// than the one-row step, so a near tie of the random tiny model can flip on
+/// some platforms; a state bug picks tokens that are nowhere near the top.
+const TIE: f32 = 0.5;
+
+/// True when `got` equals `plain[..got.len()]`; otherwise checks that the first
+/// difference is a near tie of plain decode's own logits (teacher-forced).
+fn same_stream(
+    graph: &mut TorchGraph,
+    prompt: &[u32],
+    plain: &[u32],
+    got: &[u32],
+    what: &str,
+) -> bool {
+    let Some(i) = (0..got.len()).find(|&i| got[i] != plain[i]) else {
+        return true;
+    };
+    let mut logits = graph.prefill(prompt).unwrap();
+    for &t in &plain[..i] {
+        logits = graph.decode(t).unwrap();
+    }
+    let top = logits[plain[i] as usize];
+    let alt = logits[got[i] as usize];
+    assert!(
+        top - alt <= TIE,
+        "{what}: diverged from plain at {i}: logit {alt} vs plain's {top}"
+    );
+    eprintln!("{what}: near tie at {i} ({alt} vs {top})");
+    false
+}
+
+fn verify_matches_plain(device: Device) {
+    const N: usize = 40;
+    let reference = reference();
+    let mut graph = TorchGraph::load(fixture(), device).expect("load tiny checkpoint");
+    let plain = plain_stream(&mut graph, &reference.prompt, N + 8);
+
+    // Wrong drafts: every pass commits exactly the one token plain decode gives.
+    let wrong = |_: usize, _: &[u32], k: usize| vec![1u32; k];
+    let (got, accepted) = verify_stream(&mut graph, &reference.prompt, N, 2, &plain, &wrong);
+    same_stream(
+        &mut graph,
+        &reference.prompt,
+        &plain,
+        &got,
+        &format!("{device}: wrong drafts"),
+    );
+    assert_eq!(accepted, 0, "{device}: wrong drafts were accepted");
+
+    // Right drafts: the stream is the same and passes commit several tokens.
+    let right = |i: usize, plain: &[u32], k: usize| plain[i + 1..i + 1 + k].to_vec();
+    for k in [1usize, 2, 3, 5] {
+        let (got, accepted) = verify_stream(&mut graph, &reference.prompt, N, k, &plain, &right);
+        let what = format!("{device}: {k} right drafts");
+        if same_stream(&mut graph, &reference.prompt, &plain, &got, &what) {
+            assert!(
+                accepted >= (N - 1) / (k + 1) * k - k,
+                "{device}: only {accepted} accepted"
+            );
+        }
+    }
+
+    // The first draft right and the second wrong: accepts exactly one per pass.
+    let half = |i: usize, plain: &[u32], _: usize| vec![plain[i + 1], 1u32];
+    let (got, accepted) = verify_stream(&mut graph, &reference.prompt, N, 2, &plain, &half);
+    same_stream(
+        &mut graph,
+        &reference.prompt,
+        &plain,
+        &got,
+        &format!("{device}: half-right drafts"),
+    );
+    assert!(
+        accepted > 0 && accepted <= N,
+        "{device}: accepted {accepted}"
+    );
+}
+
+#[test]
+fn tiny_cpu_verify_matches_plain_decode() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    verify_matches_plain(Device::Cpu);
+}
+
+#[test]
+fn tiny_cuda_verify_matches_plain_decode() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    verify_matches_plain(Device::Cuda(0));
+}
+
+fn mtp_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/tiny-mtp")
+}
+
+/// With a head the verify pass drafts the next pass's tokens itself: the
+/// stream stays the plain greedy one whatever the head proposes, and every
+/// pass returns as many drafts as it was given.
+fn mtp_rounds_match_plain(device: Device) {
+    const N: usize = 40;
+    const GAMMA: usize = 2;
+    let reference = reference();
+    let mut plain_graph = TorchGraph::load(fixture(), device).expect("load tiny checkpoint");
+    let plain = plain_stream(&mut plain_graph, &reference.prompt, N);
+    drop(plain_graph);
+
+    let mtp = mtp_fixture();
+    let mut graph =
+        TorchGraph::load_with(fixture(), device, Some(&mtp)).expect("load tiny checkpoint + head");
+    assert!(graph.has_mtp());
+    let (first, mut drafts) = graph.prefill_spec(&reference.prompt, GAMMA as u32).unwrap();
+    assert_eq!(first, plain[0]);
+    assert_eq!(drafts.len(), GAMMA);
+    let mut out = vec![first];
+    let mut accepted = 0;
+    while out.len() < N {
+        let cur = *out.last().unwrap();
+        let (committed, next) = graph.verify_round(cur, &drafts).unwrap();
+        assert_eq!(next.len(), GAMMA);
+        accepted += committed.len() - 1;
+        out.extend(committed);
+        drafts = next;
+    }
+    out.truncate(N);
+    same_stream(
+        &mut graph,
+        &reference.prompt,
+        &plain,
+        &out,
+        &format!("{device}: head drafts (accepted {accepted})"),
+    );
+    eprintln!("{device}: {accepted} drafts accepted in {N} tokens");
+}
+
+#[test]
+fn tiny_cpu_mtp_rounds_match_plain_decode() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    mtp_rounds_match_plain(Device::Cpu);
+}
+
+#[test]
+fn tiny_cuda_mtp_rounds_match_plain_decode() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    mtp_rounds_match_plain(Device::Cuda(0));
+}
+
+/// The engine's token path with speculation on: `decode_token` hands out the
+/// plain greedy stream while passes decide several tokens at once.
+#[cfg(feature = "engine")]
+fn spec_trait_stream(device: Device) {
+    use tachyon_engine::worker::DecodeGraph;
+
+    const N: usize = 40;
+    let reference = reference();
+    let mut plain_graph = TorchGraph::load(fixture(), device).unwrap();
+    let plain = plain_stream(&mut plain_graph, &reference.prompt, N);
+    drop(plain_graph);
+
+    let mtp = mtp_fixture();
+    let mut graph = TorchGraph::load_with(fixture(), device, Some(&mtp)).unwrap();
+    graph.set_spec_drafts(3).unwrap();
+    // Two requests in a row: the second must not see the first's drafts.
+    for _ in 0..2 {
+        let mut out = vec![DecodeGraph::prefill_token(&mut graph, &reference.prompt).unwrap()];
+        while out.len() < N {
+            let next = DecodeGraph::decode_token(&mut graph, *out.last().unwrap()).unwrap();
+            out.push(next);
+        }
+        same_stream(
+            &mut graph,
+            &reference.prompt,
+            &plain,
+            &out,
+            &format!("{device}: speculative decode_token"),
+        );
+    }
+    // Sampled decoding (logits) is untouched by the setting.
+    let first = graph.prefill(&reference.prompt).unwrap();
+    assert_eq!(argmax(&first), plain[0]);
+    let second = graph.decode(plain[0]).unwrap();
+    assert_eq!(argmax(&second), plain[1]);
+    // A wrong token between passes is refused rather than followed.
+    let _ = DecodeGraph::prefill_token(&mut graph, &reference.prompt).unwrap();
+    assert!(DecodeGraph::decode_token(&mut graph, plain[0] ^ 1).is_err());
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn tiny_cpu_spec_decode_token_matches_plain() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    spec_trait_stream(Device::Cpu);
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn tiny_cuda_spec_decode_token_matches_plain() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    spec_trait_stream(Device::Cuda(0));
+}

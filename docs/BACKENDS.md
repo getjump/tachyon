@@ -31,6 +31,7 @@ replace one of them and leave the rest to the reference.
 |---|---|---|
 | macOS, Apple silicon | `cargo build --release -p tachyon-cli` | `mlx` (default), `cpu`, `neon-i8`, `mock` |
 | Linux, Windows, any CPU | `cargo build --release -p tachyon-cli --no-default-features --features portable` | `cpu` (default), `neon-i8` on aarch64 CPUs with the dot-product instructions, `mock` |
+| Linux with libtorch (CUDA or ROCm), experimental | `cargo build --release -p tachyon-cli --no-default-features --features torch,portable` | `torch` (default), `cpu`, `neon-i8` on aarch64 as above, `mock` |
 | HTTP layer only | `cargo build -p tachyon-cli --no-default-features` | `mock` |
 
 The `mlx` feature links MLX (`MLX_ROOT`, see `RUN.md`). Without it no crate in
@@ -124,6 +125,61 @@ run the reference.
 
 Not supported: probes, steering, ablation, device sampling, speculative
 decoding. Those stay with `mlx`.
+
+## The torch backend
+
+`rust/tachyon-torch`. The forward pass is C++ ATen over libtorch, on CUDA or
+CPU, reading the same 4-bit affine checkpoint. A ROCm libtorch is detected at
+build time (`torch_hip`, device string `cuda`) and runs the same code on an
+MI300X-class GPU (gfx942). Quantized linears run on
+torch's int4 pack (`_weight_int4pack_mm`, compute capability 8.0 or newer on
+NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
+
+- Build with `--features torch`; libtorch comes from `TORCH_ROOT` or the
+  Python in `TACHYON_TORCH_PYTHON` (`RUN.md`). Without it the crate builds a
+  stub and the backend is absent from `probe`.
+- `TACHYON_TORCH_DEVICE` picks `cpu`, `cuda[:N]` or `mps`.
+- One sequence at a time; every prefill starts over. Not supported: prefix
+  snapshots, device sampling, probes, steering, ablation, QSA sparse
+  attention. Speculative decoding exists for greedy decode only (below).
+- On ROCm the graph path is compiled in only when the build sees
+  `TACHYON_TORCH_HIP_GRAPH=1` (it needs the HIP headers: `ROCM_PATH`, else
+  `/opt/rocm`); `TACHYON_TORCH_GRAPH=1` then works as on CUDA. If the loader
+  cannot find `libamdhip64.so.N`, link that soname to the `libamdhip64.so`
+  next to libtorch. Kernel launches cost more on AMD than on NVIDIA, so the
+  graph matters more there.
+- `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
+  instead of seven small ones: far fewer launches per token, rounding-level
+  differences from the default (opt-in, like the graph).
+- On CUDA, `TACHYON_TORCH_GRAPH=1` captures a single-token decode step in a
+  CUDA graph (the build needs the CUDA toolkit: `CUDA_HOME`, else
+  `/usr/local/cuda`; without it the switch fails with a message). The step keeps no shape or host value that changes per token:
+  the position and token live in device buffers, the KV cache is preallocated
+  and attended whole under an additive mask (batched matmul over the grouped
+  heads, softmax in f32, so decode speed does not fall with the context), the
+  chosen experts are gathered on the device, and the n-gram rows are looked up on the host before each replay. The
+  graph is captured again when the KV cache grows. Its attention differs
+  from the eager SDPA call, so greedy tokens are not bit-identical to the
+  default decode (the same size of difference as switching the SDPA backend;
+  teacher-forced loss on real text matches), which is why it is opt-in. Eager decode issues one
+  launch per ATen op (about 2.5k per token) and reads the expert ids back once
+  per layer. Prefill sorts the token-expert pairs on the device and reads only
+  the per-expert counts back.
+- `TACHYON_TORCH_MTP=<dir>` loads the converted multi-token-prediction head
+  (`model.safetensors` and `MTP.json`) and `TACHYON_TORCH_SPEC=<n>` (1 to 6)
+  makes greedy decode (`decode_token`; sampled decode is unchanged) run
+  verify passes: the head drafts `n` tokens, one pass takes the pending token
+  and the drafts through the model, keeps the longest prefix the model agrees
+  with plus its own next token, and rewinds the recurrent state to that point.
+  The pass is device ops only (on CUDA with `TACHYON_TORCH_GRAPH=1` it replays
+  as one captured graph per `n`), so a round costs one host sync; without the
+  graph the rows run eagerly and the speed-up is small. Two or three drafts per
+  pass is the useful range: the head's acceptance falls quickly with the
+  position and every extra row adds to the pass. A pass over
+  several rows runs different kernels from the one-row step, so greedy tokens
+  are the model's own choices up to the same rounding noise as the graph
+  decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. Fewer than
+  eight rows per pass (`n` at most 6) keep the deltanet on its recurrence.
 
 ## Adding an accelerator
 

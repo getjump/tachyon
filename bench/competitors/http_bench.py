@@ -6,7 +6,8 @@ a unique nonce at the start of each conversation so no prefix cache hits by
 accident. Timing is client-side: TTFT is the first delta that carries text,
 decode rate is (completion_tokens - 1) / (last delta - first delta).
 
-A swap watchdog samples `vm_stat` swapouts; sustained swap-out aborts the run
+A swap watchdog samples swap-outs (`vm_stat` on macOS, `/proc/vmstat` on Linux);
+sustained swap-out aborts the run
 with exit code 3 so the caller can stop the server.
 
 The long-prompt arms (ttft, agent, long) take their context from the repo's
@@ -68,6 +69,12 @@ class SwapWatch(threading.Thread):
 
 
 def swapouts():
+    if os.path.exists("/proc/vmstat"):
+        with open("/proc/vmstat") as f:
+            for line in f:
+                if line.startswith("pswpout "):
+                    return int(line.split()[1])
+        return 0
     out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
     for line in out.splitlines():
         if line.startswith("Swapouts:"):

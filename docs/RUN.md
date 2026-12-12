@@ -44,6 +44,25 @@ The `cpu` backend is the default in such a build. It is much slower than
 `mlx`, has no prefix snapshots, speculative decoding, probes or ablation, and
 attends densely at every length (`docs/BACKENDS.md`).
 
+With an NVIDIA GPU (and libtorch from a PyTorch wheel) add the `torch`
+feature. The build finds libtorch through `TORCH_ROOT` or the Python named by
+`TACHYON_TORCH_PYTHON`; without either it compiles a stub, `probe` does not
+list `torch`, and `--backend torch` exits with a message naming the cause:
+
+```bash
+python3 -m venv /opt/torch && /opt/torch/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
+cd rust
+export TACHYON_TORCH_PYTHON=/opt/torch/bin/python
+export CUDA_HOME=/usr/local/cuda   # toolkit for the opt-in CUDA-graph decode (TACHYON_TORCH_GRAPH=1)
+cargo build --release -p tachyon-cli --no-default-features --features torch,portable
+TACHYON_TORCH_DEVICE=cuda ./target/release/tachyon-cli serve --backend torch
+```
+
+`torch` is the default backend of a build that has it linked, ahead of `cpu`.
+It serves the same 4-bit checkpoint, one sequence at a time, without prefix
+snapshots, device sampling, speculative decoding, probes or ablation
+(`docs/BACKENDS.md`).
+
 ## Serve
 
 ```bash

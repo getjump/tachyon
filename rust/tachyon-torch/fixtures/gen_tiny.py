@@ -3,6 +3,7 @@ mlx_lm reference logits, for the torch backend parity test.
 
 Run with the repo's mlx venv (mlx + mlx_lm):
     ../../../.venv/bin/python gen_tiny.py tiny
+and, for the MLX head parity test, `gen_tiny.py tiny-full full-last`.
 Writes tiny/config.json, tiny/model.safetensors, tiny/reference.json and
 tiny/reference_logits.f32 (one row of `vocab` f32 per step: the prefill's last
 position, then each greedy decode step).
@@ -71,7 +72,16 @@ PROMPT = [11, 300, 42, 7, 99, 7, 7, 250, 3, 480, 64, 17, 200]
 DECODE_STEPS = 8
 
 
-def main(out: Path) -> None:
+def main(out: Path, variant: str = "") -> None:
+    if variant == "full-last":
+        # A full-attention layer in the last slot, without a PLE: where an MTP
+        # head's decoder layer is stored.
+        TEXT["layer_types"] = [
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "full_attention",
+        ]
     mx.random.seed(20261206)
     config = {
         "model_type": "qwen4_moe",
@@ -167,4 +177,7 @@ def main(out: Path) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1] if len(sys.argv) > 1 else "tiny"))
+    main(
+        Path(sys.argv[1] if len(sys.argv) > 1 else "tiny"),
+        sys.argv[2] if len(sys.argv) > 2 else "",
+    )
