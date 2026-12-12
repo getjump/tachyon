@@ -1,8 +1,8 @@
 # tachyon-testkit
 
 Runnable test suite for the tachyon engine. It covers the pure layers
-(`tachyon-core`, `tachyon-engine` cache/commit/worker, `tachyon-model`
-tokenizer/sampler) and never loads a 32 GB checkpoint.
+(`tachyon-core` config, the `tachyon-engine` worker, `tachyon-model`
+tokenizer, chat template and sampler) and never loads a 32 GB checkpoint.
 
 **Safety:** nothing here calls `Model::load_dir`, `TACHYON_RUN_QWEN4=1`, or any
 test that allocates model weights. The only filesystem inputs are
@@ -15,13 +15,13 @@ test that allocates model weights. The only filesystem inputs are
 | `tests/unit_sampler.rs` | greedy sampler: ties, NaN, empty, determinism |
 | `tests/unit_tokenizer.rs` | chat rendering, fixture encode/decode, IO errors |
 | `tests/unit_config.rs` | config parsing, vision wrapper, quantization, invalid configs |
-| `tests/unit_layout.rs` | KV/GDN/PLE byte math, state regions, bounds |
-| `tests/integration_worker.rs` | prefill/decode call counts, error propagation, cancellation |
-| `tests/integration_cache.rs` | append/rollback, fork, prefix fork, CoW, pool exhaustion |
-| `tests/integration_commit.rs` | one eval per step, sync/async, env policy, buffer cap |
-| `tests/property_invariants.rs` | proptest: block table, shape math, sampler, region bounds |
+| `tests/unit_chat_template.rs` | sandboxed chat-template renderer: byte parity with the reference template, unknown constructs as typed errors, injection strings stay data |
+| `tests/integration_worker.rs` | prefill/decode call counts, error propagation, empty prompts and zero-token requests |
+| `tests/contract_one_thread.rs` | the graph is built on the decode thread and only ids cross; errors and panics come back as `Result` |
+| `tests/contract_determinism.rs` | seed-derived PLE index tables are identical across runs and threads |
+| `tests/property_invariants.rs` | proptest: greedy argmax is deterministic |
 | `tests/differential_tokenizer.rs` | Rust vs Python golden JSON (ids, tokens, decoded) |
-| `tests/chaos_faults.rs` | failing graph, cache exhaustion, poisoned lock, cancelled generation |
+| `tests/chaos_faults.rs` | failing prefill or decode graph, panicking sampler; the worker survives |
 | `tests/fuzz_smoke.rs` | corpus + deterministic mutations must not panic |
 | `tests/mlx_smoke.rs` | opt-in MLX probe/array roundtrip (no weights) |
 | `data/tokenizer_fixture.json` | hermetic WordLevel tokenizer (no checkpoint needed) |
@@ -40,10 +40,10 @@ cargo test --manifest-path rust/tachyon-testkit/Cargo.toml
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test unit_sampler
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test unit_tokenizer
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test unit_config
-cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test unit_layout
+cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test unit_chat_template
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test integration_worker
-cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test integration_cache
-cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test integration_commit
+cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test contract_one_thread
+cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test contract_determinism
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test property_invariants
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test differential_tokenizer
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test chaos_faults

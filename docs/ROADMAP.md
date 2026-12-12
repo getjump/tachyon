@@ -13,6 +13,9 @@ when it is merged. Proposals are welcome as issues.
   installs the engine of its own version when none is found and updates
   itself. macOS builds are not notarized.
 - Documentation site, contribution guide, issue and pull request templates.
+- Model files as untrusted input: chat templates go through a sandboxed
+  renderer that evaluates no template code, and the GGUF, safetensors,
+  tokenizer and config parsers check bounds and are fuzzed weekly in CI.
 - One model family end to end: Qwen4-35B-A3B, MLX 4-bit.
 
 ## Next
@@ -30,8 +33,6 @@ when it is merged. Proposals are welcome as issues.
   still batches, and admission that never swaps.
 - **Determinism.** An opt-in mode where batch size, chunking and prefix reuse
   do not change the tokens.
-- **Hardening.** A sandboxed chat-template renderer and fuzzed model-file
-  parsers.
 - **Published benchmarks.** A reproducible table at concurrency 1, 2, 4 and 8
   with p50 and p99 latency, energy per token and sustained (thermal) numbers,
   measured by the rules in `CONTRIBUTING.md`.
