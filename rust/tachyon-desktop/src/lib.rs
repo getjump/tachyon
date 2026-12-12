@@ -36,9 +36,9 @@ mod front;
 mod gate;
 #[cfg(desktop)]
 mod hf;
+mod local;
 #[cfg(desktop)]
 mod mesh;
-mod local;
 mod mobile;
 #[cfg(desktop)]
 mod quick;
@@ -115,7 +115,9 @@ pub fn request_quit(app: &AppHandle) {
     let stop = state.store.get().stop_on_quit && state.server.owns_process();
     let app = app.clone();
     std::thread::spawn(move || {
-        app.state::<App>().worker.stop_and_wait(Duration::from_secs(10));
+        app.state::<App>()
+            .worker
+            .stop_and_wait(Duration::from_secs(10));
         if stop {
             app.state::<App>()
                 .server
@@ -136,7 +138,10 @@ pub fn run() {
     // `tachyon-desktop status` and the other control commands talk to the
     // running app and exit; they never open a window.
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help") {
+    if argv
+        .first()
+        .is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help")
+    {
         std::process::exit(control::client(&argv));
     }
     // Before GTK starts: the window's app id, and an entry for it to name.
@@ -245,7 +250,9 @@ pub fn run() {
                 state.resolve_path_env();
                 if state.store.get().start_server_on_launch {
                     match app::start_server(&state, false) {
-                        Ok(out) if !out.started => state.notify("warn", out.warnings.join(" "), Some("start-force")),
+                        Ok(out) if !out.started => {
+                            state.notify("warn", out.warnings.join(" "), Some("start-force"))
+                        }
                         Ok(_) => {}
                         Err(e) => state.notify("error", e, None),
                     }
@@ -266,7 +273,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                if !window.app_handle().state::<App>().quitting.load(Ordering::SeqCst) {
+                if !window
+                    .app_handle()
+                    .state::<App>()
+                    .quitting
+                    .load(Ordering::SeqCst)
+                {
                     api.prevent_close();
                     if window.label() == "main" {
                         hide_main(window.app_handle());

@@ -40,7 +40,10 @@ pub fn on_stop(f: impl Fn() + Send + Sync + 'static) {
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_tachyon_mobile_WorkService_nativeStop(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+pub extern "system" fn Java_dev_tachyon_mobile_WorkService_nativeStop(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
     if let Some(f) = STOP.get() {
         f();
     }
@@ -53,7 +56,9 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             let handle = api.register_android_plugin("dev.tachyon.mobile", "WorkPlugin")?;
             let (tx, rx) = mpsc::channel();
             let _ = TX.set(tx);
-            std::thread::Builder::new().name("work-notify".into()).spawn(move || notify(handle, rx))?;
+            std::thread::Builder::new()
+                .name("work-notify".into())
+                .spawn(move || notify(handle, rx))?;
             Ok(())
         })
         .build()
@@ -69,7 +74,9 @@ fn notify(handle: tauri::plugin::PluginHandle<tauri::Wry>, rx: mpsc::Receiver<Cm
         for (i, cmd) in batch.iter().enumerate() {
             let (name, note) = match cmd {
                 Cmd::Begin(n) => ("begin", Some(n)),
-                Cmd::Update(n) if !matches!(batch.get(i + 1), Some(Cmd::Update(_))) => ("update", Some(n)),
+                Cmd::Update(n) if !matches!(batch.get(i + 1), Some(Cmd::Update(_))) => {
+                    ("update", Some(n))
+                }
                 Cmd::Update(_) => continue,
                 Cmd::End => ("end", None),
             };
@@ -168,24 +175,39 @@ impl Progress {
         };
         let mut lines = vec![text.clone()];
         if let Some(f) = s.first {
-            lines.push(format!("First token after {:.1} s", (f - s.t0).as_secs_f64()));
+            lines.push(format!(
+                "First token after {:.1} s",
+                (f - s.t0).as_secs_f64()
+            ));
         }
         if !s.place.is_empty() {
             lines.push(format!("Runs on: {}", s.place));
         }
         if self.on_phone {
             if let Some((rss, swap)) = own_memory() {
-                lines.push(format!("App memory: {} in RAM, {} in swap", size(rss), size(swap)));
+                lines.push(format!(
+                    "App memory: {} in RAM, {} in swap",
+                    size(rss),
+                    size(swap)
+                ));
             }
             if let Some((free, total)) = phone_memory() {
-                lines.push(format!("Phone memory: {} free of {}", size(free), size(total)));
+                lines.push(format!(
+                    "Phone memory: {} free of {}",
+                    size(free),
+                    size(total)
+                ));
             }
             if let Some(load) = cpu_load(&mut s.cpu) {
                 let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
                 lines.push(format!("CPU: {load:.0}% of {cores} cores"));
             }
         }
-        Note { title: self.title.clone(), text, lines }
+        Note {
+            title: self.title.clone(),
+            text,
+            lines,
+        }
     }
 }
 
@@ -196,18 +218,30 @@ impl Drop for Progress {
 }
 
 fn size(bytes: u64) -> String {
-    if bytes >= 1 << 30 { format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64) } else { format!("{} MB", bytes >> 20) }
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MB", bytes >> 20)
+    }
 }
 
 fn kb_field(text: &str, key: &str) -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with(key))?;
-    line[key.len()..].split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb << 10)
+    line[key.len()..]
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()
+        .map(|kb| kb << 10)
 }
 
 /// Resident and swapped-out bytes of this process.
 fn own_memory() -> Option<(u64, u64)> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    Some((kb_field(&s, "VmRSS:")?, kb_field(&s, "VmSwap:").unwrap_or(0)))
+    Some((
+        kb_field(&s, "VmRSS:")?,
+        kb_field(&s, "VmSwap:").unwrap_or(0),
+    ))
 }
 
 /// Available and total bytes of the phone.
@@ -227,7 +261,10 @@ fn cpu_seconds(stat: &str) -> Option<f64> {
 
 /// This process's share of all cores since the last call, in percent.
 fn cpu_load(last: &mut Option<(f64, Instant)>) -> Option<f64> {
-    let now = (cpu_seconds(&std::fs::read_to_string("/proc/self/stat").ok()?)?, Instant::now());
+    let now = (
+        cpu_seconds(&std::fs::read_to_string("/proc/self/stat").ok()?)?,
+        Instant::now(),
+    );
     let prev = last.replace(now)?;
     let wall = (now.1 - prev.1).as_secs_f64();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;

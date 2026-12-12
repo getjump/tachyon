@@ -1075,7 +1075,10 @@ fn spec_part(
                     &|k| arm.get(k),
                     dflash_width_from(&|k| arm.get(k), draft.cfg.block),
                 );
-                if arm.get("TACHYON_BENCH_GIVEUP").is_some_and(|v| v.trim() == "0") {
+                if arm
+                    .get("TACHYON_BENCH_GIVEUP")
+                    .is_some_and(|v| v.trim() == "0")
+                {
                     cfg.giveup = None;
                 }
                 graph.model_mut().set_fused(on_fused);

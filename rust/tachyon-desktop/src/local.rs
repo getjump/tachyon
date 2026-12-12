@@ -132,7 +132,10 @@ pub struct Inner {
 
 impl Local {
     pub fn new(store: PathBuf, pushed: Option<PathBuf>, prefs_path: PathBuf) -> Self {
-        let prefs = std::fs::read(&prefs_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let prefs = std::fs::read(&prefs_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Self(Arc::new(Inner {
             store,
             pushed,
@@ -176,7 +179,9 @@ impl Inner {
         if let Some(p) = &self.pushed {
             places.push(p.join(MODEL.file));
         }
-        places.into_iter().find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == MODEL.bytes))
+        places
+            .into_iter()
+            .find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == MODEL.bytes))
     }
 
     /// The model file to load, always in the app's private storage: a file
@@ -194,8 +199,11 @@ impl Inner {
             .map(|p| p.join(MODEL.file))
             .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == MODEL.bytes))
             .ok_or("Download the model first.")?;
-        send(Event::Status { text: "Checking the copied model file...".into() });
-        std::fs::create_dir_all(&self.store).map_err(|e| format!("cannot create {}: {e}", self.store.display()))?;
+        send(Event::Status {
+            text: "Checking the copied model file...".into(),
+        });
+        std::fs::create_dir_all(&self.store)
+            .map_err(|e| format!("cannot create {}: {e}", self.store.display()))?;
         import(&src, &self.importing(), &target, MODEL.sha256)?;
         Ok(target)
     }
@@ -247,13 +255,21 @@ fn devices() -> Vec<DeviceView> {
             #[cfg_attr(not(feature = "npu"), allow(unused_mut))]
             let mut list: Vec<DeviceView> = tachyon_ggml::devices()
                 .into_iter()
-                .map(|d| DeviceView { name: d.name, kind: d.kind, description: d.description })
+                .map(|d| DeviceView {
+                    name: d.name,
+                    kind: d.kind,
+                    description: d.description,
+                })
                 .collect();
             #[cfg(feature = "npu")]
             if let Some(arch) = tachyon_ggml::npu_arch()
                 && !list.iter().any(|d| d.kind == "npu")
             {
-                list.push(DeviceView { name: tachyon_ggml::NPU_DEVICE.into(), kind: "npu".into(), description: format!("Hexagon v{arch}") });
+                list.push(DeviceView {
+                    name: tachyon_ggml::NPU_DEVICE.into(),
+                    kind: "npu".into(),
+                    description: format!("Hexagon v{arch}"),
+                });
             }
             return list;
         }
@@ -263,13 +279,26 @@ fn devices() -> Vec<DeviceView> {
 
 #[tauri::command]
 pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
-    let devices = tauri::async_runtime::spawn_blocking(devices).await.map_err(|e| e.to_string())?;
+    let devices = tauri::async_runtime::spawn_blocking(devices)
+        .await
+        .map_err(|e| e.to_string())?;
     let ready = local.model().is_some();
-    let have = if ready { MODEL.bytes } else { std::fs::metadata(local.partial()).map(|m| m.len()).unwrap_or(0) };
+    let have = if ready {
+        MODEL.bytes
+    } else {
+        std::fs::metadata(local.partial())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
     #[cfg(feature = "ondevice")]
     let (loaded, load_ms, prefill, prefill_ms) = match local.engine.try_lock() {
         Ok(g) => match g.as_ref() {
-            Some(l) => (Some(l.backend.clone()), Some(l.load_ms), l.engine.prefill_device().map(String::from), l.prefill_ms),
+            Some(l) => (
+                Some(l.backend.clone()),
+                Some(l.load_ms),
+                l.engine.prefill_device().map(String::from),
+                l.prefill_ms,
+            ),
             None => (None, None, None, None),
         },
         Err(_) => (None, None, None, None),
@@ -298,7 +327,8 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
 #[tauri::command]
 pub async fn phone_local_backend(local: State<'_, Local>, backend: String) -> Res<()> {
     let prefs = Prefs { backend };
-    config::write_private(&local.prefs_path, &serde_json::to_vec(&prefs).unwrap()).map_err(|e| format!("cannot save the setting: {e}"))?;
+    config::write_private(&local.prefs_path, &serde_json::to_vec(&prefs).unwrap())
+        .map_err(|e| format!("cannot save the setting: {e}"))?;
     *local.prefs.lock().unwrap() = prefs;
     #[cfg(feature = "ondevice")]
     local.unload();
@@ -309,7 +339,12 @@ pub async fn phone_local_backend(local: State<'_, Local>, backend: String) -> Re
 /// removes `src` if the hash is `sha256`; a file that does not match is
 /// removed.
 #[cfg(any(feature = "ondevice", test))]
-fn import(src: &std::path::Path, tmp: &std::path::Path, dst: &std::path::Path, sha256: &str) -> Res<()> {
+fn import(
+    src: &std::path::Path,
+    tmp: &std::path::Path,
+    dst: &std::path::Path,
+    sha256: &str,
+) -> Res<()> {
     use std::io::{Read, Write};
     let mut from = std::fs::File::open(src).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => format!(
@@ -363,9 +398,14 @@ async fn sha256_of(path: PathBuf) -> Res<String> {
 }
 
 async fn fetch(local: &Local, cancel: &AtomicBool, on: &Channel<Progress>) -> Res<()> {
-    tokio::fs::create_dir_all(&local.store).await.map_err(|e| format!("cannot create {}: {e}", local.store.display()))?;
+    tokio::fs::create_dir_all(&local.store)
+        .await
+        .map_err(|e| format!("cannot create {}: {e}", local.store.display()))?;
     let part = local.partial();
-    let mut have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+    let mut have = tokio::fs::metadata(&part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
     if have > MODEL.bytes {
         have = 0;
     }
@@ -378,7 +418,10 @@ async fn fetch(local: &Local, cancel: &AtomicBool, on: &Channel<Progress>) -> Re
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
-    let resp = req.send().await.map_err(|e| format!("Cannot reach Hugging Face: {}", e.without_url()))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Cannot reach Hugging Face: {}", e.without_url()))?;
     let status = resp.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         let _ = tokio::fs::remove_file(&part).await;
@@ -407,25 +450,40 @@ async fn fetch(local: &Local, cancel: &AtomicBool, on: &Channel<Progress>) -> Re
             return Err("Download paused.".into());
         }
         let chunk = chunk.map_err(|e| format!("The download broke off: {}", e.without_url()))?;
-        file.write_all(&chunk).await.map_err(|e| format!("cannot write the model: {e}"))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("cannot write the model: {e}"))?;
         have += chunk.len() as u64;
         if told.elapsed() > Duration::from_millis(400) {
             told = Instant::now();
-            let _ = on.send(Progress { have, total: MODEL.bytes });
+            let _ = on.send(Progress {
+                have,
+                total: MODEL.bytes,
+            });
         }
     }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
     if have != MODEL.bytes {
-        return Err(format!("The download ended at {have} of {} bytes; try again to resume.", MODEL.bytes));
+        return Err(format!(
+            "The download ended at {have} of {} bytes; try again to resume.",
+            MODEL.bytes
+        ));
     }
-    let _ = on.send(Progress { have, total: MODEL.bytes });
+    let _ = on.send(Progress {
+        have,
+        total: MODEL.bytes,
+    });
     let sum = sha256_of(part.clone()).await?;
     if sum != MODEL.sha256 {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err("The downloaded file is damaged (checksum mismatch); download it again.".into());
+        return Err(
+            "The downloaded file is damaged (checksum mismatch); download it again.".into(),
+        );
     }
-    tokio::fs::rename(&part, local.target()).await.map_err(|e| format!("cannot finish the download: {e}"))
+    tokio::fs::rename(&part, local.target())
+        .await
+        .map_err(|e| format!("cannot finish the download: {e}"))
 }
 
 #[tauri::command]
@@ -488,7 +546,11 @@ pub struct LocalChat {
 fn text_of(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
         _ => String::new(),
     }
 }
@@ -496,12 +558,19 @@ fn text_of(v: &serde_json::Value) -> String {
 #[cfg(feature = "ondevice")]
 fn options(device: &str) -> tachyon_ggml::Options {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(6)) as u32;
-    tachyon_ggml::Options { device: Some(device.to_string()), threads, ..tachyon_ggml::Options::default() }
+    tachyon_ggml::Options {
+        device: Some(device.to_string()),
+        threads,
+        ..tachyon_ggml::Options::default()
+    }
 }
 
 #[cfg(feature = "ondevice")]
 fn gpu() -> Option<String> {
-    tachyon_ggml::devices().into_iter().find(|d| d.kind == "gpu" || d.kind == "igpu").map(|d| d.name)
+    tachyon_ggml::devices()
+        .into_iter()
+        .find(|d| d.kind == "gpu" || d.kind == "igpu")
+        .map(|d| d.name)
 }
 
 /// What the app calls a device in its messages.
@@ -534,22 +603,40 @@ fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Even
         _ => "CPU".into(),
     };
     let on = label(&wanted);
-    send(Event::Status { text: format!("Loading {} on the {on}...", MODEL.name) });
+    send(Event::Status {
+        text: format!("Loading {} on the {on}...", MODEL.name),
+    });
     let t0 = Instant::now();
     let engine = {
         #[cfg(feature = "npu")]
-        let ready = if on == "NPU" { tachyon_ggml::enable_npu(&local.npu_dir()) } else { Ok(()) };
+        let ready = if on == "NPU" {
+            tachyon_ggml::enable_npu(&local.npu_dir())
+        } else {
+            Ok(())
+        };
         #[cfg(not(feature = "npu"))]
         let ready: Res<()> = Ok(());
         ready.and_then(|()| Engine::load(path, &options(&wanted)))
     };
     let loaded = match engine {
-        Ok(engine) => Loaded { engine, backend: wanted, load_ms: t0.elapsed().as_millis() as u64, prefill_ms: None },
+        Ok(engine) => Loaded {
+            engine,
+            backend: wanted,
+            load_ms: t0.elapsed().as_millis() as u64,
+            prefill_ms: None,
+        },
         Err(e) if wanted != "CPU" => {
-            send(Event::Status { text: format!("The {on} failed ({e}); loading on the CPU...") });
+            send(Event::Status {
+                text: format!("The {on} failed ({e}); loading on the CPU..."),
+            });
             let t0 = Instant::now();
             let engine = Engine::load(path, &options("CPU"))?;
-            Loaded { engine, backend: "CPU".into(), load_ms: t0.elapsed().as_millis() as u64, prefill_ms: None }
+            Loaded {
+                engine,
+                backend: "CPU".into(),
+                load_ms: t0.elapsed().as_millis() as u64,
+                prefill_ms: None,
+            }
         }
         Err(e) => return Err(e),
     };
@@ -606,19 +693,27 @@ fn answer(
         return Err("There is no question to answer.".into());
     }
     let thinking = matches!(req.reasoning.as_deref(), Some("low" | "medium" | "high"));
-    let prompt = if tachyon_ggml::probe(&path).map(|p| p.chatml()).unwrap_or(true) {
+    let prompt = if tachyon_ggml::probe(&path)
+        .map(|p| p.chatml())
+        .unwrap_or(true)
+    {
         chatml(&messages, thinking, true)
     } else {
         engine.template(&messages, true)?
     };
     let sampling = Sampling {
-        temperature: req.temperature.map_or(if thinking { 0.6 } else { 0.7 }, |t| t as f32),
+        temperature: req
+            .temperature
+            .map_or(if thinking { 0.6 } else { 0.7 }, |t| t as f32),
         top_p: if thinking { 0.95 } else { 0.8 },
         top_k: 20,
         min_p: 0.0,
         seed: Instant::now().elapsed().subsec_nanos() ^ std::process::id(),
     };
-    let max = req.max_tokens.filter(|m| *m > 0).map_or(if thinking { 4096 } else { 1024 }, |m| m as usize);
+    let max = req
+        .max_tokens
+        .filter(|m| *m > 0)
+        .map_or(if thinking { 4096 } else { 1024 }, |m| m as usize);
     engine.set_stopper(stop);
     progress.place(match (loaded.backend.as_str(), engine.prefill_device()) {
         ("CPU", Some(_)) => "CPU, GPU for long prompts",
@@ -640,7 +735,10 @@ fn answer(
     }
     Ok(Run {
         device: loaded.backend.clone(),
-        prompt_device: stats.prefill_device.clone().unwrap_or_else(|| loaded.backend.clone()),
+        prompt_device: stats
+            .prefill_device
+            .clone()
+            .unwrap_or_else(|| loaded.backend.clone()),
         prompt_tokens: stats.prompt_tokens,
         reused: stats.reused,
         generated: stats.generated,
@@ -653,7 +751,11 @@ fn answer(
 }
 
 #[tauri::command]
-pub async fn phone_local_chat(local: State<'_, Local>, req: LocalChat, on_event: Channel<Event>) -> Res<()> {
+pub async fn phone_local_chat(
+    local: State<'_, Local>,
+    req: LocalChat,
+    on_event: Channel<Event>,
+) -> Res<()> {
     let send = move |e: Event| {
         let _ = on_event.send(e);
     };
@@ -662,14 +764,18 @@ pub async fn phone_local_chat(local: State<'_, Local>, req: LocalChat, on_event:
         return Ok(());
     }
     if local.model().is_none() {
-        send(Event::Error { message: "Download the model first.".into() });
+        send(Event::Error {
+            message: "Download the model first.".into(),
+        });
         return Ok(());
     }
     let stop = Arc::new(AtomicI32::new(0));
     {
         let mut r = local.running.lock().unwrap();
         if r.is_some() {
-            send(Event::Error { message: "The phone is still answering.".into() });
+            send(Event::Error {
+                message: "The phone is still answering.".into(),
+            });
             return Ok(());
         }
         *r = Some((req.id, stop.clone()));
@@ -691,9 +797,9 @@ pub async fn phone_local_chat(local: State<'_, Local>, req: LocalChat, on_event:
             let path = local.adopt(&send)?;
             answer(&local, path, backend, req, stop, &send, &progress)
         })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
     };
     #[cfg(not(feature = "ondevice"))]
     let out: Res<Run> = {
@@ -729,9 +835,15 @@ mod tests {
         std::fs::create_dir_all(&pushed).unwrap();
         let local = Local::new(store.clone(), Some(pushed.clone()), dir.join("local.json"));
         assert!(local.model().is_none());
-        std::fs::File::create(pushed.join(MODEL.file)).unwrap().set_len(MODEL.bytes - 1).unwrap();
+        std::fs::File::create(pushed.join(MODEL.file))
+            .unwrap()
+            .set_len(MODEL.bytes - 1)
+            .unwrap();
         assert!(local.model().is_none());
-        std::fs::File::create(pushed.join(MODEL.file)).unwrap().set_len(MODEL.bytes).unwrap();
+        std::fs::File::create(pushed.join(MODEL.file))
+            .unwrap()
+            .set_len(MODEL.bytes)
+            .unwrap();
         assert_eq!(local.model(), Some(pushed.join(MODEL.file)));
         assert_eq!(local.backend(), "auto");
         let _ = std::fs::remove_dir_all(dir);

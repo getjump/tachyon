@@ -44,7 +44,15 @@ unsafe extern "C" {
     fn tg_set_abort(e: *mut Raw, flag: *const i32);
     fn tg_n_ctx(e: *const Raw) -> i32;
     fn tg_info(e: *const Raw, buf: *mut c_char, cap: i32) -> i32;
-    fn tg_tokenize(e: *const Raw, text: *const c_char, len: i32, add_special: i32, parse_special: i32, out: *mut i32, cap: i32) -> i32;
+    fn tg_tokenize(
+        e: *const Raw,
+        text: *const c_char,
+        len: i32,
+        add_special: i32,
+        parse_special: i32,
+        out: *mut i32,
+        cap: i32,
+    ) -> i32;
     fn tg_piece(e: *const Raw, token: i32, buf: *mut c_char, cap: i32) -> i32;
     fn tg_is_eog(e: *const Raw, token: i32) -> i32;
     fn tg_eval(e: *mut Raw, tokens: *const i32, n: i32, pos: i32) -> i32;
@@ -148,9 +156,11 @@ pub fn enable_npu(dir: &Path) -> Result<(), String> {
     static RESULT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     RESULT
         .get_or_init(|| {
-            let arch = npu_arch().ok_or("this phone has no Hexagon NPU that this build supports")?;
+            let arch =
+                npu_arch().ok_or("this phone has no Hexagon NPU that this build supports")?;
             let (name, bytes) = htp_library(arch).ok_or("no NPU library for this phone")?;
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let path = dir.join(name);
             if std::fs::read(&path).ok().as_deref() != Some(bytes) {
                 let tmp = dir.join(format!("{name}.tmp"));
@@ -170,7 +180,9 @@ fn register_npu() -> Result<(), String> {
     if unsafe { tg_npu_register(err.as_mut_ptr().cast(), err.len()) } == 1 {
         Ok(())
     } else {
-        Err(CStr::from_bytes_until_nul(&err).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default())
+        Err(CStr::from_bytes_until_nul(&err)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_default())
     }
 }
 
@@ -210,7 +222,11 @@ pub fn devices() -> Vec<Device> {
             let name = f.next()?.to_string();
             let kind = f.next()?;
             let kind = if name.starts_with("HTP") { "npu" } else { kind }.to_string();
-            Some(Device { name, kind, description: f.next().unwrap_or("").to_string() })
+            Some(Device {
+                name,
+                kind,
+                description: f.next().unwrap_or("").to_string(),
+            })
         })
         .collect()
 }
@@ -232,7 +248,11 @@ pub fn cpu_check() -> Result<(), String> {
             ("i8mm", hwcap2 & (1 << 13) != 0),
             ("bf16", hwcap2 & (1 << 14) != 0),
         ];
-        let missing: Vec<&str> = features.iter().filter(|(f, have)| !have && arch.contains(&format!("+{f}"))).map(|(f, _)| *f).collect();
+        let missing: Vec<&str> = features
+            .iter()
+            .filter(|(f, have)| !have && arch.contains(&format!("+{f}")))
+            .map(|(f, _)| *f)
+            .collect();
         if !missing.is_empty() {
             return Err(format!(
                 "This phone's CPU lacks {} that this build needs ({arch}); on-device mode needs an Armv8.2 CPU with dot product instructions, such as Snapdragon 855 or newer.",
@@ -246,7 +266,9 @@ pub fn cpu_check() -> Result<(), String> {
 /// llama.cpp's line about the CPU features it was built with and found.
 pub fn system_info() -> String {
     init(false);
-    unsafe { CStr::from_ptr(tg_system_info()) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(tg_system_info()) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// What a GGUF file says about itself, read without loading its tensors.
@@ -268,7 +290,8 @@ impl Probe {
 pub fn probe(path: &Path) -> Result<Probe, String> {
     init(false);
     let c = cpath(path)?;
-    let text = text_of(|b, cap| unsafe { tg_probe(c.as_ptr(), b, cap) }).ok_or_else(|| format!("{} is not a readable GGUF file", path.display()))?;
+    let text = text_of(|b, cap| unsafe { tg_probe(c.as_ptr(), b, cap) })
+        .ok_or_else(|| format!("{} is not a readable GGUF file", path.display()))?;
     let mut f = text.splitn(4, '\t');
     let architecture = f.next().unwrap_or("").to_string();
     if architecture.is_empty() {
@@ -283,7 +306,8 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
 }
 
 fn cpath(path: &Path) -> Result<CString, String> {
-    CString::new(path.to_string_lossy().as_bytes()).map_err(|_| format!("bad path {}", path.display()))
+    CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| format!("bad path {}", path.display()))
 }
 
 #[derive(Clone, Debug)]
@@ -302,7 +326,14 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { device: None, context: 8192, batch: 512, threads: 6, flash_attention: Some(true), warmup: true }
+        Self {
+            device: None,
+            context: 8192,
+            batch: 512,
+            threads: 6,
+            flash_attention: Some(true),
+            warmup: true,
+        }
     }
 }
 
@@ -318,7 +349,13 @@ pub struct Sampling {
 
 impl Default for Sampling {
     fn default() -> Self {
-        Self { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, seed: 0 }
+        Self {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            min_p: 0.0,
+            seed: 0,
+        }
     }
 }
 
@@ -357,14 +394,19 @@ impl Stats {
     }
 
     pub fn decode_tps(&self) -> Option<f64> {
-        (self.generated > 1 && !self.decode.is_zero()).then(|| (self.generated - 1) as f64 / self.decode.as_secs_f64())
+        (self.generated > 1 && !self.decode.is_zero())
+            .then(|| (self.generated - 1) as f64 / self.decode.as_secs_f64())
     }
 }
 
 fn load_raw(path: &Path, opts: &Options) -> Result<NonNull<Raw>, String> {
     init(false);
     let c = cpath(path)?;
-    let device = opts.device.as_deref().filter(|d| !d.is_empty()).map(|d| CString::new(d).unwrap());
+    let device = opts
+        .device
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map(|d| CString::new(d).unwrap());
     let mut err = vec![0u8; 512];
     let fa = match opts.flash_attention {
         None => -1,
@@ -384,8 +426,14 @@ fn load_raw(path: &Path, opts: &Options) -> Result<NonNull<Raw>, String> {
         )
     };
     let Some(raw) = NonNull::new(raw) else {
-        let msg = CStr::from_bytes_until_nul(&err).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        return Err(if msg.is_empty() { "cannot load the model".into() } else { msg });
+        let msg = CStr::from_bytes_until_nul(&err)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return Err(if msg.is_empty() {
+            "cannot load the model".into()
+        } else {
+            msg
+        });
     };
     if opts.warmup && unsafe { tg_warmup(raw.as_ptr()) } != 0 {
         unsafe { tg_free(raw.as_ptr()) };
@@ -416,7 +464,10 @@ impl Prefill {
     /// engine it will serve; the state only moves between equal layouts.
     pub fn load(path: &Path, opts: &Options) -> Result<Self, String> {
         let raw = load_raw(path, opts)?;
-        Ok(Self { raw, device: opts.device.clone().unwrap_or_else(|| "CPU".into()) })
+        Ok(Self {
+            raw,
+            device: opts.device.clone().unwrap_or_else(|| "CPU".into()),
+        })
     }
 }
 
@@ -452,7 +503,14 @@ impl Engine {
             device: f.next().unwrap_or("").to_string(),
             context: unsafe { tg_n_ctx(raw.as_ptr()) } as usize,
         };
-        Ok(Self { raw, prefill: None, stop, cached: Vec::new(), text: None, info })
+        Ok(Self {
+            raw,
+            prefill: None,
+            stop,
+            cached: Vec::new(),
+            text: None,
+            info,
+        })
     }
 
     /// Store a non-zero value to stop the current prefill or generation from
@@ -490,7 +548,11 @@ impl Engine {
             && rest.len() >= *min
         {
             let helper = p.raw.as_ptr();
-            let moved = if keep == 0 { (unsafe { tg_trim(helper, 0) }) == 1 } else { (unsafe { tg_copy_state(main, helper) }) == 0 };
+            let moved = if keep == 0 {
+                (unsafe { tg_trim(helper, 0) }) == 1
+            } else {
+                (unsafe { tg_copy_state(main, helper) }) == 0
+            };
             if moved {
                 let n = rest.len() - 1;
                 let rc = unsafe { tg_eval(helper, rest.as_ptr(), n as i32, keep as i32) };
@@ -517,10 +579,30 @@ impl Engine {
         let len = i32::try_from(text.len()).map_err(|_| "the prompt is too long".to_string())?;
         let mut out = vec![0i32; text.len() + 8];
         let add = start as i32;
-        let mut n = unsafe { tg_tokenize(self.raw.as_ptr(), text.as_ptr().cast(), len, add, 1, out.as_mut_ptr(), out.len() as i32) };
+        let mut n = unsafe {
+            tg_tokenize(
+                self.raw.as_ptr(),
+                text.as_ptr().cast(),
+                len,
+                add,
+                1,
+                out.as_mut_ptr(),
+                out.len() as i32,
+            )
+        };
         if n < 0 {
             out.resize((-n) as usize, 0);
-            n = unsafe { tg_tokenize(self.raw.as_ptr(), text.as_ptr().cast(), len, add, 1, out.as_mut_ptr(), out.len() as i32) };
+            n = unsafe {
+                tg_tokenize(
+                    self.raw.as_ptr(),
+                    text.as_ptr().cast(),
+                    len,
+                    add,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len() as i32,
+                )
+            };
         }
         if n < 0 {
             return Err("cannot tokenize the prompt".into());
@@ -531,13 +613,27 @@ impl Engine {
 
     fn piece(&self, token: i32, buf: &mut Vec<u8>) {
         let mut tmp = [0u8; 256];
-        let n = unsafe { tg_piece(self.raw.as_ptr(), token, tmp.as_mut_ptr().cast(), tmp.len() as i32) };
+        let n = unsafe {
+            tg_piece(
+                self.raw.as_ptr(),
+                token,
+                tmp.as_mut_ptr().cast(),
+                tmp.len() as i32,
+            )
+        };
         if n >= 0 {
             buf.extend_from_slice(&tmp[..n as usize]);
             return;
         }
         let mut big = vec![0u8; (-n) as usize];
-        let n = unsafe { tg_piece(self.raw.as_ptr(), token, big.as_mut_ptr().cast(), big.len() as i32) };
+        let n = unsafe {
+            tg_piece(
+                self.raw.as_ptr(),
+                token,
+                big.as_mut_ptr().cast(),
+                big.len() as i32,
+            )
+        };
         if n > 0 {
             buf.extend_from_slice(&big[..n as usize]);
         }
@@ -546,15 +642,29 @@ impl Engine {
     /// The model's own chat template through llama.cpp, for models that are
     /// not ChatML.
     pub fn template(&self, messages: &[Message], add_assistant: bool) -> Result<String, String> {
-        let roles: Vec<CString> = messages.iter().map(|m| CString::new(m.role.as_str()).unwrap_or_default()).collect();
-        let contents: Vec<CString> = messages.iter().map(|m| CString::new(m.content.replace('\0', "")).unwrap_or_default()).collect();
+        let roles: Vec<CString> = messages
+            .iter()
+            .map(|m| CString::new(m.role.as_str()).unwrap_or_default())
+            .collect();
+        let contents: Vec<CString> = messages
+            .iter()
+            .map(|m| CString::new(m.content.replace('\0', "")).unwrap_or_default())
+            .collect();
         let rp: Vec<*const c_char> = roles.iter().map(|c| c.as_ptr()).collect();
         let cp: Vec<*const c_char> = contents.iter().map(|c| c.as_ptr()).collect();
         let mut cap = 4096 + messages.iter().map(|m| m.content.len() * 2).sum::<usize>();
         loop {
             let mut buf = vec![0u8; cap];
             let n = unsafe {
-                tg_template(self.raw.as_ptr(), rp.as_ptr(), cp.as_ptr(), rp.len() as i32, add_assistant as i32, buf.as_mut_ptr().cast(), cap as i32)
+                tg_template(
+                    self.raw.as_ptr(),
+                    rp.as_ptr(),
+                    cp.as_ptr(),
+                    rp.len() as i32,
+                    add_assistant as i32,
+                    buf.as_mut_ptr().cast(),
+                    cap as i32,
+                )
             };
             if n < 0 {
                 return Err("the model has no chat template llama.cpp knows".into());
@@ -599,7 +709,12 @@ impl Engine {
         if tokens.is_empty() {
             return Err("the prompt is empty".into());
         }
-        let common = self.cached.iter().zip(&tokens).take_while(|(a, b)| a == b).count();
+        let common = self
+            .cached
+            .iter()
+            .zip(&tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
         let mut keep = common.min(tokens.len() - 1);
         if keep < self.cached.len() && unsafe { tg_trim(self.raw.as_ptr(), keep as i32) } == 0 {
             self.reset();
@@ -612,24 +727,46 @@ impl Engine {
     /// Evaluates `prompt`, reusing what the context already holds, and
     /// samples up to `max_tokens`, passing decoded text to `on_text`;
     /// returning false from it stops after that piece.
-    pub fn generate(&mut self, prompt: &str, max_tokens: usize, sampling: &Sampling, on_text: impl FnMut(&str) -> bool) -> Result<Stats, String> {
+    pub fn generate(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampling: &Sampling,
+        on_text: impl FnMut(&str) -> bool,
+    ) -> Result<Stats, String> {
         let out = self.run(prompt, max_tokens, sampling, on_text);
         self.stop.store(0, Ordering::Relaxed);
         out
     }
 
-    fn run(&mut self, prompt: &str, max_tokens: usize, sampling: &Sampling, mut on_text: impl FnMut(&str) -> bool) -> Result<Stats, String> {
+    fn run(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampling: &Sampling,
+        mut on_text: impl FnMut(&str) -> bool,
+    ) -> Result<Stats, String> {
         if self.stop.load(Ordering::Relaxed) != 0 {
-            return Ok(Stats { stopped: true, ..Stats::default() });
+            return Ok(Stats {
+                stopped: true,
+                ..Stats::default()
+            });
         }
         let (keep, rest) = self.plan(prompt)?;
         let limit = self.info.context;
         if keep + rest.len() + 1 >= limit {
             self.reset();
-            return Err(format!("The conversation has {} tokens and the context holds {limit}; start a new chat.", keep + rest.len()));
+            return Err(format!(
+                "The conversation has {} tokens and the context holds {limit}; start a new chat.",
+                keep + rest.len()
+            ));
         }
         self.text = None;
-        let mut stats = Stats { prompt_tokens: keep + rest.len(), reused: keep, ..Stats::default() };
+        let mut stats = Stats {
+            prompt_tokens: keep + rest.len(),
+            reused: keep,
+            ..Stats::default()
+        };
 
         let t0 = Instant::now();
         let rc = self.eval_prompt(keep, &rest, &mut stats);
@@ -646,7 +783,16 @@ impl Engine {
         let mut said = String::new();
 
         let s = sampling;
-        unsafe { tg_sampler(self.raw.as_ptr(), s.temperature, s.top_p, s.top_k, s.min_p, s.seed) };
+        unsafe {
+            tg_sampler(
+                self.raw.as_ptr(),
+                s.temperature,
+                s.top_p,
+                s.top_k,
+                s.min_p,
+                s.seed,
+            )
+        };
         let mut pending: Vec<u8> = Vec::new();
         let mut first: Option<Instant> = None;
         while stats.generated < max_tokens {
@@ -741,7 +887,14 @@ mod tests {
 
     #[test]
     fn stats_rates_skip_reused_and_first_tokens() {
-        let s = Stats { prompt_tokens: 110, reused: 10, generated: 11, prefill: Duration::from_secs(1), decode: Duration::from_secs(2), ..Stats::default() };
+        let s = Stats {
+            prompt_tokens: 110,
+            reused: 10,
+            generated: 11,
+            prefill: Duration::from_secs(1),
+            decode: Duration::from_secs(2),
+            ..Stats::default()
+        };
         assert_eq!(s.prefill_tps(), Some(100.0));
         assert_eq!(s.decode_tps(), Some(5.0));
         assert_eq!(Stats::default().decode_tps(), None);
