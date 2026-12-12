@@ -51,23 +51,6 @@ struct XRow {
   }
 };
 
-// The hyper-stream RMS norm applied on load: bf16(bf16(h * rstd) * nw).
-struct XNorm {
-  const uint16_t* h;
-  const uint16_t* nw;
-  const float* rstd;  // [rows, HC], in shared memory
-  __device__ __forceinline__ void load8(int r, int e, float (&v)[8]) const {
-    unpack8(ld4(h + (size_t)r * HS + (size_t)e * 8), v);
-    float w[8];
-    unpack8(ld4(nw + (size_t)e * 8), w);
-    const float rs = rstd[r * HC + (e * 8) / D];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      v[i] = rbf(rbf(v[i] * rs) * w[i]);
-    }
-  }
-};
-
 // sum_j q_j * x_j over the eight nibbles of one word.
 __device__ __forceinline__ float qdot8(uint32_t w, const float (&x)[8]) {
   const uint32_t lo = w & 0x0f0f0f0fu;
@@ -186,45 +169,88 @@ __global__ __launch_bounds__(kBlock) void k_embed(
 // ---------------------------------------------------------------------------
 // hyper-connection input mix (decode, one row)
 
-// RMS of each 2048-wide stream of h (one row) into rs[HC]; every thread.
-__device__ __forceinline__ void stream_rstd(const uint16_t* h, float eps, float* rs, float* red) {
-  const int t = tid();
-#pragma unroll 1
-  for (int g = 0; g < HC; ++g) {
-    float ss = 0.0f;
-#pragma unroll
-    for (int i = 0; i < D / kBlock; ++i) {
-      const float v = bf(h[g * D + i * kBlock + t]);
-      ss += v * v;
-    }
-    ss = block_sum(ss, red);
-    if (t == 0) {
-      rs[g] = rsq(ss / (float)D + eps);
-    }
-  }
-  sync();
-}
+// kHcRows rows per block. Thread t owns the 32-value chunk t of the 8192-wide
+// row (HS / 32 == kBlock): it loads its part of h once, takes the stream RMS
+// from one block reduction, normalizes in registers, and adds its chunk's
+// share of every row; the rows' sums then go through the block.
+constexpr int kHcRows = 2;
 
-// LG 32, one row per group, 8 rows per block.
 __global__ __launch_bounds__(kBlock) void k_hc_down(
     QW w, int n, const uint16_t* h, const uint16_t* nw, float eps, uint16_t* low,
     uint16_t* inject, float* rstd_out) {
-  constexpr int LG = 32;
+  static_assert(HS / 32 == kBlock, "one 32-value chunk per thread");
+  static_assert((D / 32) % TK_WARP == 0, "a warp stays inside one stream");
+  constexpr int WPS = D / 32 / TK_WARP;  // warps per stream
   __shared__ float red[kWarps];
   __shared__ float rs[HC];
-  stream_rstd(h, eps, rs, red);
-  if (bidx() == 0 && tid() < HC) {
-    rstd_out[tid()] = rs[tid()];
+  __shared__ float part[kWarps][kHcRows];
+  const int t = tid();
+  const int warp = t / TK_WARP;
+  const int lane = t % TK_WARP;
+  float xv[4][8];
+  float ss = 0.0f;
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    unpack8(ld4(h + (size_t)(t * 4 + e) * 8), xv[e]);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ss += xv[e][i] * xv[e][i];
+    }
   }
-  const int lane = tid() % LG;
-  const int g = bidx() * (kBlock / LG) + tid() / LG;
-  const int row = g < n ? g : n - 1;
-  const uint32_t* q[1] = {qrow<HS>(w, row)};
-  const uint32_t* sb[1] = {sbrow<HS>(w, row)};
-  float acc[1][1];
-  qmv_acc<HS, LG, 1, 1>(XNorm{h, nw, rs}, q, sb, lane, acc);
-  if (lane == 0 && g < n) {
-    const float y = rbf(acc[0][0]);
+  ss = group_sum<TK_WARP>(ss);
+  if (lane == 0) {
+    red[warp] = ss;
+  }
+  sync();
+  if (t < HC) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < WPS; ++i) {
+      sum += red[t * WPS + i];
+    }
+    rs[t] = rsq(sum / (float)D + eps);
+    if (bidx() == 0) {
+      rstd_out[t] = rs[t];
+    }
+  }
+  sync();
+  const float r = rs[t / (D / 32)];
+  float xs = 0.0f;
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    float wv[8];
+    unpack8(ld4(nw + (size_t)(t * 4 + e) * 8), wv);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      xv[e][i] = rbf(rbf(xv[e][i] * r) * wv[i]);
+      xs += xv[e][i];
+    }
+  }
+  const int row0 = bidx() * kHcRows;
+#pragma unroll
+  for (int j = 0; j < kHcRows; ++j) {
+    const int row = row0 + j < n ? row0 + j : n - 1;
+    const U4 qv = ld4(qrow<HS>(w, row) + (size_t)t * 4);
+    const uint32_t sv = sbrow<HS>(w, row)[t >> 1];
+    float d = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      d += qdot8(word(qv, e), xv[e]);
+    }
+    const float a = group_sum<TK_WARP>(sb_scale(sv) * d + sb_bias(sv) * xs);
+    if (lane == 0) {
+      part[warp][j] = a;
+    }
+  }
+  sync();
+  if (t < kHcRows && row0 + t < n) {
+    const int g = row0 + t;
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kWarps; ++i) {
+      sum += part[i][t];
+    }
+    const float y = rbf(sum);
     if (g < LOWRANK) {
       low[g] = tobf(silu(y));
     } else {
@@ -992,7 +1018,7 @@ const char* embed(
 const char* hc_down(
     void* stream, QW w, int n, const uint16_t* h, const uint16_t* nw, float eps, uint16_t* low,
     uint16_t* inject, float* rstd) {
-  TK_LAUNCH(k_hc_down, (Dim{blocks(n, kBlock / 32), 1, 1}), stream, w, n, h, nw, eps, low, inject, rstd);
+  TK_LAUNCH(k_hc_down, (Dim{blocks(n, kHcRows), 1, 1}), stream, w, n, h, nw, eps, low, inject, rstd);
   return status();
 }
 
