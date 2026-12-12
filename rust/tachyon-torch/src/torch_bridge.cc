@@ -1224,7 +1224,9 @@ bool ple_scalar(const Tensor& t, int64_t i, float& out) {
 Tensor ple_rows_direct(const PleW& p, const std::vector<std::vector<int64_t>>& rows, int64_t S, int64_t group) {
   int64_t width = 0;
   for (const HostTable& tab : p.tables) {
-    const bool ok = tab.q.device().is_cpu() && tab.q.scalar_type() == at::kInt && tab.q.is_contiguous() &&
+    const bool ok = tab.q.dim() == 2 && tab.s.dim() == 2 && tab.b.sizes() == tab.s.sizes() &&
+                    tab.s.size(0) == tab.q.size(0) && tab.s.device().is_cpu() && tab.b.device().is_cpu() &&
+                    tab.q.device().is_cpu() && tab.q.scalar_type() == at::kInt && tab.q.is_contiguous() &&
                     tab.s.is_contiguous() && tab.b.is_contiguous() && tab.s.scalar_type() == tab.b.scalar_type() &&
                     (tab.s.scalar_type() == at::kBFloat16 || tab.s.scalar_type() == at::kHalf ||
                      tab.s.scalar_type() == at::kFloat) &&
@@ -1233,6 +1235,13 @@ Tensor ple_rows_direct(const PleW& p, const std::vector<std::vector<int64_t>>& r
       return Tensor();
     }
     width += tab.q.size(1) * 8;
+  }
+  for (size_t h = 0; h < p.tables.size(); ++h) {
+    for (int64_t t = 0; t < S; ++t) {
+      if (rows[h][t] < 0 || rows[h][t] >= p.tables[h].q.size(0)) {
+        return Tensor();
+      }
+    }
   }
   auto out = at::empty({S, width}, at::TensorOptions().dtype(at::kBFloat16));
   auto* o = out.data_ptr<c10::BFloat16>();
