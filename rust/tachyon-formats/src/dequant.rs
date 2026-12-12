@@ -238,7 +238,7 @@ fn decode_q6_k_block(block: &[u8]) -> [f32; QK_K] {
 }
 
 fn check_block_length(len: usize, block_bytes: usize) -> Result<(), DequantError> {
-    if len % block_bytes != 0 {
+    if !len.is_multiple_of(block_bytes) {
         return Err(DequantError::BadBlockLength { len, block_bytes });
     }
     Ok(())

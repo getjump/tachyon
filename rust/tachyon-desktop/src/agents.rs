@@ -70,7 +70,14 @@ pub fn command_line(l: &Launch) -> String {
     if l.unset.is_empty() {
         line
     } else {
-        format!("env {} {line}", l.unset.iter().map(|u| format!("-u {u}")).collect::<Vec<_>>().join(" "))
+        format!(
+            "env {} {line}",
+            l.unset
+                .iter()
+                .map(|u| format!("-u {u}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
     }
 }
 
@@ -78,7 +85,11 @@ pub fn command_line(l: &Launch) -> String {
 /// `pad`. `x-tachyon-session` carries omp's session id, so the server keys
 /// its prefix cache per session.
 pub fn omp_provider(t: &Target, pad: &str) -> String {
-    let auth = if t.key == "local" { "auth: none".to_string() } else { format!("apiKey: {}", t.key) };
+    let auth = if t.key == "local" {
+        "auth: none".to_string()
+    } else {
+        format!("apiKey: {}", t.key)
+    };
     let entry = format!(
         "tachyon:\n  baseUrl: {v1}\n  api: openai-completions\n  {auth}\n  models:\n    - id: {id}\n      name: {id} (tachyon)\n      api: openai-completions\n      reasoning: true\n      input: [text]\n      supportsTools: true\n      cost:\n        input: 0\n        output: 0\n        cacheRead: 0\n        cacheWrite: 0\n      contextWindow: 32768\n      maxTokens: 8192\n      compat:\n        sessionHeader: x-tachyon-session\n",
         v1 = t.v1(),
@@ -118,7 +129,8 @@ pub fn opencode_config(t: &Target) -> serde_json::Value {
         "model": format!("tachyon/{}", t.model_id),
     });
     if t.mcp {
-        let mut remote = serde_json::json!({ "type": "remote", "url": t.mcp_url(), "enabled": true });
+        let mut remote =
+            serde_json::json!({ "type": "remote", "url": t.mcp_url(), "enabled": true });
         if let Some(tok) = &t.mcp_token {
             remote["headers"] = serde_json::json!({ "Authorization": format!("Bearer {tok}") });
         }
@@ -183,7 +195,10 @@ pub fn catalog(t: &Target, omp_dir: Option<&Path>, found: impl Fn(&str) -> bool)
         claude_snips.push(snip(
             "Add the MCP tools",
             "bash",
-            format!("claude mcp add --transport http tachyon {}{token_header}", t.mcp_url()),
+            format!(
+                "claude mcp add --transport http tachyon {}{token_header}",
+                t.mcp_url()
+            ),
         ));
     }
     out.push(Agent {
@@ -246,7 +261,14 @@ pub fn catalog(t: &Target, omp_dir: Option<&Path>, found: impl Fn(&str) -> bool)
         env: vec![("TACHYON_API_KEY".into(), t.key.clone())],
         unset: vec![],
     };
-    codex_snips.insert(0, snip("One-off, no config change", "bash", command_line(&codex_launch)));
+    codex_snips.insert(
+        0,
+        snip(
+            "One-off, no config change",
+            "bash",
+            command_line(&codex_launch),
+        ),
+    );
     out.push(Agent {
         id: "codex",
         name: "Codex CLI",
@@ -264,7 +286,8 @@ pub fn catalog(t: &Target, omp_dir: Option<&Path>, found: impl Fn(&str) -> bool)
         id: "opencode",
         name: "OpenCode",
         wire: "OpenAI Chat",
-        note: "The config is passed in OPENCODE_CONFIG_CONTENT; your opencode.json is untouched.".into(),
+        note: "The config is passed in OPENCODE_CONFIG_CONTENT; your opencode.json is untouched."
+            .into(),
         binary: Some("opencode"),
         installed: found("opencode"),
         launch: Some(Launch {
@@ -285,18 +308,30 @@ pub fn catalog(t: &Target, omp_dir: Option<&Path>, found: impl Fn(&str) -> bool)
         name: "omp",
         wire: "OpenAI Chat",
         note: match omp_dir {
-            Some(dir) => format!("Runs with its own profile in {}, separate from ~/.omp.", dir.display()),
-            None => "Runs with your own omp profile, where Make default added the tachyon provider.".into(),
+            Some(dir) => format!(
+                "Runs with its own profile in {}, separate from ~/.omp.",
+                dir.display()
+            ),
+            None => {
+                "Runs with your own omp profile, where Make default added the tachyon provider."
+                    .into()
+            }
         },
         binary: Some("omp"),
         installed: found("omp"),
         launch: Some(Launch {
             program: "omp".into(),
             args: vec!["--model".into(), format!("tachyon/{id}")],
-            env: omp_dir.map(|d| vec![("PI_CODING_AGENT_DIR".into(), d.display().to_string())]).unwrap_or_default(),
+            env: omp_dir
+                .map(|d| vec![("PI_CODING_AGENT_DIR".into(), d.display().to_string())])
+                .unwrap_or_default(),
             unset: vec![],
         }),
-        snippets: vec![snip("Provider (models.yml)", "yaml", format!("providers:\n{}", omp_provider(t, "  ")))],
+        snippets: vec![snip(
+            "Provider (models.yml)",
+            "yaml",
+            format!("providers:\n{}", omp_provider(t, "  ")),
+        )],
     });
 
     out.push(Agent {
@@ -351,7 +386,11 @@ pub fn catalog(t: &Target, omp_dir: Option<&Path>, found: impl Fn(&str) -> bool)
         snip(
             "Cline, Roo, any OpenAI-compatible client",
             "text",
-            format!("Provider: OpenAI Compatible\nBase URL: {}\nAPI key: {}\nModel: {id}", t.v1(), t.key),
+            format!(
+                "Provider: OpenAI Compatible\nBase URL: {}\nAPI key: {}\nModel: {id}",
+                t.v1(),
+                t.key
+            ),
         ),
     ];
     if t.mcp {
@@ -401,7 +440,10 @@ pub fn open_in_terminal(
         for (k, v) in &launch.env {
             body.push_str(&format!("export {k}={}\n", shell_quote(v)));
         }
-        body.push_str(&format!("cd {} || exit 1\n", shell_quote(&cwd.display().to_string())));
+        body.push_str(&format!(
+            "cd {} || exit 1\n",
+            shell_quote(&cwd.display().to_string())
+        ));
         let mut cmd = vec![shell_quote(&launch.program)];
         cmd.extend(launch.args.iter().map(|a| shell_quote(a)));
         body.push_str(&format!("exec {}\n", cmd.join(" ")));
@@ -433,7 +475,9 @@ pub fn open_in_terminal(
         std::fs::write(&script, body).map_err(|e| e.to_string())?;
         script
     };
-    let path = path_env.map(str::to_string).unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+    let path = path_env
+        .map(str::to_string)
+        .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
     crate::terminal::open(&script, cwd, terminal, &path)
 }
 
@@ -454,33 +498,56 @@ mod tests {
 
     #[test]
     fn catalog_points_every_agent_at_the_server() {
-        let agents = catalog(&target(true), Some(Path::new("/data/omp")), |b| b == "claude");
+        let agents = catalog(&target(true), Some(Path::new("/data/omp")), |b| {
+            b == "claude"
+        });
         let claude = agents.iter().find(|a| a.id == "claude").unwrap();
         assert!(claude.installed);
         let l = claude.launch.as_ref().unwrap();
-        assert!(l.env.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:9000".into())));
+        assert!(
+            l.env
+                .contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:9000".into()))
+        );
         assert_eq!(l.unset, ["ANTHROPIC_API_KEY"]);
         assert_eq!(l.args[0], "--settings");
         let s: serde_json::Value = serde_json::from_str(&l.args[1]).unwrap();
         assert_eq!(s["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "qwen4-35b");
-        assert!(claude.snippets.iter().any(|s| s.text.contains("Bearer t0k")));
+        assert!(
+            claude
+                .snippets
+                .iter()
+                .any(|s| s.text.contains("Bearer t0k"))
+        );
         let codex = agents.iter().find(|a| a.id == "codex").unwrap();
         assert!(!codex.installed);
         let args = &codex.launch.as_ref().unwrap().args;
-        assert!(args.contains(&"model_providers.tachyon.base_url=\"http://127.0.0.1:9000/v1\"".to_string()));
+        assert!(args.contains(
+            &"model_providers.tachyon.base_url=\"http://127.0.0.1:9000/v1\"".to_string()
+        ));
         assert!(args.contains(&"model_providers.tachyon.wire_api=\"responses\"".to_string()));
         let editors = agents.iter().find(|a| a.id == "editors").unwrap();
-        assert!(editors.snippets.iter().any(|s| s.text.contains("/opt/tachyon-cli")));
+        assert!(
+            editors
+                .snippets
+                .iter()
+                .any(|s| s.text.contains("/opt/tachyon-cli"))
+        );
     }
 
     #[test]
     fn opencode_config_has_provider_and_optional_mcp() {
         let c = opencode_config(&target(false));
-        assert_eq!(c["provider"]["tachyon"]["options"]["baseURL"], "http://127.0.0.1:9000/v1");
+        assert_eq!(
+            c["provider"]["tachyon"]["options"]["baseURL"],
+            "http://127.0.0.1:9000/v1"
+        );
         assert_eq!(c["model"], "tachyon/qwen4-35b");
         assert!(c.get("mcp").is_none());
         let c = opencode_config(&target(true));
-        assert_eq!(c["mcp"]["tachyon"]["headers"]["Authorization"], "Bearer t0k");
+        assert_eq!(
+            c["mcp"]["tachyon"]["headers"]["Authorization"],
+            "Bearer t0k"
+        );
     }
 
     #[test]
@@ -501,8 +568,15 @@ mod tests {
         omp_profile(&dir, &target(false)).unwrap();
         std::fs::write(dir.join("config.yml"), "mine: true\n").unwrap();
         omp_profile(&dir, &target(false)).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("config.yml")).unwrap(), "mine: true\n");
-        assert!(std::fs::read_to_string(dir.join("models.yml")).unwrap().contains("http://127.0.0.1:9000/v1"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.yml")).unwrap(),
+            "mine: true\n"
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("models.yml"))
+                .unwrap()
+                .contains("http://127.0.0.1:9000/v1")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

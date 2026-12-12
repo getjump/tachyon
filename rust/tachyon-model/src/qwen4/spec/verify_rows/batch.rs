@@ -24,7 +24,9 @@ impl Model {
             return Err(Error::InvalidConfig("one cache per session".into()));
         }
         if !self.batch_supported() {
-            return Err(Error::InvalidConfig("batched decode needs the rows kernels".into()));
+            return Err(Error::InvalidConfig(
+                "batched decode needs the rows kernels".into(),
+            ));
         }
         let offsets: Vec<usize> = caches.iter().map(|c| c.len).collect();
         let host: Vec<i32> = ids.iter().map(|&v| v as i32).collect();
@@ -218,7 +220,8 @@ impl Attention {
             .k_norm
             .forward(&reshape(&kp, &[1, rows, self.n_kv_heads, self.head_dim])?)?
             .transpose(&[0, 2, 1, 3])?;
-        let v = reshape(&vp, &[1, rows, self.n_kv_heads, self.head_dim])?.transpose(&[0, 2, 1, 3])?;
+        let v =
+            reshape(&vp, &[1, rows, self.n_kv_heads, self.head_dim])?.transpose(&[0, 2, 1, 3])?;
         let (hq, hkv, hd) = (
             self.n_heads as i32,
             self.n_kv_heads as i32,
@@ -229,10 +232,22 @@ impl Attention {
             let at = i as i32;
             let qi = q
                 .slice(&[0, 0, at, 0], &[1, hq, at + 1, hd], &[1, 1, 1, 1])?
-                .rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, offsets[i] as i32)?;
+                .rope(
+                    self.rope_dim as i32,
+                    false,
+                    Some(self.rope_theta),
+                    1.0,
+                    offsets[i] as i32,
+                )?;
             let ki = k
                 .slice(&[0, 0, at, 0], &[1, hkv, at + 1, hd], &[1, 1, 1, 1])?
-                .rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, offsets[i] as i32)?;
+                .rope(
+                    self.rope_dim as i32,
+                    false,
+                    Some(self.rope_theta),
+                    1.0,
+                    offsets[i] as i32,
+                )?;
             let vi = v.slice(&[0, 0, at, 0], &[1, hkv, at + 1, hd], &[1, 1, 1, 1])?;
             let kv = &mut *kvs[i];
             let (keys, values) = kv.append(&ki, &vi)?;

@@ -155,7 +155,11 @@ impl Knob {
         if ok {
             Ok(())
         } else {
-            Err(format!("{}={value:?} is not {}", self.name, self.expected()))
+            Err(format!(
+                "{}={value:?} is not {}",
+                self.name,
+                self.expected()
+            ))
         }
     }
 
@@ -172,7 +176,10 @@ impl Knob {
             Kind::Bool => "a bool (0 or 1)".into(),
             Kind::Int => format!("an integer{range}"),
             Kind::Float => format!("a number{range}"),
-            Kind::Enum => format!("one of {}", self.values.as_deref().unwrap_or(&[]).join(", ")),
+            Kind::Enum => format!(
+                "one of {}",
+                self.values.as_deref().unwrap_or(&[]).join(", ")
+            ),
             Kind::Json => "JSON".into(),
             Kind::Text | Kind::Path => "text".into(),
         }
@@ -236,10 +243,18 @@ mod tests {
     #[test]
     fn registry_parses_sorted_and_unique() {
         let names: Vec<&str> = all().iter().map(|k| k.name.as_str()).collect();
-        assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+        assert!(
+            names.windows(2).all(|w| w[0] < w[1]),
+            "sorted, no duplicates"
+        );
         for k in all() {
             assert!(k.name.starts_with("TACHYON_"), "{}", k.name);
-            assert_eq!(k.kind == Kind::Enum, k.values.is_some(), "{}: values only for enums", k.name);
+            assert_eq!(
+                k.kind == Kind::Enum,
+                k.values.is_some(),
+                "{}: values only for enums",
+                k.name
+            );
             assert!(
                 k.range.is_none() || matches!(k.kind, Kind::Int | Kind::Float),
                 "{}: range only for numbers",
@@ -280,7 +295,11 @@ mod tests {
         let found = problems(vars);
         assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().any(|p| p.contains("TACHYON_MEM_BUDGET")));
-        assert!(found.iter().any(|p| p.contains("TACHYON_NOT_A_KNOB is not")));
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("TACHYON_NOT_A_KNOB is not"))
+        );
         assert!(found.iter().any(|p| p.starts_with("TACHYON_IO_THREADS=")));
     }
 

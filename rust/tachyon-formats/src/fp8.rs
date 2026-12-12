@@ -59,14 +59,14 @@ impl Fp8Config {
     }
 
     pub(crate) fn from_raw(raw: &RawQuantConfig) -> Result<Self, FormatError> {
-        if let Some(method) = &raw.quant_method {
-            if method != "fp8" {
-                return Err(FormatError::ConfigMismatch {
-                    field: "quant_method",
-                    expected: "fp8".to_owned(),
-                    found: method.clone(),
-                });
-            }
+        if let Some(method) = &raw.quant_method
+            && method != "fp8"
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "quant_method",
+                expected: "fp8".to_owned(),
+                found: method.clone(),
+            });
         }
         let fmt = match raw.fmt.as_deref() {
             None => None,
@@ -115,14 +115,14 @@ pub fn plan(st: &SafeTensors<'_>, config: &Fp8Config) -> Result<RepackPlan, Form
             StDtype::F8E5M2 => Fp8Format::E5M2,
             _ => unreachable!("checked is_fp8 above"),
         };
-        if let Some(declared) = config.fmt {
-            if declared != format {
-                return Err(FormatError::ConfigMismatch {
-                    field: "fmt",
-                    expected: declared.name().to_owned(),
-                    found: format.name().to_owned(),
-                });
-            }
+        if let Some(declared) = config.fmt
+            && declared != format
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "fmt",
+                expected: declared.name().to_owned(),
+                found: format.name().to_owned(),
+            });
         }
 
         let scale_name = match (roles.get("weight_scale"), roles.get("scale_weight")) {

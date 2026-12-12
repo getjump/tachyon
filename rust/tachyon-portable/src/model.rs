@@ -140,6 +140,8 @@ struct Loader<'a, D: Device> {
     dev: &'a mut D,
     group: usize,
     next_id: usize,
+    /// Copy the linears every step reads into process memory.
+    resident: bool,
 }
 
 impl<D: Device> Loader<'_, D> {
@@ -218,8 +220,15 @@ impl<D: Device> Loader<'_, D> {
         })
     }
 
+    /// A linear every step reads; the routed experts and host tables load
+    /// elsewhere.
     fn linear(&mut self, prefix: &str) -> Result<Lin<D::Weight>, Error> {
-        let l = self.host(prefix)?;
+        let mut l = self.host(prefix)?;
+        if self.resident {
+            l = l
+                .resident()
+                .map_err(|e| Error::Io(format!("{prefix}: copy into memory: {e}")))?;
+        }
         self.prepare(l)
     }
 
@@ -276,7 +285,7 @@ impl<D: Device> Loader<'_, D> {
         Ok(g)
     }
 
-    fn moe(&mut self, m: &str, c: &Qwen4Config) -> Result<Moe<D>, Error> {
+    fn moe(&mut self, m: &str, layer: usize, c: &Qwen4Config) -> Result<Moe<D>, Error> {
         let router = self.ck.get(&format!("{m}.gate.weight"))?.to_f32()?;
         if router.len() != c.n_experts * c.hidden {
             return Err(Error::InvalidConfig(format!(
@@ -287,6 +296,7 @@ impl<D: Device> Loader<'_, D> {
             )));
         }
         let mut bank = ExpertBank {
+            layer,
             router,
             gate: self.experts(&format!("{m}.switch_mlp.gate_proj"), c.n_experts)?,
             up: self.experts(&format!("{m}.switch_mlp.up_proj"), c.n_experts)?,
@@ -326,10 +336,14 @@ pub(crate) struct Model<D: Device> {
     lm_head: Option<Lin<D::Weight>>,
     mixer: Option<GatedRes<D>>,
     layers: Vec<Layer<D>>,
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) span: Range<usize>,
     inv_freq: D::Buf,
     /// Linear layers on the device, experts counted one by one.
     pub(crate) linears: usize,
+    /// The linears were copied into process memory: nothing to read ahead
+    /// but the experts.
+    resident: bool,
 }
 
 impl<D: Device> Model<D> {
@@ -371,6 +385,7 @@ impl<D: Device> Model<D> {
             dev,
             group: c.quant.group_size,
             next_id: 0,
+            resident: prefetch::resident(),
         };
         let own_head = ck.has("lm_head.weight");
         let embed = if first || (last && !own_head) {
@@ -435,7 +450,7 @@ impl<D: Device> Model<D> {
                     })
                 }
             };
-            let moe = ld.moe(&format!("{p}.mlp"), c)?;
+            let moe = ld.moe(&format!("{p}.mlp"), i, c)?;
             let ple = match c.ple.iter().find(|s| s.layer == i) {
                 Some(site) => Some(load_ple(&mut ld, &p, site, c)?),
                 None => None,
@@ -455,6 +470,7 @@ impl<D: Device> Model<D> {
             .collect();
         let inv_freq = ld.dev.upload(&inv_freq)?;
         let linears = ld.next_id;
+        let resident = ld.resident;
         Ok(Self {
             cfg,
             embed,
@@ -464,6 +480,7 @@ impl<D: Device> Model<D> {
             span,
             inv_freq,
             linears,
+            resident,
         })
     }
 
@@ -575,6 +592,9 @@ impl<D: Device> Model<D> {
     /// then the head (`n`) when the step reads it. The routed experts are not
     /// known ahead; the device hints them after routing.
     fn prefetch(&self, dev: &D, stage: usize, head: bool) {
+        if self.resident {
+            return;
+        }
         let n = self.layers.len();
         if stage < n {
             let l = &self.layers[stage];

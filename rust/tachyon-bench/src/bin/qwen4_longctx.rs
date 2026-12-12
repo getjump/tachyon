@@ -19,11 +19,17 @@ use std::time::Instant;
 use tachyon_model::qwen4::{Cache, Model, qsa};
 
 fn env_usize(n: &str, d: usize) -> usize {
-    std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(n)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn env_f32(n: &str, d: f32) -> f32 {
-    std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(n)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn arm_bits(name: &str) -> u32 {
@@ -71,7 +77,13 @@ fn argmax_tok(logits: &tachyon_mlx::MlxArray) -> tachyon_mlx::MlxArray {
 /// `n` unpipelined steps drawn on the host with the serving sampler, as the
 /// logits path does: full-vocabulary logits to the host, penalties, top-k and
 /// top-p there, one sync per token.
-fn decode_run_host(model: &Model, cache: &mut Cache, first: u32, n: usize, pp: f32) -> (Vec<u32>, f64) {
+fn decode_run_host(
+    model: &Model,
+    cache: &mut Cache,
+    first: u32,
+    n: usize,
+    pp: f32,
+) -> (Vec<u32>, f64) {
     use tachyon_serve::sampler::{Sampler, SamplerConfig};
     let mut sampler = Sampler::new(
         SamplerConfig {
@@ -134,12 +146,19 @@ fn main() {
     let dir = tachyon_model::default_checkpoint_dir();
     let ids_path = std::env::var("TACHYON_IDS").expect("TACHYON_IDS");
     let ids: Vec<u32> = {
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ids_path).unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ids_path).unwrap()).unwrap();
         // either a flat array or the route_samples list of {ids}
         match &v {
             serde_json::Value::Array(a) if a.first().is_some_and(|x| x.is_object()) => a
                 .iter()
-                .flat_map(|s| s["ids"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32))
+                .flat_map(|s| {
+                    s["ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| t.as_u64().unwrap() as u32)
+                })
                 .collect(),
             _ => serde_json::from_value(v).unwrap(),
         }
@@ -165,7 +184,11 @@ fn main() {
     tachyon_mlx::wired_limit_from_env();
     let t = Instant::now();
     let mut model = Model::load_dir(&dir).expect("load");
-    eprintln!("load_ms={:.0} qsa_active={}", t.elapsed().as_secs_f64() * 1e3, model.qsa_active());
+    eprintln!(
+        "load_ms={:.0} qsa_active={}",
+        t.elapsed().as_secs_f64() * 1e3,
+        model.qsa_active()
+    );
     let mut cache = model.new_cache();
     cache.reserve(max_len + n + 64);
     let mut done = 0usize;
@@ -175,7 +198,9 @@ fn main() {
         let mut last = None;
         while done < len {
             let end = (done + chunk).min(len);
-            let logits = model.forward_cached_last(&mut cache, &ids[done..end]).expect("prefill");
+            let logits = model
+                .forward_cached_last(&mut cache, &ids[done..end])
+                .expect("prefill");
             let arrays = cache.arrays();
             let mut all: Vec<&tachyon_mlx::MlxArray> = arrays;
             all.push(&logits);
@@ -185,9 +210,13 @@ fn main() {
             done = end;
         }
         let first = argmax_tok(&last.expect("logits")).item_i32().unwrap() as u32;
-        eprintln!("ctx={len} prefill_s={:.1} first={first}", t.elapsed().as_secs_f64());
+        eprintln!(
+            "ctx={len} prefill_s={:.1} first={first}",
+            t.elapsed().as_secs_f64()
+        );
         qsa::PROBE.store(0, Ordering::Relaxed);
-        let mut results: Vec<(Vec<f64>, Vec<u64>)> = arms.iter().map(|_| (vec![], vec![])).collect();
+        let mut results: Vec<(Vec<f64>, Vec<u64>)> =
+            arms.iter().map(|_| (vec![], vec![])).collect();
         // warmup: one base run, discarded
         {
             let mark = cache.mark().unwrap();
@@ -198,19 +227,30 @@ fn main() {
             for (ai, arm) in arms.iter().enumerate() {
                 qsa::PROBE.store(arm_bits(arm), Ordering::Relaxed);
                 if arm.contains("abl") {
-                    model.set_ablation_from_file(std::env::var("TACHYON_ABL_FILE").expect("TACHYON_ABL_FILE")).expect("ablation");
+                    model
+                        .set_ablation_from_file(
+                            std::env::var("TACHYON_ABL_FILE").expect("TACHYON_ABL_FILE"),
+                        )
+                        .expect("ablation");
                 } else {
                     model.set_ablation(None).expect("clear ablation");
                 }
                 SAMPLER.with(|s| {
                     *s.borrow_mut() = arm.contains("samp").then(|| {
-                        tachyon_engine::sample::DeviceSampler::new(tachyon_engine::sample::SampleParams {
-                            temperature: env_f32("TACHYON_TEMP", 0.6), top_k: 20, top_p: 0.95, min_p: 0.0,
-                            seed: Some(7), vocab: 248_000,
-                            presence_penalty: if arm.contains("pp") { 1.5 } else { 0.0 },
-                            frequency_penalty: 0.0,
-                            history: arm.contains("hist"),
-                        }).unwrap()
+                        tachyon_engine::sample::DeviceSampler::new(
+                            tachyon_engine::sample::SampleParams {
+                                temperature: env_f32("TACHYON_TEMP", 0.6),
+                                top_k: 20,
+                                top_p: 0.95,
+                                min_p: 0.0,
+                                seed: Some(7),
+                                vocab: 248_000,
+                                presence_penalty: if arm.contains("pp") { 1.5 } else { 0.0 },
+                                frequency_penalty: 0.0,
+                                history: arm.contains("hist"),
+                            },
+                        )
+                        .unwrap()
                     })
                 });
                 let mark = cache.mark().unwrap();
@@ -240,7 +280,11 @@ fn main() {
             let stable = hashes.windows(2).all(|w| w[0] == w[1]);
             println!(
                 "RESULT ctx={len} arm={arm} ms_per_tok_med={med:.4} min={:.4} max={:.4} reps={} hash={} stable={}",
-                v[0], v[v.len() - 1], v.len(), hashes[0], u8::from(stable)
+                v[0],
+                v[v.len() - 1],
+                v.len(),
+                hashes[0],
+                u8::from(stable)
             );
         }
     }

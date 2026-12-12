@@ -180,7 +180,7 @@ mod tests {
     }
 
     impl DecodeGraph for Fake {
-        fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, Error> {
+        fn prefill(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, Error> {
             self.prefill_calls += 1;
             Ok(vec![1.0, 0.0, 0.0])
         }

@@ -451,7 +451,7 @@ fn scores_of(kind: &str, seed: u64, len: usize) -> Vec<f32> {
                 }
                 // NaN after every number, equal among themselves.
                 "nan" => match x % 5 {
-                    0 | 1 | 2 => f32::NAN,
+                    0..=2 => f32::NAN,
                     3 => f32::NEG_INFINITY,
                     _ => unit,
                 },
@@ -705,7 +705,9 @@ fn qsa_row_gather_matches_take_along_axis() {
             .transpose(&[2, 1, 0])
             .unwrap();
         let valid: Vec<f32> = (0..b * picks)
-            .map(|j| (j % picks == 0 || splitmix(seed + 5, j as u64) % 5 != 0) as u8 as f32)
+            .map(|j| {
+                (j % picks == 0 || !splitmix(seed + 5, j as u64).is_multiple_of(5)) as u8 as f32
+            })
             .collect();
         let valid = MlxArray::from_f32(&[b, 1, picks], &valid)
             .unwrap()

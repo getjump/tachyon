@@ -1,0 +1,63 @@
+# Claude Code on issues and pull requests: mention @claude in an issue or in
+# the conversation of a pull request, or add the `claude` label to an issue.
+#
+# Who can start it:
+# - only accounts with write access (the action checks the actor), and it
+#   skips pull requests from forks;
+# - an issue starts it only when its author is a maintainer, so a label never
+#   feeds an outsider's text to a job that can push; on someone else's issue a
+#   maintainer asks with an @claude comment instead.
+#
+# Where the token lives: CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or
+# ANTHROPIC_API_KEY is a secret of the `claude` environment, which deploys
+# only from main. Issue and comment events run on main, so the job gets the
+# secret; a workflow edited on any other branch cannot read it. Inline review
+# comments (pull_request_review_comment) run on the pull request's ref and
+# are therefore not a trigger; comment in the conversation tab.
+#
+# id-token is what the action exchanges for its GitHub app token. Project
+# rules come from AGENTS.md through CLAUDE.md.
+name: claude
+
+on:
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- the action admits only writers and skips forks
+    types: [created]
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  claude:
+    if: >-
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'issues' &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association) &&
+        (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude') ||
+          github.event.label.name == 'claude'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: claude
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          additional_permissions: |
+            actions: read

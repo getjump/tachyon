@@ -96,7 +96,10 @@ fn main() {
     println!("METRIC decode_tok_s={:.4}", median(decode_tps.clone()));
     println!("METRIC prefill_tok_s={:.4}", median(prefill_tps));
     println!("METRIC prompt_tokens={}", prompt.len());
-    println!("METRIC decode_ms_per_tok={:.4}", 1e3 / median(decode_tps.clone()));
+    println!(
+        "METRIC decode_ms_per_tok={:.4}",
+        1e3 / median(decode_tps.clone())
+    );
     println!("METRIC prefill_ms={:.4}", median(prefill_ms));
     println!("METRIC ttft_ms={:.4}", median(ttft_ms));
     println!("METRIC itl_p50_ms={:.4}", median(itl_p50));
@@ -105,7 +108,10 @@ fn main() {
     if let Some(s) = graph.model().moe_cache_stats() {
         println!("METRIC moe_hit_rate={:.4}", s.hit_rate());
         println!("METRIC moe_misses={}", s.misses);
-        println!("METRIC moe_mb_read_per_tok={:.2}", s.bytes_read as f64 / 1e6 / (reps * tokens) as f64);
+        println!(
+            "METRIC moe_mb_read_per_tok={:.2}",
+            s.bytes_read as f64 / 1e6 / (reps * tokens) as f64
+        );
         println!(
             "METRIC moe_steps union={} sync={} spec={} certain={} spec_misses={} spec_wasted={} transient={} arena_copies={}",
             s.union_steps,

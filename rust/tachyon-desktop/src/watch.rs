@@ -28,20 +28,35 @@ pub struct Guard {
 
 impl Guard {
     pub fn new() -> Self {
-        Self { samples: VecDeque::new(), level: Level::Ok }
+        Self {
+            samples: VecDeque::new(),
+            level: Level::Ok,
+        }
     }
 
     /// Bytes swap grew by within the window.
     pub fn growth(&self) -> u64 {
-        let Some(&(_, now)) = self.samples.back() else { return 0 };
+        let Some(&(_, now)) = self.samples.back() else {
+            return 0;
+        };
         let low = self.samples.iter().map(|s| s.1).min().unwrap_or(now);
         now.saturating_sub(low)
     }
 
     /// Takes a sample; returns the new level when it rose.
-    pub fn observe(&mut self, now: Instant, swap_used: u64, mem_available: u64, mem_total: u64) -> Option<Level> {
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        swap_used: u64,
+        mem_available: u64,
+        mem_total: u64,
+    ) -> Option<Level> {
         self.samples.push_back((now, swap_used));
-        while self.samples.front().is_some_and(|s| now.duration_since(s.0) > WINDOW) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|s| now.duration_since(s.0) > WINDOW)
+        {
             self.samples.pop_front();
         }
         let g = self.growth();
@@ -85,7 +100,10 @@ pub struct History {
 
 impl History {
     pub fn new(cap: usize) -> Self {
-        Self { samples: VecDeque::new(), cap }
+        Self {
+            samples: VecDeque::new(),
+            cap,
+        }
     }
     pub fn push(&mut self, s: Sample) {
         self.samples.push_back(s);
@@ -107,10 +125,17 @@ pub struct Activity {
 
 impl Activity {
     pub fn new() -> Self {
-        Self { sig: String::new(), sys: sysinfo::System::new() }
+        Self {
+            sig: String::new(),
+            sys: sysinfo::System::new(),
+        }
     }
 
-    pub fn busy(&mut self, pid: Option<u32>, metrics: &std::collections::BTreeMap<String, f64>) -> bool {
+    pub fn busy(
+        &mut self,
+        pid: Option<u32>,
+        metrics: &std::collections::BTreeMap<String, f64>,
+    ) -> bool {
         let get = |k: &str| metrics.get(k).copied().unwrap_or(0.0);
         let sig = format!("{}|{}", get("tachyon_ttft_ms"), get("tachyon_itl_ms"));
         let changed = !self.sig.is_empty() && sig != self.sig;
@@ -129,7 +154,10 @@ impl Activity {
 }
 
 pub fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -142,12 +170,29 @@ mod tests {
         let t = Instant::now();
         let total = 48 * GB;
         assert_eq!(g.observe(t, 2 * GB, 10 * GB, total), None);
-        assert_eq!(g.observe(t + Duration::from_secs(10), 2 * GB + GB / 2, 10 * GB, total), None);
-        assert_eq!(g.observe(t + Duration::from_secs(20), 3 * GB + GB / 5, 10 * GB, total), Some(Level::Warn));
-        assert_eq!(g.observe(t + Duration::from_secs(30), 3 * GB + GB / 2, 10 * GB, total), None);
-        assert_eq!(g.observe(t + Duration::from_secs(40), 5 * GB + GB / 2, 10 * GB, total), Some(Level::Critical));
+        assert_eq!(
+            g.observe(t + Duration::from_secs(10), 2 * GB + GB / 2, 10 * GB, total),
+            None
+        );
+        assert_eq!(
+            g.observe(t + Duration::from_secs(20), 3 * GB + GB / 5, 10 * GB, total),
+            Some(Level::Warn)
+        );
+        assert_eq!(
+            g.observe(t + Duration::from_secs(30), 3 * GB + GB / 2, 10 * GB, total),
+            None
+        );
+        assert_eq!(
+            g.observe(t + Duration::from_secs(40), 5 * GB + GB / 2, 10 * GB, total),
+            Some(Level::Critical)
+        );
         for i in 0..8 {
-            g.observe(t + Duration::from_secs(110 + i * 10), 5 * GB + GB / 2, 10 * GB, total);
+            g.observe(
+                t + Duration::from_secs(110 + i * 10),
+                5 * GB + GB / 2,
+                10 * GB,
+                total,
+            );
         }
         assert_eq!(g.level, Level::Ok);
     }
@@ -157,14 +202,23 @@ mod tests {
         let mut g = Guard::new();
         let t = Instant::now();
         g.observe(t, 0, GB / 2, 48 * GB);
-        assert_eq!(g.observe(t + Duration::from_secs(5), GB * 6 / 10, GB / 2, 48 * GB), Some(Level::Critical));
+        assert_eq!(
+            g.observe(t + Duration::from_secs(5), GB * 6 / 10, GB / 2, 48 * GB),
+            Some(Level::Critical)
+        );
     }
 
     #[test]
     fn history_keeps_the_newest() {
         let mut h = History::new(3);
         for t in 0..5 {
-            h.push(Sample { t, tps: None, rss: None, swap: 0, used: 0 });
+            h.push(Sample {
+                t,
+                tps: None,
+                rss: None,
+                swap: 0,
+                used: 0,
+            });
         }
         assert_eq!(h.all().iter().map(|s| s.t).collect::<Vec<_>>(), [2, 3, 4]);
     }

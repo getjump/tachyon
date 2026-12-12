@@ -13,6 +13,9 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(HERE, "tachyon_ondemand.py")
 FAKE = os.path.join(HERE, "fake_backend.py")
+# The memory guard reads macOS vm_stat; without it the launcher starts unguarded.
+MACOS_MEMORY = shutil.which("vm_stat") is not None
+needs_vm_stat = unittest.skipUnless(MACOS_MEMORY, "the memory guard reads macOS vm_stat")
 
 
 def free_ports():
@@ -299,6 +302,7 @@ class TestNice(Base):
         self.assertIn("nice", self.launcher_log())
 
 
+@needs_vm_stat
 class TestNiceHeadroom(Base):
     min_gb = 1
     swap_reserve = -1e9
@@ -312,6 +316,7 @@ class TestNiceHeadroom(Base):
         self.assertFalse(os.path.isdir(self.lock))
 
 
+@needs_vm_stat
 class TestMemoryGuard(Base):
     min_gb = 1e6
 
@@ -342,6 +347,7 @@ class TestGpuFault(Base):
         self.assertNotEqual(self.backend_pid(), pid)
 
 
+@needs_vm_stat
 class TestSwapReserveRefuses(Base):
     # 1e6 GB short: the deficit cannot fit on any disk above a 1 GB reserve.
     min_gb = 1e6
@@ -357,6 +363,7 @@ class TestSwapReserveRefuses(Base):
         self.assertFalse(os.path.isdir(self.lock), "no lock taken when refusing")
 
 
+@needs_vm_stat
 class TestSwapReserveAllows(Base):
     # A negative reserve admits any deficit: the short-of-memory path starts the backend.
     min_gb = 1e6

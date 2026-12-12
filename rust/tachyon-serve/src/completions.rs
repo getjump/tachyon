@@ -23,7 +23,7 @@ use crate::backend::{CancelToken, Delta, FinishReason, GenerateRequest, TokenLog
 use crate::chat::{ChatUsage, MAX_N, Merged, SamplingIn, bad, finite, sampling, start_choices};
 use crate::error::ApiError;
 use crate::proxy;
-use crate::server::{AppState, check_model, parse_body, peek_model};
+use crate::server::{AppState, check_max_tokens, check_model, parse_body, peek_model};
 use crate::sse;
 use crate::types::{StopSpec, stop_sequences};
 
@@ -128,14 +128,18 @@ async fn inner(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = peek_model(&body, state.config.max_body_bytes)? {
-        if let Some(upstream) = state.upstream_for(&model) {
-            return proxy::forward(upstream, &uri, &headers, body).await;
-        }
+    if let Some(model) = peek_model(&body, state.config.max_body_bytes)?
+        && let Some(upstream) = state.upstream_for(&model)
+    {
+        return proxy::forward(upstream, &uri, &headers, body).await;
     }
     let mut req: CompletionRequest = parse_body(&body, state.config.max_body_bytes)?;
     let model = req.model.take().filter(|m| !m.is_empty()).ok_or_else(|| {
-        bad("you must provide a model parameter", "model", "missing_model")
+        bad(
+            "you must provide a model parameter",
+            "model",
+            "missing_model",
+        )
     })?;
     check_model(&state, &model)?;
     let prompts = prompts(req.prompt.take())?;
@@ -148,7 +152,11 @@ async fn inner(
     }
     let n = req.n.unwrap_or(1);
     if n == 0 || n > MAX_N {
-        return Err(bad(format!("n must be between 1 and {MAX_N}"), "n", "invalid_n"));
+        return Err(bad(
+            format!("n must be between 1 and {MAX_N}"),
+            "n",
+            "invalid_n",
+        ));
     }
     if req.best_of.is_some_and(|b| b != n) {
         return Err(bad(
@@ -183,6 +191,7 @@ async fn inner(
             "invalid_max_tokens",
         ));
     }
+    let max_tokens = check_max_tokens(&state, max_tokens, "max_tokens")?;
     let sampling = sampling(&SamplingIn {
         temperature: req.temperature,
         top_p: req.top_p,
@@ -231,7 +240,14 @@ async fn inner(
         model,
     };
     if req.stream.unwrap_or(false) {
-        return Ok(completion_sse(meta, choices, merged, include_usage, echo, n));
+        return Ok(completion_sse(
+            meta,
+            choices,
+            merged,
+            include_usage,
+            echo,
+            n,
+        ));
     }
 
     let mut merged = merged;

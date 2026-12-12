@@ -6,16 +6,15 @@
 //! sublayer output `y` into `y - λ r (r·y)`, which is exactly
 //! `(I - λ r rᵀ) W` applied to the float weight behind the quantized packing:
 //! the 4-bit tensors and their kernels stay untouched, and no requantization
-//! error enters. This mirrors Heretic's rank-1 directional ablation
-//! (`lora_A = vᵀW`, `lora_B = -λv`), applied to the output instead of the
-//! weight.
+//! error enters. It is the rank-1 directional-ablation edit of the weight,
+//! applied to the output instead of the weight.
 //!
 //! The sidecar is one safetensors file: `layer.{i}.direction` (f32 `[d]`, unit
 //! length in the collapsed residual space) and `layer.{i}.lambda`
 //! (f32 `[attn, mlp]`), plus metadata naming the format and model shape.
 //! Hyper-connection models flatten their streams, so the direction is measured
-//! after averaging the streams (Heretic's `_collapse_flattened_residual_streams`)
-//! and applied to the `d`-wide increment, which is what the write matrix emits.
+//! after averaging the streams and applied to the `d`-wide increment, which is
+//! what the write matrix emits.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -86,7 +85,7 @@ impl LayerAblation {
 
     fn apply(&self, x: &MlxArray, lambda: f32) -> R<MlxArray> {
         if lambda == 0.0 {
-            return Ok(x.try_clone()?);
+            return x.try_clone();
         }
         let (direction, dot) = if self.direction.dtype() == x.dtype() {
             (self.direction.try_clone()?, self.dot.try_clone()?)
@@ -111,7 +110,7 @@ pub struct Ablation {
     pub source: String,
 }
 
-/// Heretic's per-component weight kernel over the layer axis: full weight at
+/// Per-component weight kernel over the layer axis: full weight at
 /// `max_position`, falling linearly to `min_weight` at `min_distance` layers
 /// away, and no edit beyond that.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,7 +162,7 @@ pub enum Scope {
     /// Every layer removes its own measured direction.
     PerLayer,
     /// Every layer removes one direction: the one at this (fractional) layer
-    /// index, interpolated between neighbours (Heretic's `direction_index`).
+    /// index, interpolated between neighbours.
     Global(f32),
 }
 
@@ -271,7 +270,7 @@ impl Ablation {
             meta.insert("source".to_string(), self.source.clone());
         }
         let bytes =
-            serialize(views, &Some(meta)).map_err(|e| Error::Io(format!("ablation: {e}")))?;
+            serialize(views, Some(meta)).map_err(|e| Error::Io(format!("ablation: {e}")))?;
         std::fs::write(path.as_ref(), bytes)
             .map_err(|e| Error::Io(format!("ablation write {}: {e}", path.as_ref().display())))
     }
@@ -449,7 +448,9 @@ fn f32_tensor(st: &SafeTensors<'_>, name: &str, len: Option<usize>) -> R<Vec<f32
     }
     Ok(tensor
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect())
 }
@@ -466,9 +467,9 @@ impl Model {
     }
 
     /// Last-position residual of one prompt at every layer, collapsed over the
-    /// hyper-connection streams: `n_layers * d` f32, layer-major. This is the
-    /// space Heretic measures its refusal directions in. The layers are one
-    /// lazy graph evaluated once at the end.
+    /// hyper-connection streams: `n_layers * d` f32, layer-major: the space
+    /// the refusal directions are measured in. The layers are one lazy graph
+    /// evaluated once at the end.
     fn residuals_flat(&self, ids: &[u32]) -> R<Vec<f32>> {
         let s = ids.len();
         if s == 0 {

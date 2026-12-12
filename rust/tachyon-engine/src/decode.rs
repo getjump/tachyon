@@ -25,9 +25,7 @@ use tachyon_model::tokenizer::Tokenizer;
 use crate::dflash_rounds::{DflashRounds, Drafter};
 use crate::mtp_rounds::{MtpRounds, RoundTiming, cost_model, detect_backend};
 use crate::prefill::ChunkPlan;
-use crate::prefix_obs::{
-    Cand, Cause, HitKind, PrefixReport, SnapKind, Tombs, classify,
-};
+use crate::prefix_obs::{Cand, Cause, HitKind, PrefixReport, SnapKind, Tombs, classify};
 use crate::prefix_store::{DiskStats, Poll, PrefixDisk};
 use crate::sample::{DeviceSampler, SampleParams};
 use crate::spec::{PositionStats, SpecConfig};
@@ -583,13 +581,9 @@ impl ModelGraph {
     /// Per-position acceptance, phase timing and the current depth of
     /// [`MtpRounds`], when they draft.
     pub fn rounds_report(&self) -> Option<(PositionStats, RoundTiming, usize)> {
-        self.rounds.as_ref().map(|r| {
-            (
-                r.inner.stats().clone(),
-                r.inner.timing(),
-                r.inner.gamma(),
-            )
-        })
+        self.rounds
+            .as_ref()
+            .map(|r| (r.inner.stats().clone(), r.inner.timing(), r.inner.gamma()))
     }
 
     /// What the DFlash round policy did since the last prefill.
@@ -636,7 +630,10 @@ impl ModelGraph {
         let model = Model::load_dir_with_ablation(dir, None)?;
         let locked = tachyon_mlx::memory_locked_bytes();
         if locked > 0 {
-            eprintln!("tachyon: {:.1} GB of weights locked in RAM (TACHYON_MLOCK_WEIGHTS)", locked as f64 / 1e9);
+            eprintln!(
+                "tachyon: {:.1} GB of weights locked in RAM (TACHYON_MLOCK_WEIGHTS)",
+                locked as f64 / 1e9
+            );
         }
         let mut graph = Self::new(model);
         graph.prefix_disk = PrefixDisk::from_env(dir, &graph.model.cfg, sidecar.as_deref());
@@ -656,17 +653,15 @@ impl ModelGraph {
             false
         };
         // A draft model or MTP head is more dense weight under the same budget.
-        if drafter {
-            if let Some(plan) = graph.model.refit_budget()? {
-                if std::env::var_os("TACHYON_PREFIX_SLOTS").is_none() {
-                    graph.prefix_slots = plan.prefix_slots;
-                }
-                graph.prefill_chunk = prefill_chunk_for(
-                    std::env::var("TACHYON_PREFILL_CHUNK").ok().as_deref(),
-                    Some(plan.prefill_chunk),
-                );
-                graph.prefix_every = prefix_every_for(graph.prefill_chunk);
+        if drafter && let Some(plan) = graph.model.refit_budget()? {
+            if std::env::var_os("TACHYON_PREFIX_SLOTS").is_none() {
+                graph.prefix_slots = plan.prefix_slots;
             }
+            graph.prefill_chunk = prefill_chunk_for(
+                std::env::var("TACHYON_PREFILL_CHUNK").ok().as_deref(),
+                Some(plan.prefill_chunk),
+            );
+            graph.prefix_every = prefix_every_for(graph.prefill_chunk);
         }
         Ok(graph)
     }
@@ -1015,7 +1010,9 @@ impl ModelGraph {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+        self.cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
     }
 
     /// Leave a cancelled prefill: wait for the chunk still in flight, then
@@ -1292,7 +1289,10 @@ impl ModelGraph {
 /// one tip, not two ~90K ones.
 fn drop_extended_tips<C>(store: &mut Vec<PrefixSnapshot<C>>, ablated: bool, tokens: &[u32]) {
     store.retain(|s| {
-        !(s.tip && s.ablated == ablated && s.tokens.len() < tokens.len() && tokens.starts_with(&s.tokens))
+        !(s.tip
+            && s.ablated == ablated
+            && s.tokens.len() < tokens.len()
+            && tokens.starts_with(&s.tokens))
     });
 }
 
@@ -1411,15 +1411,12 @@ fn prefix_hit_in_mode(
 /// Whether a longer snapshot extends `snaps[i]` (it is a middle of a session).
 fn extended(snaps: &[SnapMeta], i: usize) -> bool {
     let tokens = snaps[i].tokens;
-    snaps
-        .iter()
-        .enumerate()
-        .any(|(j, s)| {
-            j != i
-                && s.ablated == snaps[i].ablated
-                && s.tokens.len() > tokens.len()
-                && s.tokens.starts_with(tokens)
-        })
+    snaps.iter().enumerate().any(|(j, s)| {
+        j != i
+            && s.ablated == snaps[i].ablated
+            && s.tokens.len() > tokens.len()
+            && s.tokens.starts_with(tokens)
+    })
 }
 
 /// Eviction order of the older snapshots (the newest is always kept):
@@ -1481,9 +1478,7 @@ fn prefix_victim_undeclared(snaps: &[SnapMeta]) -> usize {
 
 fn victim_by(snaps: &[SnapMeta], rank: fn(&[SnapMeta], usize) -> u8) -> usize {
     let older = snaps.len().saturating_sub(1);
-    (0..older)
-        .min_by_key(|&i| (rank(snaps, i), i))
-        .unwrap_or(0)
+    (0..older).min_by_key(|&i| (rank(snaps, i), i)).unwrap_or(0)
 }
 
 /// The snapshot to evict when the stored snapshots exceed the token budget
@@ -1558,7 +1553,12 @@ impl DecodeGraph for ModelGraph {
             ));
         }
         self.sampler = None;
-        if self.sampled_rounds && self.rounds.as_ref().is_some_and(|r| r.inner.samples(params)) {
+        if self.sampled_rounds
+            && self
+                .rounds
+                .as_ref()
+                .is_some_and(|r| r.inner.samples(params))
+        {
             return self.prefill_rounds_sampled(tokens, params);
         }
         let sampler = DeviceSampler::new(*params)?;
@@ -1845,10 +1845,8 @@ impl ModelGraph {
                 let _ = self.persist_one(head, ident, now);
             }
         }
-        if now {
-            if let Some(disk) = self.prefix_disk.as_ref() {
-                disk.flush();
-            }
+        if now && let Some(disk) = self.prefix_disk.as_ref() {
+            disk.flush();
         }
         out
     }
@@ -2336,12 +2334,10 @@ mod tests {
         legacy: bool,
     }
 
-    /// What one replayed request found: the tokens it reused, the verdict, and
-    /// the lengths in the store afterwards.
+    /// What one replayed request found: the tokens it reused and the verdict.
     struct Seen {
         hit: usize,
         report: PrefixReport,
-        after: Vec<usize>,
     }
 
     impl Sim {
@@ -2438,11 +2434,7 @@ mod tests {
                     }
                 }
             }
-            Seen {
-                hit,
-                report,
-                after: self.store.iter().map(|s| s.tokens.len()).collect(),
-            }
+            Seen { hit, report }
         }
     }
 
@@ -2458,33 +2450,38 @@ mod tests {
         let sys = stream(1, 32_076);
         let mut sim = Sim::new(legacy);
 
-        // 17:30:31 main turn 1: cold, 40 965 tokens, generation header at 40 963.
+        // main turn 1: cold, 40 965 tokens, generation header at 40 963.
         let p1: Vec<u32> = [sys.clone(), stream(2, 40_963 - 32_076), stream(3, 2)].concat();
         let s1 = [32_076, 40_963];
         assert_eq!(p1.len(), 40_965);
         let seen1 = sim.request(&p1, &s1, usize::MAX);
         assert_eq!(seen1.hit, 0);
 
-        // 17:30:38 title-fork: main prompt to its header, the answer (reasoning
+        // title-fork: main prompt to its header, the answer (reasoning
         // dropped: new tokens), the user's next message and the title ask.
         let p2: Vec<u32> = [p1[..40_963].to_vec(), stream(4, 1_391), stream(5, 2)].concat();
         let s2 = [32_076, 40_963, p2.len() - 2];
         sim.request(&p2, &s2, usize::MAX);
 
-        // 17:31:23 main turn 2: 42 216 tokens, header at 42 214.
+        // main turn 2: 42 216 tokens, header at 42 214.
         let p3: Vec<u32> = [p1[..40_963].to_vec(), stream(6, 1_251), stream(7, 2)].concat();
         let s3 = [32_076, 40_963, 42_214];
         assert_eq!(p3.len(), 42_216);
         let seen3 = sim.request(&p3, &s3, usize::MAX);
 
-        // 17:31:28 title-fork and 17:31:36 composer-prediction on turn 2.
+        // title-fork and composer-prediction on turn 2.
         for (tag, extra) in [(8, 1_640), (9, 1_580)] {
-            let p: Vec<u32> = [p3[..42_214].to_vec(), stream(tag, extra), stream(tag + 10, 2)].concat();
+            let p: Vec<u32> = [
+                p3[..42_214].to_vec(),
+                stream(tag, extra),
+                stream(tag + 10, 2),
+            ]
+            .concat();
             let s = [32_076, 40_963, 42_214, p.len() - 2];
             sim.request(&p, &s, usize::MAX);
         }
 
-        // 17:32:04 main turn 3: 43 803 tokens, header at 43 801.
+        // main turn 3: 43 803 tokens, header at 43 801.
         let p6: Vec<u32> = [p3[..42_214].to_vec(), stream(30, 1_587), stream(31, 2)].concat();
         let s6 = [32_076, 40_963, 42_214, 43_801];
         assert_eq!(p6.len(), 43_803);
@@ -2616,7 +2613,11 @@ mod tests {
                 let (prompt, splits) = agent_turn(30_000, 24_000, 4_000, turn);
                 let seen = sim.request_as(&prompt, &splits, usize::MAX, usage);
                 if turn > 0 {
-                    assert_eq!(seen.hit, last_header, "{usage:?} turn {turn}: {:?}", seen.report);
+                    assert_eq!(
+                        seen.hit, last_header,
+                        "{usage:?} turn {turn}: {:?}",
+                        seen.report
+                    );
                     assert_eq!(seen.report.hit_kind, HitKind::Tip);
                 }
                 last_header = prompt.len() - 2;
@@ -2726,7 +2727,12 @@ mod tests {
     fn the_anchor_outranks_the_tips() {
         let a: Vec<u32> = (0..40).collect();
         let b: Vec<u32> = (100..140).collect();
-        let snaps = [anchor(&a[..4]), tip(&a[..20], &[4]), tip(&b[..30], &[4]), tip(&a[..36], &[4, 20])];
+        let snaps = [
+            anchor(&a[..4]),
+            tip(&a[..20], &[4]),
+            tip(&b[..30], &[4]),
+            tip(&a[..36], &[4, 20]),
+        ];
         assert_eq!(prefix_victim(&snaps), 1);
         assert_eq!(prefix_budget_victim(&snaps), 1);
         let snaps = [anchor(&a[..4]), tip(&a[..36], &[4])];
@@ -2937,7 +2943,10 @@ mod tests {
         assert!(matches!(out, Err(Error::Cancelled)), "{out:?}");
         eprintln!("cancelled after {:?}", started.elapsed());
         assert!(graph.sequence().is_empty());
-        assert!(matches!(graph.decode_token(1), Err(Error::InvalidConfig(_))));
+        assert!(matches!(
+            graph.decode_token(1),
+            Err(Error::InvalidConfig(_))
+        ));
 
         graph.set_cancel(None);
         let got = graph.prefill_token(&prompt).expect("prefill after cancel");
@@ -2993,7 +3002,7 @@ fn spec_profile(t: [std::time::Instant; 3]) {
             s[i] += (t[i + 1] - t[i]).as_secs_f64() * 1e3;
         }
         s[5] += 1.0;
-        if s[5] as u64 % 32 == 0 {
+        if (s[5] as u64).is_multiple_of(32) {
             let n = s[5];
             eprintln!(
                 "SPEC_PROFILE n={n} read={:.2} launch={:.2} between={:.2} mtp1_total={:.1} mtp2_total={:.1}",

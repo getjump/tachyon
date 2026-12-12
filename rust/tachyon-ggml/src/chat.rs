@@ -6,7 +6,10 @@ pub struct Message {
 
 impl Message {
     pub fn new(role: &str, content: &str) -> Self {
-        Self { role: role.to_string(), content: content.to_string() }
+        Self {
+            role: role.to_string(),
+            content: content.to_string(),
+        }
     }
 }
 
@@ -66,7 +69,11 @@ pub fn chatml(messages: &[Message], thinking: bool, as_generated: bool) -> Strin
         }
     }
     out.push_str("<|im_start|>assistant\n");
-    out.push_str(if thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" });
+    out.push_str(if thinking {
+        "<think>\n"
+    } else {
+        "<think>\n\n</think>\n\n"
+    });
     out
 }
 
@@ -83,7 +90,12 @@ pub struct Split {
 impl Split {
     /// `thinking`: the prompt already opened a `<think>` block.
     pub fn new(thinking: bool) -> Self {
-        Self { thinking, held: String::new(), started: false, trim: true }
+        Self {
+            thinking,
+            held: String::new(),
+            started: false,
+            trim: true,
+        }
     }
 
     /// Returns `(answer, reasoning)` text ready to show.
@@ -132,19 +144,32 @@ impl Split {
             }
             answer = t;
         }
-        let reasoning = if reasoning.starts_with('\n') && reasoning.trim().is_empty() { String::new() } else { reasoning };
+        let reasoning = if reasoning.starts_with('\n') && reasoning.trim().is_empty() {
+            String::new()
+        } else {
+            reasoning
+        };
         (answer, reasoning)
     }
 
     /// Whatever is still held at the end.
     pub fn finish(&mut self) -> (String, String) {
         let rest = std::mem::take(&mut self.held);
-        if self.thinking { (String::new(), rest) } else { (rest, String::new()) }
+        if self.thinking {
+            (String::new(), rest)
+        } else {
+            (rest, String::new())
+        }
     }
 }
 
 fn partial_tail(s: &str, tag: &str) -> usize {
-    (1..tag.len()).rev().find(|&k| s.len() >= k && s.is_char_boundary(s.len() - k) && tag.starts_with(&s[s.len() - k..])).unwrap_or(0)
+    (1..tag.len())
+        .rev()
+        .find(|&k| {
+            s.len() >= k && s.is_char_boundary(s.len() - k) && tag.starts_with(&s[s.len() - k..])
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -171,7 +196,11 @@ mod tests {
     fn as_generated_history_extends_the_previous_prompt() {
         let first = vec![Message::new("user", "Hi")];
         let before = chatml(&first, false, true) + "Hello! ";
-        let next = vec![Message::new("user", "Hi"), Message::new("assistant", "Hello! "), Message::new("user", "More")];
+        let next = vec![
+            Message::new("user", "Hi"),
+            Message::new("assistant", "Hello! "),
+            Message::new("user", "More"),
+        ];
         let after = chatml(&next, false, true);
         assert!(after.starts_with(&before), "{after:?}");
         assert!(after[before.len()..].starts_with("<|im_end|>\n<|im_start|>user\nMore"));
@@ -191,9 +220,21 @@ mod tests {
 
     #[test]
     fn split_follows_tags_across_pieces() {
-        assert_eq!(run(true, &["let me", " think</th", "ink>\n\nIt is 4."]), ("It is 4.".into(), "let me think".into()));
-        assert_eq!(run(false, &["<thi", "nk>\nx\n</think>\n\n", "4"]), ("4".into(), "\nx\n".into()));
-        assert_eq!(run(false, &["It", " is <b>4</b>"]), ("It is <b>4</b>".into(), String::new()));
-        assert_eq!(run(true, &["still thinking <"]), (String::new(), "still thinking <".into()));
+        assert_eq!(
+            run(true, &["let me", " think</th", "ink>\n\nIt is 4."]),
+            ("It is 4.".into(), "let me think".into())
+        );
+        assert_eq!(
+            run(false, &["<thi", "nk>\nx\n</think>\n\n", "4"]),
+            ("4".into(), "\nx\n".into())
+        );
+        assert_eq!(
+            run(false, &["It", " is <b>4</b>"]),
+            ("It is <b>4</b>".into(), String::new())
+        );
+        assert_eq!(
+            run(true, &["still thinking <"]),
+            (String::new(), "still thinking <".into())
+        );
     }
 }

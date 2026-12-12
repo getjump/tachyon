@@ -37,7 +37,9 @@ pub async fn stdio_bridge(url: &str, token: Option<String>) -> std::io::Result<(
         .parse()
         .map_err(|e| std::io::Error::other(format!("invalid url {url}: {e}")))?;
     if uri.scheme_str() != Some("http") {
-        return Err(std::io::Error::other("the bridge speaks plain http to a local server"));
+        return Err(std::io::Error::other(
+            "the bridge speaks plain http to a local server",
+        ));
     }
     let authority = uri
         .authority()
@@ -46,7 +48,10 @@ pub async fn stdio_bridge(url: &str, token: Option<String>) -> std::io::Result<(
         host: authority.host().trim_matches(['[', ']']).to_string(),
         port: authority.port_u16().unwrap_or(80),
         authority: authority.to_string(),
-        path: uri.path_and_query().map_or("/mcp", |p| p.as_str()).to_string(),
+        path: uri
+            .path_and_query()
+            .map_or("/mcp", |p| p.as_str())
+            .to_string(),
         token,
     });
     let session = Arc::new(RwLock::new(Session::default()));
@@ -84,7 +89,9 @@ pub async fn stdio_bridge(url: &str, token: Option<String>) -> std::io::Result<(
             let (target, session, tx) = (target.clone(), session.clone(), tx.clone());
             async move {
                 if let Err(e) = forward(&target, &session, &tx, &line, initialize).await
-                    && let Some(id) = message.get("id").filter(|_| message.get("method").is_some())
+                    && let Some(id) = message
+                        .get("id")
+                        .filter(|_| message.get("method").is_some())
                 {
                     let _ = tx
                         .send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e}}).to_string())
@@ -197,7 +204,9 @@ async fn forward(
     let mut buf = String::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| e.to_string())?;
-        let Ok(data) = frame.into_data() else { continue };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
         buf.push_str(&String::from_utf8_lossy(&data).replace("\r\n", "\n"));
         while let Some(end) = buf.find("\n\n") {
             let event: String = buf.drain(..end + 2).collect();

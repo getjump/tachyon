@@ -38,7 +38,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("tachyon-ple-cache-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-ple-cache-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         let mut files: Vec<Vec<u8>> = vec![Vec::new(), Vec::new()];
@@ -69,9 +70,17 @@ impl Fixture {
         }
         let paths: Vec<PathBuf> = (0..2).map(|i| dir.join(format!("shard{i}.bin"))).collect();
         for (path, bytes) in paths.iter().zip(&files) {
-            std::fs::File::create(path).unwrap().write_all(bytes).unwrap();
+            std::fs::File::create(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
         }
-        Self { dir, paths, columns, files }
+        Self {
+            dir,
+            paths,
+            columns,
+            files,
+        }
     }
 
     fn open(&self, cache_mb: u32, readers: u32) -> HostRows {
@@ -112,7 +121,11 @@ impl Fixture {
         assert_eq!(cols.len(), 3);
         for (c, col) in cols.iter().enumerate() {
             eval(std::slice::from_ref(col)).unwrap();
-            assert_eq!(col.to_bytes().unwrap(), self.expect(c, idx), "{what}: column {c}");
+            assert_eq!(
+                col.to_bytes().unwrap(),
+                self.expect(c, idx),
+                "{what}: column {c}"
+            );
         }
     }
 }
@@ -128,7 +141,11 @@ fn random_rows(rng: &mut Rng, n: usize) -> Vec<i32> {
 }
 
 fn unique(idx: &[i32]) -> u64 {
-    let mut v: Vec<i32> = idx.iter().copied().filter(|&r| r >= 0 && (r as u64) < TOTAL).collect();
+    let mut v: Vec<i32> = idx
+        .iter()
+        .copied()
+        .filter(|&r| r >= 0 && (r as u64) < TOTAL)
+        .collect();
     v.sort_unstable();
     v.dedup();
     v.len() as u64
@@ -144,18 +161,35 @@ fn cache_matches_legacy_and_files_on_adversarial_sets() {
     sets.push(("random", random_rows(&mut rng, 4096)));
     sets.push((
         "out of range",
-        vec![-1, i32::MIN, TOTAL as i32, TOTAL as i32 + 5, i32::MAX, 0, TOTAL as i32 - 1, -7, 12, 12],
+        vec![
+            -1,
+            i32::MIN,
+            TOTAL as i32,
+            TOTAL as i32 + 5,
+            i32::MAX,
+            0,
+            TOTAL as i32 - 1,
+            -7,
+            12,
+            12,
+        ],
     ));
     sets.push(("one row repeated", vec![4242; 500]));
     let mut dups = random_rows(&mut rng, 64);
     dups.extend(dups.clone());
     dups.extend(dups.clone());
     sets.push(("duplicates", dups));
-    sets.push(("part edges", vec![0, 29_999, 30_000, 79_999, 80_000, 99_999, 1, 30_001]));
+    sets.push((
+        "part edges",
+        vec![0, 29_999, 30_000, 79_999, 80_000, 99_999, 1, 30_001],
+    ));
     sets.push(("empty", vec![]));
     sets.push(("decode batch", random_rows(&mut rng, 16)));
     // Larger than a 1 MB budget (about 18k slots of 56 B).
-    sets.push(("bigger than budget", (0..40_000).map(|i| (i * 2 + 1) % TOTAL as i32).collect()));
+    sets.push((
+        "bigger than budget",
+        (0..40_000).map(|i| (i * 2 + 1) % TOTAL as i32).collect(),
+    ));
     for (cache_mb, readers) in [(256, 16), (256, 0), (256, 3), (1, 4), (1, 0)] {
         let rows = fx.open(cache_mb, readers);
         assert!(rows.stats().unwrap().cached);
@@ -169,7 +203,11 @@ fn cache_matches_legacy_and_files_on_adversarial_sets() {
             let b = rows.gather_host(idx, &shape).unwrap();
             for (x, y) in a.iter().zip(&b) {
                 eval(&[x.clone(), y.clone()]).unwrap();
-                assert_eq!(x.to_bytes().unwrap(), y.to_bytes().unwrap(), "{what}: vs legacy");
+                assert_eq!(
+                    x.to_bytes().unwrap(),
+                    y.to_bytes().unwrap(),
+                    "{what}: vs legacy"
+                );
             }
         }
         // GPU-index (CPU stream node) path as well.
@@ -177,12 +215,18 @@ fn cache_matches_legacy_and_files_on_adversarial_sets() {
         let dev = MlxArray::from_bytes(
             &[idx.len()],
             DType::I32,
-            &idx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            &idx.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
         )
         .unwrap();
         for (c, col) in rows.gather(&dev).unwrap().iter().enumerate() {
             eval(std::slice::from_ref(col)).unwrap();
-            assert_eq!(col.to_bytes().unwrap(), fx.expect(c, idx), "gather() column {c}");
+            assert_eq!(
+                col.to_bytes().unwrap(),
+                fx.expect(c, idx),
+                "gather() column {c}"
+            );
         }
     }
 }
@@ -194,9 +238,12 @@ fn all_miss_then_all_hit_counters() {
     let mut rng = Rng(99);
     let mut idx = random_rows(&mut rng, 5000);
     idx.extend([-3, TOTAL as i32 + 1]);
-    idx.extend_from_slice(&idx[..100].to_vec());
+    idx.extend_from_within(..100);
     let uniq = unique(&idx);
-    let in_range = idx.iter().filter(|&&r| r >= 0 && (r as u64) < TOTAL).count() as u64;
+    let in_range = idx
+        .iter()
+        .filter(|&&r| r >= 0 && (r as u64) < TOTAL)
+        .count() as u64;
     fx.check(&rows, &idx, "all miss");
     let s1 = rows.stats().unwrap();
     assert_eq!(s1.misses, uniq, "a duplicate in one batch reads once");
@@ -207,7 +254,11 @@ fn all_miss_then_all_hit_counters() {
     // handful of re-reads, not a full second pass.)
     fx.check(&rows, &idx, "all hit");
     let s2 = rows.stats().unwrap();
-    assert!(s2.misses - s1.misses < uniq / 50, "hit pass re-read {} rows", s2.misses - s1.misses);
+    assert!(
+        s2.misses - s1.misses < uniq / 50,
+        "hit pass re-read {} rows",
+        s2.misses - s1.misses
+    );
     assert!(s2.hit_rate().unwrap() > 0.5);
     // Budget smaller than a batch: still correct, and reads stay bounded.
     let small = fx.open(1, 4);
@@ -252,7 +303,7 @@ fn concurrent_gathers_agree_with_the_files() {
                     for it in 0..60 {
                         // Overlapping hot rows plus fresh ones.
                         let mut idx = random_rows(&mut rng, 400);
-                        idx.extend((0..100).map(|i| ((i * 37 + it) % 500) as i32));
+                        idx.extend((0..100).map(|i| (i * 37 + it) % 500));
                         fx.check(rows, &idx, &format!("thread {t} iter {it} ({mb} MB)"));
                     }
                 });
@@ -269,11 +320,20 @@ fn stress(fx: &Fixture, rows: &HostRows, label: &str) {
         let start = ((it * 977) % (TOTAL - N as u64)) as i32;
         let want: Vec<i32> = (start..start + N as i32).collect();
         // Indices made on the GPU, like the model's: the CPU-stream node.
-        let idx = MlxArray::arange(start as f64, (start + N as i32) as f64, 1.0, DType::I32).unwrap();
+        let idx =
+            MlxArray::arange(start as f64, (start + N as i32) as f64, 1.0, DType::I32).unwrap();
         let mut cols = rows.gather(&idx).unwrap().into_iter();
-        let (_w, small, _b) = (cols.next().unwrap(), cols.next().unwrap(), cols.next().unwrap());
+        let (_w, small, _b) = (
+            cols.next().unwrap(),
+            cols.next().unwrap(),
+            cols.next().unwrap(),
+        );
         // Only the GPU reduction keeps the rows; the host drops them now.
-        let sum = small.astype(DType::F32).unwrap().sum(&[0, 1], false).unwrap();
+        let sum = small
+            .astype(DType::F32)
+            .unwrap()
+            .sum(&[0, 1], false)
+            .unwrap();
         drop((small, idx));
         async_eval(&[&sum]).unwrap();
         pending.push((want, sum));

@@ -88,7 +88,11 @@ impl Model {
         if k == 2 && (auto || path == VerifyPath::Pair) {
             return self.verify_pair(cache, ids[0], StepToken::Host(&ids[1..]));
         }
-        let min = if path == VerifyPath::Rows { 2 } else { verify_rows::MIN_ROWS };
+        let min = if path == VerifyPath::Rows {
+            2
+        } else {
+            verify_rows::MIN_ROWS
+        };
         if (min..=verify_rows::MAX_ROWS).contains(&k)
             && (auto || path == VerifyPath::Rows)
             && self.fused_rows_supported()
@@ -346,12 +350,7 @@ impl Mtp {
             // One norm per stream: on the golden prompt drafts are accepted
             // more often with the bf16 head than with one norm over all
             // streams, 0.890 against 0.858.
-            norm_hidden: RmsNorm::load(
-                &l,
-                "mtp.pre_fc_norm_hidden",
-                cfg.eps,
-                Some(cfg.hidden),
-            )?,
+            norm_hidden: RmsNorm::load(&l, "mtp.pre_fc_norm_hidden", cfg.eps, Some(cfg.hidden))?,
             fc_embedding: l.linear("mtp.fc_embedding", &cfg.quant)?,
             fc_hidden: l.linear("mtp.fc_hidden", &cfg.quant)?,
             layer,
@@ -457,7 +456,6 @@ impl Mtp {
         Ok((model.head(&last)?, streams))
     }
 }
-
 
 /// Timing-only ablation of the pair path: bit 1 MoE, 2 mixer, 4 PLE, 8 head,
 /// 16 GDN, 32 attention compute the first row only and repeat it; 64 runs MoE

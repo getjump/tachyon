@@ -334,7 +334,9 @@ mod tests {
     use super::*;
 
     fn ids(n: usize) -> Vec<u32> {
-        (0..n as u32).map(|i| i.wrapping_mul(2_654_435_761) >> 8).collect()
+        (0..n as u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) >> 8)
+            .collect()
     }
 
     fn cand<'a>(t: &'a [u32], s: &'a [usize]) -> Cand<'a> {

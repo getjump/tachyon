@@ -31,6 +31,7 @@ replace one of them and leave the rest to the reference.
 |---|---|---|
 | macOS, Apple silicon | `cargo build --release -p tachyon-cli` | `mlx` (default), `cpu`, `neon-i8`, `mock` |
 | Linux, Windows, any CPU | `cargo build --release -p tachyon-cli --no-default-features --features portable` | `cpu` (default), `neon-i8` on aarch64 CPUs with the dot-product instructions, `mock` |
+| Linux with libtorch (CUDA or ROCm), experimental | `cargo build --release -p tachyon-cli --no-default-features --features torch,portable` | `torch` (default), `cpu`, `neon-i8` on aarch64 as above, `mock` |
 | HTTP layer only | `cargo build -p tachyon-cli --no-default-features` | `mock` |
 
 The `mlx` feature links MLX (`MLX_ROOT`, see `RUN.md`). Without it no crate in
@@ -73,11 +74,16 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
   weights (1.25 GB outside the routed experts, every step, plus 8 experts in
   each of 40 layers), so in less RAM than that every step goes back to disk.
   To keep the disk busy with large requests instead of one page fault at a
-  time, two threads hint the weights of the next two layers, and of the
-  experts a step routed to right after routing, with `MADV_WILLNEED`, and the
-  expert banks and host tables are marked `MADV_RANDOM` so a fault does not
-  read the neighbouring experts or table rows (`TACHYON_PORTABLE_PREFETCH`,
-  docs/CONFIG.md).
+  time, two threads hint ranges with `MADV_WILLNEED`: first the experts a
+  step routed to, which it waits for, then the weights of the next two
+  layers. The expert banks and host tables are marked `MADV_RANDOM` so a
+  fault does not read the neighbouring experts or table rows
+  (`TACHYON_PORTABLE_PREFETCH`, docs/CONFIG.md).
+
+  With `TACHYON_PORTABLE_RESIDENT=1` the 1.25 GB every step reads is copied
+  into process memory at load and its file pages are dropped, so under a
+  cap only experts and table rows compete for the page cache. The process
+  then needs about 1.5 GB of its own, so this is for caps from 2 GB.
 
   Measured on a 4-core Zen 2 APU with 14 GB and a PCIe 3 NVMe SSD (2.2 GB/s
   sequential), the 35B checkpoint, a 32-token prompt and 16 decode steps,
@@ -85,18 +91,34 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
   pages dropped from the page cache before each cold run; same greedy tokens
   in every run:
 
-  | memory cap | decode tok/s, read-ahead off | on | disk read per token, off | on | prefill 32 tokens, off | on |
-  |---|---|---|---|---|---|---|
-  | 1 GB | 0.33 | 0.71 | 2.30 GB | 1.62 GB | 12.5 s | 9.6 s |
-  | 2 GB | 0.45 | 1.49 | 1.42 GB | 0.48 GB | 12.4 s | 8.7 s |
-  | 3 GB | 1.08 | 1.85 | 0.49 GB | 0.31 GB | 12.1 s | 8.7 s |
-  | none, cold | 2.04 | 2.41 | 0.09 GB | 0.07 GB | 11.7 s | 8.2 s |
-  | none, warm | 2.59 | 2.50 | 0 | 0 | 5.9 s | 5.8 s |
+  | memory cap | decode tok/s, read-ahead off | on | on + resident | disk read per token, off | on | on + resident | prefill 32 tokens, off | on |
+  |---|---|---|---|---|---|---|---|---|
+  | 1 GB | 0.29 | 0.88 | - | 2.32 GB | 1.52 GB | - | 13.8 s | 7.9 s |
+  | 2 GB | 0.46 | 1.61 | 1.63 | 1.28 GB | 0.52 GB | 0.45 GB | 13.6 s | 7.6 s |
+  | 2.5 GB | 0.86 | 1.86 | 1.87 | 0.64 GB | 0.41 GB | 0.34 GB | 13.9 s | 7.7 s |
+  | 3 GB | 1.08 | 1.95 | 2.06 | 0.47 GB | 0.30 GB | 0.26 GB | 13.7 s | 7.4 s |
+  | none, cold | 2.00 | 2.56 | | 0.10 GB | 0.07 GB | | 13.3 s | 7.6 s |
+  | none, warm | 2.78 | 2.73 | 2.76 | 0 | 0 | 0 | 5.8 s | 5.6 s |
 
-  With everything in the page cache read-ahead costs 3-4% of decode speed
-  (the hints still walk the cache): `TACHYON_PORTABLE_PREFETCH=0` on a
-  machine that holds the whole checkpoint. A slower disk scales the capped
-  rows by its bandwidth: in 1 GB every step reads about 1.6 GB.
+  With everything in the page cache read-ahead costs about 2% of decode
+  speed (the hints still walk the cache); resident weights take that back,
+  since only experts are then hinted. A slower disk scales the capped rows by
+  its bandwidth: in 1 GB every step reads about 1.5 GB.
+
+  Reading the next layer's experts ahead from a router prediction does not
+  pay off here: the next layer's router on this layer's MoE input names 58%
+  of the experts it then picks, and its own MLP input mixed before the
+  mixer names 74%, but the wrong picks cost as much disk time and cache as
+  the right ones save. Replayed on a routing trace, a decayed use count (LFU)
+  keeps no more hits than recency (LRU) at any per-layer cache size, and the
+  page cache already evicts roughly by recency.
+
+  Holding the routed experts in process memory instead does not beat the
+  page cache either. A per-layer cache that reads each missing expert with
+  direct I/O and runs it as it arrives, while the cached ones run, reads the
+  same bytes per token and decodes 3-10% slower in 2-3 GB, within noise of
+  it in 1 GB, and 15% slower with RAM to spare, since direct reads skip pages
+  that are already cached.
 - **Experts in one batch**: a step submits the gate and up projections of
   every selected expert as one parallel batch, then their down projections,
   so the 8 experts of a token share two thread-pool rounds instead of 24.
@@ -124,6 +146,61 @@ run the reference.
 
 Not supported: probes, steering, ablation, device sampling, speculative
 decoding. Those stay with `mlx`.
+
+## The torch backend
+
+`rust/tachyon-torch`. The forward pass is C++ ATen over libtorch, on CUDA or
+CPU, reading the same 4-bit affine checkpoint. A ROCm libtorch is detected at
+build time (`torch_hip`, device string `cuda`) and runs the same code on an
+MI300X-class GPU (gfx942). Quantized linears run on
+torch's int4 pack (`_weight_int4pack_mm`, compute capability 8.0 or newer on
+NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
+
+- Build with `--features torch`; libtorch comes from `TORCH_ROOT` or the
+  Python in `TACHYON_TORCH_PYTHON` (`RUN.md`). Without it the crate builds a
+  stub and the backend is absent from `probe`.
+- `TACHYON_TORCH_DEVICE` picks `cpu`, `cuda[:N]` or `mps`.
+- One sequence at a time; every prefill starts over. Not supported: prefix
+  snapshots, device sampling, probes, steering, ablation, QSA sparse
+  attention. Speculative decoding exists for greedy decode only (below).
+- On ROCm the graph path is compiled in only when the build sees
+  `TACHYON_TORCH_HIP_GRAPH=1` (it needs the HIP headers: `ROCM_PATH`, else
+  `/opt/rocm`); `TACHYON_TORCH_GRAPH=1` then works as on CUDA. If the loader
+  cannot find `libamdhip64.so.N`, link that soname to the `libamdhip64.so`
+  next to libtorch. Kernel launches cost more on AMD than on NVIDIA, so the
+  graph matters more there.
+- `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
+  instead of seven small ones: far fewer launches per token, rounding-level
+  differences from the default (opt-in, like the graph).
+- On CUDA, `TACHYON_TORCH_GRAPH=1` captures a single-token decode step in a
+  CUDA graph (the build needs the CUDA toolkit: `CUDA_HOME`, else
+  `/usr/local/cuda`; without it the switch fails with a message). The step keeps no shape or host value that changes per token:
+  the position and token live in device buffers, the KV cache is preallocated
+  and attended whole under an additive mask (batched matmul over the grouped
+  heads, softmax in f32, so decode speed does not fall with the context), the
+  chosen experts are gathered on the device, and the n-gram rows are looked up on the host before each replay. The
+  graph is captured again when the KV cache grows. Its attention differs
+  from the eager SDPA call, so greedy tokens are not bit-identical to the
+  default decode (the same size of difference as switching the SDPA backend;
+  teacher-forced loss on real text matches), which is why it is opt-in. Eager decode issues one
+  launch per ATen op (about 2.5k per token) and reads the expert ids back once
+  per layer. Prefill sorts the token-expert pairs on the device and reads only
+  the per-expert counts back.
+- `TACHYON_TORCH_MTP=<dir>` loads the converted multi-token-prediction head
+  (`model.safetensors` and `MTP.json`) and `TACHYON_TORCH_SPEC=<n>` (1 to 6)
+  makes greedy decode (`decode_token`; sampled decode is unchanged) run
+  verify passes: the head drafts `n` tokens, one pass takes the pending token
+  and the drafts through the model, keeps the longest prefix the model agrees
+  with plus its own next token, and rewinds the recurrent state to that point.
+  The pass is device ops only (on CUDA with `TACHYON_TORCH_GRAPH=1` it replays
+  as one captured graph per `n`), so a round costs one host sync; without the
+  graph the rows run eagerly and the speed-up is small. Two or three drafts per
+  pass is the useful range: the head's acceptance falls quickly with the
+  position and every extra row adds to the pass. A pass over
+  several rows runs different kernels from the one-row step, so greedy tokens
+  are the model's own choices up to the same rounding noise as the graph
+  decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. Fewer than
+  eight rows per pass (`n` at most 6) keep the deltanet on its recurrence.
 
 ## Adding an accelerator
 

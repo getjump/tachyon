@@ -19,8 +19,12 @@ use tachyon_serve::{
     Introspect, Message, Role, Thinking,
 };
 
+// The special tokens in vocabulary order; the tests name only the think tags.
+#[allow(dead_code)]
 const EOT: u32 = 256;
+#[allow(dead_code)]
 const IM_START: u32 = 257;
+#[allow(dead_code)]
 const IM_END: u32 = 258;
 const THINK_OPEN: u32 = 259;
 const THINK_CLOSE: u32 = 260;
@@ -87,11 +91,13 @@ fn tokenizer() -> Tokenizer {
     let dir = std::env::temp_dir().join(format!("tachyon-graph-engine-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path: PathBuf = dir.join(format!("tokenizer-{}.json", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let path: PathBuf = dir.join(format!(
+        "tokenizer-{}.json",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&path, doc.to_string()).unwrap();
     Tokenizer::from_file(&path).expect("synthetic tokenizer")
 }
-
 
 const THINK_OPEN_TAG: &str = "\x3cthink\x3e";
 
@@ -171,9 +177,17 @@ fn reference(
     thinking_on: bool,
     max_tokens: usize,
 ) -> Out {
-    let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.token_id(t)).collect();
+    let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+        .iter()
+        .filter_map(|t| tok.token_id(t))
+        .collect();
     let end = tok.token_id("<|im_end|>").unwrap();
-    let stop_hold = stop.iter().map(|s| s.len()).max().unwrap_or(0).saturating_sub(1);
+    let stop_hold = stop
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let mut out = Vec::new();
     let mut generated = Vec::new();
     let mut emitted = 0usize;
@@ -256,7 +270,11 @@ impl Rig {
             messages: vec![Message::new(Role::User, "hi")],
             max_tokens,
             stop: stop.iter().map(|s| s.to_string()).collect(),
-            thinking: if thinking_on { None } else { Some(Thinking::disabled()) },
+            thinking: if thinking_on {
+                None
+            } else {
+                Some(Thinking::disabled())
+            },
             cancel: CancelToken::new(),
             ..GenerateRequest::default()
         };
@@ -276,11 +294,22 @@ impl Rig {
     }
 }
 
-fn check(rig: &mut Rig, tok: &Tokenizer, script: &[u32], stop: &[&str], thinking: bool, max: usize, what: &str) {
+fn check(
+    rig: &mut Rig,
+    tok: &Tokenizer,
+    script: &[u32],
+    stop: &[&str],
+    thinking: bool,
+    max: usize,
+    what: &str,
+) {
     let stops: Vec<String> = stop.iter().map(|s| s.to_string()).collect();
     let want = reference(tok, script, &stops, thinking, max);
     let got = rig.run(script, stop, thinking, max);
-    assert_eq!(got, want, "{what}: stop={stop:?} thinking={thinking} max={max}");
+    assert_eq!(
+        got, want,
+        "{what}: stop={stop:?} thinking={thinking} max={max}"
+    );
 }
 
 fn bytes(text: &str) -> Vec<u32> {
@@ -289,8 +318,16 @@ fn bytes(text: &str) -> Vec<u32> {
 
 fn mixed(n_bytes: usize) -> String {
     let parts = [
-        "plain ascii words ", "эмодзи 🙂🚀 and 日本語のテキスト ", "e\u{301} combining ", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family ",
-        "中文测试。", "END? ", "line\nbreak\n", "<|im_ ", "tab\there ", "𝔘𝔫𝔦𝔠𝔬𝔡𝔢 ",
+        "plain ascii words ",
+        "эмодзи 🙂🚀 and 日本語のテキスト ",
+        "e\u{301} combining ",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family ",
+        "中文测试。",
+        "END? ",
+        "line\nbreak\n",
+        "<|im_ ",
+        "tab\there ",
+        "𝔘𝔫𝔦𝔠𝔬𝔡𝔢 ",
     ];
     let mut s = String::new();
     let mut i = 0;
@@ -304,7 +341,10 @@ fn mixed(n_bytes: usize) -> String {
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 33
     }
 }
@@ -315,15 +355,47 @@ fn synthetic_long_sequences_match_reference() {
     let tok = tokenizer();
     let long = bytes(&mixed(20_000));
     for thinking in [false, true] {
-        check(&mut rig, &tok, &long, &[], thinking, 100_000, "long, no stops");
-        check(&mut rig, &tok, &long, &["END", "。", "🚀 and"], thinking, 100_000, "long, stops");
-        check(&mut rig, &tok, &long, &["never-present-stop-string-of-some-length"], thinking, 100_000, "long, absent stop");
+        check(
+            &mut rig,
+            &tok,
+            &long,
+            &[],
+            thinking,
+            100_000,
+            "long, no stops",
+        );
+        check(
+            &mut rig,
+            &tok,
+            &long,
+            &["END", "。", "🚀 and"],
+            thinking,
+            100_000,
+            "long, stops",
+        );
+        check(
+            &mut rig,
+            &tok,
+            &long,
+            &["never-present-stop-string-of-some-length"],
+            thinking,
+            100_000,
+            "long, absent stop",
+        );
     }
     // Length cut at every phase of multi-byte characters.
     let s = bytes("a🙂日本語🚀z");
     for max in 1..=s.len() + 2 {
         check(&mut rig, &tok, &s, &[], false, max, "length cut");
-        check(&mut rig, &tok, &s, &["本語"], false, max, "length cut + stop");
+        check(
+            &mut rig,
+            &tok,
+            &s,
+            &["本語"],
+            false,
+            max,
+            "length cut + stop",
+        );
     }
 }
 
@@ -334,14 +406,46 @@ fn stop_at_first_token_and_straddling_stops() {
     let t = bytes("abcdef");
     check(&mut rig, &tok, &t, &["a"], false, 50, "stop at first token");
     check(&mut rig, &tok, &t, &["ab"], false, 50, "stop at first two");
-    check(&mut rig, &tok, &t, &["cd", "bcde"], false, 50, "overlapping stops");
+    check(
+        &mut rig,
+        &tok,
+        &t,
+        &["cd", "bcde"],
+        false,
+        50,
+        "overlapping stops",
+    );
     check(&mut rig, &tok, &t, &["f"], false, 50, "stop at last token");
     check(&mut rig, &tok, &t, &["abcdef"], false, 50, "whole text");
-    check(&mut rig, &tok, &t, &["abcdefg"], false, 50, "longer than text");
+    check(
+        &mut rig,
+        &tok,
+        &t,
+        &["abcdefg"],
+        false,
+        50,
+        "longer than text",
+    );
     let u = bytes("x🙂y日z");
     check(&mut rig, &tok, &u, &["🙂y"], false, 50, "stop across emoji");
-    check(&mut rig, &tok, &u, &["\u{65E5}"], false, 50, "stop is a split CJK char");
-    check(&mut rig, &tok, &u, &["\u{FFFD}"], false, 50, "stop is U+FFFD");
+    check(
+        &mut rig,
+        &tok,
+        &u,
+        &["\u{65E5}"],
+        false,
+        50,
+        "stop is a split CJK char",
+    );
+    check(
+        &mut rig,
+        &tok,
+        &u,
+        &["\u{FFFD}"],
+        false,
+        50,
+        "stop is U+FFFD",
+    );
 }
 
 #[test]
@@ -355,13 +459,32 @@ fn invalid_and_truncated_utf8_match_reference() {
         vec![0xE2, 0x82, 0xAC, 0xE2, 0x82, 0xE2, 0x82, 0xAC],
         vec![0xC0, 0x80, 0xC1, 0xBF, 0xF5, 0x80, 0x80, 0x80, b'z' as u32],
         vec![0xED, 0xA0, 0x80, b'q' as u32],
-        vec![0xEF, 0xBF, 0xBD, 0xEF, 0xBF, 0xBD, 0xEF, 0xBF, 0xBD, b'k' as u32],
+        vec![
+            0xEF,
+            0xBF,
+            0xBD,
+            0xEF,
+            0xBF,
+            0xBD,
+            0xEF,
+            0xBF,
+            0xBD,
+            b'k' as u32,
+        ],
         vec![0xF0, 0x9F, 0x98, THINK_OPEN, 0x80, THINK_CLOSE],
     ];
     for (i, c) in cases.iter().enumerate() {
         for max in 1..=c.len() + 1 {
             for stop in [&[][..], &["a"][..], &["\u{FFFD}b"][..], &["ab", "z"][..]] {
-                check(&mut rig, &tok, c, stop, false, max, &format!("invalid case {i}"));
+                check(
+                    &mut rig,
+                    &tok,
+                    c,
+                    stop,
+                    false,
+                    max,
+                    &format!("invalid case {i}"),
+                );
             }
         }
     }
@@ -371,7 +494,14 @@ fn invalid_and_truncated_utf8_match_reference() {
 fn end_marker_spelled_out_in_bytes() {
     let mut rig = Rig::new(tokenizer(), 263);
     let tok = tokenizer();
-    for text in ["ab<|im_end|>cd", "<|im_end|>", "<<|im_end|>", "日<|im_end|>本", "x<|im_en", "<|im_end|<|im_end|>"] {
+    for text in [
+        "ab<|im_end|>cd",
+        "<|im_end|>",
+        "<<|im_end|>",
+        "日<|im_end|>本",
+        "x<|im_en",
+        "<|im_end|<|im_end|>",
+    ] {
         for stop in [&[][..], &["m_e"][..], &["|>c"][..]] {
             check(&mut rig, &tok, &bytes(text), stop, false, 100, text);
             check(&mut rig, &tok, &bytes(text), stop, true, 100, text);
@@ -385,25 +515,57 @@ fn randomized_sequences_match_reference() {
     let tok = tokenizer();
     let mut rng = Lcg(0x5eed);
     let pieces: [&[u8]; 14] = [
-        b"a", b"b", b" ", "é".as_bytes(), "日".as_bytes(), "🙂".as_bytes(), b"\xE2\x82", b"\xF0\x9F", b"\x80", b"\xFF",
-        b"END", b"<|im_end|>", b"<|im_", b"\n",
+        b"a",
+        b"b",
+        b" ",
+        "é".as_bytes(),
+        "日".as_bytes(),
+        "🙂".as_bytes(),
+        b"\xE2\x82",
+        b"\xF0\x9F",
+        b"\x80",
+        b"\xFF",
+        b"END",
+        b"<|im_end|>",
+        b"<|im_",
+        b"\n",
     ];
-    let stops: [&[&str]; 8] = [&[], &["END"], &["a", "bb"], &["🙂"], &["\u{FFFD}"], &["日a"], &["b END"], &["\n\n", "<|im_"]];
+    let stops: [&[&str]; 8] = [
+        &[],
+        &["END"],
+        &["a", "bb"],
+        &["🙂"],
+        &["\u{FFFD}"],
+        &["日a"],
+        &["b END"],
+        &["\n\n", "<|im_"],
+    ];
     for case in 0..600 {
         let mut s: Vec<u32> = Vec::new();
         let n = 1 + (rng.next() % 40) as usize;
         for _ in 0..n {
-            s.extend(pieces[(rng.next() % 14) as usize].iter().map(|&b| u32::from(b)));
+            s.extend(
+                pieces[(rng.next() % 14) as usize]
+                    .iter()
+                    .map(|&b| u32::from(b)),
+            );
         }
         let max = 1 + (rng.next() % (s.len() as u64 + 3)) as usize;
         let stop = stops[(rng.next() % 8) as usize];
-        check(&mut rig, &tok, &s, stop, case % 3 == 0, max, &format!("random case {case}"));
+        check(
+            &mut rig,
+            &tok,
+            &s,
+            stop,
+            case % 3 == 0,
+            max,
+            &format!("random case {case}"),
+        );
     }
 }
 
 fn real_tokenizer() -> Option<Tokenizer> {
-    let path = tachyon_model::default_checkpoint_dir()
-        .join("tokenizer.json");
+    let path = tachyon_model::default_checkpoint_dir().join("tokenizer.json");
     Tokenizer::from_file(path).ok()
 }
 
@@ -420,11 +582,35 @@ fn real_tokenizer_sequences_match_reference() {
     let mut rig = Rig::new(real_tokenizer().unwrap(), vocab);
     let n = ids.len();
     for thinking in [false, true] {
-        check(&mut rig, &tok, &ids, &[], thinking, 100_000, "real, no stops");
-        check(&mut rig, &tok, &ids, &["END", "。", "🚀 and"], thinking, 100_000, "real, stops");
+        check(
+            &mut rig,
+            &tok,
+            &ids,
+            &[],
+            thinking,
+            100_000,
+            "real, no stops",
+        );
+        check(
+            &mut rig,
+            &tok,
+            &ids,
+            &["END", "。", "🚀 and"],
+            thinking,
+            100_000,
+            "real, stops",
+        );
     }
     for max in [1, 2, 3, 7, 50, 333, n / 2] {
-        check(&mut rig, &tok, &ids, &["不存在"], false, max, "real, length cut");
+        check(
+            &mut rig,
+            &tok,
+            &ids,
+            &["不存在"],
+            false,
+            max,
+            "real, length cut",
+        );
     }
     // Emoji and CJK re-tokenized as raw bytes: tokens that split characters.
     let split: Vec<u32> = ["🙂🚀日本語", "e\u{301}🇷🇸👨\u{200D}👩"]
@@ -434,7 +620,15 @@ fn real_tokenizer_sequences_match_reference() {
     assert!(!split.is_empty());
     for max in 1..=split.len() + 1 {
         check(&mut rig, &tok, &split, &[], false, max, "real, byte tokens");
-        check(&mut rig, &tok, &split, &["本"], false, max, "real, byte tokens + stop");
+        check(
+            &mut rig,
+            &tok,
+            &split,
+            &["本"],
+            false,
+            max,
+            "real, byte tokens + stop",
+        );
     }
 }
 
@@ -456,8 +650,18 @@ fn bench_30k_token_decode_loop() {
         let t0 = std::time::Instant::now();
         let (deltas, finish) = rig.run(&ids, stop, true, 100_000);
         let dt = t0.elapsed();
-        let want = reference(&tok, &ids, &stop.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true, 100_000);
+        let want = reference(
+            &tok,
+            &ids,
+            &stop.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            true,
+            100_000,
+        );
         assert_eq!((deltas, finish), want);
-        eprintln!("BENCH 30k tokens stops={}: engine {:.1} ms", stop.len(), dt.as_secs_f64() * 1e3);
+        eprintln!(
+            "BENCH 30k tokens stops={}: engine {:.1} ms",
+            stop.len(),
+            dt.as_secs_f64() * 1e3
+        );
     }
 }

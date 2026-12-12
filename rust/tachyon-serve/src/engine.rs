@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -33,8 +33,8 @@ use tachyon_model::tokenizer::Tokenizer;
 
 use crate::backend::{
     Backend, BackendError, BoxStream, ControlFuture, ControlRequest, Delta, FinishReason,
-    GenerateRequest, Health, Message, ReasoningEffort, Role, Thinking, TokenLogprob, TopLogprob,
-    Usage,
+    GenerateRequest, Health, Message, Metrics, ReasoningEffort, Role, Thinking, TokenLogprob,
+    TopLogprob, Usage,
 };
 use crate::constraint::{JsonConstraint, ResponseFormat};
 use crate::introspect::Introspect;
@@ -139,6 +139,9 @@ pub trait Engine: 'static {
     }
 }
 
+// One message per request, moved through a channel once: boxing the request
+// would add an allocation without saving anything.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Generate {
         request: EngineRequest,
@@ -150,16 +153,54 @@ enum Command {
     },
 }
 
+/// Generation requests allowed to wait behind the running one before new ones
+/// are refused with `429` (`EngineBackend::with_queue_limit`).
+pub const DEFAULT_QUEUE_LIMIT: usize = 64;
+
 /// [`Backend`] that owns a dedicated inference thread.
 ///
 /// Requests queue while the engine loads; `/ready` reports `model_unloaded`
-/// until the loader returns. A load failure marks the backend dead and every
-/// queued or later request receives that error.
+/// until the loader returns. A load failure, or a panic while serving, marks
+/// the backend dead: `/ready` reports `engine_dead` and every queued or later
+/// request receives an error. At most `queue_limit` generations wait; past
+/// that `stream` returns [`BackendError::Overloaded`].
 pub struct EngineBackend {
     models: Vec<String>,
     status: Arc<AtomicU8>,
     commands: mpsc::UnboundedSender<Command>,
     next_request: AtomicU64,
+    /// Generations sent to the engine thread and not yet started.
+    pending: Arc<AtomicUsize>,
+    queue_limit: usize,
+}
+
+/// Text of a panic payload, for the log and the error sent to the client.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
+}
+
+/// Answer every queued and later command with `err` until the backend is
+/// dropped. Runs on the engine thread once it can no longer serve.
+fn refuse_all(
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    pending: &AtomicUsize,
+    err: &BackendError,
+) {
+    while let Some(command) = rx.blocking_recv() {
+        match command {
+            Command::Generate { out, .. } => {
+                pending.fetch_sub(1, Ordering::SeqCst);
+                let _ = out.blocking_send(Err(err.clone()));
+            }
+            Command::Control { out, .. } => {
+                let _ = out.send(Err(err.clone()));
+            }
+        }
+    }
 }
 
 impl EngineBackend {
@@ -173,34 +214,48 @@ impl EngineBackend {
         let (commands, mut rx) = mpsc::unbounded_channel::<Command>();
         let status = Arc::new(AtomicU8::new(STATUS_LOADING));
         let thread_status = Arc::clone(&status);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let thread_pending = Arc::clone(&pending);
 
         let spawned = std::thread::Builder::new()
             .name("tachyon-engine".to_string())
             .spawn(move || {
-                let mut engine = match make_engine() {
+                let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make_engine))
+                    .unwrap_or_else(|payload| {
+                        Err(BackendError::Unavailable(format!(
+                            "engine_dead: model load panicked: {}",
+                            panic_message(payload.as_ref())
+                        )))
+                    });
+                let mut engine = match loaded {
                     Ok(engine) => {
                         thread_status.store(STATUS_READY, Ordering::SeqCst);
                         engine
                     }
                     Err(err) => {
                         thread_status.store(STATUS_DEAD, Ordering::SeqCst);
-                        while let Some(command) = rx.blocking_recv() {
-                            match command {
-                                Command::Generate { out, .. } => {
-                                    let _ = out.blocking_send(Err(err.clone()));
-                                }
-                                Command::Control { out, .. } => {
-                                    let _ = out.send(Err(err.clone()));
-                                }
-                            }
-                        }
+                        refuse_all(&mut rx, &thread_pending, &err);
                         return;
                     }
                 };
 
+                // A panic leaves the graph and its caches in an unknown state,
+                // so the engine is not reused: the request that hit it gets an
+                // error, the backend turns dead and refuses the rest.
+                let dead = |what: &str, payload: Box<dyn std::any::Any + Send>| {
+                    let message = panic_message(payload.as_ref());
+                    eprintln!("tachyon-engine: {what} panicked, engine is dead: {message}");
+                    thread_status.store(STATUS_DEAD, Ordering::SeqCst);
+                    BackendError::Unavailable(format!("engine_dead: {what} panicked: {message}"))
+                };
                 while let Some(command) = rx.blocking_recv() {
                     match command {
                         Command::Generate { request, out } => {
+                            thread_pending.fetch_sub(1, Ordering::SeqCst);
+                            // The client left while the request waited.
+                            if request.cancel.is_cancelled() || out.is_closed() {
+                                continue;
+                            }
                             let cancel = request.cancel.clone();
                             let mut emit = |delta: Delta| -> bool {
                                 if cancel.is_cancelled() {
@@ -208,12 +263,41 @@ impl EngineBackend {
                                 }
                                 out.blocking_send(Ok(delta)).is_ok()
                             };
-                            if let Err(err) = engine.run(request, &mut emit) {
-                                let _ = out.blocking_send(Err(err));
+                            let ran =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    engine.run(request, &mut emit)
+                                }));
+                            match ran {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    let _ = out.blocking_send(Err(err));
+                                }
+                                Err(payload) => {
+                                    let err = dead("generation", payload);
+                                    let _ = out.blocking_send(Err(err.clone()));
+                                    drop(engine);
+                                    refuse_all(&mut rx, &thread_pending, &err);
+                                    return;
+                                }
                             }
                         }
                         Command::Control { request, out } => {
-                            let _ = out.send(engine.control(request));
+                            let ran =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    engine.control(request)
+                                }));
+                            match ran {
+                                Ok(result) => {
+                                    let _ = out.send(result);
+                                }
+                                Err(payload) => {
+                                    let err = dead("control operation", payload);
+                                    let _ = out.send(Err(err.clone()));
+                                    drop(engine);
+                                    refuse_all(&mut rx, &thread_pending, &err);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -228,7 +312,16 @@ impl EngineBackend {
             status,
             commands,
             next_request: AtomicU64::new(1),
+            pending,
+            queue_limit: DEFAULT_QUEUE_LIMIT,
         }
+    }
+
+    /// Generations allowed to wait behind the running one; more are refused
+    /// with [`BackendError::Overloaded`] (`429`). At least 1.
+    pub fn with_queue_limit(mut self, limit: usize) -> Self {
+        self.queue_limit = limit.max(1);
+        self
     }
 
     /// Spawn a Qwen4 engine on the MLX graph. Nothing loads until the worker
@@ -324,17 +417,39 @@ impl Backend for EngineBackend {
         }
     }
 
+    fn metrics(&self) -> Metrics {
+        Metrics {
+            queue_depth: self.pending.load(Ordering::SeqCst) as u64,
+            ..Metrics::default()
+        }
+    }
+
     fn stream(&self, mut req: GenerateRequest) -> Result<BoxStream, BackendError> {
         if self.status.load(Ordering::SeqCst) == STATUS_DEAD {
-            return Err(BackendError::Internal("engine_dead".to_string()));
+            return Err(BackendError::Unavailable("engine_dead".to_string()));
+        }
+        let queued = self.pending.fetch_add(1, Ordering::SeqCst);
+        if queued >= self.queue_limit {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(BackendError::Overloaded(format!(
+                "{queued} requests are already waiting (queue limit {}); retry later",
+                self.queue_limit
+            )));
         }
         if req.request_id.is_empty() {
             req.request_id = format!("r{}", self.next_request.fetch_add(1, Ordering::Relaxed));
         }
         let (out, rx) = mpsc::channel(STREAM_CAPACITY);
-        self.commands
+        if self
+            .commands
             .send(Command::Generate { request: req, out })
-            .map_err(|_| BackendError::Unavailable("engine worker stopped".to_string()))?;
+            .is_err()
+        {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(BackendError::Unavailable(
+                "engine worker stopped".to_string(),
+            ));
+        }
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
@@ -464,7 +579,8 @@ impl GraphEngine<ModelGraph> {
         let mut graph = ModelGraph::load_with_ablation(model_dir, ablation).map_err(map_core)?;
         crate::introspect::remember_fused_default(&graph);
         // A loaded sidecar is on unless the caller asked for a clean default.
-        let default = ablation_default.unwrap_or(graph.ablation_enabled()) && graph.ablation_available();
+        let default =
+            ablation_default.unwrap_or(graph.ablation_enabled()) && graph.ablation_available();
         graph.set_ablation_enabled(default).map_err(map_core)?;
         Self::new(graph, tokenizer)
             .with_ablation_default(default)
@@ -653,7 +769,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
     }
 
     fn token_logprob(&self, sampled: &Sampled) -> TokenLogprob {
-        let entry = |id: u32| self.vocab.bytes.get(id as usize).cloned().unwrap_or_default();
+        let entry = |id: u32| {
+            self.vocab
+                .bytes
+                .get(id as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
         TokenLogprob {
             token: self.vocab.text(sampled.token),
             bytes: entry(sampled.token),
@@ -766,9 +888,8 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             && req.thinking.is_none_or(|t| t.enabled);
         let budget = req.thinking.and_then(|t| t.budget_tokens);
         let top_logprobs = req.logprobs.map(|k| k as usize);
-        let plain = top_logprobs.is_none()
-            && constraint.is_none()
-            && !self.graph.interventions_active();
+        let plain =
+            top_logprobs.is_none() && constraint.is_none() && !self.graph.interventions_active();
         let greedy_fast = plain && cfg.is_plain_greedy();
         let sampled_fast = plain
             && self.device_sampling
@@ -893,7 +1014,8 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         let ttft = started.elapsed();
         let cached = self.graph.cached_tokens();
 
-        let mut generated = Vec::<u32>::with_capacity(req.max_tokens);
+        // `max_tokens` comes from the client: reserve a bounded amount up front.
+        let mut generated = Vec::<u32>::with_capacity(req.max_tokens.min(4096));
         let mut text = String::new();
         let mut detok = IncrementalDecode::default();
         let mut emitted = 0usize;
@@ -950,7 +1072,11 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             let settled = detok.push(&mut text, &generated, |ids| self.tokenizer.decode(ids));
 
             let mut end_of_turn = false;
-            if let Some(pos) = find_from(&text, settled.saturating_sub(IM_END_MARK.len() - 1), IM_END_MARK) {
+            if let Some(pos) = find_from(
+                &text,
+                settled.saturating_sub(IM_END_MARK.len() - 1),
+                IM_END_MARK,
+            ) {
                 text.truncate(pos);
                 end_of_turn = true;
             }
@@ -967,7 +1093,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             }
             if let Some(pos) = earliest_stop(&text, emitted, stop) {
                 if pos > emitted
-                    && !emit_text(&mut emit_t, &mut first_chunk, thinking_on, &text[emitted..pos])
+                    && !emit_text(
+                        &mut emit_t,
+                        &mut first_chunk,
+                        thinking_on,
+                        &text[emitted..pos],
+                    )
                 {
                     cancelled = true;
                     break;
@@ -979,7 +1110,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             }
             let safe = safe_prefix(&text, emitted, stop_hold, self.byte_fallback);
             if safe > emitted {
-                if !emit_text(&mut emit_t, &mut first_chunk, thinking_on, &text[emitted..safe]) {
+                if !emit_text(
+                    &mut emit_t,
+                    &mut first_chunk,
+                    thinking_on,
+                    &text[emitted..safe],
+                ) {
                     cancelled = true;
                     break;
                 }
@@ -994,7 +1130,9 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 let presence = request_penalties.0.max(e.presence_penalty);
                 let frequency = request_penalties.1.max(e.frequency_penalty);
                 let applied = if sampled_fast {
-                    self.graph.set_sampling_penalties(presence, frequency).is_ok()
+                    self.graph
+                        .set_sampling_penalties(presence, frequency)
+                        .is_ok()
                 } else if !fast && sampler.config().temperature > 0.0 {
                     sampler.set_penalties(presence, frequency);
                     true
@@ -1130,8 +1268,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             return Ok(());
         }
 
-        if emitted < text.len()
-            && !emit_text(emit, &mut first_chunk, thinking_on, &text[emitted..])
+        if emitted < text.len() && !emit_text(emit, &mut first_chunk, thinking_on, &text[emitted..])
         {
             return Ok(());
         }
@@ -1254,6 +1391,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 Ok(json!({"count": ids.len(), "tokens": shown, "truncated": ids.len() > 512}))
             }
             "probe" => self.probe(args),
+            "profile" => self.graph.profile(args),
             "get_sampling_defaults" => Ok(sampler_json(&self.defaults)),
             "set_sampling_defaults" => {
                 let mut cfg = self.defaults.clone();
@@ -1279,7 +1417,10 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 if name == "ablation" {
                     let on = value.as_bool().ok_or("ablation takes a boolean")?;
                     if !self.graph.ablation_available() {
-                        return Err("no abliteration sidecar loaded (start serve with --ablation FILE)".into());
+                        return Err(
+                            "no abliteration sidecar loaded (start serve with --ablation FILE)"
+                                .into(),
+                        );
                     }
                     self.graph.set_ablation(on)?;
                     self.ablation_default = on;
@@ -1318,13 +1459,20 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             }
         } else if let Some(ids) = args.get("token_ids").and_then(Value::as_array) {
             ids.iter()
-                .map(|v| v.as_u64().map(|v| v as u32).ok_or("token_ids must be integers"))
+                .map(|v| {
+                    v.as_u64()
+                        .map(|v| v as u32)
+                        .ok_or("token_ids must be integers")
+                })
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             return Err("probe needs 'prompt' or 'token_ids'".into());
         };
         if let Some(bad) = ids.iter().find(|&&id| id as usize >= self.vocab.len()) {
-            return Err(format!("token id {bad} is outside the vocabulary ({})", self.vocab.len()));
+            return Err(format!(
+                "token id {bad} is outside the vocabulary ({})",
+                self.vocab.len()
+            ));
         }
         if ids.is_empty() || ids.len() > MAX_PROBE_TOKENS {
             return Err(format!(
@@ -1335,14 +1483,27 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         let points: Vec<String> = args
             .get("points")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
-        let layers: Option<Vec<usize>> = args
-            .get("layers")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_u64().map(|v| v as usize)).collect());
-        let values = args.get("values").and_then(Value::as_u64).unwrap_or(0).min(64) as usize;
-        let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(10).min(50) as usize;
+        let layers: Option<Vec<usize>> = args.get("layers").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().map(|v| v as usize))
+                .collect()
+        });
+        let values = args
+            .get("values")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(64) as usize;
+        let top_k = args
+            .get("top_k")
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .min(50) as usize;
         let spec = CaptureSpec {
             points,
             layers,
@@ -1401,7 +1562,11 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         let mut logits = out.last_logits;
         let raw = logits.clone();
         let lse = {
-            let max = raw.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+            let max = raw
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f32::NEG_INFINITY, f32::max);
             max + raw
                 .iter()
                 .filter(|v| v.is_finite())
@@ -1496,7 +1661,9 @@ fn sampler_json(cfg: &SamplerConfig) -> Value {
 
 /// Update defaults from JSON; unknown keys are rejected so typos surface.
 pub(crate) fn apply_sampling(cfg: &mut SamplerConfig, args: &Value) -> Result<(), String> {
-    let map = args.as_object().ok_or("sampling defaults must be an object")?;
+    let map = args
+        .as_object()
+        .ok_or("sampling defaults must be an object")?;
     for (key, value) in map {
         let num = || value.as_f64().ok_or(format!("{key} must be a number"));
         match key.as_str() {
@@ -1555,7 +1722,10 @@ fn parse_edit(args: &Value) -> Result<Edit, String> {
     if !matches!(point.as_str(), "resid_post" | "resid_mid") {
         return Err("interventions apply at 'resid_post' or 'resid_mid'".into());
     }
-    let layer = args.get("layer").and_then(Value::as_u64).map(|v| v as usize);
+    let layer = args
+        .get("layer")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
     let kind = match args.get("kind").and_then(Value::as_str).unwrap_or("add") {
         "add" | "steer" => EditKind::Add {
             vector: crate::vectors::load_vector(args, "vector")?,
@@ -1801,7 +1971,11 @@ mod tests {
     #[test]
     fn sampling_defaults_apply_and_reject_typos() {
         let mut cfg = SamplerConfig::default();
-        apply_sampling(&mut cfg, &json!({"temperature": 0.7, "top_k": 20, "seed": 3})).unwrap();
+        apply_sampling(
+            &mut cfg,
+            &json!({"temperature": 0.7, "top_k": 20, "seed": 3}),
+        )
+        .unwrap();
         assert_eq!((cfg.temperature, cfg.top_k, cfg.seed), (0.7, 20, Some(3)));
         assert!(apply_sampling(&mut cfg, &json!({"temprature": 1})).is_err());
     }
@@ -1814,19 +1988,30 @@ mod tests {
         let engine = engine
             .with_sampling_defaults(&json!({"temperature": 1.0, "top_p": 0.95, "top_k": 20}))
             .unwrap()
-            .with_sampling_defaults_off(&json!({"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}))
+            .with_sampling_defaults_off(
+                &json!({"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}),
+            )
             .unwrap();
         let on = engine.defaults_for(None);
-        assert_eq!((on.temperature, on.top_p, on.top_k, on.presence_penalty), (1.0, 0.95, 20, 0.0));
+        assert_eq!(
+            (on.temperature, on.top_p, on.top_k, on.presence_penalty),
+            (1.0, 0.95, 20, 0.0)
+        );
         let effort = engine.defaults_for(Some(Thinking::with_effort(ReasoningEffort::High)));
         assert_eq!(effort.temperature, 1.0);
         let off = engine.defaults_for(Some(Thinking::disabled()));
-        assert_eq!((off.temperature, off.top_p, off.top_k, off.presence_penalty), (0.7, 0.8, 20, 1.5));
+        assert_eq!(
+            (off.temperature, off.top_p, off.top_k, off.presence_penalty),
+            (0.7, 0.8, 20, 1.5)
+        );
         let plain = spy_engine(Spy::default())
             .unwrap()
             .with_sampling_defaults(&json!({"temperature": 1.0}))
             .unwrap();
-        assert_eq!(plain.defaults_for(Some(Thinking::disabled())).temperature, 1.0);
+        assert_eq!(
+            plain.defaults_for(Some(Thinking::disabled())).temperature,
+            1.0
+        );
     }
 
     /// Scripted graph: records which prefill entry point the engine took and
@@ -1900,8 +2085,7 @@ mod tests {
     }
 
     fn spy_engine(spy: Spy) -> Option<Qwen4Spy> {
-        let path = tachyon_model::default_checkpoint_dir()
-            .join("tokenizer.json");
+        let path = tachyon_model::default_checkpoint_dir().join("tokenizer.json");
         let tokenizer = Tokenizer::from_file(path).ok()?;
         Some(GraphEngine::new(spy, tokenizer))
     }
@@ -1969,15 +2153,27 @@ mod tests {
             eprintln!("qwen4 tokenizer absent, skipped");
             return;
         };
-        assert_eq!(run(&mut e, sampled(0.6), CancelToken::new()), "sampled-fast");
+        assert_eq!(
+            run(&mut e, sampled(0.6), CancelToken::new()),
+            "sampled-fast"
+        );
         let p = e.graph.sampled.expect("params");
-        assert_eq!((p.temperature, p.top_k, p.top_p, p.seed), (0.6, 20, 0.95, Some(5)));
+        assert_eq!(
+            (p.temperature, p.top_k, p.top_p, p.seed),
+            (0.6, 20, 0.95, Some(5))
+        );
         assert!(p.vocab > 0);
-        assert_eq!(e.graph.log, vec!["prefill_token_sampled", "decode_token", "decode_token"]);
+        assert_eq!(
+            e.graph.log,
+            vec!["prefill_token_sampled", "decode_token", "decode_token"]
+        );
 
         // Greedy keeps its own entry point and label.
         e.graph.log.clear();
-        assert_eq!(run(&mut e, Sampling::default(), CancelToken::new()), "greedy-fast");
+        assert_eq!(
+            run(&mut e, Sampling::default(), CancelToken::new()),
+            "greedy-fast"
+        );
         assert_eq!(e.graph.log[0], "prefill_token");
 
         // Presence and frequency penalties ride the device sampler.
@@ -1989,7 +2185,10 @@ mod tests {
         };
         assert_eq!(run(&mut e, penalised, CancelToken::new()), "sampled-fast");
         let p = e.graph.sampled.expect("params");
-        assert_eq!((p.presence_penalty, p.frequency_penalty, p.history), (1.5, 0.25, false));
+        assert_eq!(
+            (p.presence_penalty, p.frequency_penalty, p.history),
+            (1.5, 0.25, false)
+        );
 
         // Repetition penalty and logit bias need the host sampler.
         let penalised = Sampling {
@@ -2024,10 +2223,19 @@ mod tests {
     fn local_timestamp_is_iso_with_milliseconds_and_offset() {
         let t = local_timestamp();
         let b = t.as_bytes();
-        assert_eq!(b.len(), 29, "{t}");
-        assert_eq!((b[4], b[7], b[10], b[13], b[16], b[19]), (b'-', b'-', b'T', b':', b':', b'.'));
-        assert!(b[23] == b'+' || b[23] == b'-');
-        assert_eq!(b[26], b':');
+        assert!(b.len() >= 24, "{t}");
+        assert_eq!(
+            (b[4], b[7], b[10], b[13], b[16], b[19]),
+            (b'-', b'-', b'T', b':', b':', b'.')
+        );
+        if cfg!(unix) {
+            assert_eq!(b.len(), 29, "{t}");
+            assert!(b[23] == b'+' || b[23] == b'-');
+            assert_eq!(b[26], b':');
+        } else {
+            // Without localtime_r the time is UTC with a Z suffix.
+            assert_eq!((b.len(), b[23]), (24, b'Z'), "{t}");
+        }
     }
 
     #[test]

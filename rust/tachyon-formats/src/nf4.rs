@@ -40,31 +40,32 @@ impl Nf4Config {
     }
 
     pub(crate) fn from_raw(raw: &RawQuantConfig) -> Result<Self, FormatError> {
-        if let Some(method) = &raw.quant_method {
-            if method != "bitsandbytes" && method != "bnb" {
-                return Err(FormatError::ConfigMismatch {
-                    field: "quant_method",
-                    expected: "bitsandbytes".to_owned(),
-                    found: method.clone(),
-                });
-            }
+        if let Some(method) = &raw.quant_method
+            && method != "bitsandbytes"
+            && method != "bnb"
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "quant_method",
+                expected: "bitsandbytes".to_owned(),
+                found: method.clone(),
+            });
         }
-        if let Some(kind) = &raw.quant_type {
-            if kind != "nf4" {
-                return Err(FormatError::UnsupportedQuantType {
-                    field: "quant_type",
-                    value: kind.clone(),
-                });
-            }
+        if let Some(kind) = &raw.quant_type
+            && kind != "nf4"
+        {
+            return Err(FormatError::UnsupportedQuantType {
+                field: "quant_type",
+                value: kind.clone(),
+            });
         }
-        if let Some(bits) = raw.bits {
-            if bits != 4.0 {
-                return Err(FormatError::ConfigMismatch {
-                    field: "bits",
-                    expected: "4".to_owned(),
-                    found: bits.to_string(),
-                });
-            }
+        if let Some(bits) = raw.bits
+            && bits != 4.0
+        {
+            return Err(FormatError::ConfigMismatch {
+                field: "bits",
+                expected: "4".to_owned(),
+                found: bits.to_string(),
+            });
         }
         Ok(Self {
             double_quant: raw.double_quant.unwrap_or(false),
@@ -293,7 +294,7 @@ pub fn plan(st: &SafeTensors<'_>, config: &Nf4Config) -> Result<RepackPlan, Form
     RepackPlan::new(Format::Nf4, plans, None)
 }
 
-fn companion<'s, 'a>(st: &'s SafeTensors<'a>, module: &str, suffixes: &[&str]) -> Option<&'a str> {
+fn companion<'a>(st: &SafeTensors<'a>, module: &str, suffixes: &[&str]) -> Option<&'a str> {
     for suffix in suffixes {
         let name = format!("{module}.{suffix}");
         if let Some(tensor) = st.tensor(&name) {

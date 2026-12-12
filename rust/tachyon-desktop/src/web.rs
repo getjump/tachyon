@@ -51,7 +51,9 @@ pub fn respond(head: &str) -> Option<Vec<u8>> {
         body.len()
     );
     if *kind == HTML {
-        out.push_str(&format!("content-security-policy: {POLICY}\r\nx-frame-options: DENY\r\n"));
+        out.push_str(&format!(
+            "content-security-policy: {POLICY}\r\nx-frame-options: DENY\r\n"
+        ));
     }
     out.push_str("\r\n");
     let mut out = out.into_bytes();
@@ -66,14 +68,29 @@ mod tests {
     use super::*;
 
     fn status(head: &str) -> Option<String> {
-        respond(head).map(|r| String::from_utf8_lossy(&r).lines().next().unwrap().to_string())
+        respond(head).map(|r| {
+            String::from_utf8_lossy(&r)
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        })
     }
 
     #[test]
     fn page_files_are_served_and_nothing_else() {
-        assert_eq!(status("GET / HTTP/1.1\r\nhost: x").as_deref(), Some("HTTP/1.1 200 OK"));
-        assert_eq!(status("GET /mobile.js?v=1 HTTP/1.1").as_deref(), Some("HTTP/1.1 200 OK"));
-        assert_eq!(status("GET /#token=abc HTTP/1.1").as_deref(), Some("HTTP/1.1 200 OK"));
+        assert_eq!(
+            status("GET / HTTP/1.1\r\nhost: x").as_deref(),
+            Some("HTTP/1.1 200 OK")
+        );
+        assert_eq!(
+            status("GET /mobile.js?v=1 HTTP/1.1").as_deref(),
+            Some("HTTP/1.1 200 OK")
+        );
+        assert_eq!(
+            status("GET /#token=abc HTTP/1.1").as_deref(),
+            Some("HTTP/1.1 200 OK")
+        );
         assert!(status("GET /v1/models HTTP/1.1").is_none());
         assert!(status("GET /metrics HTTP/1.1").is_none());
         assert!(status("GET /health HTTP/1.1").is_none());

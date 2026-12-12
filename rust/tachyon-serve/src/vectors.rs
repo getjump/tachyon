@@ -82,7 +82,10 @@ pub(crate) fn read_vector_file(dir: &Path, name: &str) -> Result<Vec<f32>, Strin
         .canonicalize()
         .map_err(|e| refuse(&e.to_string()))?;
     if !resolved.starts_with(&root) {
-        return Err(refuse(&format!("resolves outside the data dir to {}", resolved.display())));
+        return Err(refuse(&format!(
+            "resolves outside the data dir to {}",
+            resolved.display()
+        )));
     }
     // A symlink inside the directory may point at another inside file; the
     // target must still be a vector file.
@@ -95,7 +98,10 @@ pub(crate) fn read_vector_file(dir: &Path, name: &str) -> Result<Vec<f32>, Strin
         return Err(refuse("not a regular file"));
     }
     if meta.len() > MAX_VECTOR_FILE {
-        return Err(refuse(&format!("{} bytes exceeds {MAX_VECTOR_FILE}", meta.len())));
+        return Err(refuse(&format!(
+            "{} bytes exceeds {MAX_VECTOR_FILE}",
+            meta.len()
+        )));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_VECTOR_FILE + 1)
@@ -141,17 +147,21 @@ pub(crate) fn parse_npy(bytes: &[u8]) -> Result<Vec<f32>, String> {
     }
     let data = &bytes[end..];
     let values: Vec<f32> = if header.contains("'<f4'") {
-        if data.len() % 4 != 0 {
+        if !data.len().is_multiple_of(4) {
             return Err("data length is not a multiple of 4".into());
         }
-        data.chunks_exact(4)
+        data.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     } else if header.contains("'<f2'") {
-        if data.len() % 2 != 0 {
+        if !data.len().is_multiple_of(2) {
             return Err("data length is not a multiple of 2".into());
         }
-        data.chunks_exact(2)
+        data.as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect()
     } else {
@@ -188,7 +198,8 @@ mod tests {
 
     /// `<tmp>/<case>/vectors` (the data dir) next to `<tmp>/<case>/secret.npy`.
     fn layout(case: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("tachyon-vectors-{}-{case}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("tachyon-vectors-{}-{case}", std::process::id()));
         let dir = base.join("vectors");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(base.join("secret.npy"), npy(&[42.0])).unwrap();
@@ -245,7 +256,10 @@ mod tests {
         let inner = dir.join("alias.npy");
         let _ = std::fs::remove_file(&inner);
         std::os::unix::fs::symlink(dir.join("ok.npy"), &inner).unwrap();
-        assert_eq!(read_vector_file(&dir, "alias.npy").unwrap(), vec![1.5, -2.0]);
+        assert_eq!(
+            read_vector_file(&dir, "alias.npy").unwrap(),
+            vec![1.5, -2.0]
+        );
 
         let disguised = dir.join("hosts.npy");
         let _ = std::fs::remove_file(&disguised);

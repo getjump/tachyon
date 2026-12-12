@@ -3,6 +3,7 @@ name = "tachyon-serve"
 publish = false
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -12,6 +13,7 @@ tachyon-model.workspace = true
 tachyon-mlx = { workspace = true, optional = true }
 tachyon-portable = { workspace = true, optional = true }
 tachyon-mesh = { workspace = true, optional = true }
+tachyon-torch = { workspace = true, optional = true, features = ["engine"] }
 tachyon-core.workspace = true
 futures-util = "0.3"
 http-body-util = "0.1"
@@ -31,6 +33,7 @@ default = ["mlx"]
 mlx = ["dep:tachyon-mlx", "tachyon-engine/mlx", "tachyon-model/mlx"]
 portable = ["dep:tachyon-portable"]
 mesh = ["dep:tachyon-mesh"]
+torch = ["dep:tachyon-torch"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

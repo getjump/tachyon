@@ -7,6 +7,9 @@
 //! stream of the thread that created it, so handles stay on the inference
 //! worker thread; only control messages cross threads.
 
+// The bridge mirrors the C++ signatures, which take more than seven arguments.
+#![allow(clippy::too_many_arguments)]
+
 use std::marker::PhantomData;
 
 use tachyon_core::{DType, Error};
@@ -636,7 +639,12 @@ impl HostRows {
     /// memory pressure stretch that past the GPU watchdog.
     pub fn gather_host(&self, rows: &[i32], shape: &[usize]) -> Result<Vec<MlxArray>> {
         let mut out = cxx::UniquePtr::null();
-        check(ffi::host_rows_gather_host(&self.inner, rows, shape, &mut out))?;
+        check(ffi::host_rows_gather_host(
+            &self.inner,
+            rows,
+            shape,
+            &mut out,
+        ))?;
         take_list(out)
     }
 
@@ -707,8 +715,8 @@ pub struct MappedFile {
 impl MappedFile {
     /// Map all of `path` read-only; an empty file is an error.
     pub fn open(path: &std::path::Path) -> Result<Self> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        let file =
+            std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         Self::from_file(&file)
     }
 
@@ -1135,38 +1143,43 @@ impl MlxArray {
     /// `mx::argmax` over the flattened array, as an int32 scalar.
     pub fn argmax(&self) -> Result<MlxArray> {
         let mut out = cxx::UniquePtr::null();
-        check(unsafe { ffi::array_argmax(&self.inner, &mut out) })?;
+        check(ffi::array_argmax(&self.inner, &mut out))?;
         take(out)
     }
 
     /// `mx::argmax` along `axis`, as int32.
     pub fn argmax_axis(&self, axis: i32) -> Result<MlxArray> {
         let mut out = cxx::UniquePtr::null();
-        check(unsafe { ffi::array_argmax_axis(&self.inner, axis, &mut out) })?;
+        check(ffi::array_argmax_axis(&self.inner, axis, &mut out))?;
         take(out)
     }
 
     /// Compile the fixed `x * 2 + 1` probe tape once.
     pub fn compile_test() -> Result<()> {
-        check(unsafe { ffi::compile_test() })
+        check(ffi::compile_test())
     }
 
     /// Apply the tape compiled by [`MlxArray::compile_test`].
     pub fn compiled_apply(&self) -> Result<MlxArray> {
         let mut out = cxx::UniquePtr::null();
-        check(unsafe { ffi::compiled_apply(&self.inner, &mut out) })?;
+        check(ffi::compiled_apply(&self.inner, &mut out))?;
         take(out)
     }
 
     /// Compile `x * scale + bias` with scale/bias as inputs.
     pub fn compile_test_inputs() -> Result<()> {
-        check(unsafe { ffi::compile_test_inputs() })
+        check(ffi::compile_test_inputs())
     }
 
     /// Apply the input-scalar tape.
     pub fn compiled_apply3(&self, scale: &Self, bias: &Self) -> Result<MlxArray> {
         let mut out = cxx::UniquePtr::null();
-        check(unsafe { ffi::compiled_apply3(&self.inner, &scale.inner, &bias.inner, &mut out) })?;
+        check(ffi::compiled_apply3(
+            &self.inner,
+            &scale.inner,
+            &bias.inner,
+            &mut out,
+        ))?;
         take(out)
     }
 
@@ -1174,30 +1187,34 @@ impl MlxArray {
     /// MLX returns a full `src`-shaped output, not an in-place write.
     pub fn slice_update(&self, update: &Self, axis: i32, start: i32) -> Result<Self> {
         let mut out = cxx::UniquePtr::null();
-        check(unsafe {
-            ffi::array_slice_update(&self.inner, &update.inner, axis, start, &mut out)
-        })?;
+        check(ffi::array_slice_update(
+            &self.inner,
+            &update.inner,
+            axis,
+            start,
+            &mut out,
+        ))?;
         take(out)
     }
 
     /// Address of the underlying MLX buffer; a copy changes it.
     pub fn buffer_id(&self) -> Result<u64> {
         let mut out = 0u64;
-        check(unsafe { ffi::array_buffer_id(&self.inner, &mut out) })?;
+        check(ffi::array_buffer_id(&self.inner, &mut out))?;
         Ok(out)
     }
 
     /// `array::is_donatable()`: one owner and no graph-held views.
     pub fn is_donatable(&self) -> Result<bool> {
         let mut out = false;
-        check(unsafe { ffi::array_is_donatable(&self.inner, &mut out) })?;
+        check(ffi::array_is_donatable(&self.inner, &mut out))?;
         Ok(out)
     }
 
     /// `mx::argsort` along `axis`.
     pub fn argsort(&self, axis: i32) -> Result<MlxArray> {
         let mut out = cxx::UniquePtr::null();
-        check(unsafe { ffi::array_argsort(&self.inner, axis, &mut out) })?;
+        check(ffi::array_argsort(&self.inner, axis, &mut out))?;
         take(out)
     }
 

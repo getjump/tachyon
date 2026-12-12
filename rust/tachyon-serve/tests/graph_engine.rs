@@ -85,7 +85,10 @@ fn tokenizer() -> Tokenizer {
     let dir = std::env::temp_dir().join(format!("tachyon-graph-engine-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path: PathBuf = dir.join(format!("tokenizer-{}.json", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let path: PathBuf = dir.join(format!(
+        "tokenizer-{}.json",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&path, doc.to_string()).unwrap();
     Tokenizer::from_file(&path).expect("synthetic tokenizer")
 }
@@ -155,7 +158,10 @@ struct Run {
     usage: Usage,
 }
 
-fn run<G: DecodeGraph + Introspect + 'static>(engine: &mut GraphEngine<G>, req: GenerateRequest) -> Run {
+fn run<G: DecodeGraph + Introspect + 'static>(
+    engine: &mut GraphEngine<G>,
+    req: GenerateRequest,
+) -> Run {
     let mut text = String::new();
     let mut logprobs = Vec::new();
     let mut done = None;
@@ -197,7 +203,10 @@ fn greedy_fast_path_follows_the_graph() {
 
     let mut e = engine(FakeGraph::scripted(bytes("Hello world")));
     let out = run(&mut e, request(3));
-    assert_eq!((out.text.as_str(), out.finish), ("Hel", FinishReason::Length));
+    assert_eq!(
+        (out.text.as_str(), out.finish),
+        ("Hel", FinishReason::Length)
+    );
 }
 
 #[test]
@@ -234,7 +243,11 @@ fn thinking_budget_forces_the_close_tag() {
         budget_tokens: Some(2),
     });
     let out = run(&mut e, req);
-    assert!(out.text.starts_with("\x3cthink\x3eab\x3c/think\x3e"), "{:?}", out.text);
+    assert!(
+        out.text.starts_with("\x3cthink\x3eab\x3c/think\x3e"),
+        "{:?}",
+        out.text
+    );
     assert_eq!(out.usage.reasoning_tokens, 3);
 }
 
@@ -291,7 +304,12 @@ fn json_schema_holds_under_arbitrary_logits() {
         let mut req = request(600);
         req.response_format = Some(schema.clone());
         let out = run(&mut e, req);
-        assert_eq!(out.finish, FinishReason::Stop, "seed {seed}: {:?}", out.text);
+        assert_eq!(
+            out.finish,
+            FinishReason::Stop,
+            "seed {seed}: {:?}",
+            out.text
+        );
         let v: Value = serde_json::from_str(&out.text)
             .unwrap_or_else(|err| panic!("seed {seed}: {err}: {:?}", out.text));
         assert!(matches!(v["unit"].as_str(), Some("c" | "f")), "{v}");
@@ -306,7 +324,8 @@ fn json_object_mode_yields_an_object() {
     let mut req = request(600);
     req.response_format = Some(json!({"type": "json_object"}));
     let out = run(&mut e, req);
-    let v: Value = serde_json::from_str(&out.text).unwrap_or_else(|e| panic!("{e}: {:?}", out.text));
+    let v: Value =
+        serde_json::from_str(&out.text).unwrap_or_else(|e| panic!("{e}: {:?}", out.text));
     assert!(v.is_object());
 }
 
@@ -418,7 +437,10 @@ fn startup_sampling_defaults_replace_greedy_and_reject_typos() {
         .unwrap();
     let mut e = e;
     let d = control(&mut e, "get_sampling_defaults", json!({})).unwrap();
-    assert!((d["temperature"].as_f64().unwrap() - 0.6).abs() < 1e-6, "{d}");
+    assert!(
+        (d["temperature"].as_f64().unwrap() - 0.6).abs() < 1e-6,
+        "{d}"
+    );
     assert_eq!(d["top_k"], 20);
     let err = engine(FakeGraph::scripted(bytes("ok")))
         .with_sampling_defaults(&json!({"temprature": 0.6}))
@@ -452,13 +474,23 @@ fn ablation_follows_the_model_id_and_the_toggle() {
     assert_eq!(on["ablation"], true);
     run(&mut e, request(8));
     assert!(e.graph().ablation_enabled());
-    let bad = control(&mut e, "toggle", json!({"name": "ablation", "value": "yes"})).unwrap_err();
+    let bad = control(
+        &mut e,
+        "toggle",
+        json!({"name": "ablation", "value": "yes"}),
+    )
+    .unwrap_err();
     assert!(bad.contains("boolean"), "{bad}");
     assert_eq!(*calls.borrow(), vec![true, false, true, true]);
 
     // Without a sidecar the switch is refused and requests never touch it.
     let mut plain = engine(FakeGraph::scripted(bytes("ok")));
-    let err = control(&mut plain, "toggle", json!({"name": "ablation", "value": true})).unwrap_err();
+    let err = control(
+        &mut plain,
+        "toggle",
+        json!({"name": "ablation", "value": true}),
+    )
+    .unwrap_err();
     assert!(err.contains("no abliteration sidecar"), "{err}");
     run(&mut plain, request(8));
 }
@@ -577,7 +609,9 @@ fn sampled_thinking_request(max_tokens: usize) -> GenerateRequest {
     req
 }
 
-fn closed_and_escalated(e: &mut GraphEngine<impl DecodeGraph + Introspect + 'static>) -> (u64, u64) {
+fn closed_and_escalated(
+    e: &mut GraphEngine<impl DecodeGraph + Introspect + 'static>,
+) -> (u64, u64) {
     let stats = control(e, "runtime_stats", json!({})).unwrap();
     (
         stats["loop_guard"]["closed"].as_u64().unwrap(),
@@ -605,7 +639,10 @@ fn loop_escalation_on_the_host_path_breaks_the_loop_without_closing() {
     assert_eq!(out.usage.reasoning_tokens, (min + 60) as u32);
     assert_eq!(closed_and_escalated(&mut e), (0, 1));
     let stats = control(&mut e, "runtime_stats", json!({})).unwrap();
-    assert_eq!(stats["loop_guard"]["config"]["escalate"]["presence_penalty"], 1.5);
+    assert_eq!(
+        stats["loop_guard"]["config"]["escalate"]["presence_penalty"],
+        1.5
+    );
     let traces = control(&mut e, "traces", json!({"limit": 1})).unwrap();
     assert_eq!(traces["traces"][0]["loop_escalated_at"], min);
     assert_eq!(traces["traces"][0]["loop_closed_at"], Value::Null);
@@ -616,7 +653,8 @@ fn loop_escalation_on_the_host_path_breaks_the_loop_without_closing() {
 fn loop_escalation_that_does_not_help_closes_a_window_later() {
     let min = tachyon_serve::loop_guard::MIN_TOKENS as usize;
     let window = tachyon_serve::loop_guard::WINDOW;
-    let mut e = engine(FakeGraph::scripted(looping_reasoning(200))).with_loop_guard(escalating_guard());
+    let mut e =
+        engine(FakeGraph::scripted(looping_reasoning(200))).with_loop_guard(escalating_guard());
     let out = run(&mut e, sampled_thinking_request(min + window + 40));
     let close = out.text.find("\x3c/think\x3e").expect("closed");
     assert_eq!(close, "\x3cthink\x3e".len() + min + window);
@@ -629,7 +667,8 @@ fn loop_escalation_that_does_not_help_closes_a_window_later() {
 #[test]
 fn greedy_requests_keep_closing_at_once_with_an_escalation_configured() {
     let min = tachyon_serve::loop_guard::MIN_TOKENS as usize;
-    let mut e = engine(FakeGraph::scripted(looping_reasoning(200))).with_loop_guard(escalating_guard());
+    let mut e =
+        engine(FakeGraph::scripted(looping_reasoning(200))).with_loop_guard(escalating_guard());
     let out = run(&mut e, thinking_request(min + 40));
     let close = out.text.find("\x3c/think\x3e").expect("closed");
     assert_eq!(close, "\x3cthink\x3e".len() + min);

@@ -40,7 +40,8 @@ fn names_in(text: &str, out: &mut BTreeSet<String>) {
             end += 1;
         }
         let name = &text[start..end];
-        let before = start == 0 || !(word(bytes[start - 1]) || bytes[start - 1].is_ascii_lowercase());
+        let before =
+            start == 0 || !(word(bytes[start - 1]) || bytes[start - 1].is_ascii_lowercase());
         let after = end == bytes.len() || !bytes[end].is_ascii_lowercase();
         if before && after && !name.ends_with('_') {
             out.insert(name.to_string());
@@ -83,7 +84,10 @@ fn registry_matches_the_sources() {
         missing.is_empty(),
         "read by the sources but not in tachyon-core/src/knobs.json: {missing:?}"
     );
-    assert!(stale.is_empty(), "in knobs.json but read nowhere: {stale:?}");
+    assert!(
+        stale.is_empty(),
+        "in knobs.json but read nowhere: {stale:?}"
+    );
     for (old, _) in MOVED {
         assert!(!read.contains(*old), "{old} moved but still in the sources");
     }
@@ -101,7 +105,10 @@ fn stable_knobs_are_documented_and_docs_name_only_knobs() {
     }
     let known = registered();
     let unknown: Vec<_> = documented.difference(&known).collect();
-    assert!(unknown.is_empty(), "documented but not in knobs.json: {unknown:?}");
+    assert!(
+        unknown.is_empty(),
+        "documented but not in knobs.json: {unknown:?}"
+    );
     let undocumented: Vec<_> = all()
         .iter()
         .filter(|k| k.stability == Stability::Stable && !documented.contains(&k.name))

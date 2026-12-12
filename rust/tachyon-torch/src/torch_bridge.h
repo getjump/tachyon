@@ -10,6 +10,7 @@ namespace tachyon_torch {
 struct Status;
 struct ModelConfig;
 struct PleSite;
+struct SpecOut;
 
 /// Device weights and config of one loaded checkpoint (pimpl: no ATen in this
 /// header, so the cxx-generated code compiles without libtorch's headers).
@@ -67,6 +68,20 @@ Status forward(
     bool want_logits,
     rust::Vec<float>& logits,
     uint32_t& argmax);
+
+Status spec_prefill(
+    const Model& model,
+    State& state,
+    rust::Slice<const uint32_t> tokens,
+    uint32_t gamma,
+    SpecOut& out);
+
+Status spec_verify(
+    const Model& model,
+    State& state,
+    uint32_t cur,
+    rust::Slice<const uint32_t> drafts,
+    SpecOut& out);
 
 Status selftest_int4(rust::Str device);
 

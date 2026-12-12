@@ -79,8 +79,8 @@ const GIB: f64 = (1u64 << 30) as f64;
 /// The canonical 34-token prompt (`golden/prompt_ids.json`).
 const CANONICAL: [u32; 34] = [
     248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198,
-    7734, 264, 2716, 12654, 709, 421, 16915, 287, 264, 10278, 1103, 13, 248046, 198, 248045,
-    74455, 198, 248068,
+    7734, 264, 2716, 12654, 709, 421, 16915, 287, 264, 10278, 1103, 13, 248046, 198, 248045, 74455,
+    198, 248068,
 ];
 
 /// The host copy of `logits`, `[rows * vocab]`.
@@ -104,7 +104,11 @@ fn compare_rows(a: &[f32], b: &[f32], vocab: usize) -> Vec<(usize, f32, bool)> {
         .enumerate()
         .filter(|(_, (x, y))| x.iter().zip(*y).any(|(p, q)| p.to_bits() != q.to_bits()))
         .map(|(i, (x, y))| {
-            let d = x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            let d = x
+                .iter()
+                .zip(y)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0, f32::max);
             (i, d, top(x) != top(y))
         })
         .collect()
@@ -118,7 +122,11 @@ struct DivArm {
 
 impl DivArm {
     fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), rows: 0, diff: Vec::new() }
+        Self {
+            name: name.into(),
+            rows: 0,
+            diff: Vec::new(),
+        }
     }
 
     /// `got` is the logits of reference rows `at..`.
@@ -135,7 +143,10 @@ impl DivArm {
 
     fn print(&self, prompt: &str) {
         match self.diff.first() {
-            None => println!("diverge prompt={prompt} arm={} rows={} bit_equal=1", self.name, self.rows),
+            None => println!(
+                "diverge prompt={prompt} arm={} rows={} bit_equal=1",
+                self.name, self.rows
+            ),
             Some(&(i, d, t)) => println!(
                 "diverge prompt={prompt} arm={} rows={} bit_equal=0 differing_rows={} first_row={i} \
                  max_abs={d:.4e} argmax_differs={}",
@@ -171,7 +182,14 @@ fn engine_prefill(model: &Model, prompt: &[u32], chunk: usize, reserve: bool) ->
     (cache, first)
 }
 
-fn step_arm(model: &Model, mut cache: Cache, arm: &mut DivArm, tokens: &[u32], reference: &[Vec<f32>], vocab: usize) {
+fn step_arm(
+    model: &Model,
+    mut cache: Cache,
+    arm: &mut DivArm,
+    tokens: &[u32],
+    reference: &[Vec<f32>],
+    vocab: usize,
+) {
     for (i, t) in tokens.iter().take(reference.len()).enumerate() {
         let l = model
             .forward_cached(&mut cache, &[*t])
@@ -190,7 +208,10 @@ fn diverge_part(
     println!("== diverge ==");
     let vocab = model.cfg.vocab;
     let capture = draft.cfg.capture_layers();
-    for Prompt { name, ids: prompt, .. } in prompts {
+    for Prompt {
+        name, ids: prompt, ..
+    } in prompts
+    {
         let (mut cache, first) = engine_prefill(model, prompt, chunk, true);
         let mut tokens = vec![first];
         let mut reference: Vec<Vec<f32>> = Vec::new();
@@ -202,7 +223,10 @@ fn diverge_part(
             tokens.push(argmax_rows(&logits).unwrap_or_else(|e| fail(e))[0]);
         }
         let n = reference.len();
-        println!("diverge prompt={name} reference_hash={:016x}", hash(&tokens));
+        println!(
+            "diverge prompt={name} reference_hash={:016x}",
+            hash(&tokens)
+        );
         let mut arms = Vec::new();
 
         let (c, f) = engine_prefill(model, prompt, chunk, true);
@@ -214,7 +238,10 @@ fn diverge_part(
         arms.push(arm);
 
         let (c, f) = engine_prefill(model, prompt, chunk, false);
-        let mut arm = DivArm::new(format!("no_reserve_prefill first_same={}", (f == first) as u8));
+        let mut arm = DivArm::new(format!(
+            "no_reserve_prefill first_same={}",
+            (f == first) as u8
+        ));
         step_arm(model, c, &mut arm, &tokens, &reference, vocab);
         arms.push(arm);
 
@@ -276,7 +303,9 @@ fn diverge_part(
                         .unwrap_or_else(|e| fail(format!("verify: {e}")))
                         .0
                 } else {
-                    model.verify(&mut c, ids).unwrap_or_else(|e| fail(format!("verify: {e}")))
+                    model
+                        .verify(&mut c, ids)
+                        .unwrap_or_else(|e| fail(format!("verify: {e}")))
                 };
                 let l = host(&v.logits);
                 arm.add(j, &reference, &l[..keep * vocab], vocab);
@@ -307,7 +336,9 @@ fn diverge_part(
             out.truncate(steps);
             draft = rounds.into_draft();
             match out.iter().zip(&tokens).position(|(a, b)| a != b) {
-                None => println!("diverge prompt={name} arm=rounds_w{width} tokens={steps} equal=1"),
+                None => {
+                    println!("diverge prompt={name} arm=rounds_w{width} tokens={steps} equal=1")
+                }
                 Some(i) => {
                     let r = &reference[i - 1];
                     println!(
@@ -557,7 +588,11 @@ fn draft_ms(model: &Model, draft: &Dflash, prompt: &[u32], chunk: usize) -> f64 
     let head = prompt.len() - 1;
     let mut at = 0;
     while at <= head {
-        let end = if at < head { (at + chunk).min(head) } else { head + 1 };
+        let end = if at < head {
+            (at + chunk).min(head)
+        } else {
+            head + 1
+        };
         let (_, aux) = capture_aux(&capture, || {
             model.forward_cached_last(&mut cache, &prompt[at..end])
         })
@@ -593,7 +628,9 @@ fn cost_part(model: &mut Model, draft: &Dflash, chunk: usize) -> Option<(f64, f6
         let d_ms = draft_ms(model, draft, &CANONICAL, chunk);
         fused = Some((c, d_ms));
     } else {
-        println!("cost path=fused unavailable (the fused kernels are off, or TACHYON_ROWS_PAD > 0)");
+        println!(
+            "cost path=fused unavailable (the fused kernels are off, or TACHYON_ROWS_PAD > 0)"
+        );
     }
     model.set_fused(false);
     let c = cost_path(model, &CANONICAL, chunk, max_k, true);
@@ -704,7 +741,10 @@ fn cost_long(model: &Model, draft: &Dflash, prompts: &[Prompt], chunk: usize) {
             }
         }
         let plain_ms = median(plain);
-        println!("cost_long prompt={} set={} plain_ms={plain_ms:.2}", p.name, p.set);
+        println!(
+            "cost_long prompt={} set={} plain_ms={plain_ms:.2}",
+            p.name, p.set
+        );
         let mut line = Vec::new();
         for k in 2..=max_k {
             let ids: Vec<u32> = (0..k)
@@ -763,7 +803,11 @@ fn cost_long(model: &Model, draft: &Dflash, prompts: &[Prompt], chunk: usize) {
             p.name,
             p.set,
             d_ms / plain_ms,
-            line.iter().take(7).map(|m| format!("{m:.3}")).collect::<Vec<_>>().join(","),
+            line.iter()
+                .take(7)
+                .map(|m| format!("{m:.3}"))
+                .collect::<Vec<_>>()
+                .join(","),
             d_ms / plain_ms
         );
     }
@@ -774,7 +818,11 @@ fn sample_params(vocab: usize, prompt: &str) -> Option<SampleParams> {
     let text = std::env::var("TACHYON_BENCH_SAMPLE").ok()?;
     let v: Vec<f32> = text
         .split(',')
-        .map(|x| x.trim().parse::<f32>().unwrap_or_else(|_| fail(format!("TACHYON_BENCH_SAMPLE: {text}"))))
+        .map(|x| {
+            x.trim()
+                .parse::<f32>()
+                .unwrap_or_else(|_| fail(format!("TACHYON_BENCH_SAMPLE: {text}")))
+        })
         .collect();
     if v.len() < 3 {
         fail("TACHYON_BENCH_SAMPLE needs t,top_p,top_k");
@@ -880,7 +928,10 @@ fn parse_arm(text: &str) -> Arm {
 
 fn widths() -> Vec<usize> {
     let list = std::env::var("TACHYON_BENCH_WIDTHS").unwrap_or_else(|_| "4,8".into());
-    let w: Vec<usize> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let w: Vec<usize> = list
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
     if w.is_empty() {
         fail("TACHYON_BENCH_WIDTHS has no number");
     }
@@ -936,7 +987,12 @@ fn spec_part(
                 .unwrap_or_else(|| fail("arm draft not loaded"))
         })
         .collect();
-    for Prompt { name, set, ids: prompt } in prompts {
+    for Prompt {
+        name,
+        set,
+        ids: prompt,
+    } in prompts
+    {
         let sample = sample_params(vocab, name);
         let sample = sample.as_ref();
         graph.set_sampled_rounds(sample.is_some());
@@ -984,9 +1040,18 @@ fn spec_part(
             "spec prompt={name} plain_op tok_s={plain_tps:.2} hash={:016x} plain_fused tok_s={} hash={} fused_op_match={}",
             hash(&plain),
             fused_tps.map_or("-".into(), |v| format!("{v:.2}")),
-            if want_fused { format!("{:016x}", hash(&fused_tokens)) } else { "-".into() },
+            if want_fused {
+                format!("{:016x}", hash(&fused_tokens))
+            } else {
+                "-".into()
+            },
             if want_fused && want_op {
-                fused_tokens.iter().zip(&plain).take_while(|(a, b)| a == b).count().to_string()
+                fused_tokens
+                    .iter()
+                    .zip(&plain)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .to_string()
             } else {
                 "-".into()
             },
@@ -1010,7 +1075,10 @@ fn spec_part(
                     &|k| arm.get(k),
                     dflash_width_from(&|k| arm.get(k), draft.cfg.block),
                 );
-                if arm.get("TACHYON_BENCH_GIVEUP").is_some_and(|v| v.trim() == "0") {
+                if arm
+                    .get("TACHYON_BENCH_GIVEUP")
+                    .is_some_and(|v| v.trim() == "0")
+                {
                     cfg.giveup = None;
                 }
                 graph.model_mut().set_fused(on_fused);
@@ -1022,37 +1090,56 @@ fn spec_part(
                 tachyon_mlx::memory_reset_peak();
                 let (got, tps) = generate(graph, prompt, steps, sample);
                 let mem = tachyon_mlx::memory();
-                let matched = got.iter().zip(reference).take_while(|(a, b)| a == b).count();
+                let matched = got
+                    .iter()
+                    .zip(reference)
+                    .take_while(|(a, b)| a == b)
+                    .count();
                 let report = graph.rounds_report();
                 let counters = graph.policy_counters().unwrap_or_default();
-                let draft = graph.take_dflash().unwrap_or_else(|| fail("draft not returned"));
+                let draft = graph
+                    .take_dflash()
+                    .unwrap_or_else(|| fail("draft not returned"));
                 drafts.insert(arm_draft[ai], (load, draft));
                 let gamma = drafts[arm_draft[ai]].1.cfg.block - 1;
-                let (e, accept, reached, accepted, draft_ms, verify_ms, commit_ms, nrounds, emitted) =
-                    match &report {
-                        Some((stats, timing, _)) => {
-                            let n = stats.rounds().max(1) as f64;
-                            let accept: Vec<String> = (0..gamma)
-                                .map(|j| stats.conditional(j).map_or("-".into(), |p| format!("{p:.3}")))
-                                .collect();
-                            let reached: Vec<f64> = (0..gamma).map(|j| stats.reached(j)).collect();
-                            let accepted: Vec<f64> = (0..gamma)
-                                .map(|j| stats.conditional(j).unwrap_or(0.0) * stats.reached(j))
-                                .collect();
-                            (
-                                stats.tokens_per_round().unwrap_or(0.0),
-                                accept.join(","),
-                                reached,
-                                accepted,
-                                timing.draft.as_secs_f64() * 1e3 / n,
-                                timing.verify.as_secs_f64() * 1e3 / n,
-                                timing.commit.as_secs_f64() * 1e3 / n,
-                                stats.rounds(),
-                                stats.emitted(),
-                            )
-                        }
-                        None => (0.0, "-".into(), vec![], vec![], 0.0, 0.0, 0.0, 0, 0),
-                    };
+                let (
+                    e,
+                    accept,
+                    reached,
+                    accepted,
+                    draft_ms,
+                    verify_ms,
+                    commit_ms,
+                    nrounds,
+                    emitted,
+                ) = match &report {
+                    Some((stats, timing, _)) => {
+                        let n = stats.rounds().max(1) as f64;
+                        let accept: Vec<String> = (0..gamma)
+                            .map(|j| {
+                                stats
+                                    .conditional(j)
+                                    .map_or("-".into(), |p| format!("{p:.3}"))
+                            })
+                            .collect();
+                        let reached: Vec<f64> = (0..gamma).map(|j| stats.reached(j)).collect();
+                        let accepted: Vec<f64> = (0..gamma)
+                            .map(|j| stats.conditional(j).unwrap_or(0.0) * stats.reached(j))
+                            .collect();
+                        (
+                            stats.tokens_per_round().unwrap_or(0.0),
+                            accept.join(","),
+                            reached,
+                            accepted,
+                            timing.draft.as_secs_f64() * 1e3 / n,
+                            timing.verify.as_secs_f64() * 1e3 / n,
+                            timing.commit.as_secs_f64() * 1e3 / n,
+                            stats.rounds(),
+                            stats.emitted(),
+                        )
+                    }
+                    None => (0.0, "-".into(), vec![], vec![], 0.0, 0.0, 0.0, 0, 0),
+                };
                 let exact = got == *reference;
                 println!(
                     "spec prompt={name} arm={} dflash_{path} tokens_per_round={e:.3} rounds={nrounds} \
@@ -1117,11 +1204,27 @@ fn spec_part(
     }
     println!(
         "{:<14} {:<10} {:<5} {:>3} {:>7} {:>7} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6} {:>6}  accept by position",
-        "arm", "set", "path", "n", "E mean", "E pool", "tok/s", "x plain", "x fused", "d ms", "d steps", "exact", "plain"
+        "arm",
+        "set",
+        "path",
+        "n",
+        "E mean",
+        "E pool",
+        "tok/s",
+        "x plain",
+        "x fused",
+        "d ms",
+        "d steps",
+        "exact",
+        "plain"
     );
     for (ai, arm) in arms.iter().enumerate() {
         for path in ["fused", "op"] {
-            for set in sets.iter().map(String::as_str).chain(std::iter::once("all")) {
+            for set in sets
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once("all"))
+            {
                 let sel: Vec<&Row> = rows
                     .iter()
                     .filter(|r| r.arm == ai && r.path == path && (set == "all" || r.set == set))
@@ -1136,13 +1239,29 @@ fn spec_part(
                 let positions = sel.iter().map(|r| r.reached.len()).max().unwrap_or(0);
                 let accept: Vec<String> = (0..positions)
                     .map(|j| {
-                        let reached: f64 = sel.iter().map(|r| r.reached.get(j).copied().unwrap_or(0.0)).sum();
-                        let accepted: f64 = sel.iter().map(|r| r.accepted.get(j).copied().unwrap_or(0.0)).sum();
-                        if reached > 0.0 { format!("{:.2}", accepted / reached) } else { "-".into() }
+                        let reached: f64 = sel
+                            .iter()
+                            .map(|r| r.reached.get(j).copied().unwrap_or(0.0))
+                            .sum();
+                        let accepted: f64 = sel
+                            .iter()
+                            .map(|r| r.accepted.get(j).copied().unwrap_or(0.0))
+                            .sum();
+                        if reached > 0.0 {
+                            format!("{:.2}", accepted / reached)
+                        } else {
+                            "-".into()
+                        }
                     })
                     .collect();
                 let fused: Vec<f64> = sel.iter().filter_map(|r| r.speed_fused).collect();
-                let d_steps = mean(&|r| if r.plain_op_ms > 0.0 { r.draft_ms / r.plain_op_ms } else { 0.0 });
+                let d_steps = mean(&|r| {
+                    if r.plain_op_ms > 0.0 {
+                        r.draft_ms / r.plain_op_ms
+                    } else {
+                        0.0
+                    }
+                });
                 println!(
                     "{:<14} {:<10} {:<5} {:>3} {:>7.2} {:>7.2} {:>8.2} {:>8.3} {:>8} {:>7.2} {:>7.3} {:>3}/{:<2} {:>6.0}  {}",
                     arm.name,
@@ -1150,7 +1269,11 @@ fn spec_part(
                     path,
                     sel.len(),
                     mean(&|r| r.e),
-                    if rounds > 0 { emitted as f64 / rounds as f64 } else { 0.0 },
+                    if rounds > 0 {
+                        emitted as f64 / rounds as f64
+                    } else {
+                        0.0
+                    },
                     mean(&|r| r.speed),
                     mean(&|r| r.speed_same),
                     if fused.is_empty() {
@@ -1178,7 +1301,10 @@ fn spec_part(
         let base: Vec<&Row> = rows.iter().filter(|r| r.arm == 0).collect();
         base.iter().map(|r| r.e).sum::<f64>() / base.len().max(1) as f64
     };
-    println!("arm {} mean E (tokens per round) = {mean_e:.3}", arms[0].name);
+    println!(
+        "arm {} mean E (tokens per round) = {mean_e:.3}",
+        arms[0].name
+    );
     if let Some((d_ms, plain_ms)) = cost {
         let d = d_ms / plain_ms;
         println!("draft d={d:.3} of a fused step (from --cost); speedup = E / (m(K) + d)");
@@ -1197,8 +1323,8 @@ fn usage() {
 /// each text through the chat template (thinking open, as the built-in ones);
 /// an item with `messages` (OpenAI shape) is rendered as a whole conversation.
 fn file_prompts(path: &Path, tokenizer: &Tokenizer) -> Vec<Prompt> {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
     let json: serde_json::Value =
         serde_json::from_str(&text).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
     let sets = json["sets"]
@@ -1269,7 +1395,9 @@ fn main() {
                     .unwrap_or_else(|| fail("--prompts needs a number"))
             }
             "--arm" => {
-                let text = args.next().unwrap_or_else(|| fail("--arm needs NAME:KEY=VAL,..."));
+                let text = args
+                    .next()
+                    .unwrap_or_else(|| fail("--arm needs NAME:KEY=VAL,..."));
                 arms.push(parse_arm(&text));
             }
             "--no-base" => arms.retain(|a| a.name != "base" || !a.env.is_empty()),
@@ -1321,7 +1449,11 @@ fn main() {
     if let Some(path) = std::env::var_os("TACHYON_PROMPTS_FILE") {
         let mut more = file_prompts(Path::new(&path), &tokenizer);
         if let Ok(keep) = std::env::var("TACHYON_PROMPTS_FILTER") {
-            let keep: Vec<&str> = keep.split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
+            let keep: Vec<&str> = keep
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .collect();
             more.retain(|p| keep.iter().any(|k| p.name.contains(k)));
         }
         prompts.extend(more);
@@ -1331,13 +1463,17 @@ fn main() {
     }
 
     let t = Instant::now();
-    let mut model = Model::load_dir(&model_dir).unwrap_or_else(|e| fail(format!("load target: {e}")));
+    let mut model =
+        Model::load_dir(&model_dir).unwrap_or_else(|e| fail(format!("load target: {e}")));
     println!(
         "target loaded in {:.1}s fused={}",
         t.elapsed().as_secs_f64(),
         model.verify_supported()
     );
-    if let Some(mb) = std::env::var("TACHYON_CACHE_LIMIT_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(mb) = std::env::var("TACHYON_CACHE_LIMIT_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
         tachyon_mlx::memory_set_cache_limit(mb << 20);
     }
     mlx_mem("after target");

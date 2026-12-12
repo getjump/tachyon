@@ -188,7 +188,16 @@ mod tests {
             .unwrap();
         let f = ReadFile::open(&path, CacheMode::Direct).unwrap();
         for pattern in [Pattern::Sequential, Pattern::Random] {
-            let r = run(std::slice::from_ref(&f), ALIGN, 2, pattern, 32 * ALIGN as u64, 2.0, 1).unwrap();
+            let r = run(
+                std::slice::from_ref(&f),
+                ALIGN,
+                2,
+                pattern,
+                32 * ALIGN as u64,
+                2.0,
+                1,
+            )
+            .unwrap();
             assert!(r.bytes >= ALIGN as u64);
             assert!(r.mb_s > 0.0);
         }

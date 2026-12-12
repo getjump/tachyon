@@ -1,0 +1,357 @@
+# Builds release archives, desktop bundles and the Android APK for a version
+# tag and drafts a GitHub release.
+#
+# Push a tag that matches the workspace version (rust/Cargo.toml,
+# [workspace.package] version, and rust/tachyon-desktop/Cargo.toml), e.g.
+# v0.1.0. The workflow builds every target, checks that each packaged binary
+# starts, signs the APK with the Android release keystore and every file with
+# the release key, writes the updater feed (latest.json), attaches everything
+# with SHA256SUMS and build-provenance attestations, and leaves the release as
+# a draft: a maintainer reviews the notes and publishes it. Publishing is what
+# makes the release reach the in-app updater and distribute.yml
+# (docs/RELEASING.md).
+#
+# Supply chain: no job here restores a cache, so nothing a pull request wrote
+# into the Actions cache can reach a release binary. Only the publish job
+# holds the signing keys and can write to the repository: the APK is built
+# unsigned and signed there with apksigner. The publish job runs in the
+# `release` environment, which deploys only from v* tags (and a tag ruleset
+# lets only maintainers create them).
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+# Windows runners default to PowerShell, which does not expand $VAR from the
+# environment; every step here is written for bash.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MLX_VERSION: "0.32.5"
+  TAURI_CLI_VERSION: "2.13.0"
+
+jobs:
+  version:
+    name: tag matches the workspace version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          crate=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' rust/Cargo.toml)
+          desktop=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' rust/tachyon-desktop/Cargo.toml)
+          if [ "$version" != "$crate" ] || [ "$version" != "$desktop" ]; then
+            echo "::error::tag $TAG does not match the workspace version $crate and the desktop version $desktop"
+            exit 1
+          fi
+          for f in tools/release/release-key.pub tools/release/android-cert.sha256; do
+            [ -s "$f" ] || { echo "::error::$f is missing (docs/RELEASING.md)"; exit 1; }
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build / ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            mlx: true
+          - target: x86_64-apple-darwin
+            os: macos-15
+            cross: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      MLX: ${{ matrix.mlx && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.mlx
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: MLX into .venv
+        if: matrix.mlx
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check "mlx==$MLX_VERSION"
+          xcrun -sdk macosx metal --version \
+            || { xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal --version; }
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: build
+        shell: bash
+        working-directory: rust
+        run: |
+          features=(--no-default-features --features portable)
+          [ "$MLX" = true ] && features=()
+          cargo build --locked --release -p tachyon-cli --target "$TARGET" "${features[@]}"
+          cargo build --locked --release -p tachyon-portable --features mesh --bin tachyon-worker --target "$TARGET"
+      - name: package
+        shell: bash
+        run: |
+          ext=""
+          case "$TARGET" in *windows*) ext=.exe ;; esac
+          args=(--target "$TARGET" --version "$VERSION" --out dist
+                --bin "rust/target/$TARGET/release/tachyon-cli$ext"
+                --bin "rust/target/$TARGET/release/tachyon-worker$ext")
+          if [ "$MLX" = true ]; then
+            args+=(--mlx-lib "$(echo .venv/lib/python3*/site-packages/mlx/lib)")
+          fi
+          tools/release/package.sh "${args[@]}"
+      - name: the packaged binary starts without the build tree
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          ext=""
+          case "$TARGET" in *windows*) ext=.exe ;; esac
+          # MLX must come from the archive's lib/, not from the build venv.
+          [ "$MLX" = true ] && mv .venv .venv.off
+          out=$("dist/tachyon-$VERSION-$TARGET/bin/tachyon-cli$ext" --version)
+          echo "$out"
+          [ "$out" = "tachyon-cli $VERSION" ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  desktop:
+    name: desktop / ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
+      - name: Tauri CLI
+        run: cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+      - name: release channel and key
+        shell: bash
+        run: |
+          echo "TACHYON_RELEASES_REPO=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
+          echo "TACHYON_UPDATE_PUBKEY=$(tr -d '[:space:]' < tools/release/release-key.pub)" >> "$GITHUB_ENV"
+      - name: bundle
+        shell: bash
+        working-directory: rust/tachyon-desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: cargo tauri build --ci --target "$TARGET"
+      - name: collect
+        shell: bash
+        run: |
+          tools/release/desktop-collect.sh --target "$TARGET" --version "$VERSION" \
+            --bundle "rust/tachyon-desktop/target/$TARGET/release/bundle" --out dist
+      - name: the app binary starts
+        shell: bash
+        run: |
+          case "$TARGET" in
+            *apple*) app=rust/tachyon-desktop/target/$TARGET/release/bundle/macos/Tachyon.app/Contents/MacOS/tachyon-desktop ;;
+            *windows*) app=rust/tachyon-desktop/target/$TARGET/release/tachyon-desktop.exe ;;
+            *) app=rust/tachyon-desktop/target/$TARGET/release/tachyon-desktop ;;
+          esac
+          "$app" help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: android / arm64
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ANDROID_FEATURES: npu
+      NDK_VERSION: "30.0.16248370"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: disk space for the Hexagon SDK image
+        if: contains(env.ANDROID_FEATURES, 'npu')
+        run: |
+          df -h /
+          if [ "$(df --output=avail -k / | tail -n 1)" -lt $((25 * 1024 * 1024)) ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL \
+              /usr/share/swift /usr/local/share/boost
+            df -h /
+          fi
+      - name: llama.cpp sources
+        run: rust/tachyon-ggml/fetch.sh
+      - name: NPU libraries
+        if: contains(env.ANDROID_FEATURES, 'npu')
+        run: |
+          rust/tachyon-ggml/hexagon.sh
+          docker image prune -af > /dev/null
+          df -h /
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - name: NDK and JDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+      - name: Tauri CLI
+        run: cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+      - name: unsigned APK
+        working-directory: rust/tachyon-desktop
+        run: |
+          cargo tauri android build --ci --apk --target aarch64 --features "$ANDROID_FEATURES" \
+            --config "{\"version\": \"$VERSION\"}"
+      - name: collect
+        run: |
+          tools/release/android-collect.sh --version "$VERSION" --features "$ANDROID_FEATURES" --out dist \
+            --apk rust/tachyon-desktop/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-arm64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: draft the release
+    needs: [version, build, desktop, android]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-*"
+          merge-multiple: true
+          path: dist
+      - name: Tauri CLI and minisign
+        run: |
+          cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+      - name: sign the APK with the Android release keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: tools/release/android-sign.sh tools/release/android-cert.sha256 dist
+      - name: sign with the release key
+        working-directory: dist
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          for f in *; do
+            cargo tauri signer sign "$f" > /dev/null
+          done
+      - name: every signature checks against the committed public key
+        run: tools/release/verify-sigs.sh tools/release/release-key.pub dist
+      - name: release notes from the commit subjects since the previous tag
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)
+          {
+            if [ -n "$prev" ]; then
+              echo "Changes since $prev:"
+              echo
+              git log --no-merges --format='- %s' "$prev..$TAG"
+            else
+              echo "First release."
+            fi
+            echo
+            echo "Archives: aarch64-apple-darwin bundles MLX $MLX_VERSION and runs the mlx and cpu backends;"
+            echo "the other targets carry the portable cpu backend. The desktop app is optional and"
+            echo "installs the engine of its own version when none is found; macOS builds are not"
+            echo "notarized. The Android APK is for 64-bit ARM phones with Android 7 or newer;"
+            echo "its signing certificate's SHA-256 is in tools/release/android-cert.sha256."
+            echo "Verify with SHA256SUMS, the .sig files (minisign, release key in"
+            echo "tools/release/release-key.pub) or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
+          } > notes.md
+          cat notes.md
+      - name: updater feed
+        run: |
+          tools/release/latest-json.sh --version "$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --dir dist --notes notes.md > dist/latest.json
+          cat dist/latest.json
+      - name: checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=()
+          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* --draft --verify-tag \
+            --title "tachyon $VERSION" --notes-file notes.md "${pre[@]}"

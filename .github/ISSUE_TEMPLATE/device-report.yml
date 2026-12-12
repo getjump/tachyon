@@ -1,0 +1,65 @@
+name: Device report
+description: Share a `tachyon-cli report` run so tachyon can be tuned for your hardware.
+title: "Device report: "
+labels: ["device-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for measuring. `tachyon-cli report` prints a link that fills in
+        most of this form; `docs/REPORT.md` explains the run and the file.
+        The report holds no user, host or path names; read it before you share
+        it if you like.
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Chip or CPU, machine model, cores, GPU, memory.
+      placeholder: Apple M4 Pro (Mac16,7), CPU 10P+4E, 20-core GPU, 48.0 GB
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: macOS 26.1 (aarch64)
+    validations:
+      required: true
+  - type: input
+    id: backend
+    attributes:
+      label: Backend
+      placeholder: mlx, fused, applegpu_g16s
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      placeholder: qwen4-35b, 4-bit g64, 32.2 GB weights
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: The Markdown summary the command printed (also saved next to the report as `.md`).
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report file
+      description: Drag the `tachyon-report-*.json` file here. GitHub accepts `.json` up to 25 MB.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything unusual about the run, such as cooling, other load, or a change you made.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: The machine was otherwise idle during the run.
+        - label: I built with `--release`.

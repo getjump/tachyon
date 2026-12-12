@@ -897,9 +897,25 @@ pub fn footprint() -> Option<u64> {
     sys::footprint()
 }
 
+/// GPU counters the driver publishes without privileges (macOS: the
+/// `AGXAccelerator` registry entry). Fields the driver leaves out are `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuStats {
+    pub device_pct: Option<i64>,
+    pub renderer_pct: Option<i64>,
+    pub tiler_pct: Option<i64>,
+    pub in_use_bytes: Option<i64>,
+    pub cores: Option<i64>,
+}
+
+/// The host probe nice mode samples, for other readers (`tachyon-cli report`).
+pub mod host {
+    pub use super::sys::{Probe, gpu_stats};
+}
+
 #[cfg(target_os = "macos")]
 mod sys {
-    use super::{Counters, Reading};
+    use super::{Counters, GpuStats, Reading};
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr;
 
@@ -999,6 +1015,41 @@ mod sys {
         }
     }
 
+    /// Utilization and memory of the Apple GPU, read from its registry entry.
+    pub fn gpu_stats() -> Option<GpuStats> {
+        let name = CString::new("AGXAccelerator").ok()?;
+        let entry = unsafe { IOServiceGetMatchingService(0, IOServiceMatching(name.as_ptr())) };
+        if entry == 0 {
+            return None;
+        }
+        let property = |key: &str| {
+            let key = CfKey::new(key);
+            unsafe { IORegistryEntryCreateCFProperty(entry, key.0, ptr::null(), 0) }
+        };
+        let mut out = GpuStats::default();
+        let cores = property("gpu-core-count");
+        if !cores.is_null() {
+            out.cores = cf_i64(cores);
+            unsafe { CFRelease(cores) };
+        }
+        let stats = property("PerformanceStatistics");
+        if !stats.is_null() {
+            if unsafe { CFGetTypeID(stats) == CFDictionaryGetTypeID() } {
+                let get = |k: &str| {
+                    let key = CfKey::new(k);
+                    cf_i64(unsafe { CFDictionaryGetValue(stats, key.0) })
+                };
+                out.device_pct = get("Device Utilization %");
+                out.renderer_pct = get("Renderer Utilization %");
+                out.tiler_pct = get("Tiler Utilization %");
+                out.in_use_bytes = get("In use system memory");
+            }
+            unsafe { CFRelease(stats) };
+        }
+        unsafe { IOObjectRelease(entry) };
+        Some(out)
+    }
+
     fn cf_i64(value: *const c_void) -> Option<i64> {
         if value.is_null() || unsafe { CFGetTypeID(value) != CFNumberGetTypeID() } {
             return None;
@@ -1024,6 +1075,12 @@ mod sys {
         page_size: u64,
         keys: Keys,
         hid: u32,
+    }
+
+    impl Default for Probe {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl Probe {
@@ -1174,7 +1231,11 @@ mod sys {
 
 #[cfg(not(target_os = "macos"))]
 mod sys {
-    use super::Reading;
+    use super::{GpuStats, Reading};
+
+    pub fn gpu_stats() -> Option<GpuStats> {
+        None
+    }
 
     #[cfg(unix)]
     pub fn total_ram() -> u64 {
@@ -1224,6 +1285,12 @@ mod sys {
     }
 
     pub struct Probe;
+
+    impl Default for Probe {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 
     impl Probe {
         pub fn new() -> Self {

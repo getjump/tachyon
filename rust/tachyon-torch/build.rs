@@ -13,6 +13,9 @@ struct Torch {
     /// `torch._C._GLIBCXX_USE_CXX11_ABI`; only meaningful with libstdc++.
     cxx11_abi: bool,
     cuda: bool,
+    /// A ROCm build: the GPU libraries are `torch_hip`/`c10_hip`, the device
+    /// string is still `cuda`.
+    hip: bool,
 }
 
 fn main() {
@@ -21,6 +24,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TACHYON_TORCH_PYTHON");
     println!("cargo:rerun-if-env-changed=TACHYON_TORCH_DISABLE");
     println!("cargo:rerun-if-env-changed=TACHYON_TORCH_CXX11_ABI");
+    println!("cargo:rerun-if-env-changed=TACHYON_TORCH_HIP_GRAPH");
     println!("cargo:rerun-if-changed=src/torch_bridge.cc");
     println!("cargo:rerun-if-changed=src/torch_bridge.h");
     println!("cargo:rerun-if-changed=src/ffi.rs");
@@ -45,6 +49,7 @@ fn main() {
     let lib = torch.root.join("lib");
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
 
+    let mut cuda_runtime = None;
     let mut build = cxx_build::bridge("src/ffi.rs");
     build
         .file("src/torch_bridge.cc")
@@ -66,10 +71,45 @@ fn main() {
     }
     if torch.cuda {
         build.define("TACHYON_TORCH_CUDA", Some("1"));
+        if let Some(root) = cuda_root().filter(|_| linux && !torch.hip) {
+            build.include(root.join("include"));
+            build.define("TACHYON_TORCH_CUDA_GRAPH", Some("1"));
+            cuda_runtime = Some(root.join("lib64"));
+        }
     }
+    let mut hip_graph = false;
+    if torch.hip && linux {
+        let rocm = ["ROCM_PATH", "ROCM_HOME"]
+            .iter()
+            .find_map(std::env::var_os)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+        if rocm.join("include/hip/hip_runtime_api.h").exists()
+            && std::env::var_os("TACHYON_TORCH_HIP_GRAPH").is_some_and(|v| v == "1")
+        {
+            build.include(rocm.join("include"));
+            build.define("__HIP_PLATFORM_AMD__", Some("1"));
+            build.define("USE_ROCM", Some("1"));
+            build.define("TACHYON_TORCH_HIP", Some("1"));
+            build.define("TACHYON_TORCH_CUDA_GRAPH", Some("1"));
+            hip_graph = true;
+        }
+    }
+    let (c10_gpu, torch_gpu) = if torch.hip {
+        ("c10_hip", "torch_hip")
+    } else {
+        ("c10_cuda", "torch_cuda")
+    };
+    build.define(
+        "TACHYON_TORCH_GPU_LIB",
+        Some(format!("\"lib{torch_gpu}.so\"").as_str()),
+    );
     build.compile("tachyon_torch_bridge");
 
     println!("cargo:rustc-link-search=native={}", lib.display());
+    if hip_graph {
+        println!("cargo:rustc-link-lib=dylib=amdhip64");
+    }
     for name in ["c10", "torch_cpu", "torch"] {
         println!("cargo:rustc-link-lib=dylib={name}");
     }
@@ -78,23 +118,59 @@ fn main() {
             // Nothing references torch_cuda's symbols directly: its static
             // initializers register the CUDA backend. With the default
             // --as-needed the linker drops it and torch reports "no CUDA".
-            println!("cargo:rustc-link-arg=-Wl,--no-as-needed,-lc10_cuda,-ltorch_cuda,--as-needed");
+            println!(
+                "cargo:rustc-link-arg=-Wl,--no-as-needed,-l{c10_gpu},-l{torch_gpu},--as-needed"
+            );
         } else {
-            for name in ["c10_cuda", "torch_cuda"] {
+            for name in [c10_gpu, torch_gpu] {
                 println!("cargo:rustc-link-lib=dylib={name}");
             }
         }
     }
+    let cuda_runtime_dir = cuda_runtime.clone();
+    if let Some(dir) = cuda_runtime {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=dylib=cudart");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+    }
     if linux {
         println!("cargo:rustc-link-lib=dylib=dl");
     }
-    // Own tests and binaries find libtorch without a loader path; dependents
-    // need DYLD_LIBRARY_PATH / LD_LIBRARY_PATH or their own rpath.
+    // Own tests and binaries find libtorch without a loader path. Dependents
+    // read the directory as DEP_TACHYON_TORCH_LIBDIR and add their own rpath.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    println!("cargo::metadata=libdir={}", lib.display());
+    // Link arguments do not reach dependents, so they get what they need to
+    // repeat them: the GPU libraries the linker must keep, and the toolkit dir.
+    let gpu_libs = if torch.cuda && linux {
+        format!("{c10_gpu},{torch_gpu}")
+    } else {
+        String::new()
+    };
+    println!("cargo::metadata=gpu_libs={gpu_libs}");
+    if let Some(dir) = &cuda_runtime_dir {
+        println!("cargo::metadata=cuda_libdir={}", dir.display());
+    }
+}
+
+/// The CUDA toolkit (`include/cuda_runtime_api.h`, `lib64/libcudart`) that
+/// ATen's CUDA graph API needs: `CUDA_HOME`/`CUDA_PATH`, else `/usr/local/cuda`.
+/// Without it the bridge builds without graph support.
+fn cuda_root() -> Option<PathBuf> {
+    for var in ["CUDA_HOME", "CUDA_PATH"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let roots = ["CUDA_HOME", "CUDA_PATH"]
+        .iter()
+        .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
+        .chain(std::iter::once(PathBuf::from("/usr/local/cuda")));
+    roots
+        .into_iter()
+        .find(|r| r.join("include/cuda_runtime_api.h").exists() && r.join("lib64").exists())
 }
 
 /// The MLX rpath for this package's tests and binaries: `tachyon-mlx` records
-/// it for its own targets only (same as `tachyon-kernels/build.rs`).
+/// it for its own targets only (same as `tachyon-engine/build.rs`).
 fn link_mlx_rpath() {
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
     let lib = std::env::var_os("MLX_ROOT")
@@ -128,12 +204,14 @@ fn find_torch() -> Option<Torch> {
             println!("cargo:warning=tachyon-torch: TORCH_ROOT {root:?} has no libtorch");
             return None;
         }
-        let cuda = has_lib(&root.join("lib"), "torch_cuda");
+        let hip = has_lib(&root.join("lib"), "torch_hip");
+        let cuda = hip || has_lib(&root.join("lib"), "torch_cuda");
         let cxx11_abi = std::env::var("TACHYON_TORCH_CXX11_ABI").map_or(true, |v| v != "0");
         return Some(Torch {
             root,
             cxx11_abi,
             cuda,
+            hip,
         });
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -154,7 +232,8 @@ fn query(python: &Path) -> Option<Torch> {
     let script = "import os, torch\n\
                   print(os.path.dirname(torch.__file__))\n\
                   print(int(torch._C._GLIBCXX_USE_CXX11_ABI))\n\
-                  print(torch.version.cuda or '')";
+                  print(torch.version.cuda or '')\n\
+                  print(torch.version.hip or '')";
     let out = Command::new(python).args(["-c", script]).output().ok()?;
     if !out.status.success() {
         return None;
@@ -164,14 +243,17 @@ fn query(python: &Path) -> Option<Torch> {
     let root = PathBuf::from(lines.next()?.trim());
     let cxx11_abi = lines.next()?.trim() == "1";
     let cuda_version = lines.next().unwrap_or("").trim().to_owned();
+    let hip_version = lines.next().unwrap_or("").trim().to_owned();
     if !valid_root(&root) {
         return None;
     }
-    let cuda = !cuda_version.is_empty() && has_lib(&root.join("lib"), "torch_cuda");
+    let hip = !hip_version.is_empty() && has_lib(&root.join("lib"), "torch_hip");
+    let cuda = hip || (!cuda_version.is_empty() && has_lib(&root.join("lib"), "torch_cuda"));
     Some(Torch {
         root,
         cxx11_abi,
         cuda,
+        hip,
     })
 }
 

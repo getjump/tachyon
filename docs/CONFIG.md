@@ -25,7 +25,7 @@ disagree.
 | `--model-id ID` | `qwen4-35b` | id served in `/v1/models` and expected in requests |
 | `--addr HOST:PORT` | `127.0.0.1:9000` | listen address; any address but loopback needs `--api-token` |
 | `--api-token TOKEN` | `$TACHYON_API_TOKEN` | token every request must carry as `Authorization: Bearer` or `x-api-key`; `/health` and `/ready` stay open (`docs/API.md`, "Authentication"). Prefer the variable: a flag is visible in the process list |
-| `--backend mlx\|cpu\|neon-i8\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, or `cpu` without MLX | `cpu` is the portable backend (`docs/BACKENDS.md`); `neon-i8` is the same backend with int8 dot-product kernels, on aarch64 CPUs that have them; `mock` serves without a model (tests, client wiring) |
+| `--backend mlx\|torch\|cpu\|neon-i8\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, `torch` when linked, else `cpu` | `cpu` is the portable backend (`docs/BACKENDS.md`); `neon-i8` is the same backend with int8 dot-product kernels, on aarch64 CPUs that have them; `torch` runs libtorch on CUDA, ROCm or CPU (`TACHYON_TORCH_DEVICE`, experimental); `mock` serves without a model (tests, client wiring) |
 | `--reasoning inline\|field\|hidden` | `inline` | Chat Completions reasoning: in `content` inside think tags, in `reasoning_content`, or dropped |
 | `--mcp` | off | MCP endpoint at `/mcp`, read-only tools |
 | `--mcp-control` | off | MCP tools that change sampling defaults, caches, switches and steering |
@@ -38,6 +38,11 @@ disagree.
 | `--mesh-split A..B,...` | split by memory | explicit spans, the first one this machine's: `0..20,20..40` |
 | `--mesh-mem-gb N` | three quarters of RAM | memory this machine offers to the split by memory |
 | `--mesh-balance B` | off: split in proportion to memory | plan by preference from 0 (speed: keep the most layers here, run alone when the model fits) to 1 (economy: keep the fewest); not with `--mesh-split` |
+| `--allow-host HOST` | | extra `Host` name the server answers (repeatable; `--mcp-host` adds to the same list). IP literals and `localhost` are always served, and so is any name on a request that carries the `--api-token`; every other name needs listing, this computer's own included; `*` serves any. See `docs/API.md`, "Browser guard" |
+| `--allow-origin ORIGIN` | | extra browser `Origin` allowed to call the API (repeatable), e.g. `https://chat.example.com`; `*` allows any |
+| `--max-queue N` | `64` | generations that may wait for the engine; past it a request gets 429 with `Retry-After` |
+| `--max-tokens-limit N` | `131072` | ceiling on `max_tokens` (`max_output_tokens` on Responses); a larger request gets 400 |
+| `--max-body-mb N` | `8` | request body limit in MiB; a larger body gets 413 |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
@@ -45,6 +50,24 @@ it they accept inline vectors only.
 `tachyon-cli mcp [--url URL] [--token TOKEN]` bridges MCP over stdio to a
 running server's `/mcp`; it never loads a model. The token defaults to
 `$TACHYON_MCP_TOKEN`, else `$TACHYON_API_TOKEN`.
+
+## `report` flags
+
+`tachyon-cli report` runs a fixed workload and writes a device report
+(`docs/REPORT.md`). `--backend`, `--model` and `--tokenizer` work as for
+`serve`.
+
+| flag | default | meaning |
+|---|---|---|
+| `--quick`, `--full` | standard preset | smaller or larger workload; the CPU backends run a lighter one per preset |
+| `--out FILE` | `tachyon-report-<backend>-<UTC time>.json` | report path; the Markdown summary is written next to it as `.md` |
+| `--lens N,N,..` | per preset (`128,512,2048` on `mlx`) | prompt lengths of the prefill scenarios, tokens, at least 16 |
+| `--depth-tokens N` | per preset (32 on `mlx`) | tokens decoded after each prefill |
+| `--tokens N` | per preset (256 on `mlx`) | tokens of the long decode |
+| `--reps N` | per preset (3 on `mlx`) | repetitions of every scenario, interleaved |
+| `--sustain SECS` | 0 (120 with `--full`) | back-to-back decode after the scenarios |
+| `--no-profile` | profile on (`mlx`, Qwen4) | skip the decode-step op profile |
+| `--sample-ms MS` | `250` | system sampling interval |
 
 ## Mesh
 
@@ -72,6 +95,14 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_QWEN4_DIR` | `~/.cache/qwen4-35b` | checkpoint directory (also used by tests and benches) |
 | `TACHYON_TOKENIZER` | `<dir>/tokenizer.json` | tokenizer used by tests |
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
+| `TACHYON_TORCH_DEVICE` | `cuda` when present, else `cpu` | device of the `torch` backend: `cpu`, `cuda`, `cuda:N` or `mps` |
+| `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging) |
+| `TACHYON_TORCH_GRAPH` | `0` | `1` replays the `torch` backend's single-token decode as a captured CUDA graph, about 2.5x faster (and flat in the context length) on a CUDA build with the toolkit found at build time; greedy tokens then differ from the eager decode in the last bits (`docs/BACKENDS.md`) |
+| `TACHYON_TORCH_FUSED_NORM` | `0` | `1` runs the `torch` backend's RMS norms as one fused ATen kernel instead of seven small ones; fewer kernel launches per token (most visible with the graph, and on ROCm), greedy tokens can differ from the default in the last bits (`docs/BACKENDS.md`) |
+| `TACHYON_TORCH_MOE_GATHER` | `0` | `1` makes the eager `torch` decode pick the routed experts on the device instead of reading their ids back; the graph decode always does |
+| `TACHYON_TORCH_MTP` | unset | directory of the converted MTP head (`model.safetensors`, `MTP.json`) for the `torch` backend; loaded next to the checkpoint when set |
+| `TACHYON_TORCH_SPEC` | `0` | `1`..`6`: drafts per verify pass of the `torch` backend's greedy decode, drafted by the MTP head (needs `TACHYON_TORCH_MTP`); several tokens per pass, rounding-level differences from plain decode, sampled decode unchanged; pays off with `TACHYON_TORCH_GRAPH=1`, 2 or 3 is the useful range |
+| `TACHYON_TORCH_GDN_CHUNK` | `64` | chunk of the `torch` backend's GatedDeltaNet prefill; `0` runs the token recurrence |
 | `TACHYON_QSA` | `1` | sparse (picked-key) attention past the indexer budget, as in the reference; `0` turns it off. Needs Metal and the checkpoint's indexer weights |
 | `TACHYON_DENSE_LONG` | `0` | when QSA is off or unavailable, serve prompts past the indexer budget with dense attention: `1` unlimited, `N` up to N tokens, `0` refuse. Diverges from the reference above the budget |
 | `TACHYON_FUSED` | `1` | `0` runs every model op by op instead of on the fused Metal kernels and traced layers: the reference path for A/B and bug reports (Qwen4 decode and prefill, the expert cache's one-position steps, ZAYA). Always off without Metal |
@@ -83,7 +114,8 @@ without loading anything (`docs/MESH.md`).
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_PORTABLE_CHUNK` | `256` | prefill chunk in tokens; cancellation is checked between chunks |
-| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the weights of the next two layers and the experts a step routed to (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
+| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the experts a step routed to and, after them, the weights of the next two layers (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
+| `TACHYON_PORTABLE_RESIDENT` | `0` | `1` copies the weights every step reads (all but the routed experts, the token embedding and the n-gram tables: about 1.25 GB on the 35B checkpoint) into process memory at load and drops their file pages, so under memory pressure the OS evicts experts instead of them. The process then holds about 1.5 GB on the 35B: for memory caps from 2 GB (docs/BACKENDS.md); Linux drops the file pages, elsewhere the OS evicts them as usual |
 | `RAYON_NUM_THREADS` | all cores | worker threads |
 
 ## ZAYA
@@ -130,7 +162,7 @@ bit for bit; these knobs change only speed and what the cache keeps.
 | `TACHYON_MOE_SPEC_MISS` | `0.8` | miss-rate threshold for `auto` (moving average of a layer's step misses) |
 | `TACHYON_MOE_SPEC_LAG` | `1` | layers between a mapped step and the check of its ids |
 | `TACHYON_MOE_WARM` | `0` | `1` reads at load every expert of the layers whose cache share holds all of them |
-| `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies |
+| `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies; the portable host backends write the same format for every layer step |
 
 ## Prefix reuse
 
@@ -233,6 +265,15 @@ Building the Android app with `--features ondevice` reads these
 | `TACHYON_GGML_VENDOR` | `rust/tachyon-ggml/vendor` | llama.cpp, KleidiAI and OpenCL-Headers sources fetched by `fetch.sh` |
 | `TACHYON_GGML_ARM_ARCH` | `armv8.2-a+dotprod+fp16` | `-march` of ggml's CPU code; the app refuses on-device mode on a CPU without these features |
 | `NDK_HOME`, `ANDROID_NDK_HOME` | unset | the NDK |
+
+## Debugging
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_DUMP_REQUEST` | unset | file the server overwrites with the body of each Chat Completions request |
+| `TACHYON_DUMP_PROMPT` | unset | file the server overwrites with each rendered prompt, the text the model sees |
+
+Both files hold the conversation in clear text.
 
 ## Tests
 

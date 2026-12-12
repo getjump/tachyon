@@ -1,0 +1,253 @@
+# Lint, build and test on every target tachyon supports.
+#
+# The MLX job builds the Apple Silicon engine and compiles its tests. Hosted
+# macOS runners are virtual machines without full Metal support, so the GPU
+# tests and the model tests run locally (CONTRIBUTING.md). Every other job
+# needs no GPU, model or Python package.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, to catch new advisories and toolchain breakage on a quiet tree.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  MLX_VERSION: "0.32.5"
+
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: rustfmt (workspace)
+        working-directory: rust
+        run: cargo fmt --all --check
+      - name: rustfmt (desktop app)
+        working-directory: rust/tachyon-desktop
+        run: cargo fmt --all --check
+      - name: clippy (portable build)
+        working-directory: rust
+        run: >-
+          cargo clippy --locked -p tachyon-cli -p tachyon-portable -p tachyon-core
+          --no-default-features --features portable --all-targets -- -D warnings
+
+  portable:
+    name: portable / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: build the server without MLX
+        run: cargo build --locked -p tachyon-cli --no-default-features --features portable
+      - name: no MLX crate in the build
+        shell: bash
+        run: |
+          ! cargo tree --locked -p tachyon-cli --no-default-features --features portable --prefix none \
+            | grep -E '^tachyon-(mlx|kernels|io) '
+      - name: portable backend parity on the tiny fixture
+        run: cargo test --locked -p tachyon-portable -p tachyon-core
+      - name: model, engine and server tests without MLX
+        run: cargo test --locked --no-default-features -p tachyon-model -p tachyon-engine -p tachyon-serve
+      - name: backends in the binary
+        run: cargo run --locked -q -p tachyon-cli --no-default-features --features portable -- probe
+
+  cross:
+    name: cross-build / ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: ${{ matrix.target }}
+      - name: build the portable server
+        env:
+          TARGET: ${{ matrix.target }}
+        run: >-
+          cargo build --locked --release -p tachyon-cli
+          --no-default-features --features portable --target "$TARGET"
+
+  mlx:
+    name: mlx / macos arm64
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: MLX into .venv
+        working-directory: .
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check "mlx==$MLX_VERSION"
+      - name: Metal compiler
+        run: |
+          xcrun -sdk macosx metal --version \
+            || { xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal --version; }
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: mlx-${{ env.MLX_VERSION }}
+      - name: build every crate and target
+        run: cargo build --locked --workspace --all-targets
+      - name: compile the tests (running them needs a Metal GPU)
+        run: cargo test --locked --workspace --no-run
+      - name: clippy (workspace with MLX)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: the binary starts
+        run: cargo run --locked -q -p tachyon-cli -- --version
+
+  desktop:
+    name: desktop app / macos arm64
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: rust/tachyon-desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/tachyon-desktop
+      - name: build
+        run: cargo build --locked
+      - name: test
+        run: cargo test --locked
+
+  python:
+    name: python harnesses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: quality, soak and on-demand harness tests
+        run: |
+          python -m unittest discover -s harness/quality/tests -p 'test_*.py' -v
+          python -m unittest discover -s harness/soak/tests -p 'test_*.py' -v
+          python -m unittest discover -s harness/ondemand -p 'test_*.py' -v
+
+  deny:
+    name: cargo-deny / ${{ matrix.checks }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [advisories, bans licenses sources]
+    # A new advisory against a dependency should not block unrelated pull
+    # requests; main and the weekly run still report it.
+    continue-on-error: ${{ matrix.checks == 'advisories' && github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: workspace
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: rust/Cargo.toml
+          command: check ${{ matrix.checks }}
+      - name: desktop app
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: rust/tachyon-desktop/Cargo.toml
+          command: check ${{ matrix.checks }}
+
+  workflows:
+    name: workflow security (zizmor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: zizmor
+      - name: template injection, excessive permissions, unpinned actions, dangerous triggers
+        run: zizmor --offline --format github .github/workflows
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    # On a pull request the action lists the PR's commits through the API.
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A finding fails the job; the token cannot comment on the PR.
+          GITLEAKS_ENABLE_COMMENTS: "false"

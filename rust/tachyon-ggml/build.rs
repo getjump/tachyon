@@ -5,7 +5,12 @@ const ANDROID_ARM_ARCH: &str = "armv8.2-a+dotprod+fp16";
 const ANDROID_PLATFORM: &str = "android-24";
 
 fn ndk_root() -> PathBuf {
-    for key in ["ANDROID_NDK_HOME", "NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"] {
+    for key in [
+        "ANDROID_NDK_HOME",
+        "NDK_HOME",
+        "ANDROID_NDK_ROOT",
+        "ANDROID_NDK",
+    ] {
         if let Some(v) = env::var_os(key) {
             let p = PathBuf::from(v);
             if p.join("build/cmake/android.toolchain.cmake").exists() {
@@ -24,7 +29,12 @@ fn on(cfg: &mut cmake::Config, keys: &[&str], value: &str) {
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    for key in ["TACHYON_GGML_VENDOR", "TACHYON_GGML_ARM_ARCH", "NDK_HOME", "ANDROID_NDK_HOME"] {
+    for key in [
+        "TACHYON_GGML_VENDOR",
+        "TACHYON_GGML_ARM_ARCH",
+        "NDK_HOME",
+        "ANDROID_NDK_HOME",
+    ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     println!("cargo:rerun-if-changed=src/shim.cpp");
@@ -32,10 +42,15 @@ fn main() {
     println!("cargo:rerun-if-changed=src/npu.cpp");
     println!("cargo::rustc-check-cfg=cfg(tg_npu)");
 
-    let vendor = env::var_os("TACHYON_GGML_VENDOR").map(PathBuf::from).unwrap_or_else(|| manifest.join("vendor"));
+    let vendor = env::var_os("TACHYON_GGML_VENDOR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("vendor"));
     let llama = vendor.join("llama.cpp");
     if !llama.join("include/llama.h").exists() {
-        panic!("llama.cpp sources are missing at {}: run rust/tachyon-ggml/fetch.sh first", llama.display());
+        panic!(
+            "llama.cpp sources are missing at {}: run rust/tachyon-ggml/fetch.sh first",
+            llama.display()
+        );
     }
     let android = env::var("CARGO_CFG_TARGET_OS").unwrap() == "android";
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -73,7 +88,10 @@ fn main() {
     if android {
         let headers = vendor.join("OpenCL-Headers");
         if !headers.join("CL/cl.h").exists() {
-            panic!("OpenCL headers are missing at {}: run rust/tachyon-ggml/fetch.sh first", headers.display());
+            panic!(
+                "OpenCL headers are missing at {}: run rust/tachyon-ggml/fetch.sh first",
+                headers.display()
+            );
         }
         cc::Build::new()
             .file("src/opencl.c")
@@ -81,18 +99,22 @@ fn main() {
             .warnings(false)
             .compile("tachyon_opencl");
         let ndk = ndk_root();
-        let arch = env::var("TACHYON_GGML_ARM_ARCH").unwrap_or_else(|_| ANDROID_ARM_ARCH.to_string());
-        cfg.define("CMAKE_TOOLCHAIN_FILE", ndk.join("build/cmake/android.toolchain.cmake"))
-            .define("ANDROID_ABI", "arm64-v8a")
-            .define("ANDROID_PLATFORM", ANDROID_PLATFORM)
-            .define("ANDROID_STL", "c++_static")
-            .define("GGML_CPU_KLEIDIAI", "ON")
-            .define("GGML_CPU_ARM_ARCH", &arch)
-            .define("GGML_OPENCL", "ON")
-            .define("GGML_OPENCL_USE_ADRENO_KERNELS", "ON")
-            .define("GGML_OPENCL_EMBED_KERNELS", "ON")
-            .define("OpenCL_INCLUDE_DIR", &headers)
-            .define("OpenCL_LIBRARY", out.join("libtachyon_opencl.a"));
+        let arch =
+            env::var("TACHYON_GGML_ARM_ARCH").unwrap_or_else(|_| ANDROID_ARM_ARCH.to_string());
+        cfg.define(
+            "CMAKE_TOOLCHAIN_FILE",
+            ndk.join("build/cmake/android.toolchain.cmake"),
+        )
+        .define("ANDROID_ABI", "arm64-v8a")
+        .define("ANDROID_PLATFORM", ANDROID_PLATFORM)
+        .define("ANDROID_STL", "c++_static")
+        .define("GGML_CPU_KLEIDIAI", "ON")
+        .define("GGML_CPU_ARM_ARCH", &arch)
+        .define("GGML_OPENCL", "ON")
+        .define("GGML_OPENCL_USE_ADRENO_KERNELS", "ON")
+        .define("GGML_OPENCL_EMBED_KERNELS", "ON")
+        .define("OpenCL_INCLUDE_DIR", &headers)
+        .define("OpenCL_LIBRARY", out.join("libtachyon_opencl.a"));
         libs.insert(2, "ggml-opencl");
         libs.push("kleidiai");
         println!("cargo:rustc-env=TACHYON_GGML_ARM_ARCH={arch}");
@@ -103,7 +125,8 @@ fn main() {
     let build = dst.join("build");
 
     for lib in &libs {
-        let dir = find_lib(&build, lib).unwrap_or_else(|| panic!("lib{lib}.a was not built under {}", build.display()));
+        let dir = find_lib(&build, lib)
+            .unwrap_or_else(|| panic!("lib{lib}.a was not built under {}", build.display()));
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=static={lib}");
     }
@@ -112,7 +135,10 @@ fn main() {
     let mut htp = String::from("pub static HTP: &[(&str, &[u8])] = &[\n");
     if npu {
         for (name, path) in hexagon(&vendor, &llama) {
-            htp += &format!("    ({name:?}, include_bytes!({:?})),\n", path.display().to_string());
+            htp += &format!(
+                "    ({name:?}, include_bytes!({:?})),\n",
+                path.display().to_string()
+            );
         }
     }
     htp += "];\n";
@@ -147,7 +173,10 @@ fn hexagon(vendor: &Path, llama: &Path) -> Vec<(String, PathBuf)> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     if !stub.exists() || made_for.trim() != commit {
-        panic!("the Hexagon files at {} are missing or were made for other llama.cpp sources: run rust/tachyon-ggml/hexagon.sh", hex.display());
+        panic!(
+            "the Hexagon files at {} are missing or were made for other llama.cpp sources: run rust/tachyon-ggml/hexagon.sh",
+            hex.display()
+        );
     }
     println!("cargo:rerun-if-changed={}", hex.display());
     let src = llama.join("ggml/src/ggml-hexagon");
@@ -168,7 +197,18 @@ fn hexagon(vendor: &Path, llama: &Path) -> Vec<(String, PathBuf)> {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
-        .files(["ggml-hexagon.cpp", "htp-drv.cpp", "htp-fusion.cpp", "htp-kparams.cpp", "htp-lower.cpp", "htp-opnode.cpp", "htp-repack.cpp"].map(|f| src.join(f)))
+        .files(
+            [
+                "ggml-hexagon.cpp",
+                "htp-drv.cpp",
+                "htp-fusion.cpp",
+                "htp-kparams.cpp",
+                "htp-lower.cpp",
+                "htp-opnode.cpp",
+                "htp-repack.cpp",
+            ]
+            .map(|f| src.join(f)),
+        )
         .file("src/npu.cpp")
         .includes(&includes)
         .define("NDEBUG", None)
@@ -176,12 +216,19 @@ fn hexagon(vendor: &Path, llama: &Path) -> Vec<(String, PathBuf)> {
         .warnings(false)
         .compile("tachyon_hexagon");
     let mut skels: Vec<(String, PathBuf)> = std::fs::read_dir(hex.join("lib"))
-        .map(|d| d.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
+        .map(|d| {
+            d.flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .collect()
+        })
         .unwrap_or_default();
     skels.retain(|(n, _)| n.starts_with("libggml-htp-") && n.ends_with(".so"));
     skels.sort();
     if skels.is_empty() {
-        panic!("no NPU libraries under {}: run rust/tachyon-ggml/hexagon.sh", hex.join("lib").display());
+        panic!(
+            "no NPU libraries under {}: run rust/tachyon-ggml/hexagon.sh",
+            hex.join("lib").display()
+        );
     }
     println!("cargo:rustc-cfg=tg_npu");
     skels
@@ -191,7 +238,9 @@ fn find_lib(root: &Path, name: &str) -> Option<PathBuf> {
     let file = format!("lib{name}.a");
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in entries.flatten() {
             let p = e.path();
             if p.is_dir() {

@@ -22,8 +22,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
 use crate::backend::{
-    Backend, CancelToken, ControlRequest, Delta, GenerateRequest, Message, Role, Sampling,
-    Thinking,
+    Backend, CancelToken, ControlRequest, Delta, GenerateRequest, Message, Role, Sampling, Thinking,
 };
 use crate::server::AppState;
 use crate::weights::{self, Weights};
@@ -85,7 +84,12 @@ fn specs() -> Vec<Spec> {
                 reasoning tokens when the loop guard closed the reasoning (or null), TTFT, decode \
                 tok/s, finish reason, decode path (greedy-fast or logits), sampling, constrained, \
                 logprobs, tool count.",
-            schema: || obj(json!({"limit": {"type": "integer", "minimum": 1, "maximum": 64}}), &[]),
+            schema: || {
+                obj(
+                    json!({"limit": {"type": "integer", "minimum": 1, "maximum": 64}}),
+                    &[],
+                )
+            },
         },
         Spec {
             name: "tokenize",
@@ -340,7 +344,10 @@ impl TachyonMcp {
         });
         match tokio::time::timeout(CONTROL_TIMEOUT, fut).await {
             Ok(result) => result.map_err(|e| e.to_string()),
-            Err(_) => Err(format!("{op} timed out after {}s", CONTROL_TIMEOUT.as_secs())),
+            Err(_) => Err(format!(
+                "{op} timed out after {}s",
+                CONTROL_TIMEOUT.as_secs()
+            )),
         }
     }
 
@@ -438,9 +445,17 @@ impl TachyonMcp {
 
     async fn dispatch(&self, name: &str, args: Value) -> Result<Value, String> {
         match name {
-            "runtime_stats" | "traces" | "tokenize" | "probe" | "get_sampling_defaults"
-            | "list_interventions" | "set_sampling_defaults" | "clear_prefix_cache" | "toggle"
-            | "add_intervention" | "clear_interventions" => self.control(name, args).await,
+            "runtime_stats"
+            | "traces"
+            | "tokenize"
+            | "probe"
+            | "get_sampling_defaults"
+            | "list_interventions"
+            | "set_sampling_defaults"
+            | "clear_prefix_cache"
+            | "toggle"
+            | "add_intervention"
+            | "clear_interventions" => self.control(name, args).await,
             "generate" => self.generate(args).await,
             "list_weights" => {
                 let filter = args.get("filter").and_then(Value::as_str).map(String::from);

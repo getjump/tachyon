@@ -17,10 +17,14 @@
 //! Buffers hold f32 values as far as the trait can see; a device may store
 //! them in another precision if it meets the parity bound for it.
 
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
+use std::sync::Mutex;
+
 use tachyon_core::Error;
 
 use crate::kernels::{Attention, Gdn, Kernels, Linear};
-use crate::prefetch::{self, Prefetcher};
+use crate::prefetch::{self, Prefetcher, Priority};
 use crate::reference;
 use crate::weights::{self, Access};
 
@@ -33,6 +37,8 @@ pub enum Act {
 
 /// The routed experts of one MoE layer as the checkpoint holds them.
 pub struct ExpertBank {
+    /// The layer's index in the checkpoint, for routing traces.
+    pub layer: usize,
     /// `[experts, hidden]`.
     pub router: Vec<f32>,
     /// One linear per expert: `gate` and `up` are `[inter, hidden]`, `down`
@@ -434,12 +440,36 @@ pub struct Host {
     /// Reads ahead what the next layers and the chosen experts need when the
     /// mapping is not all in RAM; `None` with `TACHYON_PORTABLE_PREFETCH=0`.
     prefetch: Option<Prefetcher>,
+    /// `TACHYON_MOE_TRACE`: the routed ids of every layer step.
+    trace: Option<Mutex<BufWriter<File>>>,
 }
 
 impl Host {
     pub fn new(kernels: Box<dyn Kernels>) -> Self {
-        let prefetch = Prefetcher::start(prefetch::threads());
-        Self { kernels, prefetch }
+        Self {
+            kernels,
+            prefetch: Prefetcher::start(prefetch::threads()),
+            trace: open_trace(),
+        }
+    }
+
+    fn record(&self, layer: usize, rows: usize, groups: &[Vec<(usize, f32)>]) {
+        let Some(trace) = &self.trace else { return };
+        let ids: Vec<u16> = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(e, g)| std::iter::repeat_n(e as u16, g.len()))
+            .collect();
+        let mut rec = Vec::with_capacity(12 + 2 * ids.len());
+        for w in [layer as u32, rows as u32, ids.len() as u32] {
+            rec.extend_from_slice(&w.to_le_bytes());
+        }
+        for e in ids {
+            rec.extend_from_slice(&e.to_le_bytes());
+        }
+        if let Ok(mut t) = trace.lock() {
+            let _ = t.write_all(&rec);
+        }
     }
 
     pub fn kernels(&self) -> &dyn Kernels {
@@ -450,6 +480,25 @@ impl Host {
         let mut y = vec![0f32; rows * w.rows];
         self.kernels.linear(w, x, rows, &mut y)?;
         Ok(y)
+    }
+}
+
+/// The trace format of the MLX expert cache (`TQMOETR1`), so one replay tool
+/// reads both: per layer step `u32 layer, u32 rows, u32 n` and `n` routed
+/// ids as `u16`, little endian.
+fn open_trace() -> Option<Mutex<BufWriter<File>>> {
+    let path = std::env::var_os("TACHYON_MOE_TRACE")?;
+    let opened = File::create(&path).and_then(|f| {
+        let mut w = BufWriter::new(f);
+        w.write_all(b"TQMOETR1")?;
+        Ok(w)
+    });
+    match opened {
+        Ok(w) => Some(Mutex::new(w)),
+        Err(e) => {
+            eprintln!("TACHYON_MOE_TRACE: {}: {e}", path.to_string_lossy());
+            None
+        }
     }
 }
 
@@ -499,7 +548,10 @@ impl Device for Host {
 
     fn prefetch(&self, weights: &[&Linear]) {
         if let Some(p) = &self.prefetch {
-            p.request(weights.iter().flat_map(|w| w.ranges()).collect());
+            p.request(
+                weights.iter().flat_map(|w| w.ranges()).collect(),
+                Priority::Ahead,
+            );
         }
     }
 
@@ -510,15 +562,16 @@ impl Device for Host {
     fn moe(&self, e: &ExpertBank, x: &Vec<f32>, rows: usize) -> Result<Vec<f32>, Error> {
         let groups = reference::route(e, x, rows);
         if let Some(p) = &self.prefetch {
-            // In compute order, so the first expert's pages come first.
-            let mut ranges = Vec::new();
-            for (i, _) in groups.iter().enumerate().filter(|(_, g)| !g.is_empty()) {
-                for w in [&e.gate[i], &e.up[i], &e.down[i]] {
-                    ranges.extend(w.ranges());
-                }
-            }
-            p.request(ranges);
+            // In compute order, so the first expert's pages come first; the
+            // step waits for them, so they go before anything read ahead.
+            let ranges = (0..groups.len())
+                .filter(|&i| !groups[i].is_empty())
+                .flat_map(|i| [&e.gate[i], &e.up[i], &e.down[i]])
+                .flat_map(Linear::ranges)
+                .collect();
+            p.request(ranges, Priority::Now);
         }
+        self.record(e.layer, rows, &groups);
         reference::moe_routed(e, x, rows, &groups, |jobs| self.kernels.linears(jobs))
     }
 

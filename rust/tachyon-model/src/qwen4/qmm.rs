@@ -227,7 +227,7 @@ fn mlx_split_k(m: usize, n: usize, k: usize, group_size: usize) -> usize {
     let mut split = (TARGET_GROUPS / tiles).max(1);
     let align = group_size.max(32);
     split = split.min(k / align);
-    while split > 1 && k % (split * align) != 0 {
+    while split > 1 && !k.is_multiple_of(split * align) {
         split -= 1;
     }
     split.max(1)
@@ -501,7 +501,7 @@ mod tests {
         let n = l.weight.shape()[0];
         assert!(l.biases.is_some() && rows <= 16);
         let tail = if rows <= 8 { 0 } else { 1 };
-        let pick = tail + if n % 32 == 0 { 0 } else { 2 };
+        let pick = tail + if n.is_multiple_of(32) { 0 } else { 2 };
         let int = |v: usize| (v as i32).to_le_bytes();
         // [K, N, M, full, K_part, splits]
         let params: Vec<u8> = [k, n, rows, 0, k, 1].iter().flat_map(|&v| int(v)).collect();
@@ -536,7 +536,7 @@ mod tests {
         let k = *shape.last().expect("K");
         let n = l.weight.shape()[0];
         assert!(l.biases.is_some());
-        let pick = if n % 32 == 0 { 0 } else { 2 };
+        let pick = if n.is_multiple_of(32) { 0 } else { 2 };
         let int = |v: usize| (v as i32).to_le_bytes();
         // [K, N, M, full=1, K_part, splits]: one 32-row tile at row 0.
         let params: Vec<u8> = [k, n, rows, 1, k / splits, splits]
@@ -598,9 +598,9 @@ mod tests {
         let n = l.weight.shape()[0];
         assert!(l.biases.is_some() && m <= tile);
         let (full, pick) = match tile {
-            8 => (0, 0 + if n % 32 == 0 { 0 } else { 2 }),
-            16 => (0, 1 + if n % 32 == 0 { 0 } else { 2 }),
-            32 => (1, 0 + if n % 32 == 0 { 0 } else { 2 }),
+            8 => (0, if n.is_multiple_of(32) { 0 } else { 2 }),
+            16 => (0, 1 + if n.is_multiple_of(32) { 0 } else { 2 }),
+            32 => (1, if n.is_multiple_of(32) { 0 } else { 2 }),
             _ => panic!("tile"),
         };
         let int = |v: usize| (v as i32).to_le_bytes();

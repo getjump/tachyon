@@ -117,8 +117,8 @@ Android builds with the `ondevice` feature also show a **Run on this phone** car
 To skip the download, copy the file into the app's external folder. Before the first answer the app checks its SHA-256 while it moves it into private storage, so a wrong or changed file is never loaded:
 
 ```sh
-adb push Qwen3.5-2B-Q4_0.gguf /sdcard/Android/data/dev.tachyon.mobile/files/Download/
-adb shell chmod 644 /sdcard/Android/data/dev.tachyon.mobile/files/Download/Qwen3.5-2B-Q4_0.gguf
+adb push Qwen3.5-2B-Q4_0.gguf /sdcard/Android/data/me.getjump.tachyon/files/Download/
+adb shell chmod 644 /sdcard/Android/data/me.getjump.tachyon/files/Download/Qwen3.5-2B-Q4_0.gguf
 ```
 
 The file `adb` writes belongs to the shell user, so without `chmod` the app cannot read it. Checking and moving the file takes about 12 s on a recent phone.
@@ -149,9 +149,9 @@ For the model on the phone, fetch llama.cpp once and add the feature (64-bit ARM
 cargo tauri android build --apk --target aarch64 --features ondevice
 ```
 
-`--features npu` adds the Hexagon NPU of Snapdragon phones; it needs `../tachyon-ggml/hexagon.sh` (Docker) once after `fetch.sh`, and makes the app about 8 MB larger. Without either feature the app is the client alone and does not build llama.cpp. A build without `--debug` is unsigned: sign it with `apksigner` from the build tools (the debug key is fine for testing) before `adb install`.
+`--features npu` adds the Hexagon NPU of Snapdragon phones; it needs `../tachyon-ggml/hexagon.sh` (Docker) once after `fetch.sh`, and makes the app about 8 MB larger. Without either feature the app is the client alone and does not build llama.cpp. A build without `--debug` is unsigned unless `gen/android/keystore.properties` (git ignores it) names a keystore with `storeFile` (absolute, or relative to `gen/android`), `storePassword`, `keyAlias` and `keyPassword`; otherwise sign it with `apksigner` from the build tools (the debug key is fine for testing) before `adb install`. Tauri builds the Android app as version 1.0 (`versionCode` 1) unless the version is set: `--config '{"version": "X.Y.Z"}'` gives it the crate's version, as release builds do.
 
-`--target aarch64` builds for 64-bit ARM phones only; leave it out to include all four ABIs. The Android project in `gen/android` is committed (it was made by `cargo tauri android init`); Gradle is capped there at `-Xmx2048m` and two workers, so a build does not take more than a few GB. `tauri.android.conf.json` points the window at `mobile.html` and sets the app id `dev.tachyon.mobile`; `capabilities/mobile.json` allows the camera for the QR scanner. The desktop build does not use any of this: `cargo build` and `cargo tauri build` are unchanged.
+`--target aarch64` builds for 64-bit ARM phones only; leave it out to include all four ABIs. The Android project in `gen/android` is committed (it was made by `cargo tauri android init`); Gradle is capped there at `-Xmx2048m` and two workers, so a build does not take more than a few GB. `tauri.android.conf.json` points the window at `mobile.html` and sets the app id `me.getjump.tachyon`; `capabilities/mobile.json` allows the camera for the QR scanner. The desktop build does not use any of this: `cargo build` and `cargo tauri build` are unchanged.
 
 ## Settings for the mesh worker
 

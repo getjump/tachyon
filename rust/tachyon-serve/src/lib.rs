@@ -20,6 +20,7 @@
 //! adapters never load a model. [`MockBackend`] is a deterministic echo
 //! backend used by the tests.
 
+pub mod access;
 pub mod anthropic;
 pub mod backend;
 pub mod bridge;
@@ -32,11 +33,11 @@ pub mod ids;
 pub mod introspect;
 pub mod loop_guard;
 pub mod mcp;
+#[cfg(feature = "mesh")]
+mod mesh;
 pub mod meter;
 pub mod ollama;
 pub mod output;
-#[cfg(feature = "mesh")]
-mod mesh;
 #[cfg(feature = "portable")]
 mod portable;
 mod proxy;
@@ -44,20 +45,25 @@ pub mod responses;
 pub mod sampler;
 pub mod server;
 pub mod sse;
+#[cfg(feature = "torch")]
+mod torch;
 pub mod types;
 mod vectors;
 pub mod weights;
 
+pub use access::AccessConfig;
 pub use backend::{
     Backend, BackendError, CancelToken, ControlRequest, Delta, FinishReason, GenerateRequest,
     Health, Message, Metrics, MockBackend, ReasoningEffort, Role, Sampling, Script, Stats,
     Thinking, TokenLogprob, ToolCall, ToolSpec, TopLogprob, Usage,
 };
+pub use engine::DEFAULT_QUEUE_LIMIT;
 #[cfg(feature = "mlx")]
 pub use engine::Qwen4Engine;
 pub use engine::{Engine, EngineBackend, EngineRequest, GraphEngine};
-pub use introspect::Introspect;
 pub use error::ApiError;
+pub use introspect::Introspect;
 pub use server::{
-    AppState, McpConfig, ReasoningOutput, ServerConfig, UpstreamConfig, app, serve,
+    AppState, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_TOKENS_LIMIT, McpConfig, ReasoningOutput,
+    ServerConfig, UpstreamConfig, app, serve,
 };

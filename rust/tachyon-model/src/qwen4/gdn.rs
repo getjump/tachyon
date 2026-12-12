@@ -177,9 +177,9 @@ impl GdnKernel {
         let dtype = dtype_of_name(&q.dtype())?;
         if let Some(packed) = &self.packed
             && dk == 128
-            && dv % PACKED_ROWS == 0
+            && dv.is_multiple_of(PACKED_ROWS)
             && hk > 0
-            && hv % hk == 0
+            && hv.is_multiple_of(hk)
             && g.dtype() == "float32"
             && state.dtype() == "float32"
         {
@@ -284,8 +284,16 @@ mod tests {
         seed: u32,
     ) -> (MlxArray, MlxArray, MlxArray, MlxArray, MlxArray, MlxArray) {
         let (b, hk, hv, dk, dv) = (1, 16, 32, 128, 128);
-        let q = bf16(arr(&[b, t, hk, dk], seed + 1).multiply_scalar(0.25).unwrap());
-        let k = bf16(arr(&[b, t, hk, dk], seed + 2).multiply_scalar(0.25).unwrap());
+        let q = bf16(
+            arr(&[b, t, hk, dk], seed + 1)
+                .multiply_scalar(0.25)
+                .unwrap(),
+        );
+        let k = bf16(
+            arr(&[b, t, hk, dk], seed + 2)
+                .multiply_scalar(0.25)
+                .unwrap(),
+        );
         let v = bf16(arr(&[b, t, hv, dv], seed + 3));
         let g = arr(&[b, t, hv], seed + 4)
             .multiply_scalar(2.0)
@@ -327,7 +335,9 @@ mod tests {
                 .unwrap();
             let (ya, yr, ye) = diff(&y0, &y1);
             let (sa, sr, se) = diff(&s0, &s1);
-            eprintln!("PACKED T={t}: y abs {ya:e} rel {yr:e} exact {ye}; state abs {sa:e} rel {sr:e} exact {se}");
+            eprintln!(
+                "PACKED T={t}: y abs {ya:e} rel {yr:e} exact {ye}; state abs {sa:e} rel {sr:e} exact {se}"
+            );
             assert!(ye && se, "packed not bit-exact at T={t}");
         }
     }
@@ -363,7 +373,9 @@ mod tests {
             }
             eprintln!(
                 "BENCH T={t}: generic {:.3} ms, packed {:.3} ms ({:.2}x)",
-                res[0], res[1], res[0] / res[1]
+                res[0],
+                res[1],
+                res[0] / res[1]
             );
         }
     }

@@ -51,8 +51,9 @@ pub struct Prefill {
 /// from run to run.
 pub fn filler(tokens: usize, tag: &str) -> String {
     const WORDS: [&str; 24] = [
-        "river", "copper", "lantern", "orbit", "maple", "signal", "harbor", "violet", "engine", "meadow", "quartz", "thunder",
-        "pocket", "glacier", "ribbon", "falcon", "cobalt", "summit", "velvet", "canyon", "ember", "willow", "prism", "tundra",
+        "river", "copper", "lantern", "orbit", "maple", "signal", "harbor", "violet", "engine",
+        "meadow", "quartz", "thunder", "pocket", "glacier", "ribbon", "falcon", "cobalt", "summit",
+        "velvet", "canyon", "ember", "willow", "prism", "tundra",
     ];
     let mut out = format!("[{tag}] Read these notes, then answer the question at the end.\n");
     let mut i = 0usize;
@@ -60,7 +61,10 @@ pub fn filler(tokens: usize, tag: &str) -> String {
         let a = WORDS[i % WORDS.len()];
         let b = WORDS[(i * 7 + 3) % WORDS.len()];
         let c = WORDS[(i * 13 + 5) % WORDS.len()];
-        out.push_str(&format!("Note {i}: the {a} near the {b} keeps {} {c}s. ", i % 97));
+        out.push_str(&format!(
+            "Note {i}: the {a} near the {b} keeps {} {c}s. ",
+            i % 97
+        ));
         i += 1;
     }
     out.push_str("\nQuestion: how many notes are there? Answer with one number.");
@@ -76,9 +80,18 @@ pub fn agent_prompt(tokens: usize, tag: &str) -> String {
     );
     for (name, what) in [
         ("read_file", "Read a file. Arguments: path, offset, limit."),
-        ("edit_file", "Replace exact text in a file. Arguments: path, old_text, new_text."),
-        ("run", "Run a shell command in the repository. Arguments: command, timeout_s."),
-        ("search", "Search the repository with a regular expression. Arguments: pattern, glob."),
+        (
+            "edit_file",
+            "Replace exact text in a file. Arguments: path, old_text, new_text.",
+        ),
+        (
+            "run",
+            "Run a shell command in the repository. Arguments: command, timeout_s.",
+        ),
+        (
+            "search",
+            "Search the repository with a regular expression. Arguments: pattern, glob.",
+        ),
     ] {
         out.push_str(&format!(
             "{{\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"description\":\"{what}\",\"parameters\":{{\"type\":\"object\"}}}}}}\n"
@@ -102,8 +115,16 @@ pub fn agent_prompt(tokens: usize, tag: &str) -> String {
 }
 
 /// Three turns of one conversation over the agent prompt, 32 tokens each.
-async fn agent_trace(base: &str, key: &str, model: &str, tag: &str, state: &App, never: &AtomicBool) -> std::result::Result<Agent, String> {
-    let mut messages = vec![serde_json::json!({ "role": "system", "content": agent_prompt(6000, tag) })];
+async fn agent_trace(
+    base: &str,
+    key: &str,
+    model: &str,
+    tag: &str,
+    state: &App,
+    never: &AtomicBool,
+) -> std::result::Result<Agent, String> {
+    let mut messages =
+        vec![serde_json::json!({ "role": "system", "content": agent_prompt(6000, tag) })];
     let mut out = Agent::default();
     for (t, q) in [
         "List three functions defined above and what they return, briefly.",
@@ -145,7 +166,10 @@ fn path(app: &AppHandle) -> std::path::PathBuf {
 }
 
 pub fn load(app: &AppHandle) -> Vec<Result> {
-    std::fs::read(path(app)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    std::fs::read(path(app))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Serialize)]
@@ -162,7 +186,10 @@ pub async fn bench_history(app: AppHandle) -> std::result::Result<Vec<Result>, S
 }
 
 #[tauri::command]
-pub async fn bench_run(app: AppHandle, on_event: Channel<Event>) -> std::result::Result<(), String> {
+pub async fn bench_run(
+    app: AppHandle,
+    on_event: Channel<Event>,
+) -> std::result::Result<(), String> {
     let send = |e: Event| {
         let _ = on_event.send(e);
     };
@@ -174,7 +201,10 @@ pub async fn bench_run(app: AppHandle, on_event: Channel<Event>) -> std::result:
 }
 
 /// Runs the benchmark and keeps the result with the last runs.
-pub async fn run_and_keep(app: &AppHandle, send: &(dyn Fn(Event) + Send + Sync)) -> std::result::Result<Result, String> {
+pub async fn run_and_keep(
+    app: &AppHandle,
+    send: &(dyn Fn(Event) + Send + Sync),
+) -> std::result::Result<Result, String> {
     let result = run(app, &send).await?;
     let mut all = load(app);
     all.push(result.clone());
@@ -188,9 +218,13 @@ pub async fn run_and_keep(app: &AppHandle, send: &(dyn Fn(Event) + Send + Sync))
 async fn run(app: &AppHandle, send: &impl Fn(Event)) -> std::result::Result<Result, String> {
     let state = app.state::<App>();
     let never = AtomicBool::new(false);
-    let (base, key, model) = chat::ensure_server(app, &never, |t| send(Event::Step { text: t.into() })).await?;
+    let (base, key, model) =
+        chat::ensure_server(app, &never, |t| send(Event::Step { text: t.into() })).await?;
     let cfg = state.store.get();
-    let tag = format!("{:x}", crate::watch::unix_now() ^ u64::from(std::process::id()));
+    let tag = format!(
+        "{:x}",
+        crate::watch::unix_now() ^ u64::from(std::process::id())
+    );
     let mut result = Result {
         at: crate::watch::unix_now(),
         profile: cfg.active_profile.clone(),
@@ -198,7 +232,9 @@ async fn run(app: &AppHandle, send: &impl Fn(Event)) -> std::result::Result<Resu
         ..Default::default()
     };
     for (i, size) in [4096usize, 16384].into_iter().enumerate() {
-        send(Event::Step { text: format!("Prefill, about {}k tokens...", size / 1024) });
+        send(Event::Step {
+            text: format!("Prefill, about {}k tokens...", size / 1024),
+        });
         let body = serde_json::json!({
             "model": model,
             "messages": [{ "role": "user", "content": filler(size, &format!("{tag}-{i}")) }],
@@ -216,7 +252,9 @@ async fn run(app: &AppHandle, send: &impl Fn(Event)) -> std::result::Result<Resu
             tps: tokens as f64 / ttft.as_secs_f64().max(1e-3),
         });
     }
-    send(Event::Step { text: "Decode, 256 tokens...".into() });
+    send(Event::Step {
+        text: "Decode, 256 tokens...".into(),
+    });
     let body = serde_json::json!({
         "model": model,
         "messages": [{ "role": "user", "content": format!("[{tag}-d] Count from 1 to 400, one number per line, nothing else.") }],
@@ -229,8 +267,11 @@ async fn run(app: &AppHandle, send: &impl Fn(Event)) -> std::result::Result<Resu
     state.touch();
     result.decode_tps = s.decode_tps();
     result.decode_tokens = s.tokens();
-    send(Event::Step { text: "Agent trace: three turns of one conversation...".into() });
-    result.agent = Some(agent_trace(&base, &key, &model, &format!("{tag}-a"), &state, &never).await?);
+    send(Event::Step {
+        text: "Agent trace: three turns of one conversation...".into(),
+    });
+    result.agent =
+        Some(agent_trace(&base, &key, &model, &format!("{tag}-a"), &state, &never).await?);
     state.touch();
     Ok(result)
 }

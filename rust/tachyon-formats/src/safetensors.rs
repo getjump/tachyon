@@ -385,7 +385,7 @@ impl<'a> TryFrom<&'a [u8]> for SafeTensors<'a> {
     }
 }
 
-fn borrowed_key<'s, 'a>(key: &'s Cow<'a, str>) -> Option<&'a str> {
+fn borrowed_key<'a>(key: &Cow<'a, str>) -> Option<&'a str> {
     if let Cow::Borrowed(name) = key {
         Some(*name)
     } else {

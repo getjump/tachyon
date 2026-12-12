@@ -280,7 +280,9 @@ impl MtpRounds {
             let draft = argmax_rows(&logits)?[0];
             drafts.push(draft);
             if j + 1 < gamma {
-                let (l, s) = self.mtp.forward(model, &mut self.cache, &stream, &[draft])?;
+                let (l, s) = self
+                    .mtp
+                    .forward(model, &mut self.cache, &stream, &[draft])?;
                 logits = l;
                 stream = s;
             }
@@ -308,7 +310,7 @@ impl MtpRounds {
         self.timing.draft += t1 - t0;
         self.timing.verify += t2 - t1;
         self.timing.commit += t2.elapsed();
-        if self.adaptive && self.stats.rounds() % 8 == 0 {
+        if self.adaptive && self.stats.rounds().is_multiple_of(8) {
             self.gamma = choose_gamma(&self.stats, &self.cost, self.max_gamma, 0.8, 4.0).0;
         }
         Ok(greedy[..keep].to_vec())

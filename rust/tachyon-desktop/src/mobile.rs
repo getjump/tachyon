@@ -45,18 +45,33 @@ pub struct Phone {
 
 impl Phone {
     pub fn load(path: PathBuf) -> Self {
-        let link = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().expect("http client");
-        Self { path, link: Mutex::new(link), chats: Mutex::new(HashMap::new()), http }
+        let link = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("http client");
+        Self {
+            path,
+            link: Mutex::new(link),
+            chats: Mutex::new(HashMap::new()),
+            http,
+        }
     }
 
     fn link(&self) -> Res<Link> {
-        self.link.lock().unwrap().clone().ok_or_else(|| "Not connected to a server.".to_string())
+        self.link
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "Not connected to a server.".to_string())
     }
 
     fn save(&self, link: Option<Link>) -> Res<()> {
         match &link {
-            Some(l) => config::write_private(&self.path, &serde_json::to_vec(l).unwrap()).map_err(|e| format!("cannot save the link: {e}"))?,
+            Some(l) => config::write_private(&self.path, &serde_json::to_vec(l).unwrap())
+                .map_err(|e| format!("cannot save the link: {e}"))?,
             None => {
                 let _ = std::fs::remove_file(&self.path);
             }
@@ -73,7 +88,11 @@ pub fn base_of(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let full = if raw.contains("://") { raw.to_string() } else { format!("http://{raw}") };
+    let full = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
     let url = reqwest::Url::parse(&full).ok()?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
         return None;
@@ -100,7 +119,9 @@ async fn check(http: &reqwest::Client, base: &str, token: &str) -> Res<String> {
     let status = resp.status();
     let body = resp.bytes().await.unwrap_or_default();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("The server refused the token. Use the current token of the sharing app.".into());
+        return Err(
+            "The server refused the token. Use the current token of the sharing app.".into(),
+        );
     }
     if !status.is_success() {
         return Err(message_of(&body, format!("The server answered {status}.")));
@@ -108,19 +129,30 @@ async fn check(http: &reqwest::Client, base: &str, token: &str) -> Res<String> {
     serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v["data"][0]["id"].as_str().map(String::from))
-        .ok_or_else(|| "That address answers, but it does not look like a tachyon server.".to_string())
+        .ok_or_else(|| {
+            "That address answers, but it does not look like a tachyon server.".to_string()
+        })
 }
 
 #[tauri::command]
 pub async fn phone_link(phone: State<'_, Phone>) -> Res<Option<LinkView>> {
-    Ok(phone.link.lock().unwrap().as_ref().map(|l| LinkView { name: l.name.clone(), base: l.base.clone() }))
+    Ok(phone.link.lock().unwrap().as_ref().map(|l| LinkView {
+        name: l.name.clone(),
+        base: l.base.clone(),
+    }))
 }
 
 /// Pairs with a server: the address and token must work together before they
 /// are kept.
 #[tauri::command]
-pub async fn phone_connect(phone: State<'_, Phone>, url: String, token: String, name: Option<String>) -> Res<LinkView> {
-    let base = base_of(&url).ok_or("Enter the address of the computer, for example 192.168.1.20:9001.")?;
+pub async fn phone_connect(
+    phone: State<'_, Phone>,
+    url: String,
+    token: String,
+    name: Option<String>,
+) -> Res<LinkView> {
+    let base =
+        base_of(&url).ok_or("Enter the address of the computer, for example 192.168.1.20:9001.")?;
     let token = token.trim().to_string();
     if token.is_empty() {
         return Err("Enter the token shown by the sharing app.".into());
@@ -130,7 +162,11 @@ pub async fn phone_connect(phone: State<'_, Phone>, url: String, token: String, 
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| base.split("://").nth(1).unwrap_or(&base).to_string());
-    phone.save(Some(Link { name: name.clone(), base: base.clone(), token }))?;
+    phone.save(Some(Link {
+        name: name.clone(),
+        base: base.clone(),
+        token,
+    }))?;
     Ok(LinkView { name, base })
 }
 
@@ -149,10 +185,20 @@ pub struct Seen {
 /// Tachyon servers announced on the network.
 #[tauri::command]
 pub async fn phone_find() -> Res<Vec<Seen>> {
-    let found = tauri::async_runtime::spawn_blocking(|| share::discover(Duration::from_millis(2500), None))
-        .await
-        .map_err(|e| e.to_string())??;
-    Ok(found.into_iter().filter_map(|f| Some(Seen { base: base_of(&f.url)?, name: f.name, model: f.model })).collect())
+    let found =
+        tauri::async_runtime::spawn_blocking(|| share::discover(Duration::from_millis(2500), None))
+            .await
+            .map_err(|e| e.to_string())??;
+    Ok(found
+        .into_iter()
+        .filter_map(|f| {
+            Some(Seen {
+                base: base_of(&f.url)?,
+                name: f.name,
+                model: f.model,
+            })
+        })
+        .collect())
 }
 
 #[derive(Serialize)]
@@ -164,7 +210,10 @@ pub struct Reply {
 /// Status pages of the linked server. Only these paths are passed on.
 #[tauri::command]
 pub async fn phone_get(phone: State<'_, Phone>, path: String) -> Res<Reply> {
-    if !matches!(path.as_str(), "/health" | "/ready" | "/metrics" | "/v1/models") {
+    if !matches!(
+        path.as_str(),
+        "/health" | "/ready" | "/metrics" | "/v1/models"
+    ) {
         return Err(format!("{path} is not a status page."));
     }
     let link = phone.link()?;
@@ -176,7 +225,10 @@ pub async fn phone_get(phone: State<'_, Phone>, path: String) -> Res<Reply> {
         .send()
         .await
         .map_err(|e| format!("Cannot reach {}: {}", link.base, e.without_url()))?;
-    Ok(Reply { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() })
+    Ok(Reply {
+        status: resp.status().as_u16(),
+        body: resp.text().await.unwrap_or_default(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -191,7 +243,11 @@ pub struct ChatReq {
 }
 
 #[tauri::command]
-pub async fn phone_chat(phone: State<'_, Phone>, req: ChatReq, on_event: Channel<Event>) -> Res<()> {
+pub async fn phone_chat(
+    phone: State<'_, Phone>,
+    req: ChatReq,
+    on_event: Channel<Event>,
+) -> Res<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     phone.chats.lock().unwrap().insert(req.id, cancel.clone());
     let send = |e: Event| {
@@ -217,7 +273,10 @@ pub async fn phone_chat(phone: State<'_, Phone>, req: ChatReq, on_event: Channel
         let progress = crate::work::Progress::begin(format!("Answering on {}", link.name), false);
         let stats = chat::stream(&link.base, &link.token, "phone", body, &cancel, |c, r| {
             progress.token();
-            send(Event::Delta { content: c.into(), reasoning: r.into() })
+            send(Event::Delta {
+                content: c.into(),
+                reasoning: r.into(),
+            })
         })
         .await?;
         drop(progress);
@@ -238,7 +297,11 @@ pub async fn phone_chat(phone: State<'_, Phone>, req: ChatReq, on_event: Channel
 }
 
 #[tauri::command]
-pub async fn phone_stop(phone: State<'_, Phone>, local: State<'_, crate::local::Local>, id: u64) -> Res<()> {
+pub async fn phone_stop(
+    phone: State<'_, Phone>,
+    local: State<'_, crate::local::Local>,
+    id: u64,
+) -> Res<()> {
     if let Some(c) = phone.chats.lock().unwrap().get(&id) {
         c.store(true, Ordering::Relaxed);
     }
@@ -270,7 +333,11 @@ pub fn run() {
             #[cfg(feature = "ondevice")]
             tachyon_ggml::set_kernel_cache(&app.path().app_cache_dir()?.join("opencl"));
             let models = app.path().app_data_dir()?.join("models");
-            app.manage(crate::local::Local::new(models, app.path().download_dir().ok(), config.join("local.json")));
+            app.manage(crate::local::Local::new(
+                models,
+                app.path().download_dir().ok(),
+                config.join("local.json"),
+            ));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -299,10 +366,22 @@ mod tests {
 
     #[test]
     fn addresses_reduce_to_an_origin() {
-        assert_eq!(base_of("192.168.1.20:9001").as_deref(), Some("http://192.168.1.20:9001"));
-        assert_eq!(base_of("http://mac.local:9001/v1/").as_deref(), Some("http://mac.local:9001"));
-        assert_eq!(base_of(" http://10.0.2.2:9001/#token=abc ").as_deref(), Some("http://10.0.2.2:9001"));
-        assert_eq!(base_of("https://x.example/v1").as_deref(), Some("https://x.example"));
+        assert_eq!(
+            base_of("192.168.1.20:9001").as_deref(),
+            Some("http://192.168.1.20:9001")
+        );
+        assert_eq!(
+            base_of("http://mac.local:9001/v1/").as_deref(),
+            Some("http://mac.local:9001")
+        );
+        assert_eq!(
+            base_of(" http://10.0.2.2:9001/#token=abc ").as_deref(),
+            Some("http://10.0.2.2:9001")
+        );
+        assert_eq!(
+            base_of("https://x.example/v1").as_deref(),
+            Some("https://x.example")
+        );
         assert_eq!(base_of("mac.local").as_deref(), Some("http://mac.local"));
         assert_eq!(base_of(""), None);
         assert_eq!(base_of("ftp://host"), None);
@@ -311,7 +390,10 @@ mod tests {
 
     /// One answer per connection, whatever is asked.
     fn stub(status: &str, body: &str) -> String {
-        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        let answer = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -330,12 +412,33 @@ mod tests {
         let ok = stub("200 OK", r#"{"data":[{"id":"qwen4-35b"}]}"#);
         assert_eq!(check(&http, &ok, "t").await.unwrap(), "qwen4-35b");
         let denied = stub("401 Unauthorized", "{}");
-        assert!(check(&http, &denied, "t").await.unwrap_err().contains("refused the token"));
-        let down = stub("502 Bad Gateway", r#"{"error":{"message":"The tachyon server is not running."}}"#);
-        assert_eq!(check(&http, &down, "t").await.unwrap_err(), "The tachyon server is not running.");
+        assert!(
+            check(&http, &denied, "t")
+                .await
+                .unwrap_err()
+                .contains("refused the token")
+        );
+        let down = stub(
+            "502 Bad Gateway",
+            r#"{"error":{"message":"The tachyon server is not running."}}"#,
+        );
+        assert_eq!(
+            check(&http, &down, "t").await.unwrap_err(),
+            "The tachyon server is not running."
+        );
         let other = stub("200 OK", "hi");
-        assert!(check(&http, &other, "t").await.unwrap_err().contains("does not look like"));
-        assert!(check(&http, "http://127.0.0.1:1", "t").await.unwrap_err().starts_with("Cannot reach"));
+        assert!(
+            check(&http, &other, "t")
+                .await
+                .unwrap_err()
+                .contains("does not look like")
+        );
+        assert!(
+            check(&http, "http://127.0.0.1:1", "t")
+                .await
+                .unwrap_err()
+                .starts_with("Cannot reach")
+        );
     }
 
     #[test]
@@ -344,8 +447,17 @@ mod tests {
         let path = dir.join("phone.json");
         let phone = Phone::load(path.clone());
         assert!(phone.link().is_err());
-        phone.save(Some(Link { name: "mac".into(), base: "http://10.0.0.2:9001".into(), token: "t".into() })).unwrap();
-        assert_eq!(Phone::load(path.clone()).link().unwrap().base, "http://10.0.0.2:9001");
+        phone
+            .save(Some(Link {
+                name: "mac".into(),
+                base: "http://10.0.0.2:9001".into(),
+                token: "t".into(),
+            }))
+            .unwrap();
+        assert_eq!(
+            Phone::load(path.clone()).link().unwrap().base,
+            "http://10.0.0.2:9001"
+        );
         phone.save(None).unwrap();
         assert!(Phone::load(path).link().is_err());
         let _ = std::fs::remove_dir_all(dir);

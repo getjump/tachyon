@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tachyon.local/harness/soak/schema.json",
   "title": "tachyon-soak/1 report",
-  "description": "R19 sustained-performance report emitted by harness/soak/run.py. Buckets are 10 s by default; ITL is in ms; wall J/token integrates wall watts over bucket wall time.",
+  "description": "Sustained-performance report emitted by harness/soak/run.py. Buckets are 10 s by default; ITL is in ms; wall J/token integrates wall watts over bucket wall time.",
   "type": "object",
   "additionalProperties": false,
   "required": [

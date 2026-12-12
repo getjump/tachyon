@@ -72,7 +72,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(900));
-            if app.state::<App>().quitting.load(std::sync::atomic::Ordering::Relaxed) {
+            if app
+                .state::<App>()
+                .quitting
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return;
             }
             let handle = app.clone();
@@ -95,7 +99,11 @@ fn shape_key(app: &AppHandle) -> String {
         cfg.profiles.keys().collect::<Vec<_>>(),
         cfg.active_profile,
         agents.join(","),
-        state.downloads.views().iter().any(|j| j.total > 0 || j.error.is_some())
+        state
+            .downloads
+            .views()
+            .iter()
+            .any(|j| j.total > 0 || j.error.is_some())
     )
 }
 
@@ -124,13 +132,22 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, Handles)> {
     }
 
     let agents = Submenu::with_id(app, "agents", "Open coding agent", true)?;
-    for a in app::agent_list(&state).into_iter().filter(|a| a.launch.is_some()) {
+    for a in app::agent_list(&state)
+        .into_iter()
+        .filter(|a| a.launch.is_some())
+    {
         let label = if a.installed {
             a.name.to_string()
         } else {
             format!("{} (not installed)", a.name)
         };
-        let item = MenuItem::with_id(app, format!("agent:{}", a.id), label, a.installed, None::<&str>)?;
+        let item = MenuItem::with_id(
+            app,
+            format!("agent:{}", a.id),
+            label,
+            a.installed,
+            None::<&str>,
+        )?;
         agents.append(&item)?;
     }
 
@@ -201,7 +218,8 @@ fn refresh(app: &AppHandle) {
     let addr = v.base_url.trim_start_matches("http://").to_string();
     let guard = {
         let g = state.guard.lock().unwrap();
-        (g.level != crate::watch::Level::Ok).then(|| format!(" - swap +{}/min", crate::hf::gb(g.growth())))
+        (g.level != crate::watch::Level::Ok)
+            .then(|| format!(" - swap +{}/min", crate::hf::gb(g.growth())))
     };
     let status = match v.phase {
         Phase::Ready => format!("Ready: {} at {addr}", v.model_id),
@@ -212,7 +230,11 @@ fn refresh(app: &AppHandle) {
         Phase::Stopped => "Server stopped".to_string(),
     } + guard.as_deref().unwrap_or("");
     let running = matches!(v.phase, Phase::Ready | Phase::Starting | Phase::Stopping);
-    let toggle = if running { "Stop server" } else { "Start server" };
+    let toggle = if running {
+        "Stop server"
+    } else {
+        "Start server"
+    };
     let toggle_enabled = v.phase != Phase::Stopping && v.phase != Phase::External;
     let jobs = state.downloads.views();
     let downloads = {
@@ -222,12 +244,22 @@ fn refresh(app: &AppHandle) {
         if jobs.iter().any(|j| j.error.is_some()) {
             "Download failed, open for details".to_string()
         } else if total > 0 && done < total {
-            format!("Downloading {:.0}% of {}", done as f64 * 100.0 / total as f64, crate::hf::gb(total))
+            format!(
+                "Downloading {:.0}% of {}",
+                done as f64 * 100.0 / total as f64,
+                crate::hf::gb(total)
+            )
         } else {
             "Downloads finished".to_string()
         }
     };
-    let next = (status.clone(), toggle.to_string(), toggle_enabled, downloads.clone(), v.phase == Phase::Ready);
+    let next = (
+        status.clone(),
+        toggle.to_string(),
+        toggle_enabled,
+        downloads.clone(),
+        v.phase == Phase::Ready,
+    );
     let mut last = ts.texts.lock().unwrap();
     if *last == next {
         return;

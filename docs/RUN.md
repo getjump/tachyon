@@ -29,7 +29,13 @@ cargo build --release -p tachyon-cli
 
 `probe` prints the backends in the binary, the MLX version, the device and a
 small quantized-matmul timing; if it fails, the MLX install is the problem,
-not the model.
+not the model. `tachyon-cli --version` prints the version; quote it in bug
+reports.
+
+Prebuilt archives are attached to each GitHub release: `aarch64-apple-darwin`
+includes MLX and its Metal library next to the binary (`lib/`), the others
+carry the portable `cpu` backend only. Unpack and run `bin/tachyon-cli` from
+the archive; `SHA256SUMS` lists the checksums.
 
 Without Apple Silicon (Linux, Windows, Intel Macs) build without MLX; no
 Python is needed:
@@ -43,6 +49,25 @@ cargo build --release -p tachyon-cli --no-default-features --features portable
 The `cpu` backend is the default in such a build. It is much slower than
 `mlx`, has no prefix snapshots, speculative decoding, probes or ablation, and
 attends densely at every length (`docs/BACKENDS.md`).
+
+With an NVIDIA GPU (and libtorch from a PyTorch wheel) add the `torch`
+feature. The build finds libtorch through `TORCH_ROOT` or the Python named by
+`TACHYON_TORCH_PYTHON`; without either it compiles a stub, `probe` does not
+list `torch`, and `--backend torch` exits with a message naming the cause:
+
+```bash
+python3 -m venv /opt/torch && /opt/torch/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
+cd rust
+export TACHYON_TORCH_PYTHON=/opt/torch/bin/python
+export CUDA_HOME=/usr/local/cuda   # toolkit for the opt-in CUDA-graph decode (TACHYON_TORCH_GRAPH=1)
+cargo build --release -p tachyon-cli --no-default-features --features torch,portable
+TACHYON_TORCH_DEVICE=cuda ./target/release/tachyon-cli serve --backend torch
+```
+
+`torch` is the default backend of a build that has it linked, ahead of `cpu`.
+It serves the same 4-bit checkpoint, one sequence at a time, without prefix
+snapshots, device sampling, speculative decoding, probes or ablation
+(`docs/BACKENDS.md`).
 
 ## Serve
 
@@ -112,12 +137,19 @@ PI_CODING_AGENT_DIR="$PWD/harness/omp" omp --model tachyon/qwen4-35b
 `tachyon-cli serve` with a chosen profile and opens coding agents pointed at
 it. It does not link MLX and runs on macOS, Windows and Linux; away from an
 Apple Silicon Mac it runs the Mock profile or connects to a remote server.
+It is optional and does not carry the engine: it uses the `tachyon-cli` it
+finds, or downloads and checks the engine of its own version (Preferences,
+Engine).
+
 The same app shares a running server on the local network behind a token; an
 Android app (built from the same crate) and any phone browser, iPhone Safari
 included, use it as a chat client. Built with the `ondevice` feature, the
 Android app also runs a small model on the phone itself through llama.cpp
 (`rust/tachyon-ggml/README.md`). Build and usage:
 `rust/tachyon-desktop/README.md`; the share listener: `docs/API.md`.
+
+Prebuilt engine and app, and the install script's options
+(`--cli`, `--desktop`, `TACHYON_*` variables): [Install](INSTALL.md).
 
 ## Several machines
 
@@ -133,6 +165,20 @@ on `127.0.0.1:9010`, starts the server on the first request, and stops it
 after 15 idle minutes so the 32 GB are free the rest of the time.
 `harness/ondemand/install.sh` builds, pins the binary and loads the agent;
 `--uninstall` removes it.
+
+## Device report
+
+`tachyon-cli report` runs a fixed workload on the backend `serve` would use
+and writes a report of this machine: per-phase timings, a Perfetto timeline,
+system readings and, on `mlx`, an op profile. Share it through the link it
+prints; that is how tachyon gets tuned for hardware we do not have
+(`docs/REPORT.md`).
+
+```bash
+cd rust
+./target/release/tachyon-cli report            # --quick for a short run, --full for a long one
+./target/release/tachyon-cli report --backend cpu
+```
 
 ## Troubleshooting
 

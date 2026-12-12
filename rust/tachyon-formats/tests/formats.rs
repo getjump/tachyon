@@ -212,7 +212,7 @@ fn gptq_detection_requires_config_or_g_idx() {
     let file = parse(&without_g_idx);
     assert!(matches!(
         detect(&file, None),
-        Err(FormatError::AmbiguousFormat { candidates }) if candidates == &["gptq", "awq"]
+        Err(FormatError::AmbiguousFormat { candidates }) if candidates == ["gptq", "awq"]
     ));
     let with_g_idx = gptq_fixture(64, 32, 32, 4, Some(&sorted_g_idx(64, 32)));
     let file = parse(&with_g_idx);
@@ -865,7 +865,7 @@ fn gptq_plan_invariants_hold_for_random_shapes() {
         let candidates: Vec<u32> = groups
             .iter()
             .copied()
-            .filter(|group| in_features % u64::from(*group) == 0)
+            .filter(|group| in_features.is_multiple_of(u64::from(*group)))
             .collect();
         let group = candidates[rng.below(candidates.len() as u64) as usize];
         let with_g_idx = rng.below(2) == 0;

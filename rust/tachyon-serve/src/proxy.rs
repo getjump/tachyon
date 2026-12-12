@@ -72,7 +72,7 @@ pub async fn forward(
         }
         out.insert(
             HOST,
-            HeaderValue::from_str(&authority.to_string())
+            HeaderValue::from_str(authority.as_ref())
                 .map_err(|_| ApiError::bad_gateway("upstream authority is not a valid header"))?,
         );
         if let Some(key) = &upstream.api_key {

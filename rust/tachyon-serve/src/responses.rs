@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::backend::{
-    Sampling,
-    CancelOnDrop, CancelToken, Delta, FinishReason, GenerateRequest, Message, Role, Thinking, Usage,
+    CancelOnDrop, CancelToken, Delta, FinishReason, GenerateRequest, Message, Role, Sampling,
+    Thinking, Usage,
 };
 use crate::error::ApiError;
 use crate::proxy;
-use crate::server::{AppState, check_model, default_max_tokens, parse_body, peek_model};
+use crate::server::{
+    AppState, check_max_tokens, check_model, default_max_tokens, parse_body, peek_model,
+};
 use crate::sse;
 use crate::types::{ContentIn, RoleIn, thinking_from_effort};
 
@@ -104,14 +106,14 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
     }
 
     let mut messages = Vec::new();
-    if let Some(instructions) = req.instructions.take() {
-        if !instructions.trim().is_empty() {
-            messages.push(Message {
-                role: Role::System,
-                content: instructions,
-                ..Message::default()
-            });
-        }
+    if let Some(instructions) = req.instructions.take()
+        && !instructions.trim().is_empty()
+    {
+        messages.push(Message {
+            role: Role::System,
+            content: instructions,
+            ..Message::default()
+        });
     }
 
     let input = req.input.take().ok_or_else(|| {
@@ -177,6 +179,7 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
         )
         .with_code("invalid_max_output_tokens"));
     }
+    let max_output_tokens = check_max_tokens(state, max_output_tokens, "max_output_tokens")?;
 
     let temperature = req.temperature.unwrap_or(1.0);
     if !(0.0..=2.0).contains(&temperature) {
@@ -203,6 +206,11 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
         .filter(|thinking| thinking.enabled);
     // `text.format` is the Responses spelling of a structured-output schema.
     let response_format = req.text.take().and_then(|text| text.get("format").cloned());
+    if let Some(format) = &response_format {
+        crate::constraint::ResponseFormat::check_wire(format).map_err(|e| {
+            ApiError::invalid_request(e, "text.format").with_code("invalid_response_format")
+        })?;
+    }
 
     Ok(ValidatedResponse {
         model,
@@ -239,10 +247,10 @@ async fn inner(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = peek_model(&body, state.config.max_body_bytes)? {
-        if let Some(upstream) = state.upstream_for(&model) {
-            return proxy::forward(upstream, &uri, &headers, body).await;
-        }
+    if let Some(model) = peek_model(&body, state.config.max_body_bytes)?
+        && let Some(upstream) = state.upstream_for(&model)
+    {
+        return proxy::forward(upstream, &uri, &headers, body).await;
     }
     let raw: ResponsesRequest = parse_body(&body, state.config.max_body_bytes)?;
     let validated = validate(raw, &state)?;
