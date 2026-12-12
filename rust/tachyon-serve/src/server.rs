@@ -153,9 +153,14 @@ pub struct AppState {
 impl AppState {
     /// Every generation `backend` starts is timed and counted per client.
     pub fn new(backend: impl Backend) -> Self {
+        Self::from_arc(Arc::new(backend))
+    }
+
+    /// [`AppState::new`] for a backend already behind an `Arc`.
+    pub fn from_arc(backend: Arc<dyn Backend>) -> Self {
         let meter = crate::meter::Meter::default();
         Self {
-            backend: Arc::new(crate::meter::Metered::new(Arc::new(backend), meter.clone())),
+            backend: Arc::new(crate::meter::Metered::new(backend, meter.clone())),
             ids: Arc::new(Ids::default()),
             config: ServerConfig::default(),
             meter,

@@ -102,6 +102,13 @@ pub trait Introspect {
         Err(format!("unknown or unsupported toggle '{name}'"))
     }
 
+    /// Time the parts of one decode step on the loaded weights (the `profile`
+    /// control op, used by `tachyon-cli report`). Blocks the engine for the
+    /// duration; `args.reps` sets the repetitions per row.
+    fn profile(&mut self, _args: &Value) -> Result<Value, String> {
+        Err("this backend has no op profiler".into())
+    }
+
     /// Width of the hyper-connection streams (for per-stream norms).
     fn streams(&self) -> usize {
         1
@@ -212,6 +219,44 @@ impl Introspect for ModelGraph {
 
     fn cached_tokens(&self) -> u32 {
         self.prefix_hit() as u32
+    }
+
+    fn profile(&mut self, args: &Value) -> Result<Value, String> {
+        use tachyon_model::qwen4::profile;
+        let reps = args
+            .get("reps")
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 100) as usize;
+        let model = self.model();
+        let fused = model.fused();
+        let row = |r: &profile::Row| {
+            json!({
+                "name": r.name,
+                "build_ms": r.build_ms,
+                "encode_ms": r.encode_ms,
+                "wait_ms": r.wait_ms,
+                "total_ms": r.total_ms,
+            })
+        };
+        let parts = if fused {
+            profile::fused_components(model, reps)
+        } else {
+            profile::components(model, reps)
+        }
+        .map_err(|e| e.to_string())?;
+        let qmm =
+            profile::qmm_rows(model, &[1, 4, 16, 64, 256], reps).map_err(|e| e.to_string())?;
+        tachyon_mlx::memory_clear_cache();
+        Ok(json!({
+            "kind": "mlx-decode-parts",
+            "fused": fused,
+            "reps": reps,
+            "note": "rows are timed in isolation over every layer that has the part; \
+                     they do not add up to a full step",
+            "decode_parts": parts.iter().map(row).collect::<Vec<_>>(),
+            "qmm": qmm.iter().map(row).collect::<Vec<_>>(),
+        }))
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {

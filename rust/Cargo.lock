@@ -2155,6 +2155,7 @@ dependencies = [
 name = "tachyon-cli"
 version = "0.0.1"
 dependencies = [
+ "futures-util",
  "libc",
  "serde_json",
  "tachyon-core",

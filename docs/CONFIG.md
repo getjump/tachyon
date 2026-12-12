@@ -51,6 +51,24 @@ it they accept inline vectors only.
 running server's `/mcp`; it never loads a model. The token defaults to
 `$TACHYON_MCP_TOKEN`, else `$TACHYON_API_TOKEN`.
 
+## `report` flags
+
+`tachyon-cli report` runs a fixed workload and writes a device report
+(`docs/REPORT.md`). `--backend`, `--model` and `--tokenizer` work as for
+`serve`.
+
+| flag | default | meaning |
+|---|---|---|
+| `--quick`, `--full` | standard preset | smaller or larger workload; the CPU backends run a lighter one per preset |
+| `--out FILE` | `tachyon-report-<backend>-<UTC time>.json` | report path; the Markdown summary is written next to it as `.md` |
+| `--lens N,N,..` | per preset (`128,512,2048` on `mlx`) | prompt lengths of the prefill scenarios, tokens, at least 16 |
+| `--depth-tokens N` | per preset (32 on `mlx`) | tokens decoded after each prefill |
+| `--tokens N` | per preset (256 on `mlx`) | tokens of the long decode |
+| `--reps N` | per preset (3 on `mlx`) | repetitions of every scenario, interleaved |
+| `--sustain SECS` | 0 (120 with `--full`) | back-to-back decode after the scenarios |
+| `--no-profile` | profile on (`mlx`, Qwen4) | skip the decode-step op profile |
+| `--sample-ms MS` | `250` | system sampling interval |
+
 ## Mesh
 
 `tachyon-cli worker` holds a span of layers for a `serve --mesh` head on MLX,
