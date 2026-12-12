@@ -26,7 +26,7 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(300);
 
 const NOISE: &str = "Noise_NNpsk0_25519_AESGCM_BLAKE2s";
 /// Binds the handshake to this protocol version.
-const PROLOGUE: &[u8] = b"tachyon-mesh/2";
+const PROLOGUE: &[u8] = b"tachyon-mesh/3";
 const TAG: usize = 16;
 /// Plaintext bytes per record: the largest Noise message less its tag.
 const RECORD: usize = 65535 - TAG;
@@ -331,10 +331,34 @@ impl Pending {
     }
 }
 
-/// Wait for the worker's `Ready` after [`Pending::assign`].
-pub fn wait_ready(link: &mut Link, span: (u32, u32)) -> io::Result<u64> {
+/// Wait for the worker's `Ready` after [`Pending::assign`], sending it
+/// from `source` the parts of its span it asks for; without a source such a
+/// request fails.
+pub fn wait_ready(
+    link: &mut Link,
+    span: (u32, u32),
+    source: Option<&crate::deliver::Source>,
+) -> io::Result<u64> {
     link.set_timeout(Some(LOAD_TIMEOUT))?;
-    let out = match link.recv()? {
+    let range = span.0 as usize..span.1 as usize;
+    let mut sent = crate::deliver::Progress::default();
+    let msg = loop {
+        match link.recv()? {
+            m @ (Msg::SizeOf(_) | Msg::Fetch { .. }) => match source {
+                Some(src) => src.answer(link, m, &range, &mut sent)?,
+                None => {
+                    let why = "this head sends no layers".to_string();
+                    let _ = link.send(&Msg::Error(why.clone()));
+                    return Err(protocol(format!(
+                        "worker {} asked for layers; {why}",
+                        link.peer
+                    )));
+                }
+            },
+            m => break m,
+        }
+    };
+    let out = match msg {
         Msg::Ready { span: got, load_ms } if got == span => Ok(load_ms),
         Msg::Ready { span: got, .. } => Err(protocol(format!(
             "worker {} loaded layers {}..{}, asked for {}..{}",
@@ -364,6 +388,7 @@ mod tests {
             n_layers: 4,
             span: None,
             mem_bytes: 0,
+            cache: false,
         }
     }
 

@@ -149,10 +149,12 @@ fn spawn_worker(listener: TcpListener, token: &'static [u8]) -> JoinHandle<()> {
                 n_layers: LAYERS as u32,
                 span: None,
                 mem_bytes: 1000,
+                cache: false,
             },
             fixed_span: None,
+            cache: None,
         };
-        let _ = serve(listener, cfg, |span| Ok(Toy::new(span)));
+        let _ = serve(listener, cfg, |_, span| Ok(Toy::new(span)));
     })
 }
 
@@ -176,6 +178,7 @@ fn mesh(
         balance: None,
         connect_timeout: Duration::from_secs(5),
         chunk,
+        dir: None,
     };
     connect(&ckpt(), cfg, |span| Ok(Toy::new(span)))
 }
@@ -219,6 +222,7 @@ fn balanced(peers: Vec<String>, balance: f64) -> Result<PipelineGraph, Error> {
         balance: Some(balance),
         connect_timeout: Duration::from_secs(5),
         chunk: 3,
+        dir: None,
     };
     connect(&ckpt(), cfg, |span| Ok(Toy::new(span)))
 }
@@ -541,4 +545,188 @@ fn a_second_head_is_told_the_worker_is_busy() {
     assert!(err.to_string().contains("another head"), "{err}");
     let prompt = [6u32, 6];
     assert_eq!(generate(&mut first, &prompt, 2).len(), 2);
+}
+
+/// A checkpoint of byte tensors over two shards: `model.layers.{i}.w` of
+/// `i + 1` bytes each, an embedding, an output head and a vision tower.
+fn byte_checkpoint(dir: &std::path::Path) -> Checkpoint {
+    use serde_json::{Map, Value, json};
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        br#"{"text_config": {"num_hidden_layers": 6}}"#,
+    )
+    .unwrap();
+    let mut tensors: Vec<(String, Vec<u8>)> = (0..LAYERS)
+        .map(|i| (format!("model.layers.{i}.w"), vec![i as u8 + 1; i + 1]))
+        .collect();
+    tensors.push(("model.embed_tokens.weight".into(), vec![9; 8]));
+    tensors.push(("lm_head.weight".into(), vec![8; 8]));
+    tensors.push(("model.vision_tower.patch.weight".into(), vec![7; 64]));
+    let mut index = Map::new();
+    for (k, chunk) in tensors.chunks(5).enumerate() {
+        let file = format!("model-{k}.safetensors");
+        let mut header = Map::new();
+        header.insert("__metadata__".into(), json!({ "format": "mlx" }));
+        let mut off = 0;
+        for (name, bytes) in chunk {
+            header.insert(
+                name.clone(),
+                json!({ "dtype": "U8", "shape": [bytes.len()], "data_offsets": [off, off + bytes.len()] }),
+            );
+            off += bytes.len();
+            index.insert(name.clone(), json!(file));
+        }
+        let text = serde_json::to_vec(&Value::Object(header)).unwrap();
+        let mut out = (text.len() as u64).to_le_bytes().to_vec();
+        out.extend(text);
+        for (_, bytes) in chunk {
+            out.extend(bytes);
+        }
+        std::fs::write(dir.join(&file), out).unwrap();
+    }
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "weight_map": index })).unwrap(),
+    )
+    .unwrap();
+    Checkpoint {
+        n_layers: LAYERS,
+        fingerprint: tachyon_mesh::plan::fingerprint(dir).unwrap(),
+        sizes: tachyon_mesh::plan::layer_sizes(dir, LAYERS).unwrap(),
+    }
+}
+
+/// Tensor names in the weight index of the folder a worker loaded from.
+fn indexed(dir: &std::path::Path) -> Vec<String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json")).unwrap())
+            .unwrap();
+    let mut names: Vec<String> = v["weight_map"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_worker_without_the_checkpoint_gets_its_layers_from_the_head() {
+    use std::sync::Mutex;
+    use tachyon_mesh::deliver::Cache;
+
+    let scratch = std::env::temp_dir().join(format!("tachyon-mesh-deliver-{}", std::process::id()));
+    let ckpt = byte_checkpoint(&scratch.join("head"));
+    let cache_dir = scratch.join("cache");
+    let loads: Arc<Mutex<Vec<(std::path::PathBuf, Range<usize>)>>> = Arc::default();
+    let (listener, addr) = listen();
+    {
+        let loads = Arc::clone(&loads);
+        let cache = Cache::new(cache_dir.clone(), 1 << 20).unwrap();
+        std::thread::spawn(move || {
+            let cfg = WorkerConfig {
+                token: b"t".to_vec(),
+                info: WorkerInfo {
+                    backend: "toy".into(),
+                    host: "loopback".into(),
+                    fingerprint: String::new(),
+                    n_layers: 0,
+                    span: None,
+                    mem_bytes: 1000,
+                    cache: false,
+                },
+                fixed_span: None,
+                cache: Some(cache),
+            };
+            let _ = serve(listener, cfg, move |dir, span| {
+                let dir = dir.ok_or_else(|| Error::InvalidConfig("no folder".into()))?;
+                loads
+                    .lock()
+                    .unwrap()
+                    .push((dir.to_path_buf(), span.clone()));
+                Ok(Toy::new(span))
+            });
+        });
+    }
+    let head = |split: &str, dir: Option<std::path::PathBuf>| {
+        let cfg = MeshConfig {
+            peers: vec![addr.clone()],
+            split: Some(tachyon_mesh::plan::parse_split(split, LAYERS).unwrap()),
+            token: b"t".to_vec(),
+            head_mem: 1000,
+            balance: None,
+            connect_timeout: Duration::from_secs(5),
+            chunk: 3,
+            dir,
+        };
+        connect(&ckpt, cfg, |span| Ok(Toy::new(span)))
+    };
+    let from = Some(scratch.join("head"));
+
+    let e = head("0..3,3..6", None)
+        .err()
+        .expect("a head with no folder sends nothing");
+    assert!(e.to_string().contains("sends no layers"), "{e}");
+
+    let prompt = [3u32, 14, 15, 9, 26];
+    let reference = generate(&mut one_machine(3), &prompt, 6);
+    let mut split = head("0..3,3..6", from.clone()).unwrap();
+    assert_eq!(generate(&mut split, &prompt, 6), reference);
+    drop(split);
+    let folder = cache_dir.join(&ckpt.fingerprint);
+    assert_eq!(*loads.lock().unwrap(), [(folder.clone(), 3..6)]);
+    assert_eq!(
+        indexed(&folder),
+        [
+            "lm_head.weight",
+            "model.embed_tokens.weight",
+            "model.layers.3.w",
+            "model.layers.4.w",
+            "model.layers.5.w"
+        ],
+        "the span's layers and the shared tensors, no vision tower"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("config.json")).unwrap(),
+        std::fs::read(scratch.join("head/config.json")).unwrap()
+    );
+
+    let layer = |i: usize| folder.join(format!("layer-{i:04}.safetensors"));
+    let whole4 = std::fs::read(layer(4)).unwrap();
+    std::fs::write(
+        layer(4).with_extension("safetensors.part"),
+        &whole4[..whole4.len() / 2],
+    )
+    .unwrap();
+    std::fs::remove_file(layer(4)).unwrap();
+    std::fs::write(
+        layer(2).with_extension("safetensors.part"),
+        b"not the head's bytes",
+    )
+    .unwrap();
+    let kept3 = std::fs::metadata(layer(3)).unwrap().modified().unwrap();
+
+    let e = head("0..2,2..6", from.clone())
+        .err()
+        .expect("a damaged part fails the load");
+    assert!(e.to_string().contains("arrived damaged"), "{e}");
+    let mut split = head("0..2,2..6", from).unwrap();
+    assert_eq!(generate(&mut split, &prompt, 6), reference);
+    assert_eq!(
+        std::fs::read(layer(4)).unwrap(),
+        whole4,
+        "the interrupted part resumed"
+    );
+    assert_eq!(
+        std::fs::metadata(layer(3)).unwrap().modified().unwrap(),
+        kept3,
+        "a part held is not sent again"
+    );
+    assert!(indexed(&folder).contains(&"model.layers.2.w".to_string()));
+    assert_eq!(loads.lock().unwrap().last().unwrap().1, 2..6);
+    drop(split);
+    let _ = std::fs::remove_dir_all(&scratch);
 }

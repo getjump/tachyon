@@ -10,7 +10,10 @@
 //!
 //! Each machine loads its layers from its own copy of the checkpoint; the
 //! head and the workers check they hold the same one ([`plan::fingerprint`]).
+//! A worker with a cache and no copy gets its layers from the head
+//! ([`deliver`]).
 
+pub mod deliver;
 pub mod link;
 #[cfg(feature = "mlx")]
 pub mod mlx;

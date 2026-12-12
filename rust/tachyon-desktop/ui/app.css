@@ -196,6 +196,7 @@ select { padding-right: var(--space-6); }
 .setting .name { font-weight: 500; }
 .setting .key { font: var(--text-small); font-family: var(--font-mono); color: var(--ink-faint); margin-left: var(--space-2); }
 .setting .help { font: var(--text-small); color: var(--ink-muted); margin-top: 2px; }
+.setting.ignored .name, .setting.ignored .help { color: var(--ink-faint); }
 .setting .issue { font: var(--text-small); color: var(--signal-err); margin-top: 2px; }
 .setting .issue.warn { color: var(--signal-warn); }
 .setting .issue.info { color: var(--ink-muted); }
@@ -203,6 +204,12 @@ select { padding-right: var(--space-6); }
 .setting .control > input, .setting .control > select, .setting .control > textarea { width: 100%; }
 .setting .control > input.slider { flex: 1; width: auto; min-width: 0; accent-color: var(--accent); }
 .setting .control > input[type=password] { flex: 1; width: auto; min-width: 0; }
+.setting .control > input.with-btn { flex: 1; width: auto; min-width: 0; }
+.setting .mesh-found { grid-column: 1 / -1; }
+.setting .mesh-found label { gap: var(--space-2); cursor: pointer; }
+.worker .facts { display: flex; gap: var(--space-2) var(--space-4); flex-wrap: wrap; align-items: center; color: var(--ink-muted); font: var(--text-small); }
+.worker .facts .mono { color: var(--ink); font-size: 12px; }
+.worker .cmd.tail { max-height: none; }
 .setting .control > .btn { flex: none; }
 .setting.changed .name::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; }
 .save-bar {

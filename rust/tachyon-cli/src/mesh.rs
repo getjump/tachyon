@@ -4,6 +4,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tachyon_mesh::deliver::Cache;
 use tachyon_mesh::mlx::MlxStage;
 use tachyon_mesh::plan::{Checkpoint, gb, parse_split};
 use tachyon_mesh::wire::WorkerInfo;
@@ -71,11 +72,33 @@ fn checkpoint(dir: &Path) -> Checkpoint {
     Checkpoint::from_dir(dir).unwrap_or_else(|e| fail(format!("checkpoint {}: {e}", dir.display())))
 }
 
+/// `--layers A..B`, inside `0..n_layers` when the layer count is known.
+fn fixed_span(raw: &str, n_layers: Option<usize>) -> std::ops::Range<usize> {
+    raw.split_once("..")
+        .and_then(|(a, b)| {
+            Some((
+                a.trim().parse::<usize>().ok()?,
+                b.trim().parse::<usize>().ok()?,
+            ))
+        })
+        .filter(|(a, b)| a < b && n_layers.is_none_or(|n| *b <= n))
+        .map(|(a, b)| a..b)
+        .unwrap_or_else(|| {
+            let inside = n_layers
+                .map(|n| format!(" inside 0..{n}"))
+                .unwrap_or_default();
+            fail(format!("--layers must be A..B{inside}, got {raw:?}"))
+        })
+}
+
 pub fn worker(default_dir: PathBuf) {
     let mut dir = default_dir;
+    let mut named = false;
     let mut addr: SocketAddr = DEFAULT_WORKER_ADDR.parse().expect("default worker address");
     let mut layers = None;
     let mut mem_gb = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_gb = None;
     let mut args = std::env::args().skip(2);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -83,7 +106,10 @@ pub fn worker(default_dir: PathBuf) {
                 .unwrap_or_else(|| fail(format!("{name} needs a value")))
         };
         match arg.as_str() {
-            "--model" => dir = PathBuf::from(value("--model")),
+            "--model" => {
+                dir = PathBuf::from(value("--model"));
+                named = true;
+            }
             "--listen" => {
                 let raw = value("--listen");
                 addr = raw
@@ -92,6 +118,8 @@ pub fn worker(default_dir: PathBuf) {
             }
             "--layers" => layers = Some(value("--layers")),
             "--mem-gb" => mem_gb = Some(parse_gb(&value("--mem-gb"), "--mem-gb")),
+            "--cache" => cache_dir = Some(PathBuf::from(value("--cache"))),
+            "--cache-gb" => cache_gb = Some(parse_gb(&value("--cache-gb"), "--cache-gb")),
             "--help" | "-h" => {
                 worker_usage();
                 return;
@@ -104,33 +132,35 @@ pub fn worker(default_dir: PathBuf) {
         }
     }
     let token = token();
-    let ckpt = checkpoint(&dir);
-    let fixed_span = layers.map(|raw| {
-        let (a, b) = raw
-            .split_once("..")
-            .and_then(|(a, b)| {
-                Some((
-                    a.trim().parse::<usize>().ok()?,
-                    b.trim().parse::<usize>().ok()?,
-                ))
-            })
-            .filter(|(a, b)| a < b && *b <= ckpt.n_layers)
-            .unwrap_or_else(|| {
-                fail(format!(
-                    "--layers must be A..B inside 0..{}, got {raw:?}",
-                    ckpt.n_layers
-                ))
-            });
-        a..b
-    });
+    if cache_gb.is_some() && cache_dir.is_none() {
+        fail("--cache-gb needs --cache DIR");
+    }
+    let own = (named || cache_dir.is_none() || dir.join("model.safetensors.index.json").is_file())
+        .then(|| checkpoint(&dir));
+    let fixed_span = layers.map(|raw| fixed_span(&raw, own.as_ref().map(|c| c.n_layers)));
     let mem_bytes = mem_offer(mem_gb);
+    let cache = cache_dir.map(|root| {
+        let cap = cache_gb.map_or(mem_bytes, |g| (g * 1e9) as u64);
+        Cache::new(root.clone(), cap)
+            .unwrap_or_else(|e| fail(format!("cache {}: {e}", root.display())))
+    });
     let listener =
         TcpListener::bind(addr).unwrap_or_else(|e| fail(format!("listen on {addr}: {e}")));
+    let held = match &own {
+        Some(c) => format!(
+            "checkpoint {} ({}), {} layers",
+            dir.display(),
+            c.fingerprint,
+            c.n_layers
+        ),
+        None => "no checkpoint".to_string(),
+    };
+    let kept = match &cache {
+        Some(c) => format!(", cache {} up to {:.1} GB", c.root().display(), gb(c.cap())),
+        None => String::new(),
+    };
     eprintln!(
-        "tachyon worker: checkpoint {} ({}), {} layers, offering {:.1} GB",
-        dir.display(),
-        ckpt.fingerprint,
-        ckpt.n_layers,
+        "tachyon worker: {held}{kept}, offering {:.1} GB",
         gb(mem_bytes)
     );
     let cfg = WorkerConfig {
@@ -138,14 +168,21 @@ pub fn worker(default_dir: PathBuf) {
         info: WorkerInfo {
             backend: "mlx".into(),
             host: hostname(),
-            fingerprint: ckpt.fingerprint.clone(),
-            n_layers: ckpt.n_layers as u32,
+            fingerprint: own
+                .as_ref()
+                .map(|c| c.fingerprint.clone())
+                .unwrap_or_default(),
+            n_layers: own.as_ref().map_or(0, |c| c.n_layers as u32),
             span: None,
             mem_bytes,
+            cache: false,
         },
         fixed_span,
+        cache,
     };
-    if let Err(e) = serve(listener, cfg, |span| MlxStage::load(&dir, span)) {
+    if let Err(e) = serve(listener, cfg, |from, span| {
+        MlxStage::load(from.unwrap_or(&dir), span)
+    }) {
         fail(format!("worker: {e}"));
     }
 }
@@ -153,13 +190,17 @@ pub fn worker(default_dir: PathBuf) {
 fn worker_usage() {
     println!(
         "usage: tachyon-cli worker [--listen HOST:PORT] [--model DIR] [--layers A..B] [--mem-gb N]\n\
+         \x20                         [--cache DIR] [--cache-gb N]\n\
          \n\
          Holds a span of the model's layers for a head started with `serve --mesh`.\n\
          Without --layers the head assigns the span (split by what each machine offers);\n\
-         the worker keeps it loaded between heads. Every machine needs its own copy of the\n\
-         checkpoint; the head refuses a worker whose checkpoint differs.\n\
+         the worker keeps it loaded between heads. Without --cache the worker needs its own\n\
+         copy of the head's checkpoint. With --cache it takes a head whose checkpoint it\n\
+         lacks and keeps the layers that head sends in DIR, at most --cache-gb, dropping\n\
+         the least recently used; --model is then optional.\n\
          \n\
          defaults: --listen {DEFAULT_WORKER_ADDR} --mem-gb three quarters of physical memory\n\
+         \x20         --cache-gb the memory offered\n\
          env: TACHYON_MESH_TOKEN (shared secret of the head and its workers, at least\n\
          \x20    {MIN_TOKEN} characters; required), TACHYON_QWEN4_DIR (model dir)"
     );
@@ -305,6 +346,7 @@ pub fn head(dir: &Path, args: &HeadArgs) -> Result<PipelineGraph, tachyon_core::
         balance: args.balance,
         connect_timeout: Duration::from_secs(10),
         chunk,
+        dir: Some(dir.to_path_buf()),
     };
     let dir = dir.to_path_buf();
     tachyon_mesh::connect(&ckpt, cfg, move |span| MlxStage::load(&dir, span))

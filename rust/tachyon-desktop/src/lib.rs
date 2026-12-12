@@ -36,6 +36,8 @@ mod front;
 mod gate;
 #[cfg(desktop)]
 mod hf;
+#[cfg(desktop)]
+mod mesh;
 mod local;
 mod mobile;
 #[cfg(desktop)]
@@ -106,9 +108,14 @@ pub fn request_quit(app: &AppHandle) {
     if let Some(r) = state.share.lock().unwrap().take() {
         r.stop();
     }
+    if let Some((_, Some(a))) = state.worker_advert.lock().unwrap().take() {
+        a.stop();
+    }
+    state.worker.stop();
     let stop = state.store.get().stop_on_quit && state.server.owns_process();
     let app = app.clone();
     std::thread::spawn(move || {
+        app.state::<App>().worker.stop_and_wait(Duration::from_secs(10));
         if stop {
             app.state::<App>()
                 .server
@@ -202,6 +209,10 @@ pub fn run() {
             app::client_remove,
             app::client_pin,
             app::share_discover,
+            app::worker_start,
+            app::worker_stop,
+            app::worker_forget,
+            app::mesh_discover,
             app::update_check,
             update::update_install,
             engine::engine_get,
@@ -283,6 +294,9 @@ pub fn run() {
             let state = app.state::<App>();
             if state.server.owns_process() {
                 state.server.stop_and_wait(Duration::from_secs(5));
+            }
+            if state.worker.owns_process() {
+                state.worker.stop_and_wait(Duration::from_secs(5));
             }
         }
         #[cfg(target_os = "macos")]

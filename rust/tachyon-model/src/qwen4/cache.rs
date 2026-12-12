@@ -680,11 +680,9 @@ pub(crate) mod tests {
         let first = id(&kv);
         let mut same = 0;
         for p in 300..340 {
+            sole_owner(&kv);
             let (k, v) = kv.append(&rows(p, 1, 0.0), &rows(p, 1, 1.0)).unwrap();
             tachyon_mlx::eval(&[k, v]).unwrap(); // views dropped by the end of the iteration
-            // Metal's completion handler releases its array handles just after
-            // `eval` returns; an append racing it is (correctly) copied.
-            std::thread::sleep(std::time::Duration::from_millis(5));
             same += usize::from(id(&kv) == first);
         }
         // 300..512 fits the first growth step: every append wrote in place.
@@ -693,6 +691,7 @@ pub(crate) mod tests {
         // the snapshot keeps its 340 rows whatever the live cache does next.
         let snap = kv.try_clone().unwrap();
         assert_eq!(snap.len(), 340);
+        sole_owner(&kv);
         let (k, v) = kv.append(&rows(340, 1, 0.0), &rows(340, 1, 1.0)).unwrap();
         tachyon_mlx::eval(&[k, v]).unwrap();
         assert_eq!(id(&kv), first, "a snapshot made the live append copy");
@@ -704,15 +703,37 @@ pub(crate) mod tests {
         kv.keys.0.as_ref().unwrap().buffer_id().unwrap()
     }
 
-    /// Append `chunks`, evaluating each step (views dropped, then a pause so
-    /// Metal's completion handler releases its handles); returns the buffer id
-    /// after every append.
+    /// Wait until the cache owns its buffers alone (`is_donatable`, what MLX
+    /// checks before it writes an append in place), as it must once the
+    /// caller has dropped its views. `eval` returns when the GPU signals;
+    /// Metal's completion handler drops its handles on the buffer after that,
+    /// later still under load, and an append racing it is (correctly) copied.
+    /// A buffer still shared after 5 s is a handle the cache or test kept.
+    #[track_caller]
+    fn sole_owner(kv: &KvCache) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for buf in [&kv.keys.0, &kv.values.0].into_iter().flatten() {
+            while !buf.is_donatable().unwrap() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the KV buffer is still shared 5 s after its last eval"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        }
+    }
+
+    /// Append `chunks`, evaluating each step and dropping its views; an append
+    /// that fits the capacity first waits for [`sole_owner`]. Returns the
+    /// buffer id after every append.
     fn feed_eval(kv: &mut KvCache, chunks: &[(usize, usize)]) -> Vec<u64> {
         let mut ids = Vec::new();
         for &(a, s) in chunks {
+            if kv.len() + s <= kv.capacity() {
+                sole_owner(kv);
+            }
             let (k, v) = kv.append(&rows(a, s, 0.0), &rows(a, s, 1.0)).unwrap();
             tachyon_mlx::eval(&[k, v]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(5));
             ids.push(kid(kv));
         }
         ids
@@ -769,9 +790,11 @@ pub(crate) mod tests {
             let (k, v) = kv.views().unwrap().unwrap();
             assert_eq!(host(&k), host(&concat_ref(&prefill, 0.0)), "chunk {chunk}");
             assert_eq!(host(&v), host(&concat_ref(&prefill, 1.0)), "chunk {chunk}");
+            drop((k, v));
             // Decode steps inside the headroom stay in the same buffer too.
+            let prefill_id = ids[0];
             let ids = feed_eval(&mut kv, &decode);
-            assert!(ids.iter().all(|&i| i == ids[0]) && kv.capacity() == cap);
+            assert!(ids.iter().all(|&i| i == prefill_id) && kv.capacity() == cap);
             let (k, v) = kv.views().unwrap().unwrap();
             let all: Vec<(usize, usize)> = prefill.iter().chain(&decode).copied().collect();
             assert_eq!(host(&k), host(&concat_ref(&all, 0.0)), "chunk {chunk}");
@@ -889,9 +912,9 @@ pub(crate) mod tests {
         assert!(mark.is_mark());
         let mut same = 0;
         for p in 300..310 {
+            sole_owner(&kv);
             let (k, v) = kv.append(&rows(p, 1, 0.0), &rows(p, 1, 1.0)).unwrap();
             tachyon_mlx::eval(&[k, v]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(5));
             same += usize::from(id(&kv) == first);
         }
         assert_eq!(same, 10, "appends copied the buffer while a mark was held");

@@ -52,7 +52,7 @@ fn io(path: &Path, e: impl std::fmt::Display) -> Error {
     Error::Io(format!("{}: {e}", path.display()))
 }
 
-fn shards(dir: &Path) -> Result<Vec<String>, Error> {
+pub(crate) fn shards(dir: &Path) -> Result<Vec<String>, Error> {
     let index = dir.join("model.safetensors.index.json");
     let text = std::fs::read_to_string(&index).map_err(|e| io(&index, e))?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| io(&index, e))?;
@@ -67,7 +67,7 @@ fn shards(dir: &Path) -> Result<Vec<String>, Error> {
 }
 
 /// `model.layers.{i}.` -> `i`.
-fn layer_of(name: &str) -> Option<usize> {
+pub(crate) fn layer_of(name: &str) -> Option<usize> {
     name.strip_prefix("model.layers.")?
         .split('.')
         .next()?
@@ -76,7 +76,7 @@ fn layer_of(name: &str) -> Option<usize> {
 }
 
 /// The JSON header of a safetensors file.
-fn shard_header(path: &Path) -> Result<Vec<u8>, Error> {
+pub(crate) fn shard_header(path: &Path) -> Result<Vec<u8>, Error> {
     let mut f = std::fs::File::open(path).map_err(|e| io(path, e))?;
     let mut len = [0u8; 8];
     f.read_exact(&mut len).map_err(|e| io(path, e))?;

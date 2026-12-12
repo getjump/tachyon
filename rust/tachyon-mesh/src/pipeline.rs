@@ -4,6 +4,7 @@
 //! answers what the step wants (nothing, a greedy token, or logits).
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use tachyon_core::Error;
 use tachyon_engine::prefill::ChunkPlan;
 use tachyon_engine::worker::DecodeGraph;
 
+use crate::deliver::Source;
 use crate::link::{Link, wait_ready};
 use crate::plan::{self, Checkpoint, LayerSizes, gb};
 use crate::stage::{MAX_SNAPSHOTS, Stage, run_step};
@@ -82,6 +84,10 @@ pub struct MeshConfig {
     pub connect_timeout: Duration,
     /// Prefill chunk in tokens.
     pub chunk: usize,
+    /// The head's checkpoint folder. A worker with a cache and without this
+    /// checkpoint gets the parts of its span from it ([`crate::deliver`]);
+    /// with `None` such a worker is refused.
+    pub dir: Option<PathBuf>,
 }
 
 pub struct PipelineGraph {
@@ -92,6 +98,7 @@ pub struct PipelineGraph {
     cancel: Option<Arc<AtomicBool>>,
     token: Vec<u8>,
     fingerprint: String,
+    source: Option<Source>,
     broken: Option<String>,
     local_decode: StageStats,
     local_prefill: StageStats,
@@ -115,6 +122,29 @@ fn net(e: std::io::Error) -> Error {
     Error::Io(e.to_string())
 }
 
+/// A worker without this checkpoint takes part only if it keeps the layers
+/// this head sends and this head has its checkpoint folder to send from.
+fn check_receives(
+    addr: &str,
+    info: &WorkerInfo,
+    fingerprint: &str,
+    can_send: bool,
+) -> Result<(), Error> {
+    let has = if info.fingerprint.is_empty() {
+        "no checkpoint".to_string()
+    } else {
+        format!("checkpoint {} ({} layers)", info.fingerprint, info.n_layers)
+    };
+    let why = match (info.cache, can_send) {
+        (true, true) => return Ok(()),
+        (false, _) => "and no cache to receive this head's",
+        (true, false) => "and this head sends no layers",
+    };
+    Err(Error::InvalidConfig(format!(
+        "worker {addr} has {has} {why}; this head has {fingerprint}"
+    )))
+}
+
 /// Connect to the workers, split the layers, load the local stage while the
 /// workers load theirs, and return the head graph.
 pub fn connect<S, F>(
@@ -134,6 +164,10 @@ where
     let n_layers = ckpt.n_layers;
     let fingerprint = ckpt.fingerprint.clone();
     let sizes = &ckpt.sizes;
+    let source = match &cfg.dir {
+        Some(dir) => Some(Source::open(dir, n_layers)?),
+        None => None,
+    };
     let mut pending = Vec::with_capacity(cfg.peers.len());
     for (addr, p) in cfg
         .peers
@@ -141,17 +175,20 @@ where
         .zip(connect_all(&cfg.peers, &cfg.token, cfg.connect_timeout))
     {
         let p = p.map_err(|e| Error::Io(format!("worker {addr}: {e}")))?;
-        if p.info.fingerprint != fingerprint || p.info.n_layers as usize != n_layers {
-            return Err(Error::InvalidConfig(format!(
-                "worker {addr} has checkpoint {} ({} layers), this head {fingerprint} ({n_layers})",
-                p.info.fingerprint, p.info.n_layers
-            )));
+        let same = p.info.fingerprint == fingerprint && p.info.n_layers as usize == n_layers;
+        if !same {
+            check_receives(addr, &p.info, &fingerprint, source.is_some())?;
         }
         eprintln!(
-            "mesh: worker {addr} ({}, {}) offers {:.1} GB",
+            "mesh: worker {addr} ({}, {}) offers {:.1} GB{}",
             p.info.backend,
             p.info.host,
-            gb(p.info.mem_bytes)
+            gb(p.info.mem_bytes),
+            if same {
+                ""
+            } else {
+                "; it gets its layers from this head"
+            }
         );
         pending.push((addr.clone(), p));
     }
@@ -208,8 +245,12 @@ where
     );
     for r in &mut remotes {
         let link = r.link.as_mut().expect("just connected");
-        let ms = wait_ready(link, (r.span.start as u32, r.span.end as u32))
-            .map_err(|e| Error::Io(format!("worker {}: {e}", r.addr)))?;
+        let ms = wait_ready(
+            link,
+            (r.span.start as u32, r.span.end as u32),
+            source.as_ref(),
+        )
+        .map_err(|e| Error::Io(format!("worker {}: {e}", r.addr)))?;
         eprintln!(
             "mesh: worker {} ready with layers {}..{} ({:.1} s)",
             r.addr,
@@ -226,6 +267,7 @@ where
         cancel: None,
         token: cfg.token,
         fingerprint,
+        source,
         broken: None,
         local_decode: StageStats::default(),
         local_prefill: StageStats::default(),
@@ -405,17 +447,15 @@ impl PipelineGraph {
             let p =
                 p.map_err(|e| Error::Io(format!("mesh: worker {} unreachable: {e}", r.addr)))?;
             if p.info.fingerprint != self.fingerprint {
-                return Err(Error::InvalidConfig(format!(
-                    "mesh: worker {} now has checkpoint {}",
-                    r.addr, p.info.fingerprint
-                )));
+                check_receives(&r.addr, &p.info, &self.fingerprint, self.source.is_some())
+                    .map_err(|e| Error::InvalidConfig(format!("mesh: {e}")))?;
             }
             let info = p.info.clone();
             let link = p.assign(&self.fingerprint, span).map_err(net)?;
             links.push((info, link, span));
         }
         for (r, (info, mut link, span)) in self.remotes.iter_mut().zip(links) {
-            wait_ready(&mut link, span)
+            wait_ready(&mut link, span, self.source.as_ref())
                 .map_err(|e| Error::Io(format!("mesh: worker {}: {e}", r.addr)))?;
             r.info = info;
             r.link = Some(link);

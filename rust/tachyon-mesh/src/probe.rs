@@ -36,7 +36,7 @@ pub fn probe(
     let pending = Link::connect(addr, token, timeout)?;
     let info = pending.info.clone();
     let mut link = pending.assign(&info.fingerprint, PROBE_SPAN)?;
-    wait_ready(&mut link, PROBE_SPAN)?;
+    wait_ready(&mut link, PROBE_SPAN, None)?;
     link.set_timeout(Some(timeout))?;
     let pad = vec![0x5a; bytes];
     let warmup = 3;

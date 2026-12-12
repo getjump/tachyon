@@ -180,8 +180,10 @@ function renderChrome() {
   if (!s) return;
   const v = s.server;
   const chip = $("#status-chip");
-  chip.className = `status-chip s-${v.phase}`;
-  $(".text", chip).textContent = PHASE[v.phase] || v.phase;
+  const w = s.worker?.phase;
+  const asWorker = ["starting", "ready", "stopping"].includes(w) && ["stopped", "failed"].includes(v.phase);
+  chip.className = `status-chip s-${asWorker ? (w === "ready" ? "ready" : "starting") : v.phase}`;
+  $(".text", chip).textContent = asWorker ? "Mesh worker" : PHASE[v.phase] || v.phase;
   const sel = $("#profile-select");
   if (document.activeElement !== sel) {
     const opts = s.profiles.map((p) => `<option ${p === s.profile ? "selected" : ""}>${esc(p)}</option>`).join("");
@@ -294,6 +296,61 @@ async function runBench() {
 }
 
 const url_of = (s) => (s.on_demand && s.client_url ? `${s.client_url}/v1` : `${s.server.base_url}/v1`);
+const span_of = (l) => (l ? `${l[0]}..${l[1]}` : "");
+function workerCard(s) {
+  const w = s.worker;
+  if (!w) return "";
+  const st = w.status || {};
+  const running = ["starting", "ready", "stopping"].includes(w.phase);
+  let chip = "";
+  if (w.phase === "starting") chip = `<span class="chip">Starting</span>`;
+  else if (w.phase === "stopping") chip = `<span class="chip">Stopping</span>`;
+  else if (w.phase === "failed") chip = `<span class="chip err">Failed</span>`;
+  else if (w.phase === "ready" && st.receiving) {
+    const rx = st.receiving;
+    const pctDone = rx.total_gb > 0 ? Math.floor((100 * rx.done_gb) / rx.total_gb) : 0;
+    chip = `<span class="chip warn">Receiving layers ${span_of(rx.span)}, ${pctDone}%</span>`;
+  }
+  else if (w.phase === "ready" && st.loading) chip = `<span class="chip warn">Loading layers ${span_of(st.loading)}</span>`;
+  else if (w.phase === "ready" && st.head) chip = `<span class="chip accent">Serving a head</span>`;
+  else if (w.phase === "ready") chip = `<span class="chip ok">Listening</span>`;
+  const blocked = w.issues.filter((i) => i.error);
+  const serverBusy = s.server.owned && s.server.phase !== "stopped" && s.server.phase !== "failed";
+  const button = running
+    ? `<button class="btn" data-act="worker-stop" ${w.phase === "stopping" ? "disabled" : ""}>Stop</button>`
+    : `<button class="btn" data-act="worker-start" ${blocked.length || serverBusy ? "disabled" : ""} title="${serverBusy ? "Stop the server first" : ""}">Share as a worker</button>`;
+  const fact = (label, value) => `<span>${label} <span class="mono selectable">${value}</span></span>`;
+  let body;
+  if (running) {
+    const layers = st.layers ? `${span_of(st.layers)}${st.n_layers ? ` of ${st.n_layers}` : ""}` : "none yet";
+    body = `<div class="facts">
+        ${w.addr ? `<span>Heads add <span class="mono selectable">${esc(w.addr)}</span> <button class="btn icon ghost" data-act="worker-copy" title="Copy">${ICON.copy}</button></span>` : ""}
+        ${fact("Layers held", esc(layers))}
+        ${fact("Head", esc(st.head || "none"))}
+        ${st.offer_gb ? fact("Offers", `${st.offer_gb.toFixed(1)} GB`) : ""}
+        ${st.receiving ? fact("Received", `${st.receiving.done_gb.toFixed(1)} of ${st.receiving.total_gb.toFixed(1)} GB`) : w.cache_bytes ? fact("Received layers", gb(w.cache_bytes)) : ""}
+        ${w.uptime_s != null ? fact("Up", dur(w.uptime_s)) : ""}
+      </div>
+      <div class="small muted">${w.announced ? "Announced on the network: heads list it with Find in Settings, Mesh." : st.listening ? "Heads on this network reach it at the address above with the same mesh token." : "Starting the worker..."}${st.model ? ` Checkpoint <span class="mono">${esc(st.model)}</span>; a head with another one sends its layers.` : " No checkpoint here: a head sends the layers it assigns, and they are kept for the next time."}</div>
+      ${st.refused ? `<div class="small" style="color:var(--signal-warn)">Turned away ${esc(st.refused)}</div>` : ""}`;
+  } else {
+    const cache = w.cache_bytes
+      ? `<div class="row small"><span class="muted">Layers received from heads: <span class="mono">${gb(w.cache_bytes)}</span></span><span class="spacer"></span><button class="btn ghost danger" data-act="worker-forget">Forget</button></div>`
+      : "";
+    body = `<div class="small muted">Lends this computer to a head on another one: it holds a span of the model's layers and runs them for every token. Needs the head's mesh token; without a copy of the head's checkpoint here the head sends the layers it assigns, and they are kept for the next time. Heads find it with Find in Settings, Mesh.</div>
+      ${cache}
+      ${blocked.map((i) => `<div class="small" style="color:var(--signal-err)">${esc(i.message)}</div>`).join("")}
+      ${blocked.length ? `<div class="row"><button class="btn ghost" data-act="settings">Open Settings, Mesh</button></div>` : ""}
+      ${w.phase === "failed" && w.detail ? `<div class="small" style="color:var(--signal-err)">${esc(w.detail)}</div>` : ""}
+      <pre class="cmd selectable">${esc(w.command)}</pre>`;
+  }
+  const errLine = st.error ? `<div class="small" style="color:var(--signal-err)">${esc(st.error)}</div>` : "";
+  const tail = w.log.filter((l) => !l.text.startsWith("$ ")).slice(-3);
+  const log = (running || w.phase === "failed") && tail.length ? `<pre class="cmd tail selectable">${esc(tail.map((l) => l.text).join("\n"))}</pre>` : "";
+  return `<div class="card stack worker" data-key="worker-${running ? "on" : "off"}">
+    <div class="row"><h3>Mesh worker</h3>${chip}<span class="spacer"></span>${button}</div>
+    ${body}${errLine}${log}</div>`;
+}
 const serverPage = {
   el: $("#page-server"),
   show() {
@@ -342,7 +399,9 @@ const serverPage = {
           ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>`
           : "";
     }
-    const canStart = !s.remote && v.phase !== "external";
+    const workerOn = s.worker && ["starting", "ready", "stopping"].includes(s.worker.phase);
+    if (workerOn && !running) sub += `${sub ? "<br>" : ""}This computer is shared as a mesh worker; stop the worker to serve here.`;
+    const canStart = !s.remote && v.phase !== "external" && !workerOn;
     const buttons = running && v.owned
       ? `<button class="btn big" data-act="stop" ${v.phase === "stopping" ? "disabled" : ""}>Stop</button>
          <button class="btn big" data-act="restart" ${v.phase !== "ready" ? "disabled" : ""}>Restart</button>`
@@ -383,6 +442,7 @@ const serverPage = {
           ${url ? `<button class="btn icon big" data-act="copy-url" title="Copy API address">${ICON.copy}</button>` : ""}
         </div>
       </div>
+      ${workerOn ? workerCard(s) : ""}
       <div class="metrics">
         ${metric("Decode", live && itl > 0 ? (1000 / itl).toFixed(1) : "-", "tok/s", !live)}
         ${metric("First token", live && m.tachyon_ttft_ms ? Math.round(m.tachyon_ttft_ms) : "-", "ms", !live)}
@@ -406,6 +466,7 @@ const serverPage = {
           </div>
         </div>
       </div>
+      ${workerOn ? "" : workerCard(s)}
       ${clientsCard()}
       ${benchCard(live)}
       ${S.profileView && !s.remote ? `<div class="card stack">
@@ -476,6 +537,14 @@ serverPage.el.addEventListener("click", async (e) => {
     case "copy-cmd": return copy(S.profileView.command);
     case "logs": return go("logs");
     case "settings": return go("settings");
+    case "worker-start": await run(() => invoke("worker_start"), "Sharing this computer as a mesh worker."); return tick();
+    case "worker-stop": await run(() => invoke("worker_stop")); return tick();
+    case "worker-forget": {
+      const ok = await ask({ title: "Forget received layers?", body: `Deletes the layers heads sent this computer (${gb(S.snap?.worker?.cache_bytes || 0)}). A head sends them again the next time it needs them.`, ok: "Forget", danger: true });
+      if (ok) await run(() => invoke("worker_forget"), "Received layers deleted.");
+      return tick();
+    }
+    case "worker-copy": return copy(S.snap.worker.addr || "");
     case "bench": return runBench();
     case "smoke":
       S.smoke = { pending: true };
@@ -863,11 +932,26 @@ const settingsPage = {
       default: {
         const type = s.type === "secret" ? "password" : "text";
         const ph = s.default ? `${s.default} (default)` : s.type === "path" ? "not set" : "not set";
-        return `<input type="${type}" id="${id}" data-key="${s.key}" value="${esc(v)}" placeholder="${esc(ph)}" spellcheck="false" autocomplete="off">`;
+        const find = s.key === "--mesh" ? `<button class="btn" data-act="mesh-find" title="Look for mesh workers on the network">Find</button>` : "";
+        return `<input type="${type}" id="${id}" data-key="${s.key}" value="${esc(v)}" placeholder="${esc(ph)}" spellcheck="false" autocomplete="off" ${find ? 'class="with-btn"' : ""}>${find}`;
       }
     }
   },
+  // The backend the draft runs on; a backend this app does not know reads
+  // every setting, as in settings.rs.
+  backend() {
+    return S.draft["--backend"] || S.schema.find((x) => x.key === "--backend")?.default || "";
+  },
+  applies(s, backend) {
+    const known = S.schema.find((x) => x.key === "--backend")?.options || [];
+    return s.worker || !known.includes(backend) || s.backends.includes(backend);
+  },
   render() {
+    const backend = this.backend();
+    const set = (s) => (S.draft[s.key] ?? "") !== "";
+    // A row the backend does not read shows only while it holds a value, so
+    // the value can be seen and cleared; validation says it is ignored.
+    const hidden = S.schema.filter((s) => !this.applies(s, backend) && !set(s)).length;
     const groups = [];
     for (const s of S.schema) {
       let g = groups.find((x) => x.name === s.group);
@@ -882,14 +966,16 @@ const settingsPage = {
         <button class="btn" data-act="new">New profile</button>
         <button class="btn ghost danger" data-act="delete">Delete</button>
       </div>
+      ${hidden ? `<div class="small muted">Showing what the ${esc(backend)} backend reads; ${hidden === 1 ? "1 setting of another backend is" : `${hidden} settings of other backends are`} hidden.</div>` : ""}
       ${groups.map((g) => {
-        const items = g.items.filter((s) => this.advanced || !s.advanced || (S.draft[s.key] ?? "") !== "");
+        const items = g.items.filter((s) => set(s) || (this.applies(s, backend) && (this.advanced || !s.advanced)));
         if (!items.length) return "";
         return `<div class="card group"><div class="group-head"><h3>${esc(g.name)}</h3></div>
-          ${items.map((s) => `<div class="setting" data-row="${s.key}">
+          ${items.map((s) => `<div class="setting${this.applies(s, backend) ? "" : " ignored"}" data-row="${s.key}">
             <div><span class="name">${esc(s.label)}</span><span class="key">${esc(s.key)}</span>
               <div class="help">${esc(s.help)}</div><div class="issue" hidden></div></div>
-            <div class="control">${this.control(s)}</div></div>`).join("")}
+            <div class="control">${this.control(s)}</div>
+            ${s.key === "--mesh" ? `<div class="mesh-found stack" id="mesh-found" hidden></div>` : ""}</div>`).join("")}
         </div>`;
       }).join("")}
       <div class="save-bar">
@@ -908,6 +994,8 @@ const settingsPage = {
     if (s.type !== "switch" && v === s.default) v = "";
     if (v === "") delete S.draft[s.key];
     else S.draft[s.key] = v;
+    // Another backend reads other settings: show its rows.
+    if (s.key === "--backend") this.render();
     clearTimeout(this.checkTimer);
     this.checkTimer = setTimeout(async () => {
       try { this.decorate(await invoke("profile_check", { values: S.draft })); } catch {}
@@ -940,7 +1028,30 @@ const settingsPage = {
   },
 };
 settingsPage.el.addEventListener("input", (e) => { if (e.target.dataset.key) settingsPage.read(e.target); });
-settingsPage.el.addEventListener("change", (e) => { if (e.target.dataset.key) settingsPage.read(e.target); });
+settingsPage.el.addEventListener("change", (e) => {
+  if (e.target.dataset.key) return settingsPage.read(e.target);
+  const addr = e.target.dataset.meshAddr;
+  if (!addr) return;
+  const input = $(`[data-key="--mesh"]`, settingsPage.el);
+  const list = input.value.split(/[\s,]+/).filter(Boolean).filter((x) => x !== addr);
+  if (e.target.checked) list.push(addr);
+  input.value = list.join(", ");
+  settingsPage.read(input);
+});
+async function findWorkers() {
+  const box = $("#mesh-found", settingsPage.el);
+  if (!box) return;
+  box.hidden = false;
+  box.innerHTML = `<div class="small muted">Looking for mesh workers on the network...</div>`;
+  let found;
+  try { found = await invoke("mesh_discover"); } catch (err) { box.innerHTML = `<div class="small" style="color:var(--signal-err)">${esc(errText(err))}</div>`; return; }
+  const have = ($(`[data-key="--mesh"]`, settingsPage.el)?.value || "").split(/[\s,]+/).filter(Boolean);
+  box.innerHTML = found.length
+    ? `<div class="small muted">Tick the workers this computer should use, in pipeline order.</div>` + found.map((f) => `<label class="row small">
+        <input type="checkbox" data-mesh-addr="${esc(f.addr)}" ${have.includes(f.addr) ? "checked" : ""}>
+        <b>${esc(f.name)}</b><span class="mono">${esc(f.addr)}</span><span class="faint">${esc([f.model, f.backend].filter(Boolean).join(", "))}</span></label>`).join("")
+    : `<div class="small muted">No mesh workers found. On the other computer, press Share as a worker on Tachyon's Server page; it needs the same network and this mesh token.</div>`;
+}
 settingsPage.el.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b) return;
@@ -951,6 +1062,7 @@ settingsPage.el.addEventListener("click", async (e) => {
       break;
     }
     case "revert": S.draft = { ...S.saved }; settingsPage.render(); break;
+    case "mesh-find": b.disabled = true; await findWorkers(); b.disabled = false; break;
     case "secret-new": {
       const input = $(`[data-key="${b.dataset.for}"]`, settingsPage.el);
       const bytes = crypto.getRandomValues(new Uint8Array(16));

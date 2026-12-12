@@ -54,14 +54,16 @@ within the workers' offers. In between its share moves linearly. The workers
 split what the head leaves in proportion to their offers.
 
 The desktop app has these settings under Settings, Mesh: the workers, a
-token generator, and the balance as a slider from speed to save memory.
+token generator, and the balance as a slider from speed to save memory. It
+also runs a worker; see "From the desktop app" below.
 
 ## Run
 
-Every machine needs its own copy of the same checkpoint; the head refuses a
-worker whose `config.json`, weight index, shard sizes or shard headers differ
-(tensor bytes are not compared). Pick one token of at least 16 characters and
-use it everywhere:
+A worker either holds its own copy of the head's checkpoint or gets its
+layers from the head (see "Layers from the head" below). The head compares
+copies by `config.json`, weight index, shard sizes and shard headers (tensor
+bytes are not compared). Pick one token of at least 16 characters and use it
+everywhere:
 
 ```sh
 export TACHYON_MESH_TOKEN=$(openssl rand -hex 16)
@@ -85,6 +87,12 @@ span is the head's. A worker started with `--layers A..B` loads that span at
 once and accepts only it; without `--layers` it loads the span the head
 assigns and keeps it loaded for the next head.
 
+A worker started with `--cache DIR` needs no copy:
+
+```sh
+tachyon-cli worker --listen 0.0.0.0:9101 --cache ~/.cache/tachyon-mesh
+```
+
 Two processes on one machine, for testing:
 
 ```sh
@@ -94,6 +102,37 @@ tachyon-cli serve --mesh 127.0.0.1:9101 --mesh-split 0..20,20..40
 
 `TACHYON_MESH_TRACE=1` on the head prints every step: local time, each
 worker's wall and compute time, and the total.
+
+## Layers from the head
+
+A worker with `--cache DIR` takes a head whose checkpoint it lacks: once the
+head assigns its span, the worker asks for the parts that span needs and the
+head sends them over the same encrypted link. The parts are `config.json`,
+the tensors outside the decoder layers (embedding, output head, norms; the
+vision tower stays behind, since no stage loads it) and one safetensors file
+per decoder layer, with the tensors' bytes as they are in the head's shards.
+The worker keeps them in `DIR/<head's checkpoint fingerprint>/` with a weight
+index of what it has and loads its stage from there as from a checkpoint.
+
+- Only the missing parts travel. The next head with the same checkpoint
+  sends nothing, and a new span sends only the layers the worker does not
+  hold.
+- A part arrives in a `.part` file; an interrupted transfer resumes where it
+  stopped on the next connection. A part whose SHA-256 differs from the
+  head's is deleted and sent again next time.
+- The cache holds at most `--cache-gb` (default: the memory the worker
+  offers). To fit a span it drops the checkpoints of other heads, the one used
+  longest ago first, then this checkpoint's layers outside the span; a span
+  that still does not fit fails its load with the shortfall. It counts and
+  drops only its own folders (a fingerprint name with its `.used` marker), so
+  anything else in `DIR` stays.
+- The head sends a worker only the parts of the span it assigned, one worker
+  at a time, after its own layers are loaded. Both sides print progress at
+  every tenth: `mesh: worker ADDR has X of Y GB` on the head, `mesh worker:
+  received X of Y GB` on the worker.
+- A worker with its own copy loads from it for a head with the same
+  checkpoint and receives only for a head with another one. Without
+  `--cache`, a head with another checkpoint is refused as before.
 
 ## Workers without MLX
 
@@ -123,8 +162,9 @@ the layers that fit nowhere faster. Some Android phones run a process started
 from `adb shell` at background clocks, so a phone worker there can be several
 times slower than the same phone in a foreground app.
 
-It takes the same `--listen`, `--model`, `--layers` and `--mem-gb` as
-`tachyon-cli worker`, and `--kernels` to pick a portable kernel set. It
+It takes the same `--listen`, `--model`, `--layers`, `--mem-gb`, `--cache` and
+`--cache-gb` as `tachyon-cli worker`, and `--kernels` to pick a portable
+kernel set. It
 computes in f32 and sends bf16 boundaries; its rows are close to an MLX
 stage's but not equal, so a mesh with a CPU worker can pick other tokens than
 one machine, and its attention is dense where MLX uses sparse attention at
@@ -163,6 +203,42 @@ the output head add 0.3 GB each to the first and the last span.
 `adb forward` carries the link over USB; over Wi-Fi, listen on `0.0.0.0` with
 a token instead. A phone with its screen off throttles the worker and its
 network: keep the screen on while it serves.
+
+## From the desktop app
+
+On a worker, the Server page shares the computer as a mesh worker. The app
+runs `tachyon-cli worker` (on a computer without MLX, `tachyon-worker` found
+next to `tachyon-cli` or on `PATH`) with the profile's checkpoint when it is
+on this computer, a cache in the app's data folder, and these settings from
+Settings, Mesh:
+
+| setting | flag | default |
+|---|---|---|
+| Address as a worker | `--listen` | `0.0.0.0:9101` |
+| Memory offered as a worker, GB | `--mem-gb` | three quarters of physical memory |
+| Disk for received layers, GB | `--cache-gb` | the memory offered |
+| Mesh token | `TACHYON_MESH_TOKEN` | none; required |
+
+So a computer with no copy of the model can be shared as it is: the head
+sends the layers. The card shows the layers being received and the share
+received, then the space received layers take; Forget deletes them while the
+worker is stopped.
+
+The token goes to the worker's environment, never its arguments or the log.
+The card shows from the worker's output whether it listens, the head it
+serves, the layers it holds and the last connection it turned away. The
+worker takes the same model lock as the server, so one computer serves the
+model or holds layers for another, not both at once.
+
+While the worker listens beyond loopback the app announces it over mDNS as
+`_tachyon-mesh._tcp` under the host name `tachyon-worker-<host>.local`. TXT
+carries `v`, `model` (the checkpoint folder name) and `backend`, and no
+secret: anyone on the network can see that a worker is there, its port and
+its model, but only a peer with the token gets past the handshake. On the
+head, Find next to Workers lists the announced workers, this computer's own
+left out, and adds the ticked ones in the order they are ticked, which is the
+pipeline order. A worker started from a terminal is not announced; type its
+address in.
 
 ## Behaviour
 

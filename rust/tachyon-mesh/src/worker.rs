@@ -2,19 +2,23 @@
 //! ones already loaded), run its steps until it leaves, repeat. One head at a
 //! time; the stage lives on the calling thread (MLX handles are not `Send`).
 //! Handshakes and link probes run on their own threads, so a peer that never
-//! finishes its handshake cannot hold the worker.
+//! finishes its handshake cannot hold the worker. A worker with a cache takes
+//! a head with another checkpoint and gets its layers from it
+//! ([`crate::deliver`]).
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use tachyon_core::Error;
 
+use crate::deliver::Cache;
 use crate::link::Link;
 use crate::stage::{Stage, run_step};
 use crate::wire::{Msg, PROBE_SPAN, WorkerInfo};
@@ -35,10 +39,14 @@ const BUSY_GRACE: Duration = Duration::from_secs(3);
 pub struct WorkerConfig {
     pub token: Vec<u8>,
     /// Backend, host, checkpoint fingerprint, layer count and memory offer;
-    /// `span` is filled in per connection.
+    /// `span` and `cache` are filled in by [`serve`]. Without a checkpoint
+    /// of its own the fingerprint is empty and the layer count 0.
     pub info: WorkerInfo,
     /// Refuse heads that assign anything else.
     pub fixed_span: Option<Range<usize>>,
+    /// Where to keep the layers of a head whose checkpoint this worker does
+    /// not hold; `None` refuses such a head.
+    pub cache: Option<Cache>,
 }
 
 /// A head that proved the token and holds the worker.
@@ -99,17 +107,32 @@ impl Drop for Slot {
     }
 }
 
+/// The stage loaded now and the checkpoint it came from.
+struct Held<S> {
+    stage: S,
+    fingerprint: String,
+}
+
 /// Serve heads on `listener` until it fails. `load` builds the stage for a
-/// span; it runs again only when a head assigns a different span.
+/// span from the worker's own checkpoint (`None`) or from a folder of parts
+/// a head sent (`Some`); it runs again only when a head assigns another
+/// span or another checkpoint.
 pub fn serve<S, F>(listener: TcpListener, cfg: WorkerConfig, mut load: F) -> io::Result<()>
 where
     S: Stage,
-    F: FnMut(Range<usize>) -> Result<S, Error>,
+    F: FnMut(Option<&Path>, Range<usize>) -> Result<S, Error>,
 {
-    let mut stage: Option<S> = None;
-    if let Some(span) = &cfg.fixed_span {
+    let mut stage: Option<Held<S>> = None;
+    if let Some(span) = cfg
+        .fixed_span
+        .as_ref()
+        .filter(|_| !cfg.info.fingerprint.is_empty())
+    {
         let t = Instant::now();
-        stage = Some(load(span.clone()).map_err(|e| io::Error::other(e.to_string()))?);
+        stage = Some(Held {
+            stage: load(None, span.clone()).map_err(|e| io::Error::other(e.to_string()))?,
+            fingerprint: cfg.info.fingerprint.clone(),
+        });
         eprintln!(
             "mesh worker: layers {}..{} loaded in {:.1} s",
             span.start,
@@ -118,9 +141,10 @@ where
         );
     }
     let mut info = cfg.info.clone();
+    info.cache = cfg.cache.is_some();
     info.span = stage
         .as_ref()
-        .map(|s| (s.span().start as u32, s.span().end as u32));
+        .map(|h| (h.stage.span().start as u32, h.stage.span().end as u32));
     let shared = Arc::new(Shared {
         token: cfg.token.clone(),
         info: Mutex::new(info),
@@ -238,11 +262,11 @@ fn serve_head<S, F>(
     head: Accepted,
     cfg: &WorkerConfig,
     shared: &Shared,
-    stage: &mut Option<S>,
+    stage: &mut Option<Held<S>>,
     load: &mut F,
 ) where
     S: Stage,
-    F: FnMut(Range<usize>) -> Result<S, Error>,
+    F: FnMut(Option<&Path>, Range<usize>) -> Result<S, Error>,
 {
     let Accepted {
         mut link,
@@ -251,18 +275,23 @@ fn serve_head<S, F>(
         peer,
     } = head;
     let want = span.0 as usize..span.1 as usize;
-    let refuse = if fingerprint != cfg.info.fingerprint {
-        Some(format!(
-            "checkpoint {} here, {fingerprint} on the head",
-            cfg.info.fingerprint
-        ))
+    let own = !cfg.info.fingerprint.is_empty() && fingerprint == cfg.info.fingerprint;
+    let refuse = if !own && cfg.cache.is_none() {
+        Some(if cfg.info.fingerprint.is_empty() {
+            "no checkpoint here and no cache to receive one".to_string()
+        } else {
+            format!(
+                "checkpoint {} here, {fingerprint} on the head",
+                cfg.info.fingerprint
+            )
+        })
     } else if cfg.fixed_span.as_ref().is_some_and(|f| *f != want) {
         let f = cfg.fixed_span.as_ref().unwrap();
         Some(format!(
             "this worker serves layers {}..{} only",
             f.start, f.end
         ))
-    } else if want.start >= want.end || want.end > cfg.info.n_layers as usize {
+    } else if want.start >= want.end || (own && want.end > cfg.info.n_layers as usize) {
         Some(format!("layers {}..{} do not exist", want.start, want.end))
     } else {
         None
@@ -273,17 +302,43 @@ fn serve_head<S, F>(
         return;
     }
     let t = Instant::now();
-    if stage.as_ref().map(|s| s.span()) != Some(want.clone()) {
+    let held = stage
+        .as_ref()
+        .is_some_and(|h| h.stage.span() == want && h.fingerprint == fingerprint);
+    if !held {
         *stage = None;
         if let Ok(mut info) = shared.info.lock() {
             info.span = None;
         }
+        let mut from: Option<PathBuf> = None;
+        let mut total = cfg.info.n_layers as usize;
+        if let (false, Some(cache)) = (own, &cfg.cache) {
+            if link.set_timeout(None).is_err() {
+                return;
+            }
+            match cache.fill(&mut link, &fingerprint, &want, &peer) {
+                Ok((dir, n)) => {
+                    from = Some(dir);
+                    total = n;
+                }
+                Err(e) => {
+                    eprintln!("mesh worker: load failed: {e}");
+                    let _ = link.send(&Msg::Error(format!("load failed: {e}")));
+                    return;
+                }
+            }
+        }
         eprintln!(
-            "mesh worker: loading layers {}..{} for {peer}",
+            "mesh worker: loading layers {}..{} of {total} for {peer}",
             want.start, want.end
         );
-        match catch_unwind(AssertUnwindSafe(|| load(want.clone()))) {
-            Ok(Ok(s)) => *stage = Some(s),
+        match catch_unwind(AssertUnwindSafe(|| load(from.as_deref(), want.clone()))) {
+            Ok(Ok(s)) => {
+                *stage = Some(Held {
+                    stage: s,
+                    fingerprint: fingerprint.clone(),
+                })
+            }
             Ok(Err(e)) => {
                 eprintln!("mesh worker: load failed: {e}");
                 let _ = link.send(&Msg::Error(format!("load failed: {e}")));
@@ -299,7 +354,7 @@ fn serve_head<S, F>(
             info.span = Some(span);
         }
     }
-    let st = stage.as_mut().expect("stage loaded above");
+    let st = &mut stage.as_mut().expect("stage loaded above").stage;
     if let Err(e) = st.reset() {
         let _ = link.send(&Msg::Error(format!("reset failed: {e}")));
         return;
@@ -402,6 +457,7 @@ mod tests {
                 n_layers: 0,
                 span: None,
                 mem_bytes: 0,
+                cache: false,
             }),
             busy: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
