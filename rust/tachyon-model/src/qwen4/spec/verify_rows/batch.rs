@@ -15,11 +15,43 @@ impl Model {
         self.fused_rows_supported()
     }
 
+    /// Whether [`Self::decode_batch_device`] can run this model: the rows
+    /// kernels and device-token steps (the PLE n-gram index on the device).
+    pub fn batch_device_supported(&self) -> bool {
+        self.batch_supported() && self.device_step_supported()
+    }
+
     /// One greedy decode step of every session: `caches[i]` advances by the
     /// token `ids[i]` and row `i` of the `[1, B, vocab]` logits has the bits of
     /// `forward_cached(&mut caches[i], &ids[i..=i])`. `2 <= B <= 16`.
     pub fn decode_batch(&self, caches: &mut [&mut Cache], ids: &[u32]) -> R<MlxArray> {
-        let b = ids.len();
+        let tokens: Vec<StepToken<'_>> = (0..ids.len())
+            .map(|i| StepToken::Host(&ids[i..=i]))
+            .collect();
+        self.decode_rows(caches, &tokens)
+    }
+
+    /// [`Self::decode_batch`] with each session's token a one-element array
+    /// that may still be on the device (the output of the previous step's
+    /// argmax or draw): row `i` has the bits of
+    /// `step_device(&mut caches[i], tokens[i])`, and the n-gram histories keep
+    /// a placeholder until `Cache::resolve_lazy` names the token.
+    pub fn decode_batch_device(
+        &self,
+        caches: &mut [&mut Cache],
+        tokens: &[&MlxArray],
+    ) -> R<MlxArray> {
+        if !self.batch_device_supported() {
+            return Err(Error::InvalidConfig(
+                "device-token batches need the fused decode path".into(),
+            ));
+        }
+        let tokens: Vec<StepToken<'_>> = tokens.iter().map(|t| StepToken::Device(t)).collect();
+        self.decode_rows(caches, &tokens)
+    }
+
+    fn decode_rows(&self, caches: &mut [&mut Cache], tokens: &[StepToken<'_>]) -> R<MlxArray> {
+        let b = tokens.len();
         if caches.len() != b {
             return Err(Error::InvalidConfig("one cache per session".into()));
         }
@@ -28,9 +60,38 @@ impl Model {
                 "batched decode needs the rows kernels".into(),
             ));
         }
+        for c in caches.iter() {
+            if c.layers.len() != self.layers.len() {
+                return Err(Error::InvalidConfig(format!(
+                    "cache has {} layers, model has {}",
+                    c.layers.len(),
+                    self.layers.len()
+                )));
+            }
+            self.check_length(c.len + 1)?;
+        }
         let offsets: Vec<usize> = caches.iter().map(|c| c.len).collect();
-        let host: Vec<i32> = ids.iter().map(|&v| v as i32).collect();
-        let h = self.embed.forward(&i32_array(&[1, b], &host)?)?;
+        let input = if tokens.iter().all(|t| matches!(t, StepToken::Host(_))) {
+            let host: Vec<i32> = tokens
+                .iter()
+                .map(|t| match t {
+                    StepToken::Host(ids) => ids[0] as i32,
+                    StepToken::Device(_) => unreachable!(),
+                })
+                .collect();
+            i32_array(&[1, b], &host)?
+        } else {
+            let cols = tokens
+                .iter()
+                .map(|t| match t {
+                    StepToken::Host(ids) => i32_array(&[1, 1], &[ids[0] as i32]),
+                    StepToken::Device(token) => reshape(token, &[1, 1])?.astype(DType::I32),
+                })
+                .collect::<R<Vec<_>>>()?;
+            let refs: Vec<&MlxArray> = cols.iter().collect();
+            tachyon_mlx::concatenate(&refs, 1)?
+        };
+        let h = self.embed.forward(&input)?;
         let mut state = HyperState {
             hyper: tile_last(&h, 1, b, self.cfg.hidden, self.cfg.hc)?,
             pending: None,
@@ -39,7 +100,7 @@ impl Model {
             for (index, layer) in self.layers.iter().enumerate() {
                 let mut lcs: Vec<&mut LayerCache> =
                     caches.iter_mut().map(|c| &mut c.layers[index]).collect();
-                state = layer.forward_batch(fused, rk, state, ids, &mut lcs, &offsets)?;
+                state = layer.forward_batch(fused, rk, state, tokens, &mut lcs, &offsets)?;
             }
             let (_, normed) = match state.pending.take() {
                 Some((x, inject)) => fused.inject_norm(&self.mixer, &state.hyper, &x, &inject)?,
@@ -67,11 +128,11 @@ impl DecoderLayer {
         fused: &Fused,
         rk: &RowKernels,
         state: HyperState,
-        ids: &[u32],
+        tokens: &[StepToken<'_>],
         lcs: &mut [&mut LayerCache],
         offsets: &[usize],
     ) -> R<HyperState> {
-        let rows = ids.len();
+        let rows = tokens.len();
         let (h, normed) = match (&self.ple, state.pending) {
             (None, Some((x, inject))) => {
                 fused.inject_norm(&self.attn_hyper, &state.hyper, &x, &inject)?
@@ -88,7 +149,11 @@ impl DecoderLayer {
                 let mut added = Vec::with_capacity(rows);
                 for i in 0..rows {
                     let st = lcs[i].ple.as_mut().expect("PLE layer has a PLE cache");
-                    added.push(ple.forward_cached(&row_of(&h, i)?, &ids[i..i + 1], 1, 1, st)?);
+                    let row = row_of(&h, i)?;
+                    added.push(match tokens[i] {
+                        StepToken::Host(ids) => ple.forward_cached(&row, ids, 1, 1, st)?,
+                        StepToken::Device(token) => ple.forward_device(fused, &row, token, st)?,
+                    });
                 }
                 let h = h.add(&concat_rows(&added)?)?;
                 let normed = fused.norm(&self.attn_hyper, &h)?;

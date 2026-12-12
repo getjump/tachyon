@@ -18,7 +18,7 @@ use crate::qwen4::fused::{
     bf16, biases, pack,
 };
 use crate::qwen4::fused::{mixer_pair_supported, qmv_rows_supported};
-use crate::qwen4::layers::{Attention, DecoderLayer, HyperState, Mixer, inject_hyper};
+use crate::qwen4::layers::{Attention, DecoderLayer, HyperState, Mixer, StepToken, inject_hyper};
 use crate::qwen4::layers::{GatedDeltaNet, GatedResidual, Moe};
 use crate::qwen4::model::Model;
 use crate::qwen4::ops::{reshape, tile_last};

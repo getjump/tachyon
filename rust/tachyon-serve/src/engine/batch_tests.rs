@@ -1,0 +1,584 @@
+//! Exact batching in the engine, on a scripted graph: every request gets the
+//! output it gets alone, joins and leaves between steps, and the scheduler
+//! keeps controls and unbatchable requests in order.
+
+use std::collections::HashMap;
+
+use super::*;
+use crate::backend::{CancelToken, Sampling};
+
+/// A graph whose next token is a function of the whole sequence, so a
+/// request's tokens depend only on its own history: alone or parked, the
+/// same sequence gives the same token.
+struct Script {
+    words: Vec<u32>,
+    live: Vec<u32>,
+    parked: HashMap<u64, Vec<u32>>,
+    next_id: u64,
+    /// Rows of every `decode_parked` call.
+    batches: Vec<usize>,
+    /// Longest sequence a step may produce; a batch with a row past it fails
+    /// whole, as the model's length check does.
+    limit: usize,
+}
+
+impl Script {
+    fn new(words: Vec<u32>) -> Self {
+        Self {
+            words,
+            live: Vec::new(),
+            parked: HashMap::new(),
+            next_id: 1,
+            batches: Vec::new(),
+            limit: usize::MAX,
+        }
+    }
+
+    fn next(&self, seq: &[u32]) -> u32 {
+        let h = seq.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &t| {
+            (h ^ t as u64).wrapping_mul(0x100_0000_01b3)
+        });
+        self.words[(h % self.words.len() as u64) as usize]
+    }
+}
+
+impl DecodeGraph for Script {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, tachyon_core::Error> {
+        self.live = tokens.to_vec();
+        Ok(vec![0.0; 4])
+    }
+    fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, tachyon_core::Error> {
+        self.live = tokens.to_vec();
+        Ok(self.next(&self.live))
+    }
+    fn decode(&mut self, _token: u32) -> Result<Vec<f32>, tachyon_core::Error> {
+        Ok(vec![0.0; 4])
+    }
+    fn decode_token(&mut self, token: u32) -> Result<u32, tachyon_core::Error> {
+        self.live.push(token);
+        Ok(self.next(&self.live))
+    }
+    fn device_sampling_supported(&self) -> bool {
+        true
+    }
+    fn prefill_token_sampled(
+        &mut self,
+        tokens: &[u32],
+        _params: &SampleParams,
+    ) -> Result<u32, tachyon_core::Error> {
+        self.prefill_token(tokens)
+    }
+    fn batch_supported(&self) -> bool {
+        true
+    }
+    fn park(&mut self) -> Result<u64, tachyon_core::Error> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.parked.insert(id, std::mem::take(&mut self.live));
+        Ok(id)
+    }
+    fn check_parked(&self, feed: &Feed) -> Result<(), tachyon_core::Error> {
+        if self.parked[&feed.id].len() + 1 > self.limit {
+            return Err(tachyon_core::Error::Mlx("past the length limit".into()));
+        }
+        Ok(())
+    }
+    fn decode_parked(&mut self, feeds: &[Feed]) -> Result<Vec<u32>, tachyon_core::Error> {
+        if feeds
+            .iter()
+            .any(|f| self.parked[&f.id].len() + 1 > self.limit)
+        {
+            for f in feeds {
+                self.parked.remove(&f.id);
+            }
+            return Err(tachyon_core::Error::Mlx("past the length limit".into()));
+        }
+        self.batches.push(feeds.len());
+        let mut out = Vec::new();
+        for f in feeds {
+            let mut seq = self.parked.remove(&f.id).expect("parked");
+            seq.push(f.token);
+            out.push(self.next(&seq));
+            self.parked.insert(f.id, seq);
+        }
+        Ok(out)
+    }
+    fn release(&mut self, id: u64) {
+        self.parked.remove(&id);
+    }
+}
+
+impl Introspect for Script {}
+
+fn engine(batch: Option<BatchConfig>) -> Option<GraphEngine<Script>> {
+    let path = tachyon_model::default_checkpoint_dir().join("tokenizer.json");
+    let tokenizer = Tokenizer::from_file(path).ok()?;
+    let words: Vec<u32> = [
+        " alpha", " beta", " gamma", " delta", " river", " stone", " cloud",
+    ]
+    .iter()
+    .filter_map(|w| {
+        let ids = tokenizer.encode(w);
+        (ids.len() == 1).then(|| ids[0])
+    })
+    .collect();
+    assert!(words.len() >= 4, "single-token words");
+    Some(
+        GraphEngine::new(Script::new(words), tokenizer)
+            .with_batching(batch)
+            .with_loop_guard(LoopGuardConfig {
+                enabled: false,
+                ..LoopGuardConfig::from_env()
+            }),
+    )
+}
+
+fn request(prompt: &str, max_tokens: usize, stop: &[&str]) -> GenerateRequest {
+    GenerateRequest {
+        prompt: Some(prompt.into()),
+        max_tokens,
+        stop: stop.iter().map(|s| s.to_string()).collect(),
+        request_id: prompt.into(),
+        ..Default::default()
+    }
+}
+
+/// What a client sees: the text and how it ended.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    text: String,
+    finish: Option<FinishReason>,
+    output_tokens: u32,
+    error: bool,
+}
+
+fn drain(rx: &mut mpsc::Receiver<Result<Delta, BackendError>>) -> Seen {
+    let mut seen = Seen {
+        text: String::new(),
+        finish: None,
+        output_tokens: 0,
+        error: false,
+    };
+    while let Ok(item) = rx.try_recv() {
+        match item {
+            Ok(Delta::Text(t)) => seen.text.push_str(&t),
+            Ok(Delta::Done {
+                finish_reason,
+                usage,
+            }) => {
+                seen.finish = Some(finish_reason);
+                seen.output_tokens = usage.output_tokens;
+            }
+            Ok(_) => {}
+            Err(_) => seen.error = true,
+        }
+    }
+    seen
+}
+
+fn alone(e: &mut GraphEngine<Script>, req: GenerateRequest) -> Seen {
+    let (tx, mut rx) = mpsc::channel(STREAM_CAPACITY);
+    let mut sink = Sink::new(tx, req.cancel.clone());
+    e.generate(req, &mut |d| sink.emit(d)).unwrap();
+    drain(&mut rx)
+}
+
+fn admit(
+    e: &mut GraphEngine<Script>,
+    req: GenerateRequest,
+) -> (mpsc::Receiver<Result<Delta, BackendError>>, bool) {
+    let (tx, rx) = mpsc::channel(STREAM_CAPACITY);
+    let sink = Sink::new(tx, req.cancel.clone());
+    let taken = matches!(e.admit(req, sink), Admission::Taken);
+    (rx, taken)
+}
+
+fn requests() -> Vec<GenerateRequest> {
+    vec![
+        request("Once upon a time", 12, &[]),
+        request("The quick brown fox", 7, &[]),
+        request("In a distant galaxy", 20, &[" gamma"]),
+    ]
+}
+
+#[test]
+fn batched_requests_see_what_they_see_alone() {
+    let Some(mut solo) = engine(None) else {
+        eprintln!("qwen4 tokenizer absent, skipped");
+        return;
+    };
+    let want: Vec<Seen> = requests()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    assert!(
+        want.iter()
+            .all(|s| s.finish.is_some() && !s.text.is_empty())
+    );
+
+    let mut e = engine(Some(BatchConfig::DEFAULT)).unwrap();
+    let mut reqs = requests().into_iter();
+    // The first decodes alone for a few steps, the others join mid-decode.
+    let (mut rx0, taken) = admit(&mut e, reqs.next().unwrap());
+    assert!(taken);
+    e.step();
+    e.step();
+    let mut rxs = vec![];
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken);
+        rxs.push(rx);
+    }
+    assert_eq!(e.held(), 3);
+    let mut steps = 0;
+    while e.held() > 0 {
+        e.step();
+        steps += 1;
+        assert!(steps < 100);
+    }
+    let mut got = vec![drain(&mut rx0)];
+    got.extend(rxs.iter_mut().map(drain));
+    assert_eq!(got, want);
+    assert!(e.graph.batches.contains(&3), "{:?}", e.graph.batches);
+    assert_eq!(e.graph.batches[..2], [1, 1]);
+    assert!(e.graph.parked.is_empty(), "finished requests released");
+    let t = e.traces.back().unwrap();
+    assert_eq!(t.path, "greedy-fast");
+}
+
+#[test]
+fn a_cancelled_request_leaves_the_batch_at_the_next_step() {
+    let Some(mut e) = engine(Some(BatchConfig::DEFAULT)) else {
+        return;
+    };
+    let a = request("Once upon a time", 40, &[]);
+    let mut b = request("The quick brown fox", 40, &[]);
+    let cancel = CancelToken::new();
+    b.cancel = cancel.clone();
+    let (mut rxa, _) = admit(&mut e, a);
+    let (mut rxb, _) = admit(&mut e, b);
+    e.step();
+    cancel.cancel();
+    e.step();
+    assert_eq!(e.held(), 1);
+    assert_eq!(
+        e.graph.parked.len(),
+        1,
+        "the cancelled request's state is gone"
+    );
+    while e.held() > 0 {
+        e.step();
+    }
+    let seen_b = drain(&mut rxb);
+    assert_eq!(seen_b.finish, None);
+    assert_eq!(drain(&mut rxa).finish, Some(FinishReason::Length));
+    assert_eq!(e.counters.cancelled, 1);
+}
+
+#[test]
+fn a_request_past_the_length_limit_fails_alone() {
+    let Some(mut solo) = engine(None) else {
+        return;
+    };
+    let short = || request("Once upon a time", 30, &[]);
+    let want = alone(&mut solo, short());
+    let mut e = engine(Some(BatchConfig::DEFAULT)).unwrap();
+    let (mut rx_long, _) = admit(
+        &mut e,
+        request(
+            "In a distant galaxy far away, long ago, there lived",
+            30,
+            &[],
+        ),
+    );
+    let (mut rx_short, _) = admit(&mut e, short());
+    let mut lens: Vec<usize> = e.graph.parked.values().map(Vec::len).collect();
+    lens.sort();
+    // 30 tokens feed 29 steps: the short request ends at its prompt + 29,
+    // the long one passes the limit on the way.
+    assert!(lens[1] > lens[0] + 1, "{lens:?}");
+    e.graph.limit = lens[0] + 29;
+    while e.held() > 0 {
+        e.step();
+    }
+    let seen_long = drain(&mut rx_long);
+    assert!(
+        seen_long.error && seen_long.finish.is_none(),
+        "{seen_long:?}"
+    );
+    assert_eq!(drain(&mut rx_short), want);
+    assert!(e.graph.parked.is_empty());
+}
+
+#[test]
+fn requests_wait_for_room_and_unbatchable_ones_run_alone() {
+    let Some(mut e) = engine(Some(BatchConfig {
+        max: 2,
+        tokens: 1 << 20,
+    })) else {
+        return;
+    };
+    let (_ra, a) = admit(&mut e, request("Once upon a time", 30, &[]));
+    let (_rb, b) = admit(&mut e, request("The quick brown fox", 30, &[]));
+    assert!(a && b);
+    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let c = request("In a distant galaxy", 30, &[]);
+    let sink = Sink::new(tx, c.cancel.clone());
+    assert!(matches!(e.admit(c, sink), Admission::Wait(..)));
+
+    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let mut d = request("With logprobs", 5, &[]);
+    d.logprobs = Some(2);
+    let sink = Sink::new(tx, d.cancel.clone());
+    assert!(matches!(e.admit(d, sink), Admission::Alone(..)));
+
+    // A batch over its token budget takes nothing more, but a request alone
+    // is admitted whatever its size.
+    let Some(mut small) = engine(Some(BatchConfig { max: 4, tokens: 8 })) else {
+        return;
+    };
+    let (_r1, first) = admit(
+        &mut small,
+        request("a long enough prompt for the budget", 5, &[]),
+    );
+    assert!(first);
+    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let next = request("another prompt", 5, &[]);
+    let sink = Sink::new(tx, next.cancel.clone());
+    assert!(matches!(small.admit(next, sink), Admission::Wait(..)));
+}
+
+#[test]
+fn batching_off_hands_every_request_back() {
+    let Some(mut e) = engine(None) else {
+        return;
+    };
+    let (tx, _rx) = mpsc::channel(STREAM_CAPACITY);
+    let r = request("Once upon a time", 5, &[]);
+    let sink = Sink::new(tx, r.cancel.clone());
+    assert!(matches!(e.admit(r, sink), Admission::Alone(..)));
+}
+
+#[test]
+fn sampled_requests_batch_with_greedy_ones() {
+    let Some(mut e) = engine(Some(BatchConfig::DEFAULT)) else {
+        return;
+    };
+    let mut s = request("Once upon a time", 6, &[]);
+    s.sampling = Sampling {
+        temperature: Some(0.7),
+        seed: Some(3),
+        ..Default::default()
+    };
+    let (_r1, a) = admit(&mut e, s);
+    let (_r2, b) = admit(&mut e, request("The quick brown fox", 6, &[]));
+    assert!(a && b);
+    while e.held() > 0 {
+        e.step();
+    }
+    assert!(e.graph.batches.contains(&2));
+    let paths: Vec<&str> = e.traces.iter().map(|t| t.path).collect();
+    assert!(
+        paths.contains(&"sampled-fast") && paths.contains(&"greedy-fast"),
+        "{paths:?}"
+    );
+}
+
+/// An engine double that holds every request for a fixed number of steps
+/// and logs what ran when.
+#[derive(Default)]
+struct Order {
+    held: Vec<(String, usize, Sink)>,
+    log: Vec<String>,
+    /// Panic in the first step, after taking out the first held request.
+    panic_in_step: bool,
+}
+
+impl Engine for Order {
+    fn run(
+        &mut self,
+        request: EngineRequest,
+        _emit: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(), BackendError> {
+        self.log.push(format!("run {}", request.request_id));
+        Ok(())
+    }
+    fn control(&mut self, request: ControlRequest) -> Result<Value, BackendError> {
+        self.log.push(format!("control {}", request.op));
+        Ok(json!({}))
+    }
+    fn admit(&mut self, request: EngineRequest, sink: Sink) -> Admission {
+        if request.logprobs.is_some() {
+            return Admission::Alone(request, sink);
+        }
+        self.log.push(format!("admit {}", request.request_id));
+        self.held.push((request.request_id.clone(), 3, sink));
+        Admission::Taken
+    }
+    fn step(&mut self) {
+        if self.panic_in_step {
+            let _first = self.held.remove(0);
+            panic!("step failed");
+        }
+        for h in &mut self.held {
+            h.1 -= 1;
+        }
+        let log = &mut self.log;
+        self.held.retain(|h| {
+            if h.1 == 0 {
+                log.push(format!("done {}", h.0));
+            }
+            h.1 > 0
+        });
+    }
+    fn held(&self) -> usize {
+        self.held.len()
+    }
+    fn abandon(&mut self, err: &BackendError) {
+        for (_, _, mut sink) in self.held.drain(..) {
+            sink.fail(err.clone());
+        }
+    }
+    fn control_between_steps(
+        &mut self,
+        request: &ControlRequest,
+    ) -> Option<Result<Value, BackendError>> {
+        (request.op == "traces").then(|| {
+            self.log.push("control traces (between steps)".into());
+            Ok(json!({}))
+        })
+    }
+}
+
+#[test]
+fn the_scheduler_keeps_controls_and_lone_requests_in_order() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let generate = |id: &str, logprobs: bool| {
+        let (out, _rx) = mpsc::channel(STREAM_CAPACITY);
+        std::mem::forget(_rx);
+        Command::Generate {
+            request: GenerateRequest {
+                request_id: id.into(),
+                logprobs: logprobs.then_some(1),
+                ..Default::default()
+            },
+            out,
+        }
+    };
+    let control = |op: &str| {
+        let (out, _rx) = oneshot::channel();
+        std::mem::forget(_rx);
+        Command::Control {
+            request: ControlRequest {
+                op: op.into(),
+                args: json!({}),
+            },
+            out,
+        }
+    };
+    tx.send(generate("a", false)).unwrap();
+    tx.send(generate("b", false)).unwrap();
+    tx.send(control("traces")).unwrap();
+    tx.send(control("toggle")).unwrap();
+    tx.send(generate("c", false)).unwrap();
+    tx.send(generate("lone", true)).unwrap();
+    tx.send(generate("d", false)).unwrap();
+    drop(tx);
+    let mut engine = Order::default();
+    let pending = AtomicUsize::new(5);
+    let status = AtomicU8::new(STATUS_READY);
+    assert!(serve_commands(&mut engine, &mut rx, &pending, &status).is_ok());
+    assert_eq!(
+        engine.log,
+        [
+            "admit a",
+            "admit b",
+            "control traces (between steps)",
+            "done a",
+            "done b",
+            "control toggle",
+            "admit c",
+            "done c",
+            "run lone",
+            "admit d",
+            "done d",
+        ]
+    );
+    assert_eq!(pending.load(Ordering::SeqCst), 0);
+}
+
+type Stream = mpsc::Receiver<Result<Delta, BackendError>>;
+
+fn generate(id: &str, logprobs: bool, cancel: CancelToken) -> (Command, Stream) {
+    let (out, rx) = mpsc::channel(STREAM_CAPACITY);
+    let request = GenerateRequest {
+        request_id: id.into(),
+        logprobs: logprobs.then_some(1),
+        cancel,
+        ..Default::default()
+    };
+    (Command::Generate { request, out }, rx)
+}
+
+fn last_error(rx: &mut Stream) -> Option<BackendError> {
+    let mut last = None;
+    while let Ok(item) = rx.try_recv() {
+        last = item.err();
+    }
+    last
+}
+
+#[test]
+fn a_request_cancelled_while_queued_never_starts() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let (gone, _gone_rx) = generate("gone", false, cancel);
+    let (kept, _kept_rx) = generate("kept", false, CancelToken::new());
+    tx.send(gone).unwrap();
+    tx.send(kept).unwrap();
+    drop(tx);
+    let mut engine = Order::default();
+    let pending = AtomicUsize::new(2);
+    let status = AtomicU8::new(STATUS_READY);
+    assert!(serve_commands(&mut engine, &mut rx, &pending, &status).is_ok());
+    assert_eq!(engine.log, ["admit kept", "done kept"]);
+    assert_eq!(pending.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_panic_in_a_step_fails_every_request_and_kills_the_engine() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (a, mut a_rx) = generate("a", false, CancelToken::new());
+    let (b, mut b_rx) = generate("b", false, CancelToken::new());
+    let (lone, mut lone_rx) = generate("lone", true, CancelToken::new());
+    tx.send(a).unwrap();
+    tx.send(b).unwrap();
+    tx.send(lone).unwrap();
+    drop(tx);
+    let mut engine = Order {
+        panic_in_step: true,
+        ..Default::default()
+    };
+    let pending = AtomicUsize::new(3);
+    let status = AtomicU8::new(STATUS_READY);
+    let Err((err, queue)) = serve_commands(&mut engine, &mut rx, &pending, &status) else {
+        panic!("the panic must stop the loop");
+    };
+    for command in queue {
+        refuse(command, &pending, &err);
+    }
+    refuse_all(&mut rx, &pending, &err);
+    assert_eq!(status.load(Ordering::SeqCst), STATUS_DEAD);
+    assert_eq!(pending.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.log, ["admit a", "admit b"]);
+    // `a` was in the step (its sink dropped while unwinding), `b` was held,
+    // `lone` was waiting: each stream ends with the error.
+    for rx in [&mut a_rx, &mut b_rx, &mut lone_rx] {
+        let err = last_error(rx).expect("an error");
+        assert!(
+            matches!(&err, BackendError::Unavailable(m) if m.starts_with("engine_dead")),
+            "{err:?}"
+        );
+    }
+}

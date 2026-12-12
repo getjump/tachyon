@@ -22,8 +22,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 #[cfg(feature = "mlx")]
 use tachyon_engine::decode::ModelGraph;
+use tachyon_engine::prefix_obs::PrefixReport;
 use tachyon_engine::sample::SampleParams;
-use tachyon_engine::worker::DecodeGraph;
+use tachyon_engine::worker::{DecodeGraph, Feed};
 use tachyon_model::chat_template::{
     ChatTemplate, Message as TemplateMessage, ReasoningEffort as TemplateEffort,
     Role as TemplateRole, TemplateFamily, ToolCall as TemplateCall, ToolSpec as TemplateTool,
@@ -32,9 +33,9 @@ use tachyon_model::probe::{CaptureSpec, Edit, EditKind};
 use tachyon_model::tokenizer::Tokenizer;
 
 use crate::backend::{
-    Backend, BackendError, BoxStream, ControlFuture, ControlRequest, Delta, FinishReason,
-    GenerateRequest, Health, Message, Metrics, ReasoningEffort, Role, Thinking, TokenLogprob,
-    TopLogprob, Usage,
+    Backend, BackendError, BoxStream, CancelToken, ControlFuture, ControlRequest, Delta,
+    FinishReason, GenerateRequest, Health, Message, Metrics, ReasoningEffort, Role, Thinking,
+    TokenLogprob, TopLogprob, Usage,
 };
 use crate::constraint::{JsonConstraint, ResponseFormat};
 use crate::introspect::Introspect;
@@ -137,6 +138,86 @@ pub trait Engine: 'static {
             request.op
         )))
     }
+
+    /// Take `request` into the requests decoding together in [`Self::step`]
+    /// (or finish it at once), or hand it back. Engines without batching hand
+    /// every request back as [`Admission::Alone`].
+    fn admit(&mut self, request: EngineRequest, sink: Sink) -> Admission {
+        Admission::Alone(request, sink)
+    }
+
+    /// One decode step of every held request; finished ones leave.
+    fn step(&mut self) {}
+
+    /// Requests decoding together right now.
+    fn held(&self) -> usize {
+        0
+    }
+
+    /// Fail every held request with `err`: the engine panicked and is about
+    /// to be dropped.
+    fn abandon(&mut self, _err: &BackendError) {}
+
+    /// Answer `request` between two decode steps while requests are held, or
+    /// `None` when it must wait until they have finished (it changes what they
+    /// would compute, or it would stall them).
+    fn control_between_steps(
+        &mut self,
+        _request: &ControlRequest,
+    ) -> Option<Result<Value, BackendError>> {
+        None
+    }
+}
+
+/// What [`Engine::admit`] did with a request.
+pub enum Admission {
+    /// Held for [`Engine::step`], or already finished (its stream got the end
+    /// or an error).
+    Taken,
+    /// Not now: offer it again once fewer requests are held. Never returned
+    /// while none are.
+    Wait(EngineRequest, Sink),
+    /// It decodes only alone: [`Engine::run`] it once none are held.
+    Alone(EngineRequest, Sink),
+}
+
+/// The stream of one request: deltas go to its HTTP response until the client
+/// is gone or the request is cancelled.
+pub struct Sink {
+    out: mpsc::Sender<Result<Delta, BackendError>>,
+    cancel: CancelToken,
+}
+
+impl Sink {
+    pub fn new(out: mpsc::Sender<Result<Delta, BackendError>>, cancel: CancelToken) -> Self {
+        Self { out, cancel }
+    }
+
+    /// Send `delta`; `false` once the consumer is gone or cancelled.
+    pub fn emit(&mut self, delta: Delta) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        self.out.blocking_send(Ok(delta)).is_ok()
+    }
+
+    /// End the stream with `err`.
+    pub fn fail(&mut self, err: BackendError) {
+        let _ = self.out.blocking_send(Err(err));
+    }
+}
+
+impl Drop for Sink {
+    /// A panic on the engine thread drops the sinks of the requests it was
+    /// decoding: their clients get an error instead of a stream that just
+    /// ends.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.out.try_send(Err(BackendError::Unavailable(
+                "engine_dead: the engine panicked".to_string(),
+            )));
+        }
+    }
 }
 
 // One message per request, moved through a channel once: boxing the request
@@ -191,16 +272,32 @@ fn refuse_all(
     err: &BackendError,
 ) {
     while let Some(command) = rx.blocking_recv() {
-        match command {
-            Command::Generate { out, .. } => {
-                pending.fetch_sub(1, Ordering::SeqCst);
-                let _ = out.blocking_send(Err(err.clone()));
-            }
-            Command::Control { out, .. } => {
-                let _ = out.send(Err(err.clone()));
-            }
+        refuse(command, pending, err);
+    }
+}
+
+/// Answer one command with `err`; a generation leaves the queue count.
+fn refuse(command: Command, pending: &AtomicUsize, err: &BackendError) {
+    match command {
+        Command::Generate { out, .. } => {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            let _ = out.blocking_send(Err(err.clone()));
+        }
+        Command::Control { out, .. } => {
+            let _ = out.send(Err(err.clone()));
         }
     }
+}
+
+/// Run `f` on the engine thread; a panic marks the backend dead and becomes
+/// the error the requests it hit get.
+fn guarded<T>(status: &AtomicU8, what: &str, f: impl FnOnce() -> T) -> Result<T, BackendError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        let message = panic_message(payload.as_ref());
+        eprintln!("tachyon-engine: {what} panicked, engine is dead: {message}");
+        status.store(STATUS_DEAD, Ordering::SeqCst);
+        BackendError::Unavailable(format!("engine_dead: {what} panicked: {message}"))
+    })
 }
 
 impl EngineBackend {
@@ -240,66 +337,16 @@ impl EngineBackend {
                 };
 
                 // A panic leaves the graph and its caches in an unknown state,
-                // so the engine is not reused: the request that hit it gets an
-                // error, the backend turns dead and refuses the rest.
-                let dead = |what: &str, payload: Box<dyn std::any::Any + Send>| {
-                    let message = panic_message(payload.as_ref());
-                    eprintln!("tachyon-engine: {what} panicked, engine is dead: {message}");
-                    thread_status.store(STATUS_DEAD, Ordering::SeqCst);
-                    BackendError::Unavailable(format!("engine_dead: {what} panicked: {message}"))
-                };
-                while let Some(command) = rx.blocking_recv() {
-                    match command {
-                        Command::Generate { request, out } => {
-                            thread_pending.fetch_sub(1, Ordering::SeqCst);
-                            // The client left while the request waited.
-                            if request.cancel.is_cancelled() || out.is_closed() {
-                                continue;
-                            }
-                            let cancel = request.cancel.clone();
-                            let mut emit = |delta: Delta| -> bool {
-                                if cancel.is_cancelled() {
-                                    return false;
-                                }
-                                out.blocking_send(Ok(delta)).is_ok()
-                            };
-                            let ran =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    engine.run(request, &mut emit)
-                                }));
-                            match ran {
-                                Ok(Ok(())) => {}
-                                Ok(Err(err)) => {
-                                    let _ = out.blocking_send(Err(err));
-                                }
-                                Err(payload) => {
-                                    let err = dead("generation", payload);
-                                    let _ = out.blocking_send(Err(err.clone()));
-                                    drop(engine);
-                                    refuse_all(&mut rx, &thread_pending, &err);
-                                    return;
-                                }
-                            }
-                        }
-                        Command::Control { request, out } => {
-                            let ran =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    engine.control(request)
-                                }));
-                            match ran {
-                                Ok(result) => {
-                                    let _ = out.send(result);
-                                }
-                                Err(payload) => {
-                                    let err = dead("control operation", payload);
-                                    let _ = out.send(Err(err.clone()));
-                                    drop(engine);
-                                    refuse_all(&mut rx, &thread_pending, &err);
-                                    return;
-                                }
-                            }
-                        }
+                // so the engine is not reused: the requests it was serving get
+                // an error, the backend turns dead and refuses the rest.
+                if let Err((err, queue)) =
+                    serve_commands(&mut engine, &mut rx, &thread_pending, &thread_status)
+                {
+                    drop(engine);
+                    for command in queue {
+                        refuse(command, &thread_pending, &err);
                     }
+                    refuse_all(&mut rx, &thread_pending, &err);
                 }
             });
 
@@ -466,6 +513,128 @@ impl Backend for EngineBackend {
     }
 }
 
+/// The engine thread's loop: commands in arrival order. A generation is
+/// offered to [`Engine::admit`]; one it hands back waits at the head of the
+/// queue (nothing overtakes it) until it fits or, for one that runs only
+/// alone, until no request is held. A generation whose client left while it
+/// waited is dropped. A control runs when nothing is held, or between steps
+/// when the engine answers it there. While requests are held, every pass ends
+/// with one [`Engine::step`]. `pending` counts generations not started yet.
+///
+/// A panic in the engine fails the requests it was serving and returns the
+/// error with the commands still queued; `status` is then dead.
+fn serve_commands<E: Engine>(
+    engine: &mut E,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    pending: &AtomicUsize,
+    status: &AtomicU8,
+) -> Result<(), (BackendError, VecDeque<Command>)> {
+    use tokio::sync::mpsc::error::TryRecvError;
+    let mut queue: VecDeque<Command> = VecDeque::new();
+    let mut open = true;
+    loop {
+        if open && queue.is_empty() && engine.held() == 0 {
+            match rx.blocking_recv() {
+                Some(command) => queue.push_back(command),
+                None => open = false,
+            }
+        }
+        while open {
+            match rx.try_recv() {
+                Ok(command) => queue.push_back(command),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => open = false,
+            }
+        }
+        if !open && queue.is_empty() && engine.held() == 0 {
+            return Ok(());
+        }
+        while let Some(command) = queue.pop_front() {
+            match command {
+                Command::Control { request, out } => {
+                    let held = engine.held() > 0;
+                    let answer = guarded(status, "control operation", || {
+                        if held {
+                            engine.control_between_steps(&request)
+                        } else {
+                            Some(engine.control(request.clone()))
+                        }
+                    });
+                    match answer {
+                        Ok(Some(result)) => {
+                            let _ = out.send(result);
+                        }
+                        Ok(None) => {
+                            queue.push_front(Command::Control { request, out });
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = out.send(Err(err.clone()));
+                            engine.abandon(&err);
+                            return Err((err, queue));
+                        }
+                    }
+                }
+                Command::Generate { request, out } => {
+                    if request.cancel.is_cancelled() || out.is_closed() {
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    let sink = Sink::new(out, request.cancel.clone());
+                    // A panic in admit drops the request's sink while
+                    // unwinding, which tells its client.
+                    let admitted =
+                        match guarded(status, "generation", || engine.admit(request, sink)) {
+                            Ok(admitted) => admitted,
+                            Err(err) => {
+                                pending.fetch_sub(1, Ordering::SeqCst);
+                                engine.abandon(&err);
+                                return Err((err, queue));
+                            }
+                        };
+                    let alone = match admitted {
+                        Admission::Taken => {
+                            pending.fetch_sub(1, Ordering::SeqCst);
+                            continue;
+                        }
+                        Admission::Wait(request, sink) | Admission::Alone(request, sink)
+                            if engine.held() > 0 =>
+                        {
+                            queue.push_front(Command::Generate {
+                                request,
+                                out: sink.out.clone(),
+                            });
+                            break;
+                        }
+                        Admission::Wait(request, sink) | Admission::Alone(request, sink) => {
+                            (request, sink)
+                        }
+                    };
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                    let (request, mut sink) = alone;
+                    let ran = guarded(status, "generation", || {
+                        engine.run(request, &mut |delta| sink.emit(delta))
+                    });
+                    match ran {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => sink.fail(err),
+                        Err(err) => {
+                            sink.fail(err.clone());
+                            return Err((err, queue));
+                        }
+                    }
+                }
+            }
+        }
+        if engine.held() > 0
+            && let Err(err) = guarded(status, "batched step", || engine.step())
+        {
+            engine.abandon(&err);
+            return Err((err, queue));
+        }
+    }
+}
+
 /// Bytes and kind of every token id, built once from the tokenizer.
 struct Vocab {
     bytes: Vec<Vec<u8>>,
@@ -528,6 +697,132 @@ struct Counters {
     loop_escalated: u64,
 }
 
+/// A request's rendered prompt and its tokens.
+struct Prepared {
+    rendered: String,
+    prompt: Vec<u32>,
+}
+
+/// One request between its prefill and its last token: what
+/// [`GraphEngine::accept`] and [`GraphEngine::finish`] carry across steps.
+struct Live {
+    req: GenerateRequest,
+    started: Instant,
+    input_tokens: u32,
+    constraint: Option<JsonConstraint>,
+    thinking_on: bool,
+    budget: Option<u32>,
+    top_logprobs: Option<usize>,
+    greedy_fast: bool,
+    sampled_fast: bool,
+    request_penalties: (f32, f32),
+    sampling_desc: String,
+    sampler: Sampler,
+    in_reasoning: bool,
+    guard: Option<LoopGuard>,
+    loop_closed_at: Option<u32>,
+    loop_escalated_at: Option<u32>,
+    stop_hold: usize,
+    /// The sampled token whose logprobs are still to be emitted.
+    pending: Option<Sampled>,
+    logits: Vec<f32>,
+    /// The token to accept next.
+    next: u32,
+    ttft: std::time::Duration,
+    cached: u32,
+    /// The graph's prefix report right after this request's prefill.
+    report: Option<PrefixReport>,
+    generated: Vec<u32>,
+    text: String,
+    detok: IncrementalDecode,
+    emitted: usize,
+    first_chunk: bool,
+    output_tokens: u32,
+    reasoning_tokens: u32,
+    finish_reason: FinishReason,
+    cancelled: bool,
+    graph_time: std::time::Duration,
+    emit_time: std::time::Duration,
+    /// Tokens accepted so far.
+    step: usize,
+    /// The graph's id for this request while it decodes in a batch.
+    parked: Option<u64>,
+    /// The most requests that decoded in one step with this one.
+    peak_batch: usize,
+    /// Nice mode's mark of a request in progress, from prefill to the end.
+    _nice: Option<tachyon_engine::nice::Request>,
+}
+
+impl Live {
+    /// The graph picks the tokens (greedy or drawn on the device): no
+    /// logits come back to the host.
+    fn fast(&self) -> bool {
+        self.greedy_fast || self.sampled_fast
+    }
+}
+
+/// What a request does after [`GraphEngine::accept`] took its next token.
+enum Next {
+    /// Decode `token`; the graph's step gives the one after it.
+    Feed {
+        token: u32,
+        /// Replace the model's next token with the think close.
+        force_close: bool,
+        /// Another token will be asked for after the next one.
+        more: bool,
+    },
+    /// The request is over (end of turn, stop, length or cancellation).
+    Stop,
+}
+
+/// Exact batching (`TACHYON_BATCH=1`): requests decode together, each getting
+/// the tokens it would get alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchConfig {
+    /// Most requests decoding at once (`TACHYON_BATCH_MAX`, 1..=16).
+    pub max: usize,
+    /// Most prompt plus generated tokens held by the requests of one batch
+    /// (`TACHYON_BATCH_TOKENS`); a request alone is admitted whatever its size.
+    pub tokens: usize,
+}
+
+/// `TACHYON_BATCH`: exact batching on (`1`) or off (anything else, default).
+pub const BATCH_ENV: &str = "TACHYON_BATCH";
+/// `TACHYON_BATCH_MAX`: most requests in one batch (default 4, at most 16).
+pub const BATCH_MAX_ENV: &str = "TACHYON_BATCH_MAX";
+/// `TACHYON_BATCH_TOKENS`: most tokens held by one batch (default 65536).
+pub const BATCH_TOKENS_ENV: &str = "TACHYON_BATCH_TOKENS";
+
+impl BatchConfig {
+    pub const DEFAULT: Self = Self {
+        max: 4,
+        tokens: 65_536,
+    };
+
+    /// The configuration from the environment; `None` when batching is off.
+    pub fn from_env() -> Option<Self> {
+        if std::env::var(BATCH_ENV).map_or(true, |v| v.trim() != "1") {
+            return None;
+        }
+        let num = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(default)
+        };
+        Some(Self {
+            max: num(BATCH_MAX_ENV, Self::DEFAULT.max).clamp(1, 16),
+            tokens: num(BATCH_TOKENS_ENV, Self::DEFAULT.tokens).max(1),
+        })
+    }
+}
+
+/// A request decoding in a batch, with the stream its deltas go to.
+struct Held {
+    live: Live,
+    sink: Sink,
+}
+
 /// Generation over any [`DecodeGraph`]: chat templating, sampling, logprobs,
 /// structured output, stops, thinking budgets, and the control tools.
 pub struct GraphEngine<G> {
@@ -556,6 +851,13 @@ pub struct GraphEngine<G> {
     /// Reasoning loop guard (`TACHYON_LOOP_GUARD=0` turns it off; the
     /// `loop_guard` toggle switches it at runtime).
     loop_guard: LoopGuardConfig,
+    /// Exact batching; `None` serves one request at a time.
+    batch: Option<BatchConfig>,
+    /// The requests decoding together, in admission order.
+    held: Vec<Held>,
+    /// The prompt of the request at the head of the queue that waits for
+    /// room in the batch, by request id: rendered once, not every step.
+    waiting: Option<(String, Prepared)>,
 }
 
 /// Model-id suffix that selects the abliterated mode of the same weights.
@@ -686,6 +988,9 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             ablation_default: false,
             device_sampling: std::env::var("TACHYON_DEVICE_SAMPLING").map_or(true, |v| v != "0"),
             loop_guard: LoopGuardConfig::from_env(),
+            batch: BatchConfig::from_env(),
+            held: Vec::new(),
+            waiting: None,
         }
     }
 
@@ -700,6 +1005,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         if !eos.is_empty() {
             self.eos = eos;
         }
+        self
+    }
+
+    /// Exact batching on with `cfg`, off with `None` (the default comes from
+    /// [`BatchConfig::from_env`]).
+    pub fn with_batching(mut self, cfg: Option<BatchConfig>) -> Self {
+        self.batch = cfg;
         self
     }
 
@@ -847,11 +1159,93 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         Ok(sampled)
     }
 
+    /// One request start to end, alone: [`Self::begin`], then one graph step
+    /// per [`Self::accept`]ed token, then [`Self::finish`].
     fn generate(
         &mut self,
         req: GenerateRequest,
         emit: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(), BackendError> {
+        let Some(mut live) = self.begin(req, emit, None)? else {
+            return Ok(());
+        };
+        while let Next::Feed {
+            token,
+            force_close,
+            more,
+        } = self.accept(&mut live, emit)?
+        {
+            let graph_t0 = Instant::now();
+            live.next = if live.fast() {
+                let n = if more {
+                    self.graph.decode_token(token)
+                } else {
+                    self.graph.decode_token_last(token)
+                }
+                .map_err(map_core)?;
+                self.close_or(force_close, n)
+            } else {
+                live.logits = self.graph.decode(token).map_err(map_core)?;
+                if let (true, Some(close)) = (force_close, self.think_close) {
+                    live.sampler.observe(close);
+                    close
+                } else {
+                    let in_reasoning = live.in_reasoning;
+                    let active = live.constraint.as_mut().filter(|_| !in_reasoning);
+                    let s = self.pick(
+                        &mut live.logits,
+                        &mut live.sampler,
+                        active,
+                        live.top_logprobs,
+                    )?;
+                    let t = s.token;
+                    live.pending = Some(s);
+                    t
+                }
+            };
+            let step_t = graph_t0.elapsed();
+            live.graph_time += step_t;
+            self.nice_step(step_t);
+        }
+        self.finish(live, emit)
+    }
+
+    /// Nice mode after one decode step of `elapsed`: shed memory when due,
+    /// then pace or hold.
+    fn nice_step(&mut self, elapsed: std::time::Duration) {
+        if let Some(deep) = tachyon_engine::nice::shed_due() {
+            self.graph.shed_memory(deep);
+        }
+        tachyon_engine::nice::decode_step(elapsed);
+    }
+
+    /// The model's next token `n`, or the think close when the step forced it.
+    fn close_or(&self, force_close: bool, n: u32) -> u32 {
+        match (force_close, self.think_close) {
+            (true, Some(close)) => close,
+            _ => n,
+        }
+    }
+
+    /// The rendered prompt and its tokens.
+    fn prepare(&self, req: &GenerateRequest) -> Result<Prepared, BackendError> {
+        let rendered = self.render(req)?;
+        if let Ok(path) = std::env::var("TACHYON_DUMP_PROMPT") {
+            let _ = std::fs::write(path, &rendered);
+        }
+        let prompt = self.tokenizer.encode(&rendered);
+        Ok(Prepared { rendered, prompt })
+    }
+
+    /// Everything up to the first token: the sampling setup and the prefill.
+    /// `None` when the request is already over (no tokens asked for, or
+    /// cancelled during the prefill; its trace is recorded).
+    fn begin(
+        &mut self,
+        req: GenerateRequest,
+        emit: &mut dyn FnMut(Delta) -> bool,
+        prepared: Option<Prepared>,
+    ) -> Result<Option<Live>, BackendError> {
         let started = Instant::now();
         if self.graph.ablation_available() {
             let on = req.model.ends_with(ABLITERATED_SUFFIX) || self.ablation_default;
@@ -859,18 +1253,17 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 .set_ablation(on)
                 .map_err(|e| BackendError::Internal(format!("ablation: {e}")))?;
         }
-        let rendered = self.render(&req)?;
-        if let Ok(path) = std::env::var("TACHYON_DUMP_PROMPT") {
-            let _ = std::fs::write(path, &rendered);
-        }
-        let prompt = self.tokenizer.encode(&rendered);
+        let Prepared { rendered, prompt } = match prepared {
+            Some(p) => p,
+            None => self.prepare(&req)?,
+        };
         let input_tokens = prompt.len() as u32;
         if req.max_tokens == 0 {
             emit(Delta::Done {
                 finish_reason: FinishReason::Stop,
                 usage: Usage::new(input_tokens, 0),
             });
-            return Ok(());
+            return Ok(None);
         }
         if prompt.is_empty() {
             return Err(BackendError::Internal("empty prompt".to_string()));
@@ -918,14 +1311,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             cfg.temperature, cfg.top_p, cfg.top_k, cfg.min_p, cfg.seed
         );
         let mut sampler = Sampler::new(cfg, &prompt);
-        let mut in_reasoning = thinking_on;
-        let mut guard = (thinking_on && self.loop_guard.enabled && self.think_close.is_some())
+        let in_reasoning = thinking_on;
+        let guard = (thinking_on && self.loop_guard.enabled && self.think_close.is_some())
             .then(|| LoopGuard::new(self.loop_guard));
-        let mut loop_closed_at = None;
-        let mut loop_escalated_at = None;
 
-        let stop = &req.stop;
-        let stop_hold = stop
+        let stop_hold = req
+            .stop
             .iter()
             .map(|s| s.len())
             .max()
@@ -947,7 +1338,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             ),
             Some(_) => Vec::new(),
         };
-        let _nice = tachyon_engine::nice::request_start();
+        let nice = tachyon_engine::nice::request_start();
         if let Some(deep) = tachyon_engine::nice::shed_due() {
             self.graph.shed_memory(deep);
         }
@@ -964,7 +1355,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             })
         };
         self.graph.set_cancel(None);
-        let mut next = match prefilled {
+        let next = match prefilled {
             Ok(t) if fast => t,
             Ok(_) => {
                 let active = constraint.as_mut().filter(|_| !in_reasoning);
@@ -979,7 +1370,9 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 self.counters.prompt_tokens += input_tokens as u64;
                 self.counters.cached_tokens += self.graph.cached_tokens() as u64;
                 self.counters.cancelled += 1;
-                let (hit_kind, miss, lost_tokens) = self.prefix_fields(
+                let report = self.graph.prefix_report();
+                let (hit_kind, miss, lost_tokens) = prefix_fields(
+                    report.as_ref(),
                     input_tokens,
                     total.as_secs_f64() * 1e3,
                     0.0,
@@ -1007,197 +1400,265 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                     miss,
                     lost_tokens,
                 });
-                return Ok(());
+                return Ok(None);
             }
             Err(e) => return Err(map_core(e)),
         };
         let ttft = started.elapsed();
         let cached = self.graph.cached_tokens();
-
+        let report = self.graph.prefix_report();
         // `max_tokens` comes from the client: reserve a bounded amount up front.
-        let mut generated = Vec::<u32>::with_capacity(req.max_tokens.min(4096));
-        let mut text = String::new();
-        let mut detok = IncrementalDecode::default();
-        let mut emitted = 0usize;
-        let mut first_chunk = true;
-        let mut output_tokens = 0u32;
-        let mut reasoning_tokens = 0u32;
-        let mut finish_reason = FinishReason::Length;
-        let mut cancelled = false;
+        let max_tokens = req.max_tokens.min(4096);
+        Ok(Some(Live {
+            req,
+            started,
+            input_tokens,
+            constraint,
+            thinking_on,
+            budget,
+            top_logprobs,
+            greedy_fast,
+            sampled_fast,
+            request_penalties,
+            sampling_desc,
+            sampler,
+            in_reasoning,
+            guard,
+            loop_closed_at: None,
+            loop_escalated_at: None,
+            stop_hold,
+            pending,
+            logits,
+            next,
+            ttft,
+            cached,
+            report,
+            generated: Vec::with_capacity(max_tokens),
+            text: String::new(),
+            detok: IncrementalDecode::default(),
+            emitted: 0,
+            first_chunk: true,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            finish_reason: FinishReason::Length,
+            cancelled: false,
+            graph_time: std::time::Duration::ZERO,
+            emit_time: std::time::Duration::ZERO,
+            step: 0,
+            parked: None,
+            peak_batch: 0,
+            _nice: nice,
+        }))
+    }
 
-        let mut graph_time = std::time::Duration::ZERO;
+    /// The host side of the request's next token (`live.next`): cancellation,
+    /// end of turn, stops, logprobs, text deltas, the reasoning loop guard and
+    /// budget. Returns the token to decode, or [`Next::Stop`] once the request
+    /// is over.
+    fn accept(
+        &mut self,
+        live: &mut Live,
+        emit: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<Next, BackendError> {
         let mut emit_time = std::time::Duration::ZERO;
-        let mut emit_t = |delta: Delta| -> bool {
+        let next = self.accept_timed(live, &mut |delta: Delta| -> bool {
             let t0 = Instant::now();
             let kept = emit(delta);
             emit_time += t0.elapsed();
             kept
-        };
-        for step in 0..req.max_tokens {
-            if req.cancel.is_cancelled() {
-                cancelled = true;
-                break;
+        });
+        live.emit_time += emit_time;
+        next
+    }
+
+    fn accept_timed(
+        &mut self,
+        live: &mut Live,
+        emit: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<Next, BackendError> {
+        let step = live.step;
+        if live.req.cancel.is_cancelled() {
+            live.cancelled = true;
+            return Ok(Next::Stop);
+        }
+        let token = live.next;
+        if self.eos.contains(&token) {
+            live.finish_reason = FinishReason::Stop;
+            return Ok(Next::Stop);
+        }
+        if let Some(s) = live.pending.take()
+            && live.top_logprobs.is_some()
+            && !emit(Delta::Logprobs(vec![self.token_logprob(&s)]))
+        {
+            live.cancelled = true;
+            return Ok(Next::Stop);
+        }
+        live.generated.push(token);
+        live.output_tokens += 1;
+        let mut looping = false;
+        let mut escalate = None;
+        if live.in_reasoning {
+            live.reasoning_tokens += 1;
+            if Some(token) == self.think_close {
+                live.in_reasoning = false;
+            } else if let Some(g) = live.guard.as_mut() {
+                match g.step(token) {
+                    LoopAction::Continue => {}
+                    LoopAction::Escalate(e) => escalate = Some(e),
+                    LoopAction::Close => looping = true,
+                }
             }
-            let token = next;
-            if self.eos.contains(&token) {
-                finish_reason = FinishReason::Stop;
-                break;
-            }
-            if let Some(s) = pending.take()
-                && top_logprobs.is_some()
-                && !emit_t(Delta::Logprobs(vec![self.token_logprob(&s)]))
+        }
+        // `text` stays equal to `decode(&generated)`; only the unsettled
+        // tail is re-decoded. A match of the end marker cannot lie wholly
+        // inside the settled prefix (earlier steps already searched it).
+        let tokenizer = &self.tokenizer;
+        let settled = live
+            .detok
+            .push(&mut live.text, &live.generated, |ids| tokenizer.decode(ids));
+
+        if let Some(pos) = find_from(
+            &live.text,
+            settled.saturating_sub(IM_END_MARK.len() - 1),
+            IM_END_MARK,
+        ) {
+            live.text.truncate(pos);
+            if live.emitted < live.text.len()
+                && !emit_text(
+                    emit,
+                    &mut live.first_chunk,
+                    live.thinking_on,
+                    &live.text[live.emitted..],
+                )
             {
-                cancelled = true;
-                break;
+                live.cancelled = true;
+                return Ok(Next::Stop);
             }
-            generated.push(token);
-            output_tokens += 1;
-            let mut looping = false;
-            let mut escalate = None;
-            if in_reasoning {
-                reasoning_tokens += 1;
-                if Some(token) == self.think_close {
-                    in_reasoning = false;
-                } else if let Some(g) = guard.as_mut() {
-                    match g.step(token) {
-                        LoopAction::Continue => {}
-                        LoopAction::Escalate(e) => escalate = Some(e),
-                        LoopAction::Close => looping = true,
-                    }
-                }
+            live.emitted = live.text.len();
+            live.finish_reason = FinishReason::Stop;
+            return Ok(Next::Stop);
+        }
+        if let Some(pos) = earliest_stop(&live.text, live.emitted, &live.req.stop) {
+            if pos > live.emitted
+                && !emit_text(
+                    emit,
+                    &mut live.first_chunk,
+                    live.thinking_on,
+                    &live.text[live.emitted..pos],
+                )
+            {
+                live.cancelled = true;
+                return Ok(Next::Stop);
             }
-            // `text` stays equal to `decode(&generated)`; only the unsettled
-            // tail is re-decoded. A match of the end marker cannot lie wholly
-            // inside the settled prefix (earlier steps already searched it).
-            let settled = detok.push(&mut text, &generated, |ids| self.tokenizer.decode(ids));
-
-            let mut end_of_turn = false;
-            if let Some(pos) = find_from(
-                &text,
-                settled.saturating_sub(IM_END_MARK.len() - 1),
-                IM_END_MARK,
+            live.text.truncate(pos);
+            live.emitted = pos;
+            live.finish_reason = FinishReason::StopSequence;
+            return Ok(Next::Stop);
+        }
+        let safe = safe_prefix(&live.text, live.emitted, live.stop_hold, self.byte_fallback);
+        if safe > live.emitted {
+            if !emit_text(
+                emit,
+                &mut live.first_chunk,
+                live.thinking_on,
+                &live.text[live.emitted..safe],
             ) {
-                text.truncate(pos);
-                end_of_turn = true;
+                live.cancelled = true;
+                return Ok(Next::Stop);
             }
-            if end_of_turn {
-                if emitted < text.len()
-                    && !emit_text(&mut emit_t, &mut first_chunk, thinking_on, &text[emitted..])
-                {
-                    cancelled = true;
-                    break;
-                }
-                emitted = text.len();
-                finish_reason = FinishReason::Stop;
-                break;
-            }
-            if let Some(pos) = earliest_stop(&text, emitted, stop) {
-                if pos > emitted
-                    && !emit_text(
-                        &mut emit_t,
-                        &mut first_chunk,
-                        thinking_on,
-                        &text[emitted..pos],
-                    )
-                {
-                    cancelled = true;
-                    break;
-                }
-                text.truncate(pos);
-                emitted = pos;
-                finish_reason = FinishReason::StopSequence;
-                break;
-            }
-            let safe = safe_prefix(&text, emitted, stop_hold, self.byte_fallback);
-            if safe > emitted {
-                if !emit_text(
-                    &mut emit_t,
-                    &mut first_chunk,
-                    thinking_on,
-                    &text[emitted..safe],
-                ) {
-                    cancelled = true;
-                    break;
-                }
-                emitted = safe;
-            }
+            live.emitted = safe;
+        }
 
-            if step + 1 == req.max_tokens {
-                finish_reason = FinishReason::Length;
-                break;
-            }
-            if let (Some(e), Some(g)) = (escalate, &guard) {
-                let presence = request_penalties.0.max(e.presence_penalty);
-                let frequency = request_penalties.1.max(e.frequency_penalty);
-                let applied = if sampled_fast {
-                    self.graph
-                        .set_sampling_penalties(presence, frequency)
-                        .is_ok()
-                } else if !fast && sampler.config().temperature > 0.0 {
-                    sampler.set_penalties(presence, frequency);
-                    true
-                } else {
-                    false
-                };
-                if applied {
-                    eprintln!(
-                        "{} tachyon: reasoning loop id={} after {reasoning_tokens} tokens (seen {:.0}% of the last {}), escalating to presence_penalty={presence} frequency_penalty={frequency}",
-                        local_timestamp(),
-                        req.request_id,
-                        g.fraction() * 100.0,
-                        g.window()
-                    );
-                    self.counters.loop_escalated += 1;
-                    loop_escalated_at = Some(reasoning_tokens);
-                } else {
-                    looping = true;
+        if step + 1 == live.req.max_tokens {
+            live.finish_reason = FinishReason::Length;
+            return Ok(Next::Stop);
+        }
+        if let (Some(e), Some(g)) = (escalate, &live.guard) {
+            let presence = live.request_penalties.0.max(e.presence_penalty);
+            let frequency = live.request_penalties.1.max(e.frequency_penalty);
+            let applied = if live.sampled_fast {
+                match live.parked {
+                    Some(id) => self.graph.set_parked_penalties(id, presence, frequency),
+                    None => self.graph.set_sampling_penalties(presence, frequency),
                 }
-            }
-            if looping && let Some(g) = &guard {
+                .is_ok()
+            } else if !live.fast() && live.sampler.config().temperature > 0.0 {
+                live.sampler.set_penalties(presence, frequency);
+                true
+            } else {
+                false
+            };
+            if applied {
                 eprintln!(
-                    "{} tachyon: reasoning loop id={} after {reasoning_tokens} tokens (seen {:.0}% of the last {}), closing reasoning",
+                    "{} tachyon: reasoning loop id={} after {} tokens (seen {:.0}% of the last {}), escalating to presence_penalty={presence} frequency_penalty={frequency}",
                     local_timestamp(),
-                    req.request_id,
+                    live.req.request_id,
+                    live.reasoning_tokens,
                     g.fraction() * 100.0,
                     g.window()
                 );
-                self.counters.loop_closed += 1;
-                loop_closed_at = Some(reasoning_tokens);
-            }
-            let force_close =
-                in_reasoning && (looping || budget.is_some_and(|b| reasoning_tokens >= b));
-            let graph_t0 = Instant::now();
-            next = if fast {
-                let n = if step + 2 == req.max_tokens {
-                    self.graph.decode_token_last(token).map_err(map_core)?
-                } else {
-                    self.graph.decode_token(token).map_err(map_core)?
-                };
-                match (force_close, self.think_close) {
-                    (true, Some(close)) => close,
-                    _ => n,
-                }
+                self.counters.loop_escalated += 1;
+                live.loop_escalated_at = Some(live.reasoning_tokens);
             } else {
-                logits = self.graph.decode(token).map_err(map_core)?;
-                if let (true, Some(close)) = (force_close, self.think_close) {
-                    sampler.observe(close);
-                    close
-                } else {
-                    let active = constraint.as_mut().filter(|_| !in_reasoning);
-                    let s = self.pick(&mut logits, &mut sampler, active, top_logprobs)?;
-                    let t = s.token;
-                    pending = Some(s);
-                    t
-                }
-            };
-            let step_t = graph_t0.elapsed();
-            graph_time += step_t;
-            if let Some(deep) = tachyon_engine::nice::shed_due() {
-                self.graph.shed_memory(deep);
+                looping = true;
             }
-            tachyon_engine::nice::decode_step(step_t);
         }
+        if looping && let Some(g) = &live.guard {
+            eprintln!(
+                "{} tachyon: reasoning loop id={} after {} tokens (seen {:.0}% of the last {}), closing reasoning",
+                local_timestamp(),
+                live.req.request_id,
+                live.reasoning_tokens,
+                g.fraction() * 100.0,
+                g.window()
+            );
+            self.counters.loop_closed += 1;
+            live.loop_closed_at = Some(live.reasoning_tokens);
+        }
+        let force_close = live.in_reasoning
+            && (looping || live.budget.is_some_and(|b| live.reasoning_tokens >= b));
+        live.step += 1;
+        Ok(Next::Feed {
+            token,
+            force_close,
+            more: step + 2 != live.req.max_tokens,
+        })
+    }
 
+    /// Counters, the trace and the per-request log line, then the text still
+    /// held back and [`Delta::Done`].
+    fn finish(
+        &mut self,
+        live: Live,
+        emit: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(), BackendError> {
+        let Live {
+            req,
+            started,
+            input_tokens,
+            thinking_on,
+            top_logprobs,
+            greedy_fast,
+            sampled_fast,
+            sampling_desc,
+            loop_closed_at,
+            loop_escalated_at,
+            ttft,
+            cached,
+            report,
+            text,
+            emitted,
+            mut first_chunk,
+            output_tokens,
+            reasoning_tokens,
+            finish_reason,
+            cancelled,
+            graph_time,
+            emit_time,
+            parked,
+            peak_batch,
+            ..
+        } = live;
         self.counters.requests += 1;
         self.counters.prompt_tokens += input_tokens as u64;
         self.counters.output_tokens += output_tokens as u64;
@@ -1219,15 +1680,20 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         } else {
             0.0
         };
+        let batch = match parked {
+            Some(_) => format!(" batch_peak={peak_batch}"),
+            None => String::new(),
+        };
         let split = format!(
-            "id={} use={:?} decode_graph_ms_tok={:.1} decode_host_ms_tok={:.1} emit_ms={:.0}",
+            "id={} use={:?} decode_graph_ms_tok={:.1} decode_host_ms_tok={:.1} emit_ms={:.0}{batch}",
             req.request_id,
             req.prefix_use,
             decode_ms_per_tok - host_ms_per_tok,
             host_ms_per_tok,
             emit_time.as_secs_f64() * 1e3
         );
-        let (hit_kind, miss, lost_tokens) = self.prefix_fields(
+        let (hit_kind, miss, lost_tokens) = prefix_fields(
+            report.as_ref(),
             input_tokens,
             ttft.as_secs_f64() * 1e3,
             decode_ms_per_tok,
@@ -1249,11 +1715,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             } else {
                 0.0
             },
-            finish: if cancelled {
-                "cancelled"
-            } else {
-                finish_reason.as_str()
-            },
+            finish: finish_name,
             path: path_name(greedy_fast, sampled_fast),
             sampling: sampling_desc,
             constrained: req.response_format.is_some(),
@@ -1282,35 +1744,6 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             },
         });
         Ok(())
-    }
-
-    /// The prefix-cache fields of a [`Trace`] and the per-request log line:
-    /// `tachyon: prefix prompt=.. cached=.. hit_kind=.. miss=.. ..` (see
-    /// `PrefixReport::log_line`, then `extra`), prefixed with [`local_timestamp`].
-    /// One line per request, cancelled ones too.
-    fn prefix_fields(
-        &self,
-        input_tokens: u32,
-        ttft_ms: f64,
-        decode_ms_per_tok: f64,
-        output_tokens: u32,
-        finish: &str,
-        extra: &str,
-    ) -> (&'static str, &'static str, u32) {
-        let Some(report) = self.graph.prefix_report() else {
-            return ("none", "disabled", 0);
-        };
-        if report.prompt_tokens as u32 != input_tokens {
-            // The prefill ended before it judged the store: a stale report.
-            return ("none", "other", 0);
-        }
-        let line = report.log_line(ttft_ms, decode_ms_per_tok, output_tokens, finish);
-        eprintln!("{} {line} {extra}", local_timestamp());
-        (
-            report.hit_kind.as_str(),
-            report.verdict.reason.as_str(),
-            report.verdict.lost as u32,
-        )
     }
 
     fn push_trace(&mut self, trace: Trace) {
@@ -1624,6 +2057,198 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
         self.handle(&request.op, &request.args)
             .map_err(BackendError::Internal)
     }
+
+    fn admit(&mut self, request: EngineRequest, sink: Sink) -> Admission {
+        let Some(cfg) = self.batch else {
+            return Admission::Alone(request, sink);
+        };
+        if !self.batchable(&request) {
+            return Admission::Alone(request, sink);
+        }
+        if self.held.len() >= cfg.max {
+            return Admission::Wait(request, sink);
+        }
+        let mut sink = sink;
+        let prepared = match self.waiting.take() {
+            Some((id, p)) if id == request.request_id => p,
+            _ => match self.prepare(&request) {
+                Ok(p) => p,
+                Err(err) => {
+                    sink.fail(err);
+                    return Admission::Taken;
+                }
+            },
+        };
+        let held_tokens: usize = self
+            .held
+            .iter()
+            .map(|h| (h.live.input_tokens + h.live.output_tokens) as usize)
+            .sum();
+        if !self.held.is_empty() && held_tokens + prepared.prompt.len() > cfg.tokens {
+            self.waiting = Some((request.request_id.clone(), prepared));
+            return Admission::Wait(request, sink);
+        }
+        let live = match self.begin(request, &mut |delta| sink.emit(delta), Some(prepared)) {
+            Ok(Some(live)) => live,
+            Ok(None) => return Admission::Taken,
+            Err(err) => {
+                sink.fail(err);
+                return Admission::Taken;
+            }
+        };
+        let mut live = live;
+        match self.graph.park() {
+            Ok(id) => live.parked = Some(id),
+            Err(err) => {
+                sink.fail(map_core(err));
+                return Admission::Taken;
+            }
+        }
+        self.held.push(Held { live, sink });
+        Admission::Taken
+    }
+
+    fn step(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        let mut stepping = Vec::with_capacity(held.len());
+        let mut feeds = Vec::with_capacity(held.len());
+        let mut closes = Vec::with_capacity(held.len());
+        for mut h in held {
+            let Held { live, sink } = &mut h;
+            match self.accept(live, &mut |delta| sink.emit(delta)) {
+                Ok(Next::Feed {
+                    token,
+                    force_close,
+                    more,
+                }) => {
+                    let id = live.parked.expect("a held request is parked");
+                    let feed = Feed { id, token, more };
+                    // A request that cannot take the step fails alone, as it
+                    // would served alone, instead of failing the batch.
+                    if let Err(err) = self.graph.check_parked(&feed) {
+                        self.graph.release(id);
+                        sink.fail(map_core(err));
+                        continue;
+                    }
+                    feeds.push(feed);
+                    closes.push(force_close);
+                    stepping.push(h);
+                }
+                Ok(Next::Stop) => self.retire(h),
+                Err(err) => {
+                    if let Some(id) = live.parked {
+                        self.graph.release(id);
+                    }
+                    sink.fail(err);
+                }
+            }
+        }
+        if stepping.is_empty() {
+            return;
+        }
+        let t0 = Instant::now();
+        match self.graph.decode_parked(&feeds) {
+            Ok(tokens) => {
+                let dt = t0.elapsed();
+                let rows = stepping.len();
+                for ((h, n), force_close) in stepping.iter_mut().zip(tokens).zip(closes) {
+                    h.live.next = self.close_or(force_close, n);
+                    h.live.graph_time += dt;
+                    h.live.peak_batch = h.live.peak_batch.max(rows);
+                }
+                self.held = stepping;
+                self.nice_step(dt);
+            }
+            Err(err) => {
+                let err = map_core(err);
+                eprintln!(
+                    "{} tachyon: batched step of {} requests failed: {err:?}",
+                    local_timestamp(),
+                    stepping.len()
+                );
+                for mut h in stepping {
+                    if let Some(id) = h.live.parked {
+                        self.graph.release(id);
+                    }
+                    h.sink.fail(err.clone());
+                }
+            }
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    fn abandon(&mut self, err: &BackendError) {
+        for mut h in std::mem::take(&mut self.held) {
+            h.sink.fail(err.clone());
+        }
+        self.waiting = None;
+    }
+
+    fn control_between_steps(
+        &mut self,
+        request: &ControlRequest,
+    ) -> Option<Result<Value, BackendError>> {
+        match request.op.as_str() {
+            "runtime_stats"
+            | "traces"
+            | "tokenize"
+            | "get_sampling_defaults"
+            | "list_interventions" => Some(
+                self.handle(&request.op, &request.args)
+                    .map_err(BackendError::Internal),
+            ),
+            // The idle tick: an export would stall the batch.
+            "persist_prefix"
+                if !request
+                    .args
+                    .get("now")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false) =>
+            {
+                Some(Ok(json!({"status": "waiting"})))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
+    /// Whether `req` can decode in a batch: the graph batches, the request
+    /// draws its tokens on the device (greedy or device-sampled), reads no
+    /// logprobs, follows no response format and runs without the
+    /// abliteration sidecar (the rows kernels have no ablation projection).
+    fn batchable(&self, req: &GenerateRequest) -> bool {
+        if req.logprobs.is_some() || req.response_format.is_some() {
+            return false;
+        }
+        if self.graph.interventions_active() || !self.graph.batch_supported() {
+            return false;
+        }
+        if self.graph.ablation_available()
+            && (req.model.ends_with(ABLITERATED_SUFFIX) || self.ablation_default)
+        {
+            return false;
+        }
+        let cfg = SamplerConfig::resolve(&req.sampling, self.defaults_for(req.thinking));
+        cfg.is_plain_greedy()
+            || (self.device_sampling
+                && cfg.is_plain_sampled()
+                && self.graph.device_sampling_supported())
+    }
+
+    /// A held request is over: free its cache first, then finish its stream.
+    fn retire(&mut self, h: Held) {
+        let Held { live, mut sink } = h;
+        if let Some(id) = live.parked {
+            self.graph.release(id);
+        }
+        if let Err(err) = self.finish(live, &mut |delta| sink.emit(delta)) {
+            sink.fail(err);
+        }
+    }
 }
 
 fn round(v: f64) -> f64 {
@@ -1755,6 +2380,36 @@ fn unix_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// The prefix-cache fields of a [`Trace`] and the per-request log line:
+/// `tachyon: prefix prompt=.. cached=.. hit_kind=.. miss=.. ..` (see
+/// `PrefixReport::log_line`, then `extra`), prefixed with [`local_timestamp`].
+/// One line per request, cancelled ones too. `report` is the graph's report
+/// right after this request's prefill.
+fn prefix_fields(
+    report: Option<&PrefixReport>,
+    input_tokens: u32,
+    ttft_ms: f64,
+    decode_ms_per_tok: f64,
+    output_tokens: u32,
+    finish: &str,
+    extra: &str,
+) -> (&'static str, &'static str, u32) {
+    let Some(report) = report else {
+        return ("none", "disabled", 0);
+    };
+    if report.prompt_tokens as u32 != input_tokens {
+        // The prefill ended before it judged the store: a stale report.
+        return ("none", "other", 0);
+    }
+    let line = report.log_line(ttft_ms, decode_ms_per_tok, output_tokens, finish);
+    eprintln!("{} {line} {extra}", local_timestamp());
+    (
+        report.hit_kind.as_str(),
+        report.verdict.reason.as_str(),
+        report.verdict.lost as u32,
+    )
 }
 
 fn path_name(greedy_fast: bool, sampled_fast: bool) -> &'static str {
@@ -1925,6 +2580,9 @@ fn safe_prefix(text: &str, emitted: usize, hold: usize, byte_fallback: bool) -> 
     }
     cut
 }
+
+#[cfg(test)]
+mod batch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2139,7 +2797,8 @@ mod tests {
         };
         // A stale report (another prompt length) is not trusted.
         engine.graph.prompt_len = 1;
-        let (kind, miss, lost) = engine.prefix_fields(99, 1.0, 0.0, 0, "stop", "");
+        let report = engine.graph.prefix_report();
+        let (kind, miss, lost) = prefix_fields(report.as_ref(), 99, 1.0, 0.0, 0, "stop", "");
         assert_eq!((kind, miss, lost), ("none", "other", 0));
     }
 

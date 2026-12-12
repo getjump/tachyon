@@ -9,7 +9,7 @@
 //! dropped on the inference-owner thread; [`crate::worker::generate_on_thread`]
 //! is that thread for callers that have not one already.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use crate::prefix_obs::{Cand, Cause, HitKind, PrefixReport, SnapKind, Tombs, cla
 use crate::prefix_store::{DiskStats, Poll, PrefixDisk};
 use crate::sample::{DeviceSampler, SampleParams};
 use crate::spec::{PositionStats, SpecConfig};
-use crate::worker::{DecodeGraph, PrefixUse};
+use crate::worker::{DecodeGraph, Feed, PrefixUse};
 
 /// Prefill chunk without `TACHYON_PREFILL_CHUNK`. Every chunk reads nearly
 /// all 256 experts, so fewer, larger chunks read the expert weights fewer
@@ -126,6 +126,16 @@ struct Ahead {
     input: u32,
     /// The step's greedy token, on the device.
     output: MlxArray,
+}
+
+/// A request decoding outside the live cache (exact batching): the state
+/// [`ModelGraph::step_token`] keeps for the live request, moved aside as is,
+/// so the parked request draws and steps exactly as it would alone.
+struct Parked {
+    cache: Cache,
+    tokens: Vec<u32>,
+    sampler: Option<DeviceSampler>,
+    ahead: Option<Ahead>,
 }
 
 /// Greedy decoding with MTP drafts: every step verifies the next token and
@@ -383,6 +393,9 @@ pub struct ModelGraph {
     prefix_use: PrefixUse,
     /// `TACHYON_PREFILL_TRACE`: one JSON line per prefill chunk.
     trace: Option<PrefillTrace>,
+    /// Requests moved aside by [`DecodeGraph::park`], by id.
+    parked: HashMap<u64, Parked>,
+    next_parked: u64,
 }
 
 impl ModelGraph {
@@ -438,6 +451,8 @@ impl ModelGraph {
             prefill_splits: None,
             prefix_use: PrefixUse::Auto,
             trace: PrefillTrace::from_value(std::env::var_os("TACHYON_PREFILL_TRACE")),
+            parked: HashMap::new(),
+            next_parked: 1,
         }
     }
 
@@ -1602,6 +1617,246 @@ impl DecodeGraph for ModelGraph {
     fn decode_token_last(&mut self, token: u32) -> Result<u32, Error> {
         self.step_token(token, false)
     }
+
+    fn batch_supported(&self) -> bool {
+        self.spec.is_none()
+            && self.rounds.is_none()
+            && self.model.batch_supported()
+            && (!self.lookahead || self.model.batch_device_supported())
+    }
+
+    fn park(&mut self) -> Result<u64, Error> {
+        if !self.batch_supported() {
+            return Err(Error::InvalidConfig(
+                "batched decode needs the rows kernels and no drafter".into(),
+            ));
+        }
+        if self.tokens.is_empty() {
+            return Err(Error::InvalidConfig("park before prefill".into()));
+        }
+        let id = self.next_parked;
+        self.next_parked += 1;
+        let parked = Parked {
+            cache: std::mem::replace(&mut self.cache, self.model.new_cache()),
+            tokens: std::mem::take(&mut self.tokens),
+            sampler: self.sampler.take(),
+            ahead: self.ahead.take(),
+        };
+        self.parked.insert(id, parked);
+        Ok(id)
+    }
+
+    fn decode_parked(&mut self, feeds: &[Feed]) -> Result<Vec<u32>, Error> {
+        let mut sessions = Vec::with_capacity(feeds.len());
+        for feed in feeds {
+            match self.parked.remove(&feed.id) {
+                Some(p) => sessions.push(p),
+                None => {
+                    return Err(Error::InvalidConfig(format!(
+                        "no parked request {}",
+                        feed.id
+                    )));
+                }
+            }
+        }
+        let tokens = self.step_parked(&mut sessions, feeds)?;
+        for (feed, p) in feeds.iter().zip(sessions) {
+            self.parked.insert(feed.id, p);
+        }
+        Ok(tokens)
+    }
+
+    fn check_parked(&self, feed: &Feed) -> Result<(), Error> {
+        let p = self
+            .parked
+            .get(&feed.id)
+            .ok_or_else(|| Error::InvalidConfig(format!("no parked request {}", feed.id)))?;
+        // The position the step's forward appends, as in [`Self::step_parked`]:
+        // none when the step submitted ahead consumed this token.
+        let len = match &p.ahead {
+            Some(ahead) if ahead.input == feed.token => return Ok(()),
+            Some(ahead) => ahead.before.len,
+            None => p.cache.len,
+        };
+        self.model.check_length(len + 1)
+    }
+
+    fn set_parked_penalties(
+        &mut self,
+        id: u64,
+        presence: f32,
+        frequency: f32,
+    ) -> Result<(), Error> {
+        let p = self
+            .parked
+            .get_mut(&id)
+            .ok_or_else(|| Error::InvalidConfig(format!("no parked request {id}")))?;
+        let in_flight = p.ahead.as_ref().map(|a| &a.output);
+        match p.sampler.as_mut() {
+            Some(s) => s.set_penalties(presence, frequency, in_flight),
+            None => Err(Error::InvalidConfig("no device sampler is active".into())),
+        }
+    }
+
+    fn release(&mut self, id: u64) {
+        self.parked.remove(&id);
+    }
+}
+
+impl ModelGraph {
+    /// [`DecodeGraph::decode_parked`] on the sessions taken out of the map:
+    /// per session the steps of [`Self::step_token`], with the forwards of
+    /// all sessions run as one batch.
+    fn step_parked(&self, s: &mut [Parked], feeds: &[Feed]) -> Result<Vec<u32>, Error> {
+        let n = s.len();
+        // A step submitted ahead for the fed token already holds the next one;
+        // any other session (none ahead, or a token the caller replaced)
+        // computes its step now, after rolling a stale one back.
+        let mut idx: Vec<Option<MlxArray>> = (0..n).map(|_| None).collect();
+        let mut fresh = Vec::new();
+        for (i, p) in s.iter_mut().enumerate() {
+            if p.tokens.is_empty() {
+                return Err(Error::InvalidConfig("decode before prefill".into()));
+            }
+            let token = feeds[i].token;
+            match p.ahead.take() {
+                Some(ahead) if ahead.input == token => {
+                    p.tokens.push(token);
+                    idx[i] = Some(ahead.output);
+                }
+                Some(ahead) => {
+                    p.cache.rollback(ahead.before);
+                    fresh.push(i);
+                }
+                None => fresh.push(i),
+            }
+        }
+        if fresh.len() == 1 {
+            let i = fresh[0];
+            let p = &mut s[i];
+            let logits = self.model.forward_cached(&mut p.cache, &[feeds[i].token])?;
+            p.tokens.push(feeds[i].token);
+            idx[i] = Some(select(&mut p.sampler, &logits)?);
+        } else if fresh.len() > 1 {
+            let ids: Vec<u32> = fresh.iter().map(|&i| feeds[i].token).collect();
+            let logits = {
+                let mut caches: Vec<&mut Cache> = s
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(i, _)| fresh.contains(i))
+                    .map(|(_, p)| &mut p.cache)
+                    .collect();
+                self.model.decode_batch(&mut caches, &ids)?
+            };
+            for (row, &i) in fresh.iter().enumerate() {
+                let p = &mut s[i];
+                p.tokens.push(feeds[i].token);
+                idx[i] = Some(select(&mut p.sampler, &row_logits(&logits, row)?)?);
+            }
+        }
+        let idx: Vec<MlxArray> = idx
+            .into_iter()
+            .map(|x| x.expect("every session stepped"))
+            .collect();
+        // Each next token is read from its own scheduled array, as
+        // [`Self::read_token`] does: the read waits on this step only. A read
+        // that builds ops (a concatenation, `to_vec_i32`) queues them behind
+        // the steps ahead and waits for those too, losing the overlap.
+        let read = |idx: &[MlxArray]| -> Result<Vec<u32>, Error> {
+            idx.iter().map(|x| Ok(x.item_i32()? as u32)).collect()
+        };
+        // A session whose step ahead would pass the length the model serves
+        // goes without, as its own failed submit leaves it in
+        // [`Self::read_token`]; the others keep theirs.
+        let ahead: Vec<usize> = (0..n)
+            .filter(|&i| {
+                self.lookahead
+                    && feeds[i].more
+                    && self.model.check_length(s[i].cache.len + 1).is_ok()
+            })
+            .collect();
+        let tokens = if ahead.is_empty() {
+            read(&idx)?
+        } else {
+            let refs: Vec<&MlxArray> = idx.iter().collect();
+            tachyon_mlx::async_eval(&refs)?;
+            let marks = ahead
+                .iter()
+                .map(|&i| s[i].cache.mark())
+                .collect::<Result<Vec<_>, _>>()?;
+            let submitted = self.submit_parked(s, &idx, &ahead);
+            let tokens = read(&idx)?;
+            match submitted {
+                Ok(outputs) => {
+                    for ((&i, before), output) in ahead.iter().zip(marks).zip(outputs) {
+                        let input = tokens[i];
+                        s[i].cache.resolve_lazy(input);
+                        s[i].ahead = Some(Ahead {
+                            before,
+                            input,
+                            output,
+                        });
+                    }
+                }
+                Err(_) => {
+                    for (&i, before) in ahead.iter().zip(marks) {
+                        s[i].cache.rollback(before);
+                    }
+                }
+            }
+            tokens
+        };
+        for (p, &token) in s.iter_mut().zip(&tokens) {
+            if let Some(sampler) = &mut p.sampler {
+                sampler.record(token);
+            }
+        }
+        Ok(tokens)
+    }
+
+    /// Submit the step consuming `idx[i]` (still on the device) for every
+    /// session in `ahead`, as one batch, and its next token per session.
+    fn submit_parked(
+        &self,
+        s: &mut [Parked],
+        idx: &[MlxArray],
+        ahead: &[usize],
+    ) -> Result<Vec<MlxArray>, Error> {
+        let outputs = if let [i] = *ahead {
+            let p = &mut s[i];
+            let logits = self.model.step_device(&mut p.cache, &idx[i])?;
+            vec![select(&mut p.sampler, &logits)?]
+        } else {
+            let tokens: Vec<&MlxArray> = ahead.iter().map(|&i| &idx[i]).collect();
+            let logits = {
+                let mut caches: Vec<&mut Cache> = s
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(i, _)| ahead.contains(i))
+                    .map(|(_, p)| &mut p.cache)
+                    .collect();
+                self.model.decode_batch_device(&mut caches, &tokens)?
+            };
+            let mut outputs = Vec::with_capacity(ahead.len());
+            for (row, &i) in ahead.iter().enumerate() {
+                outputs.push(select(&mut s[i].sampler, &row_logits(&logits, row)?)?);
+            }
+            outputs
+        };
+        let refs: Vec<&MlxArray> = outputs.iter().collect();
+        tachyon_mlx::async_eval(&refs)?;
+        Ok(outputs)
+    }
+}
+
+/// Row `r` of `[1, B, vocab]` logits as its own `[1, 1, vocab]` array, laid
+/// out like a one-position step's logits.
+fn row_logits(logits: &MlxArray, r: usize) -> Result<MlxArray, Error> {
+    let vocab = logits.shape()[2] as i32;
+    let r = r as i32;
+    logits
+        .slice(&[0, r, 0], &[1, r + 1, vocab], &[1, 1, 1])?
+        .contiguous()
 }
 
 impl ModelGraph {
@@ -2980,6 +3235,242 @@ mod tests {
             "qwen4 rollback: {} tokens and the final logits match",
             ahead.0.len()
         );
+    }
+
+    /// A request of the parking test: its prompt, how it draws, and the host
+    /// overrides the engine makes (a token replaced, a penalty escalation).
+    struct Plan {
+        prompt: Vec<u32>,
+        params: Option<SampleParams>,
+        /// Feed this token instead of the model's at this step (a forced
+        /// think close).
+        replace_at: Option<(usize, u32)>,
+        /// Raise the penalties after taking this step's token.
+        penalize_at: Option<usize>,
+        steps: usize,
+    }
+
+    fn first_token(graph: &mut ModelGraph, plan: &Plan) -> u32 {
+        match &plan.params {
+            Some(p) => graph.prefill_token_sampled(&plan.prompt, p),
+            None => graph.prefill_token(&plan.prompt),
+        }
+        .expect("prefill")
+    }
+
+    fn feed_of(plan: &Plan, step: usize, next: u32) -> u32 {
+        match plan.replace_at {
+            Some((k, t)) if k == step => t,
+            _ => next,
+        }
+    }
+
+    /// Every token the request takes alone, in the engine's order: take the
+    /// token, maybe escalate, then decode it.
+    fn alone(graph: &mut ModelGraph, plan: &Plan) -> Vec<u32> {
+        let mut next = first_token(graph, plan);
+        let mut out = Vec::new();
+        for step in 0..plan.steps {
+            let token = feed_of(plan, step, next);
+            out.push(token);
+            if plan.penalize_at == Some(step) {
+                graph.set_sampling_penalties(1.5, 0.5).expect("penalties");
+            }
+            next = if step + 1 < plan.steps {
+                graph.decode_token(token)
+            } else {
+                graph.decode_token_last(token)
+            }
+            .expect("decode");
+        }
+        out.push(next);
+        out
+    }
+
+    /// The same requests parked and decoded together: the first `join`
+    /// start, the rest join after `delay` steps.
+    fn together(
+        graph: &mut ModelGraph,
+        plans: &[Plan],
+        join: usize,
+        delay: usize,
+    ) -> (Vec<Vec<u32>>, Vec<usize>) {
+        struct Run {
+            plan: usize,
+            id: u64,
+            next: u32,
+            step: usize,
+        }
+        let mut outs: Vec<Vec<u32>> = vec![Vec::new(); plans.len()];
+        let mut runs: Vec<Run> = Vec::new();
+        let mut rows = Vec::new();
+        let admit = |graph: &mut ModelGraph, runs: &mut Vec<Run>, i: usize| {
+            let next = first_token(graph, &plans[i]);
+            let id = graph.park().expect("park");
+            runs.push(Run {
+                plan: i,
+                id,
+                next,
+                step: 0,
+            });
+        };
+        for i in 0..join {
+            admit(graph, &mut runs, i);
+        }
+        let mut steps = 0;
+        while !runs.is_empty() {
+            if steps == delay {
+                for i in join..plans.len() {
+                    admit(graph, &mut runs, i);
+                }
+            }
+            let mut feeds = Vec::new();
+            for r in &runs {
+                let plan = &plans[r.plan];
+                let token = feed_of(plan, r.step, r.next);
+                outs[r.plan].push(token);
+                if plan.penalize_at == Some(r.step) {
+                    graph
+                        .set_parked_penalties(r.id, 1.5, 0.5)
+                        .expect("penalties");
+                }
+                feeds.push(Feed {
+                    id: r.id,
+                    token,
+                    more: r.step + 1 < plan.steps,
+                });
+            }
+            rows.push(feeds.len());
+            let tokens = graph.decode_parked(&feeds).expect("decode_parked");
+            for (r, t) in runs.iter_mut().zip(tokens) {
+                r.next = t;
+                r.step += 1;
+            }
+            runs.retain(|r| {
+                if r.step < plans[r.plan].steps {
+                    return true;
+                }
+                outs[r.plan].push(r.next);
+                graph.release(r.id);
+                false
+            });
+            steps += 1;
+        }
+        (outs, rows)
+    }
+
+    #[test]
+    #[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
+    fn qwen4_parked_requests_decode_what_they_decode_alone() {
+        if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
+            eprintln!("qwen4 parked: set TACHYON_RUN_QWEN4=1");
+            return;
+        }
+        let dir = checkpoint_dir();
+        if !dir.join("model.safetensors.index.json").is_file() {
+            eprintln!("qwen4 parked: checkpoint absent, skipped");
+            return;
+        }
+        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer");
+        let mut graph = ModelGraph::load(&dir).expect("load Qwen4 checkpoint");
+        graph.set_prefix_enabled(false);
+        assert!(graph.batch_supported(), "the fused checkpoint batches");
+        let vocab = tokenizer.vocab_size();
+        let sampled = |seed: u64, history: bool| SampleParams {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed: Some(seed),
+            vocab,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            history,
+        };
+        let the = tokenizer.encode(" the")[0];
+        let long = |topic: &str| {
+            let mut text = String::new();
+            for i in 0..220 {
+                text.push_str(&format!(
+                    "Note {i} on {topic}: the {i}th observation differs from note {} by {} units. ",
+                    i / 2,
+                    (i * 37) % 101
+                ));
+            }
+            text.push_str("Summarize the notes above in two sentences.");
+            tokenizer.encode_chat_prompt(&text)
+        };
+        let chat = |text: &str| tokenizer.encode_chat_prompt(text);
+        let plans = vec![
+            Plan {
+                prompt: chat("Write a haiku about autumn rain."),
+                params: None,
+                replace_at: None,
+                penalize_at: None,
+                steps: 40,
+            },
+            Plan {
+                prompt: chat("Explain TCP versus UDP briefly."),
+                params: None,
+                replace_at: Some((14, the)),
+                penalize_at: None,
+                steps: 48,
+            },
+            Plan {
+                prompt: chat("List five prime numbers and a fact about each."),
+                params: Some(sampled(7, false)),
+                replace_at: Some((14, the)),
+                penalize_at: None,
+                steps: 48,
+            },
+            Plan {
+                prompt: chat("Describe a B-tree insertion that splits a node."),
+                params: Some(sampled(11, true)),
+                replace_at: None,
+                penalize_at: Some(12),
+                steps: 40,
+            },
+            Plan {
+                prompt: long("river levels"),
+                params: None,
+                replace_at: None,
+                penalize_at: None,
+                steps: 32,
+            },
+            Plan {
+                prompt: long("star brightness"),
+                params: Some(sampled(5, false)),
+                replace_at: None,
+                penalize_at: None,
+                steps: 24,
+            },
+        ];
+        assert!(plans[4].prompt.len() > 2048 && plans[5].prompt.len() > 2048);
+        // Parked sessions mirror the solo schedule, which steps ahead where
+        // the model supports it: check both schedules.
+        for lookahead in [true, false] {
+            graph.set_lookahead(lookahead);
+            let want: Vec<Vec<u32>> = plans.iter().map(|p| alone(&mut graph, p)).collect();
+            let (got, rows) = together(&mut graph, &plans, 3, 5);
+            assert!(graph.parked.is_empty());
+            assert!(rows.contains(&plans.len()), "{rows:?}");
+            for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+                let first = w.iter().zip(g).position(|(a, b)| a != b);
+                assert_eq!(
+                    w,
+                    g,
+                    "request {i} (prompt {} tokens) differs from step {first:?}",
+                    plans[i].prompt.len()
+                );
+            }
+            eprintln!(
+                "qwen4 parked, lookahead {lookahead}: {} requests, {} tokens, batch rows {:?}..{:?}, all equal to decoding alone",
+                plans.len(),
+                want.iter().map(Vec::len).sum::<usize>(),
+                rows.iter().min(),
+                rows.iter().max()
+            );
+        }
     }
 }
 

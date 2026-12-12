@@ -71,7 +71,9 @@ follows `--ablation-default`.
   connection cancels it.
 
 The engine runs one generation at a time on its owner thread; concurrent
-requests wait for it, at most `--max-queue` of them (64 by default).
+requests wait for it, at most `--max-queue` of them (64 by default). With
+`TACHYON_BATCH=1` (docs/CONFIG.md) it decodes several together; requests
+waiting for room in the batch count toward `--max-queue`.
 
 ## Limits and errors
 
