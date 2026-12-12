@@ -16,7 +16,9 @@ Another directory works too: point `TACHYON_QWEN4_DIR` at it.
 It needs ~32 GB resident, so a 48 GB Mac is the practical minimum without a
 memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
 keeps hot experts in RAM and reads the rest from disk, slower but without
-swapping (`docs/CONFIG.md`).
+swapping (`docs/CONFIG.md`). When the budget holds every expert, the load
+reads them all before the server reports ready, so the first request runs at
+full speed; otherwise the load prints a warning with the budget that would.
 
 ## Build
 

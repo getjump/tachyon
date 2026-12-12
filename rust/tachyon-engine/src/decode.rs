@@ -678,6 +678,10 @@ impl ModelGraph {
             );
             graph.prefix_every = prefix_every_for(graph.prefill_chunk);
         }
+        // The model load skipped its expert warm-up for the drafter's refit.
+        if drafter {
+            graph.model.warm_experts()?;
+        }
         Ok(graph)
     }
 

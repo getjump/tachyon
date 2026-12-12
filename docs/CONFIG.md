@@ -200,7 +200,7 @@ recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
 | `TACHYON_MOE_SPECULATE` | `auto` | decode maps expert ids to cache slots on the GPU and checks the ids afterwards: `auto` per layer while its miss rate stays low, `1` always, `0` never (read the ids first) |
 | `TACHYON_MOE_SPEC_MISS` | `0.8` | miss-rate threshold for `auto` (moving average of a layer's step misses) |
 | `TACHYON_MOE_SPEC_LAG` | `1` | layers between a mapped step and the check of its ids |
-| `TACHYON_MOE_WARM` | `0` | `1` reads at load every expert of the layers whose cache share holds all of them |
+| `TACHYON_MOE_WARM` | `1` | reads at load every expert of the layers whose cache share holds all of them, so a budget that fits every expert decodes at full speed from the first request (with `TACHYON_DFLASH` or `TACHYON_MTP`, after the draft is loaded); `0` starts with an empty cache that fills as requests route to experts |
 | `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies; the portable host backends write the same format for every layer step |
 
 ## Prefix reuse

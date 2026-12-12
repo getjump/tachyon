@@ -207,18 +207,38 @@ impl Model {
         if let Some(request) = budget {
             model.fit_budget(request)?;
         }
-        if let Some(cache) = &model.moe_cache
-            && std::env::var("TACHYON_MOE_WARM").is_ok_and(|v| v == "1")
-        {
-            let t = std::time::Instant::now();
-            let warmed = cache.borrow_mut().warm()?;
+        // A draft model or MTP head is loaded next and refits the budget,
+        // which can shrink every layer's share: the engine warms after that
+        // refit, so the load neither reads experts the refit drops nor holds
+        // them beside the draft's weights.
+        if !drafter_from_env() {
+            model.warm_experts()?;
+        }
+        Ok(model)
+    }
+
+    /// Fill the expert cache at load (`TACHYON_MOE_WARM`, on unless `0`):
+    /// every expert of each layer whose share holds them all. Those layers
+    /// never miss, so a budget that fits the whole expert set decodes at the
+    /// resident path's speed from the first request instead of reading
+    /// experts from disk while it answers. Returns the layers warmed.
+    pub fn warm_experts(&self) -> Result<usize, Error> {
+        let Some(cache) = &self.moe_cache else {
+            return Ok(0);
+        };
+        if std::env::var("TACHYON_MOE_WARM").is_ok_and(|v| v == "0") {
+            return Ok(0);
+        }
+        let t = std::time::Instant::now();
+        let warmed = cache.borrow_mut().warm()?;
+        if warmed > 0 {
             eprintln!(
-                "tachyon: expert cache warmed {warmed} of {} layers in {:.1} s",
-                model.layers.len(),
+                "tachyon: expert cache warmed {warmed} of {} layers in {:.1} s (TACHYON_MOE_WARM=0 skips this)",
+                self.layers.len(),
                 t.elapsed().as_secs_f64()
             );
         }
-        Ok(model)
+        Ok(warmed)
     }
 
     /// Split a memory budget over this model (fat-free mode) and apply it:
@@ -1056,6 +1076,14 @@ fn requant_linear(lin: &mut QuantLinear, group_size: i32, bits: i32) -> Result<(
         tachyon_mlx::eval(std::slice::from_ref(biases))?;
     }
     Ok(())
+}
+
+/// A draft model (`TACHYON_DFLASH`) or MTP head (`TACHYON_MTP`) is named:
+/// the engine loads it after the model and warms the expert cache then.
+fn drafter_from_env() -> bool {
+    ["TACHYON_DFLASH", "TACHYON_MTP"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
 }
 
 /// Sidecar named by `TACHYON_ABLATION`; empty and unset mean "no ablation".
