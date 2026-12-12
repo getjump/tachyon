@@ -50,7 +50,7 @@ pub extern "system" fn Java_dev_tachyon_mobile_WorkService_nativeStop(_env: *mut
 pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("work")
         .setup(|_app, api| {
-            let handle = api.register_android_plugin("dev.tachyon.mobile", "WorkPlugin")?;
+            let handle = api.register_android_plugin("me.getjump.tachyon", "WorkPlugin")?;
             let (tx, rx) = mpsc::channel();
             let _ = TX.set(tx);
             std::thread::Builder::new().name("work-notify".into()).spawn(move || notify(handle, rx))?;
