@@ -25,7 +25,7 @@ disagree.
 | `--model-id ID` | `qwen4-35b` | id served in `/v1/models` and expected in requests |
 | `--addr HOST:PORT` | `127.0.0.1:9000` | listen address; any address but loopback needs `--api-token` |
 | `--api-token TOKEN` | `$TACHYON_API_TOKEN` | token every request must carry as `Authorization: Bearer` or `x-api-key`; `/health` and `/ready` stay open (`docs/API.md`, "Authentication"). Prefer the variable: a flag is visible in the process list |
-| `--backend mlx\|cpu\|neon-i8\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, or `cpu` without MLX | `cpu` is the portable backend (`docs/BACKENDS.md`); `neon-i8` is the same backend with int8 dot-product kernels, on aarch64 CPUs that have them; `mock` serves without a model (tests, client wiring) |
+| `--backend mlx\|torch\|cpu\|neon-i8\|mock` | `$TACHYON_BACKEND`, else the first backend in the build: `mlx`, `torch` when linked, else `cpu` | `cpu` is the portable backend (`docs/BACKENDS.md`); `neon-i8` is the same backend with int8 dot-product kernels, on aarch64 CPUs that have them; `torch` runs libtorch on CUDA, ROCm or CPU (`TACHYON_TORCH_DEVICE`, experimental); `mock` serves without a model (tests, client wiring) |
 | `--reasoning inline\|field\|hidden` | `inline` | Chat Completions reasoning: in `content` inside think tags, in `reasoning_content`, or dropped |
 | `--mcp` | off | MCP endpoint at `/mcp`, read-only tools |
 | `--mcp-control` | off | MCP tools that change sampling defaults, caches, switches and steering |
@@ -95,6 +95,14 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_QWEN4_DIR` | `~/.cache/qwen4-35b` | checkpoint directory (also used by tests and benches) |
 | `TACHYON_TOKENIZER` | `<dir>/tokenizer.json` | tokenizer used by tests |
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
+| `TACHYON_TORCH_DEVICE` | `cuda` when present, else `cpu` | device of the `torch` backend: `cpu`, `cuda`, `cuda:N` or `mps` |
+| `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging) |
+| `TACHYON_TORCH_GRAPH` | `0` | `1` replays the `torch` backend's single-token decode as a captured CUDA graph, about 2.5x faster (and flat in the context length) on a CUDA build with the toolkit found at build time; greedy tokens then differ from the eager decode in the last bits (`docs/BACKENDS.md`) |
+| `TACHYON_TORCH_FUSED_NORM` | `0` | `1` runs the `torch` backend's RMS norms as one fused ATen kernel instead of seven small ones; fewer kernel launches per token (most visible with the graph, and on ROCm), greedy tokens can differ from the default in the last bits (`docs/BACKENDS.md`) |
+| `TACHYON_TORCH_MOE_GATHER` | `0` | `1` makes the eager `torch` decode pick the routed experts on the device instead of reading their ids back; the graph decode always does |
+| `TACHYON_TORCH_MTP` | unset | directory of the converted MTP head (`model.safetensors`, `MTP.json`) for the `torch` backend; loaded next to the checkpoint when set |
+| `TACHYON_TORCH_SPEC` | `0` | `1`..`6`: drafts per verify pass of the `torch` backend's greedy decode, drafted by the MTP head (needs `TACHYON_TORCH_MTP`); several tokens per pass, rounding-level differences from plain decode, sampled decode unchanged; pays off with `TACHYON_TORCH_GRAPH=1`, 2 or 3 is the useful range |
+| `TACHYON_TORCH_GDN_CHUNK` | `64` | chunk of the `torch` backend's GatedDeltaNet prefill; `0` runs the token recurrence |
 | `TACHYON_QSA` | `1` | sparse (picked-key) attention past the indexer budget, as in the reference; `0` turns it off. Needs Metal and the checkpoint's indexer weights |
 | `TACHYON_DENSE_LONG` | `0` | when QSA is off or unavailable, serve prompts past the indexer budget with dense attention: `1` unlimited, `N` up to N tokens, `0` refuse. Diverges from the reference above the budget |
 | `TACHYON_FUSED` | `1` | `0` runs every model op by op instead of on the fused Metal kernels and traced layers: the reference path for A/B and bug reports (Qwen4 decode and prefill, the expert cache's one-position steps, ZAYA). Always off without Metal |

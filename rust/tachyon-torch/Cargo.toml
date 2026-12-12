@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 build = "build.rs"
+links = "tachyon_torch"
 
 [dependencies]
 cxx = "1"
@@ -22,6 +23,8 @@ default = ["engine"]
 # --no-default-features: the same config parser is compiled from
 # tachyon-model's source file and TorchGraph keeps its inherent methods.
 engine = ["dep:tachyon-engine", "dep:tachyon-model"]
+# The MLX model, for the tests that compare against it (macOS only).
+mlx = ["engine", "tachyon-model/mlx"]
 
 [build-dependencies]
 cxx-build = "1"

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 fn main() {
+    link_torch();
     build_info();
     if std::env::var_os("CARGO_FEATURE_MLX").is_none() {
         return;
@@ -24,6 +25,33 @@ fn main() {
     };
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
+}
+
+/// The libtorch link settings of `tachyon-torch`, repeated for this target:
+/// link arguments do not propagate to dependents.
+fn link_torch() {
+    for key in ["DEP_TACHYON_TORCH_LIBDIR", "DEP_TACHYON_TORCH_CUDA_LIBDIR"] {
+        if let Some(dir) = std::env::var_os(key) {
+            println!(
+                "cargo:rustc-link-arg=-Wl,-rpath,{}",
+                PathBuf::from(dir).display()
+            );
+        }
+    }
+    if let Some(libs) = std::env::var_os("DEP_TACHYON_TORCH_GPU_LIBS") {
+        let flags: Vec<String> = libs
+            .to_string_lossy()
+            .split(',')
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("-l{l}"))
+            .collect();
+        if !flags.is_empty() {
+            println!(
+                "cargo:rustc-link-arg=-Wl,--no-as-needed,{},--as-needed",
+                flags.join(",")
+            );
+        }
+    }
 }
 
 fn git(args: &[&str]) -> Option<String> {

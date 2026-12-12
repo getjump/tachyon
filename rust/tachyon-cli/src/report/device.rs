@@ -33,6 +33,9 @@ pub fn build(backends: &[&str]) -> Value {
     if cfg!(feature = "mesh") {
         features.push("mesh");
     }
+    if cfg!(feature = "torch") {
+        features.push("torch");
+    }
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "git_rev": option_env!("BUILD_GIT_REV"),

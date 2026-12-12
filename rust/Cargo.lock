@@ -2165,6 +2165,7 @@ dependencies = [
  "tachyon-model",
  "tachyon-portable",
  "tachyon-serve",
+ "tachyon-torch",
  "tokio",
 ]
 
@@ -2268,6 +2269,7 @@ dependencies = [
  "tachyon-mlx",
  "tachyon-model",
  "tachyon-portable",
+ "tachyon-torch",
  "tokio",
  "tokio-stream",
  "tower",

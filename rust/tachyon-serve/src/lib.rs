@@ -45,6 +45,8 @@ pub mod responses;
 pub mod sampler;
 pub mod server;
 pub mod sse;
+#[cfg(feature = "torch")]
+mod torch;
 pub mod types;
 mod vectors;
 pub mod weights;

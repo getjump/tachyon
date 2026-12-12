@@ -48,14 +48,15 @@ change without notice.
   Macs (`tachyon-cli worker`, the same tokens as one machine) and CPU workers
   on Linux, Windows or Android phones (`tachyon-worker`), so a model larger
   than one machine runs; links are encrypted (`docs/MESH.md`).
-- **Experimental.** A libtorch backend crate (library only, not wired into
-  the CLI) and a GPU + ANE prefill split (`TACHYON_ANE_PREFILL`).
+- **Experimental.** A libtorch backend for NVIDIA and AMD GPUs
+  (`--features torch`, `--backend torch`; `docs/BACKENDS.md`) and a GPU + ANE
+  prefill split (`TACHYON_ANE_PREFILL`).
 
 ## Models and speed
 
 | model | checkpoint | backends | not supported |
 |---|---|---|---|
-| Qwen4-35B-A3B | `mlx-community/Qwen4-35B-A3B-4bit`: affine 4-bit, group 64, 32 GB | `mlx`; `cpu` and `neon-i8` (portable); split across machines (`docs/MESH.md`) | on `cpu` and `neon-i8`: speculative decoding, prefix snapshots, probes, steering, ablation |
+| Qwen4-35B-A3B | `mlx-community/Qwen4-35B-A3B-4bit`: affine 4-bit, group 64, 32 GB | `mlx`; `cpu` and `neon-i8` (portable); split across machines (`docs/MESH.md`); `torch` (experimental) | on `cpu` and `neon-i8`: speculative decoding, prefix snapshots, probes, steering, ablation; on `torch`: prefix snapshots, probes, steering, ablation, sparse attention past the indexer budget, speculative decoding of sampled requests |
 | ZAYA1.5-8B | `Zyphra/ZAYA1.5-8B-Diffusion`: bf16, 18 GB, quantized to 8 bits at load (9.4 GB resident) | `mlx` | prefix reuse, speculative decoding, the diffusion canvas (`docs/ZAYA.md`) |
 
 Speed at batch 1, greedy, speculative decoding off:
@@ -68,12 +69,19 @@ Speed at batch 1, greedy, speculative decoding off:
 | Qwen4-35B-A3B | `neon-i8` | Apple silicon CPU, all cores | 12-14.5 (69-83 ms/token) | 23-31 tok/s | `tachyon-portable-run`, prompts of 8 and 128 tokens (`docs/BACKENDS.md`) |
 | Qwen4-35B-A3B | `cpu` | Apple silicon CPU, all cores | 6.3-8 (125-158 ms/token) | 13-25 tok/s | same |
 | Qwen4-35B-A3B | `cpu` | 4-core Zen 2 APU, 14 GB, NVMe SSD | 2.6 warm; 0.7 in a 1 GB memory cap | 32 tokens in 5.9 s, warm | `docs/BACKENDS.md` |
+| Qwen4-35B-A3B | `torch` (experimental), eager | RTX 5090 32 GB, torch 2.11, CUDA 12.8 | ~36 | 4,096 tokens at ~3,200 tok/s | `tachyon-torch-run` (`rust/tachyon-torch`), prompts of 128, 1,024 and 4,096 tokens |
+| Qwen4-35B-A3B | `torch` (experimental), `TACHYON_TORCH_GRAPH=1` | RTX 5090 32 GB, torch 2.11, CUDA 12.8 | 88-95 | as eager | same; greedy tokens differ from eager decode in the last bits |
+| Qwen4-35B-A3B | `torch` (experimental), `TACHYON_TORCH_GRAPH=1` | MI300X 192 GB, torch 2.11, ROCm 7.2 | 37.8; 45 with `TACHYON_TORCH_FUSED_NORM=1` | 4,096 tokens at ~2,500 tok/s, eager | `tachyon-torch-run`, three chat prompts of 47-55 tokens; built with `TACHYON_TORCH_HIP_GRAPH=1` |
 | ZAYA1.5-8B, 8-bit | `mlx` | M4 Pro 48 GB | ~108 | 1k tokens at ~2,800 tok/s | engine lookahead test (`docs/ZAYA.md`), idle machine |
 
 The short-prompt Qwen4 `mlx` numbers were taken while other processes were
-swapping; treat them as +-5%. Not in the table: speculative decoding (MTP
-head, DFlash draft), whose gain depends on the prompt, and the libtorch
-backend, which the CLI does not run yet.
+swapping; treat them as +-5%. Speculative decoding (MTP head, DFlash draft)
+is not in the table: its gain depends on the prompt. On the `torch` backend
+with the graph, two MTP drafts per pass (`TACHYON_TORCH_SPEC=2`) took decode
+on three chat prompts of 47-55 tokens to 127 tok/s on the RTX 5090 (1.41x
+over plain) and 60 tok/s on the MI300X (1.59x), with rounding-level
+differences from plain greedy decode. The `torch` backend is experimental:
+it serves one sequence at a time and may change or go away.
 
 Speed claims that compare two arms follow the rules in `CONTRIBUTING.md`:
 interleaved A/B arms in one process, token-hash parity, no swap.
@@ -103,6 +111,10 @@ machine included. Presets, fields and privacy: `docs/REPORT.md`.
 - Elsewhere (Linux, Windows, Intel Macs, Android): Rust only, and the portable
   backend. It reads the weights through the page cache, so ~32 GB of free RAM
   keeps them resident; with less it runs, reading from disk.
+- Linux with an NVIDIA or AMD GPU (experimental `torch` backend): libtorch
+  from an installed `torch` Python package or `TORCH_ROOT`, and about 19 GB
+  of GPU memory; the n-gram tables (11 GB) stay in host RAM
+  (`docs/BACKENDS.md`).
 - The 4-bit MLX checkpoint `mlx-community/Qwen4-35B-A3B-4bit` (affine, group
   64) in `~/.cache/qwen4-35b` or the directory named by `TACHYON_QWEN4_DIR`
   (`docs/RUN.md`).
@@ -194,7 +206,7 @@ rust/
   tachyon-testkit/   unit, property, differential and chaos tests
   tachyon-formats/   GGUF parser and reference decoders
   tachyon-portable/  portable backend: plain-Rust forward pass, kernel interface
-  tachyon-torch/     libtorch backend (experimental, library only)
+  tachyon-torch/     libtorch backend (experimental)
   tachyon-io/        file and SSD I/O helpers
   tachyon-desktop/   tray app: downloads, runs and configures the server (own workspace)
   tachyon-ggml/      llama.cpp for the Android app's on-device mode (own workspace)

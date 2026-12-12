@@ -11,7 +11,7 @@ use tachyon_model::qwen4::{
 };
 #[cfg(feature = "mlx")]
 use tachyon_model::tokenizer::Tokenizer;
-#[cfg(any(feature = "mlx", feature = "portable"))]
+#[cfg(any(feature = "mlx", feature = "portable", feature = "torch"))]
 use tachyon_serve::EngineBackend;
 use tachyon_serve::{
     AccessConfig, AppState, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_TOKENS_LIMIT, DEFAULT_QUEUE_LIMIT,
@@ -25,7 +25,7 @@ mod report;
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
 const DEFAULT_ADDR: &str = "127.0.0.1:9000";
 const DEFAULT_ABLATION: &str = "ablation.safetensors";
-#[cfg(any(feature = "mlx", feature = "portable"))]
+#[cfg(any(feature = "mlx", feature = "portable", feature = "torch"))]
 const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[cfg(feature = "mlx")]
@@ -148,6 +148,13 @@ fn probe() {
             p.version, p.backend, p.device, p.arch, p.qmm_ms
         ));
     }
+    #[cfg(feature = "torch")]
+    fields.push(format!(
+        "\"torch\":{{\"linked\":{},\"version\":{},\"cuda\":{}}}",
+        tachyon_torch::linked(),
+        serde_json::json!(tachyon_torch::torch_version()),
+        tachyon_torch::cuda_available()
+    ));
     fields.push(format!(
         "\"threads\":{}",
         std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -160,6 +167,10 @@ fn backends() -> Vec<&'static str> {
     let mut out = Vec::new();
     #[cfg(feature = "mlx")]
     out.push("mlx");
+    #[cfg(feature = "torch")]
+    if tachyon_torch::linked() {
+        out.push("torch");
+    }
     #[cfg(feature = "portable")]
     out.extend(tachyon_portable::available());
     out.push("mock");
@@ -202,6 +213,7 @@ fn usage() {
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
+         torch runs libtorch (CUDA or CPU; TACHYON_TORCH_DEVICE picks the device).\n\
          \n\
          serve answers browsers only from loopback pages and local apps (Origin) and only\n\
          for IP and localhost names unless the request carries --api-token (Host);\n\
@@ -248,7 +260,7 @@ fn model_dir() -> PathBuf {
 }
 
 #[cfg_attr(
-    not(any(feature = "mlx", feature = "portable")),
+    not(any(feature = "mlx", feature = "portable", feature = "torch")),
     allow(unused_variables, unused_assignments, unused_mut)
 )]
 fn serve() {
@@ -406,10 +418,9 @@ fn serve() {
         ..ServerConfig::default()
     };
 
-    // Backend selection point. A PyTorch/CUDA backend lands as `TorchGraph:
-    // DecodeGraph + Introspect` in its own crate and is wired here as
-    // `EngineBackend::spawn(|| Ok(GraphEngine::new(TorchGraph::load(..)?, tok)), ..)`;
-    // sampling, structured output, tools and MCP above the graph are shared.
+    // Backend selection point: any `DecodeGraph + Introspect` graph plugs in
+    // through `EngineBackend::spawn_graph`; sampling, structured output, tools
+    // and MCP above the graph are shared.
     if let Some(path) = &ablation
         && !path.is_file()
     {
@@ -552,10 +563,56 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             eprintln!("tachyon serve: mock backend (echo), model {model_id}");
             std::sync::Arc::new(MockBackend::new().with_models([model_id]))
         }
-        "torch" => fail(
-            "the torch backend is not built into this binary (tachyon-torch provides \
-             TorchGraph); use --backend mlx",
-        ),
+        #[cfg(not(feature = "torch"))]
+        "torch" => fail(format!(
+            "the torch backend is not built into this binary (build with --features torch); \
+             this build has: {}",
+            backends().join(", ")
+        )),
+        #[cfg(feature = "torch")]
+        "torch" => {
+            if ablation.is_some() {
+                fail("--ablation needs --backend mlx");
+            }
+            if !tachyon_torch::linked() {
+                fail(
+                    "this binary was built without libtorch (install torch, then rebuild with \
+                     TORCH_ROOT or TACHYON_TORCH_PYTHON set)",
+                );
+            }
+            let tokenizer = tokenizer
+                .clone()
+                .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+            if !model_dir.join("config.json").is_file() {
+                fail(format!(
+                    "checkpoint absent at {} (pass --model)",
+                    model_dir.display()
+                ));
+            }
+            if !tokenizer.is_file() {
+                fail(format!(
+                    "tokenizer absent at {} (pass --tokenizer)",
+                    tokenizer.display()
+                ));
+            }
+            let device = tachyon_torch::Device::from_env()
+                .unwrap_or_else(|e| fail(format!("TACHYON_TORCH_DEVICE: {e}")));
+            eprintln!(
+                "tachyon serve: loading {} as {model_id} on the torch backend ({device}) ...",
+                model_dir.display()
+            );
+            let dir = model_dir;
+            let backend = EngineBackend::spawn_graph(
+                move || tachyon_torch::TorchGraph::load(&dir, device),
+                tokenizer,
+                vec![model_id],
+            );
+            if !backend.wait_ready(LOAD_TIMEOUT) {
+                eprintln!("tachyon serve: model load failed or timed out");
+                std::process::exit(1);
+            }
+            std::sync::Arc::new(backend.with_queue_limit(*max_queue))
+        }
         #[cfg(feature = "mlx")]
         "mlx" => {
             let tokenizer = tokenizer
