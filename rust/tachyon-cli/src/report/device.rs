@@ -134,16 +134,10 @@ pub fn knobs_set() -> Value {
     Value::Object(out)
 }
 
-/// Swap in use now, bytes.
+/// Swap in use now, bytes. Linux reads it from /proc/meminfo in the sampler.
+#[cfg(target_os = "macos")]
 pub fn swap_used() -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        platform::swap().map(|s| s.1)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
+    platform::swap().map(|s| s.1)
 }
 
 /// CPU features the kernels dispatch on, as the running CPU reports them.
@@ -184,11 +178,11 @@ fn cpu_features() -> Vec<&'static str> {
             "avx512vl",
             "avx512vnni",
             "avx512bf16",
-            "avx512fp16",
-            "amx-tile",
-            "amx-int8",
-            "amx-bf16"
+            "avx512fp16"
         );
+        // AMX is not listed: no kernel dispatches on it, and std detects
+        // it only behind the unstable `x86_amx_intrinsics` feature
+        // (rust-lang/rust#126622), which stable rejects.
     }
     f
 }
@@ -449,7 +443,7 @@ mod platform {
         };
         let mut parts = BTreeSet::new();
         let mut cores = BTreeSet::new();
-        let (mut phys, mut core) = (String::new(), String::new());
+        let mut phys = String::new();
         for l in info.lines() {
             let Some((k, v)) = l.split_once(':') else {
                 continue;
@@ -460,8 +454,7 @@ mod platform {
                 }
                 "physical id" => phys = v.trim().to_string(),
                 "core id" => {
-                    core = v.trim().to_string();
-                    cores.insert((phys.clone(), core.clone()));
+                    cores.insert((phys.clone(), v.trim().to_string()));
                 }
                 _ => {}
             }

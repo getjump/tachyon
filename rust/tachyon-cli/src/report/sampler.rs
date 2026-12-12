@@ -243,13 +243,13 @@ mod linux {
 
     pub fn fill(s: &mut Sample) {
         s.rss = status_kb("VmRSS").map(|kb| kb * 1024);
-        if let Ok(text) = fs::read_to_string("/proc/meminfo") {
-            if let (Some(t), Some(f)) = (
+        if let Ok(text) = fs::read_to_string("/proc/meminfo")
+            && let (Some(t), Some(f)) = (
                 meminfo_kb(&text, "SwapTotal"),
                 meminfo_kb(&text, "SwapFree"),
-            ) {
-                s.swap_used = Some(t.saturating_sub(f) * 1024);
-            }
+            )
+        {
+            s.swap_used = Some(t.saturating_sub(f) * 1024);
         }
         s.load1 = fs::read_to_string("/proc/loadavg")
             .ok()
