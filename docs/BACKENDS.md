@@ -178,7 +178,12 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   same kernels (the routed experts are stored once, in their layout). The
   kernels round where the ATen code holds a bf16 tensor, so the difference
   from the ATen graph is the size of a reduction-order change. Built for the
-  Qwen4-35B-A3B geometry only; another one is refused at load.
+  Qwen4-35B-A3B geometry only; another one is refused at load. On an RTX 5090
+  (greedy, 128 tokens after a 47 to 55-token chat prompt, CUDA 12.8) the
+  decode runs at 330 to 342 tok/s against 101 to 103 for the ATen graph, and
+  at 338 against 96 after a 4096-token prompt. Speculative decoding with the
+  MTP head is slower than plain decoding with the kernels for now (150 to
+  185 tok/s), because the verify pass still runs on ATen.
 - `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
   instead of seven small ones: far fewer launches per token, rounding-level
   differences from the default (opt-in, like the graph).
