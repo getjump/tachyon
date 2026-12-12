@@ -1,5 +1,14 @@
 # Contributing
 
+## Device reports
+
+You can help without writing code: run `tachyon-cli report` on your machine
+and attach the file it writes to a
+[device report](https://github.com/getjump/tachyon/issues/new?template=device-report.yml)
+issue. Reports from many machines decide which kernels, chunk sizes and
+defaults to tune next. `docs/REPORT.md` describes the workload, the file and
+what it leaves out.
+
 ## Build
 
 macOS on Apple Silicon, Rust (edition 2024), Python 3 for the MLX library.

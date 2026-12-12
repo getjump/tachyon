@@ -6,6 +6,7 @@
 
 - [Install](INSTALL.md)
 - [Running](RUN.md)
+- [Device reports](REPORT.md)
 - [Configuration](CONFIG.md)
 - [HTTP API](API.md)
 - [MCP server](MCP.md)

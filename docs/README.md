@@ -21,6 +21,8 @@ change between releases.
   client at it.
 - [Configuration](CONFIG.md): every flag and environment variable.
 - [HTTP API](API.md): endpoints and request fields.
+- [Device reports](REPORT.md): measure tachyon on your machine and send us
+  the report, so we can tune for that hardware.
 
 ## Going deeper
 

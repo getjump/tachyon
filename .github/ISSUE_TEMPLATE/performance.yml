@@ -8,6 +8,11 @@ body:
         A speed or memory number is only comparable when both arms ran under the
         same conditions. CONTRIBUTING.md ("Performance claims") lists the rules;
         a report that follows them can be acted on quickly.
+
+        A device report from each version (`tachyon-cli report`, docs/REPORT.md)
+        adds the machine's facts, warnings such as swap or throttling, and a
+        timeline; attach the files if you have them. It does not replace the
+        interleaved measurement below.
   - type: input
     id: versions
     attributes:
