@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -576,12 +576,32 @@ fn gpu_queue_priority(_prio: i64) -> i64 {
     -1
 }
 
+/// Requests generating right now. Batched requests overlap, so the end of
+/// one must not mark the engine idle while another still runs. Only
+/// [`request_start`] enters and only its [`Request`] leaves, once, on drop.
+#[derive(Default)]
+struct Active(AtomicUsize);
+
+impl Active {
+    fn enter(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn leave(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 0
+    }
+}
+
 struct Shared {
     cfg: Config,
     level: AtomicU8,
     reasons: AtomicU32,
     epoch: AtomicU64,
-    active: AtomicBool,
+    active: Active,
     metrics: Mutex<Metrics>,
     slept_us: AtomicU64,
     held_us: AtomicU64,
@@ -619,7 +639,7 @@ pub fn start(cfg: Config) -> Result<String, String> {
         level: AtomicU8::new(0),
         reasons: AtomicU32::new(0),
         epoch: AtomicU64::new(0),
-        active: AtomicBool::new(false),
+        active: Active::default(),
         metrics: Mutex::new(Metrics::default()),
         slept_us: AtomicU64::new(0),
         held_us: AtomicU64::new(0),
@@ -688,11 +708,7 @@ fn sample_loop(s: &Shared) {
     let floor_gb = cfg.exit_floor_bytes() as f64 / GB;
     loop {
         let hiccup = sleep_tick(cfg.tick);
-        let gpu = if s.active.load(Ordering::Relaxed) {
-            gpu_probe()
-        } else {
-            None
-        };
+        let gpu = if s.active.any() { gpu_probe() } else { None };
         window.push_back(probe.read(start.elapsed().as_secs_f64(), hiccup, gpu));
         while window.len() > WINDOW {
             window.pop_front();
@@ -762,7 +778,7 @@ pub struct Request(());
 impl Drop for Request {
     fn drop(&mut self) {
         if let Some(s) = shared() {
-            s.active.store(false, Ordering::Relaxed);
+            s.active.leave();
         }
     }
 }
@@ -788,7 +804,7 @@ fn ensure_priority(s: &Shared) {
 
 pub fn request_start() -> Option<Request> {
     let s = shared()?;
-    s.active.store(true, Ordering::Relaxed);
+    s.active.enter();
     WORKER.with(|w| {
         let mut w = w.borrow_mut();
         w.held = Duration::ZERO;
@@ -1315,6 +1331,18 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_stays_active_until_its_last_request_ends() {
+        let a = Active::default();
+        assert!(!a.any());
+        a.enter();
+        a.enter();
+        a.leave();
+        assert!(a.any(), "a batched request still runs");
+        a.leave();
+        assert!(!a.any());
+    }
 
     #[test]
     fn the_exit_guard_needs_sustained_critical_memory_and_a_large_footprint() {
