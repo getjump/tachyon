@@ -5,7 +5,6 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crate::spec::CostModel;
 
 const VOCAB: u32 = 61;
 
@@ -367,7 +366,6 @@ fn every_policy_part_keeps_the_output_plain_greedy() {
         for f in [next_token as NextFn, cyclic_token as NextFn] {
             for max in [1, 9, 40, 120] {
                 let parts: Vec<RoundPolicy> = vec![
-                    policy(|c| c.adaptive = true),
                     policy(|c| c.conf = Some(0.5)),
                     policy(|c| {
                         let mut g = GiveUp::new(3);
@@ -383,7 +381,6 @@ fn every_policy_part_keeps_the_output_plain_greedy() {
                         })
                     }),
                     policy(|c| {
-                        c.adaptive = true;
                         c.conf = Some(0.5);
                         c.giveup = Some(GiveUp::new(2));
                         c.copy = Some(CopyConfig {
@@ -405,117 +402,42 @@ fn every_policy_part_keeps_the_output_plain_greedy() {
 }
 
 #[test]
-fn the_default_policy_is_the_fixed_width_round() {
-    let cfg = PolicyConfig::from_lookup(&|_| None, 8);
-    assert_eq!(cfg, PolicyConfig::fixed(8));
-    assert!(cfg.giveup.is_none() && cfg.copy.is_none() && cfg.conf.is_none() && !cfg.adaptive);
+fn the_fixed_policy_is_the_fixed_width_round() {
+    let cfg = PolicyConfig::fixed(8);
+    assert!(cfg.giveup.is_none() && cfg.copy.is_none() && cfg.conf.is_none());
     let run = run_with(next_token, RoundPolicy::new(cfg), 30, |_| 0.0, |_, _| true);
     assert!(run.emitted.iter().all(|&n| n == 8), "{:?}", run.emitted);
     assert_eq!(run.target.plains, 0);
 }
 
 #[test]
-fn switches_parse_from_a_lookup() {
-    let env = |k: &str| {
-        Some(
-            match k {
-                "TACHYON_DFLASH_ADAPTIVE" => "1",
-                "TACHYON_DFLASH_CONF_CUM" => "0.35",
-                "TACHYON_DFLASH_GIVEUP" => "12",
-                "TACHYON_DFLASH_GIVEUP_RATIO" => "1.3",
-                "TACHYON_DFLASH_COST" => "1.2,1.4;0.5",
-                _ => return None,
-            }
-            .to_string(),
-        )
+fn the_default_policy_is_the_fixed_width_round_behind_the_give_up_guard() {
+    let cfg = PolicyConfig::from_lookup(&|_| None, 8);
+    let want = PolicyConfig {
+        giveup: Some(GiveUp::default()),
+        ..PolicyConfig::fixed(8)
     };
-    let cfg = PolicyConfig::from_lookup(&env, 6);
-    assert_eq!(cfg.width, 6);
-    assert!(cfg.adaptive);
-    assert_eq!(cfg.conf_cum, Some(0.35));
-    let g = cfg.giveup.unwrap();
-    assert_eq!((g.zero_rounds, g.loss_ratio), (12, 1.3));
-    assert_eq!(cfg.cost.draft, 0.5);
-    let off = PolicyConfig::from_lookup(
-        &|k| (k == "TACHYON_DFLASH_GIVEUP_RATIO").then(|| "0".to_string()),
-        8,
-    );
-    assert!(off.giveup.is_none());
-    let zero = PolicyConfig::from_lookup(
-        &|k| match k {
-            "TACHYON_DFLASH_GIVEUP" => Some("5".into()),
-            "TACHYON_DFLASH_GIVEUP_RATIO" => Some("0".into()),
-            _ => None,
-        },
-        8,
-    );
-    assert_eq!(zero.giveup.unwrap().calibrate, 0);
-}
-
-fn feed(p: &mut RoundPolicy, rounds: &[(usize, usize)]) {
-    let ids: Vec<u32> = (0..8).collect();
-    for &(gamma, accepted) in rounds {
-        let Plan::Round { .. } = p.begin(1) else {
-            panic!("plain step planned");
-        };
-        p.after_round(&ids[..gamma], accepted, false, 0.05);
-    }
-}
-
-fn width_of(p: &mut RoundPolicy) -> usize {
-    match p.begin(1) {
-        Plan::Round { width, .. } => width,
-        Plan::Plain => 0,
-    }
+    assert_eq!(cfg, want);
+    let g = GiveUp::default();
+    assert_eq!((g.zero_rounds, g.loss_ratio, g.hold), (12, 1.15, 64));
+    let run = run_with(next_token, RoundPolicy::new(cfg), 120, |_| 0.0, |_, _| true);
+    assert_matches_plain(&run, None, 120);
+    assert!(run.target.plains >= g.calibrate, "{}", run.target.plains);
 }
 
 #[test]
-fn adaptive_width_follows_acceptance_and_the_cost_table() {
-    let cost = |text: &str| CostModel::parse(text).unwrap();
-    // Flat m(W): the deepest block always pays when positions keep accepting.
-    let mut p = policy(|c| {
-        c.adaptive = true;
-        c.cost = cost("1.05,1.1,1.15,1.2,1.25,1.3;0.2");
-    });
-    feed(&mut p, &[(7, 7); 6]);
-    assert_eq!(width_of(&mut p), 8);
-    // Nothing is accepted past the first position: a short block wins.
-    let mut p = policy(|c| {
-        c.adaptive = true;
-        c.cost = cost("1.2,1.5,1.8,2.1,2.4,2.7;0.2");
-    });
-    feed(&mut p, &[(7, 1); 30]);
-    let narrow = width_of(&mut p);
-    assert!(narrow <= 3, "{narrow}");
-    // Free rows: the block ends where acceptance does.
-    let mut p = policy(|c| {
-        c.adaptive = true;
-        c.cost = cost("1,1,1,1,1,1;0.2");
-    });
-    feed(&mut p, &[(7, 4); 30]);
-    assert_eq!(width_of(&mut p), 5);
-    // Steep cost, middling acceptance: in between, never above the width cap.
-    let mut p = policy(|c| {
-        c.adaptive = true;
-        c.width = 5;
-        c.cost = cost("1.3,1.6,1.9,2.2,2.5,2.8;0.2");
-    });
-    feed(&mut p, &[(4, 4); 6]);
-    assert!(width_of(&mut p) <= 5);
-}
-
-#[test]
-fn adaptive_width_verifies_fewer_rows_on_steep_costs_than_fixed() {
-    let steep = CostModel::parse("1.6,2.2,2.8,3.4,4.0,4.6;0.2").unwrap();
-    let adaptive = policy(|c| {
-        c.adaptive = true;
-        c.cost = steep;
-    });
-    let rows = |run: &Run| run.policy.counters().widths.iter().enumerate().map(|(w, n)| w as u64 * n).sum::<u64>();
-    let a = run_with(next_token, adaptive, 120, |_| 1.0, |_, j| j == 0);
-    let f = run_with(next_token, RoundPolicy::fixed(8), 120, |_| 1.0, |_, j| j == 0);
-    assert_matches_plain(&a, None, 120);
-    assert!(rows(&a) < rows(&f), "{} vs {}", rows(&a), rows(&f));
+fn only_the_width_and_the_cumulative_cut_are_read() {
+    let every = |v: &'static str| move |_: &str| Some(v.to_string());
+    let cfg = PolicyConfig::from_lookup(&every("0.35"), 6);
+    let want = PolicyConfig {
+        conf_cum: Some(0.35),
+        giveup: Some(GiveUp::default()),
+        ..PolicyConfig::fixed(6)
+    };
+    assert_eq!(cfg, want);
+    let off = PolicyConfig::from_lookup(&every("0"), 6);
+    assert_eq!(off.conf_cum, None);
+    assert_eq!(off.giveup, Some(GiveUp::default()));
 }
 
 #[test]

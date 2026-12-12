@@ -41,9 +41,7 @@ use crate::spec_sample::{
 
 mod policy;
 mod sampled;
-pub use policy::{
-    CopyConfig, DEFAULT_COST, GiveUp, Plan, PolicyConfig, PolicyCounters, RoundPolicy,
-};
+pub use policy::{CopyConfig, GiveUp, Plan, PolicyConfig, PolicyCounters, RoundPolicy};
 pub use sampled::{DraftSampling, run_sampled_round};
 
 type R<T> = Result<T, Error>;

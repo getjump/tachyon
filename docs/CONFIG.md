@@ -198,7 +198,14 @@ conversion script ships yet.
 On 34 short prompts (192 greedy tokens), `TACHYON_DFLASH_WIDTH=8` with
 `TACHYON_DFLASH_CONF_CUM` between 0.4 and 0.6 ran at about 1.26x plain decoding,
 against 1.12x for a fixed width of 4. At 20k tokens of context and more, DFlash
-measured slower than plain decoding.
+measured slower than plain decoding: a round verifying 8 rows costs about 3.7
+plain steps there. A give-up guard, always on, limits that loss. Each request
+starts with 4 plain steps that measure a plain step; after 12 rounds in a row
+that accept nothing, or once rounds cost more than 1.15 plain steps a token,
+the request takes plain steps and tries drafting again after 64 tokens
+(doubling after each failed try, up to 1024). At 20.5-21.5k tokens of context
+(320 greedy tokens) it takes width 8 from 0.47x to 0.73x of plain decoding and
+width 4 from 0.73x to 0.84x; on short prompts it never fired.
 
 ## Sampling and loops
 

@@ -32,8 +32,9 @@
 //! * `--arm NAME:KEY=VAL,KEY=VAL` (repeatable): another DFlash variant per
 //!   prompt, run in the same process right after the plain runs (arm `base`
 //!   is the process environment; `--no-base` drops it). Keys are the round
-//!   policy switches (`TACHYON_DFLASH_WIDTH`, `_ADAPTIVE`, `_COST`,
-//!   `_CONF_CUM`, `_GIVEUP`, ...). The summary has one line per arm and set.
+//!   policy switches (`TACHYON_DFLASH_WIDTH`, `_CONF_CUM`, the draft
+//!   sampling ones), and `TACHYON_BENCH_GIVEUP=0`, which runs the arm without
+//!   the give-up guard. The summary has one line per arm and set.
 //! * `TACHYON_PROMPTS_FILE=prompts.json`: more prompts, in
 //!   sets (`--prompts 0` skips the built-in ones); `TACHYON_PROMPTS_FILTER=a,b`
 //!   keeps the file prompts whose name contains one of the substrings.
@@ -582,7 +583,7 @@ fn draft_ms(model: &Model, draft: &Dflash, prompt: &[u32], chunk: usize) -> f64 
 }
 
 /// `(draft ms, plain ms, "m2,...,m8;d" of the op path)`.
-fn cost_part(model: &mut Model, draft: &Dflash, chunk: usize) -> Option<(f64, f64, String)> {
+fn cost_part(model: &mut Model, draft: &Dflash, chunk: usize) -> Option<(f64, f64)> {
     let max_k = env_usize("TACHYON_COST_MAX_K", 16).clamp(2, 64);
     println!("== cost ==");
     let mut fused = None;
@@ -631,11 +632,11 @@ fn cost_part(model: &mut Model, draft: &Dflash, chunk: usize) -> Option<(f64, f6
         d_ms / c.plain_ms
     );
     println!(
-        "cost line TACHYON_DFLASH_COST='{line}' ({} path, plain step {:.2} ms)",
+        "cost line m(2..8);d='{line}' ({} path, plain step {:.2} ms)",
         if on_fused { "fused" } else { "op" },
         c.plain_ms
     );
-    Some((d_ms, c.plain_ms, line))
+    Some((d_ms, c.plain_ms))
 }
 
 /// `(pages swapped out, pages swapped in)` from `vm_stat`.
@@ -758,7 +759,7 @@ fn cost_long(model: &Model, draft: &Dflash, prompts: &[Prompt], chunk: usize) {
         }
         let d_ms = draft_ms(model, draft, &p.ids, chunk);
         println!(
-            "cost_long prompt={} set={} draft_ms={d_ms:.2} d={:.3} line TACHYON_DFLASH_COST='{};{:.3}'",
+            "cost_long prompt={} set={} draft_ms={d_ms:.2} d={:.3} line m(2..8);d='{};{:.3}'",
             p.name,
             p.set,
             d_ms / plain_ms,
@@ -1005,10 +1006,13 @@ fn spec_part(
             };
             for (ai, arm) in arms.iter().enumerate() {
                 let (load, draft) = drafts.remove(arm_draft[ai]);
-                let cfg = PolicyConfig::from_lookup(
+                let mut cfg = PolicyConfig::from_lookup(
                     &|k| arm.get(k),
                     dflash_width_from(&|k| arm.get(k), draft.cfg.block),
                 );
+                if arm.get("TACHYON_BENCH_GIVEUP").is_some_and(|v| v.trim() == "0") {
+                    cfg.giveup = None;
+                }
                 graph.model_mut().set_fused(on_fused);
                 let mut rounds = DflashRounds::with_policy(draft, cfg);
                 rounds.set_draft_sampling(DraftSampling::from_lookup(&|k| arm.get(k)));
@@ -1369,14 +1373,7 @@ fn main() {
     }
     let fused_available = model.verify_supported() && tachyon_model::qwen4::rows::rows_pad() == 0;
     let cost = if run_cost {
-        cost_part(&mut model, &drafts[0].1, chunk).map(|(d_ms, plain_ms, line)| {
-            for arm in &mut arms {
-                if arm.get("TACHYON_DFLASH_COST").is_none() {
-                    arm.env.push(("TACHYON_DFLASH_COST".into(), line.clone()));
-                }
-            }
-            (d_ms, plain_ms)
-        })
+        cost_part(&mut model, &drafts[0].1, chunk)
     } else {
         None
     };

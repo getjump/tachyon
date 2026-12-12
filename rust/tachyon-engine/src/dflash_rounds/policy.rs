@@ -1,18 +1,23 @@
 //! The round policy of DFlash 2: how wide a round verifies, which proposals
 //! it keeps, when it copies instead of drafting and when it gives up.
 //!
-//! Every part is behind its own switch and off by default; with none set a
-//! round is the fixed-width round. The policy only chooses what the target
-//! verifies, so it never changes the output (the exactness gate holds for
-//! every combination).
+//! The policy only chooses what the target verifies, so it never changes the
+//! output (the exactness gate holds for every combination).
 //!
-//! | switch | part | idea from |
+//! | part | switch | idea from |
 //! |---|---|---|
-//! | `TACHYON_DFLASH_WIDTH` | verification width (`next` plus proposals) | oMLX `speculative/dflash/__init__.py` |
-//! | `TACHYON_DFLASH_ADAPTIVE=1`, `TACHYON_DFLASH_COST` | width per round from m(W) and the running per-position acceptance | oMLX `depth.py` |
-//! | `TACHYON_DFLASH_CONF_CUM=<p>` | cut the block before the first proposal whose cumulative pick probability is below `p` | this project: the path probability of a drafted chain |
-
-//! | `TACHYON_DFLASH_GIVEUP=<n>` | plain steps after `n` zero-accept rounds or a per-token cost above plain's, with re-probes | dmlx `engine_loop.zig` give-up |
+//! | verification width (`next` plus proposals) | `TACHYON_DFLASH_WIDTH` | oMLX `speculative/dflash/__init__.py` |
+//! | cut the block before the first proposal whose cumulative pick probability is below `p` | `TACHYON_DFLASH_CONF_CUM=<p>` | this project: the path probability of a drafted chain |
+//! | plain steps after 12 zero-accept rounds or a per-token cost above 1.15 plain steps, with re-probes | always on ([`GiveUp::default`]) | dmlx `engine_loop.zig` give-up |
+//!
+//! The give-up guard is on because at long contexts a round costs more than
+//! the tokens it brings: Qwen4-35B-A3B with its DFlash 2 draft at 20.5-21.5k
+//! tokens of context, 320 greedy tokens on the fused path, verifies 8 rows in
+//! 3.7 plain steps and accepts 2.45 tokens a round; the guard takes width 8
+//! from 0.47x to 0.73x of plain decoding and width 4 from 0.73x to 0.84x. On
+//! short prompts it never fired. A width chosen per round from a cost table
+//! and the acceptance seen so far (oMLX `depth.py`) was no faster than a fixed
+//! width at short or long contexts, so the width is fixed.
 //!
 //! [`PolicyConfig::conf`] (cut at the first proposal the draft holds below
 //! `p`, Strata `--draft-conf`) and [`PolicyConfig::copy`] (verify a copied
@@ -24,12 +29,7 @@
 
 use std::collections::VecDeque;
 
-use crate::spec::{CostModel, NgramProposer, PositionStats, choose_gamma};
-
-/// m(W) in plain op-path steps for W = 2..8 and the draft's cost per round
-/// (`TACHYON_DFLASH_COST` overrides; `qwen4_dflash --cost` prints a measured
-/// line for it).
-pub const DEFAULT_COST: &str = "1.15,1.31,1.46,1.55,1.64,1.73,1.82;0.39";
+use crate::spec::NgramProposer;
 
 /// The give-up guard's parameters.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +61,12 @@ impl GiveUp {
     }
 }
 
+impl Default for GiveUp {
+    fn default() -> Self {
+        Self::new(12)
+    }
+}
+
 /// Copy-chain parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CopyConfig {
@@ -77,10 +83,6 @@ pub struct CopyConfig {
 pub struct PolicyConfig {
     /// Most rows a round verifies (`next` plus proposals).
     pub width: usize,
-    /// Choose the width per round from `cost` and the acceptance seen so far.
-    pub adaptive: bool,
-    /// m(W) and the draft's cost per round, for the adaptive width.
-    pub cost: CostModel,
     /// Cut the block before the first proposal the draft holds below this.
     pub conf: Option<f32>,
     /// Cut the block before the first proposal whose cumulative pick
@@ -95,8 +97,6 @@ impl PolicyConfig {
     pub fn fixed(width: usize) -> Self {
         Self {
             width: width.max(2),
-            adaptive: false,
-            cost: CostModel::parse(DEFAULT_COST).expect("default cost parses"),
             conf: None,
             conf_cum: None,
             giveup: None,
@@ -104,31 +104,14 @@ impl PolicyConfig {
         }
     }
 
-    /// The switches above over `get`, with `width` the default width.
+    /// The switches above over `get`, with `width` the default width, and
+    /// the give-up guard.
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>, width: usize) -> Self {
-        let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok());
         let mut cfg = Self::fixed(width);
-        cfg.adaptive = get("TACHYON_DFLASH_ADAPTIVE").is_some_and(|v| v.trim() == "1");
-        if let Some(cost) = get("TACHYON_DFLASH_COST").and_then(|v| CostModel::parse(&v)) {
-            cfg.cost = cost;
-        }
-        cfg.conf_cum = num("TACHYON_DFLASH_CONF_CUM")
-            .filter(|p| *p > 0.0)
-            .map(|p| p as f32);
-        if let Some(n) = num("TACHYON_DFLASH_GIVEUP").filter(|n| *n >= 1.0) {
-            let mut g = GiveUp::new(n as usize);
-            if let Some(r) = num("TACHYON_DFLASH_GIVEUP_RATIO").filter(|r| *r >= 0.0) {
-                g.loss_ratio = r;
-            }
-            if let Some(h) = num("TACHYON_DFLASH_GIVEUP_HOLD").filter(|h| *h >= 1.0) {
-                g.hold = h as usize;
-                g.max_hold = g.max_hold.max(g.hold);
-            }
-            if g.loss_ratio == 0.0 {
-                g.calibrate = 0;
-            }
-            cfg.giveup = Some(g);
-        }
+        cfg.conf_cum = get("TACHYON_DFLASH_CONF_CUM")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|p| *p > 0.0);
+        cfg.giveup = Some(GiveUp::default());
         cfg
     }
 
@@ -212,9 +195,6 @@ impl Guard {
 /// The round policy: [`PolicyConfig`] and what it learns from the rounds.
 pub struct RoundPolicy {
     cfg: PolicyConfig,
-    /// Acceptance per position of the drafter's rounds, decayed.
-    rates: PositionStats,
-    adaptive_cost: CostModel,
     proposer: Option<NgramProposer>,
     /// Committed tokens, then `next` while a round runs (copy chains only).
     history: Vec<u32>,
@@ -226,18 +206,12 @@ pub struct RoundPolicy {
 
 impl RoundPolicy {
     pub fn new(cfg: PolicyConfig) -> Self {
-        let adaptive_cost = CostModel {
-            verify: cfg.cost.verify.iter().map(|m| m + cfg.cost.draft).collect(),
-            draft: 0.0,
-        };
         let proposer = cfg
             .copy
             .as_ref()
             .and_then(|c| NgramProposer::new(c.order, cfg.width - 1).ok());
         let guard = cfg.giveup.clone().map(Guard::new);
         Self {
-            rates: PositionStats::new(0.97),
-            adaptive_cost,
             proposer,
             history: Vec::new(),
             scratch: Vec::new(),
@@ -273,7 +247,6 @@ impl RoundPolicy {
         if self.proposer.is_some() {
             self.history.extend_from_slice(prompt);
         }
-        self.rates = PositionStats::new(0.97);
         self.park = 0;
         self.counters = PolicyCounters::default();
         if let Some(g) = &mut self.guard {
@@ -304,20 +277,6 @@ impl RoundPolicy {
         }
     }
 
-    fn width(&self) -> usize {
-        if !self.cfg.adaptive {
-            return self.cfg.width;
-        }
-        let (gamma, _) = choose_gamma(
-            &self.rates,
-            &self.adaptive_cost,
-            self.cfg.width - 1,
-            0.7,
-            3.0,
-        );
-        gamma + 1
-    }
-
     /// Plan the round that starts with `next` (the token the caller passed).
     pub fn begin(&mut self, next: u32) -> Plan {
         if self.proposer.is_some() {
@@ -333,7 +292,7 @@ impl RoundPolicy {
                 return Plan::Plain;
             }
         }
-        let mut width = self.width();
+        let mut width = self.cfg.width;
         let mut copy = None;
         if let (Some(p), Some(c)) = (&self.proposer, &self.cfg.copy) {
             if self.park > 0 {
@@ -381,9 +340,6 @@ impl RoundPolicy {
             }
         } else {
             self.counters.drafted_rounds += 1;
-            if gamma > 0 {
-                self.rates.record(gamma, accepted);
-            }
         }
         if let Some(g) = &mut self.guard {
             if accepted == 0 {
