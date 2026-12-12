@@ -388,9 +388,18 @@ fn import(
 
 async fn sha256_of(path: PathBuf) -> Res<String> {
     tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
         let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        // Not io::copy: sha2 0.11 hashers do not implement io::Write.
         let mut h = Sha256::new();
-        std::io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
         Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     })
     .await
