@@ -40,7 +40,7 @@ changed the stream under it.
 No other thread constructs, evaluates, or drops an MLX array. All cross-thread
 communication is by message, never by shared handle.
 
-The decision has six parts.
+The decision has seven parts.
 
 ### 1. One-owner thread
 
@@ -89,11 +89,12 @@ The decision has six parts.
 - Decode builds the whole step graph (all layers plus sampling to argmax),
   then commits exactly once. `mx.eval` is a synchronisation point; the step
   must have finished before it runs, and a failed step evaluates nothing.
-  This is `Committer` in `rust/tachyon-engine/src/commit.rs`.
-- `async_eval` is the default (`CommitPolicy::default`): the step is still
-  committed once, but the wait overlaps with the next step's CPU graph
-  construction. Without that overlap the measured cost is +19% fp16 / +50%
-  4-bit.
+  This is `ModelGraph::step_token` in `rust/tachyon-engine/src/decode.rs`.
+- The step is submitted with `async_eval`. Where the model supports a device
+  step (the default), the next step is submitted before the current token is
+  read (`read_token`, same file): the step is still committed once, but the
+  wait overlaps with the next step's CPU graph construction. Without that
+  overlap the measured cost is +19% fp16 / +50% 4-bit.
 - Sampling is in-graph. Only the argmax token id (or the sampled id) crosses
   to the host; there is no per-token host-side distribution work and no second
   device sync. Invariant: one device sync per decode token,
@@ -139,24 +140,22 @@ The decision has six parts.
   so admission and queueing stay in the control plane (the server's bounded
   request queue, `rust/tachyon-serve/src/engine.rs`) and never block the
   worker.
-- Cancellation is a command handled at the next step boundary; KV blocks are
-  freed in the same step.
+- Cancellation is checked between prefill chunks (`DecodeGraph::set_cancel`,
+  `rust/tachyon-engine/src/decode.rs`) and after every decoded token, where
+  the server's token callback stops the generation
+  (`rust/tachyon-serve/src/engine.rs`). A cancelled request stops at the next
+  boundary; a request cancelled while queued never starts.
 
-### 7. Commit policy is configuration
+### 7. Command-buffer caps are configuration
 
-`CommitPolicy` (`rust/tachyon-engine/src/commit.rs`) exposes the three
-independent knobs:
-
-| knob | default | meaning |
-|---|---|---|
-| `max_mb_per_buffer` | 2048 MiB | MLX per-command-buffer cap, installed before the Metal device initialises |
-| `one_eval_per_step` | true | exactly one commit per decode step |
-| `async_eval` | true | commit with `mx::async_eval`, wait moved off the critical path |
-
-`apply_env` installs `MLX_MAX_MB_PER_BUFFER` only before MLX init; setting it
-later is a no-op and is treated as a configuration error. The defaults are the
-measured configuration, not preferences: 1024 does nothing, 4096 is slightly
-worse than 2048.
+`tachyon-cli` sets `MLX_MAX_MB_PER_BUFFER=2048` and
+`MLX_MAX_OPS_PER_BUFFER=60` before MLX creates its Metal device
+(`MLX_BUFFER_CAPS` in `rust/tachyon-cli/src/main.rs`, listed in
+`docs/CONFIG.md`). A value already in the environment wins; a value set after
+the device exists is never seen. The defaults are the measured configuration,
+not preferences: 1024 MB does nothing, 4096 MB is slightly worse than
+2048 MB. One commit per decode step and `async_eval` are how the decode loop
+is written (section 4), not switches.
 
 ## Options considered
 
@@ -191,8 +190,11 @@ worse than 2048.
   the bridge returns `Status`, never throws.
 - `rust/tachyon-engine/src/worker.rs`: `generate_on_thread` is the only way a
   graph reaches a fresh thread; ids are the only thing that crosses back.
-- `rust/tachyon-engine/src/commit.rs`: `Committer` performs exactly one eval;
-  `CommitPolicy` defaults are the measured configuration.
+- `rust/tachyon-engine/src/decode.rs`: `ModelGraph::step_token` commits each
+  decode step once; `read_token` submits the next step before reading the
+  current token.
+- `rust/tachyon-cli/src/main.rs`: `MLX_BUFFER_CAPS` are installed before MLX
+  initialises.
 - `CONTRIBUTING.md`: exactness and benchmark rules.
 
 ## Revisit triggers

@@ -29,8 +29,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[cfg(feature = "mlx")]
 /// MLX command-buffer caps the speed work was measured with (docs/CONFIG.md;
-/// tachyon-engine commit.rs: `MLX_MAX_MB_PER_BUFFER=2048` is
-/// +11.9-13.7% on MoE decode). MLX reads both once, when its Metal device is
+/// `MLX_MAX_MB_PER_BUFFER=2048` is +11.9-13.7% on MoE decode). MLX reads both once, when its Metal device is
 /// created, so a value set later is never seen.
 /// A value already in the environment wins (A/B without a rebuild).
 const MLX_BUFFER_CAPS: [(&str, &str); 2] = [
