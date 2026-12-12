@@ -88,7 +88,8 @@ without loading anything (`docs/MESH.md`).
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_PORTABLE_CHUNK` | `256` | prefill chunk in tokens; cancellation is checked between chunks |
-| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the weights of the next two layers and the experts a step routed to (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
+| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the experts a step routed to and, after them, the weights of the next two layers (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
+| `TACHYON_PORTABLE_RESIDENT` | `0` | `1` copies the weights every step reads (all but the routed experts, the token embedding and the n-gram tables: about 1.25 GB on the 35B checkpoint) into process memory at load and drops their file pages, so under memory pressure the OS evicts experts instead of them. The process then holds about 1.5 GB on the 35B: for memory caps from 2 GB (docs/BACKENDS.md); Linux drops the file pages, elsewhere the OS evicts them as usual |
 | `RAYON_NUM_THREADS` | all cores | worker threads |
 
 ## ZAYA
@@ -135,7 +136,7 @@ bit for bit; these knobs change only speed and what the cache keeps.
 | `TACHYON_MOE_SPEC_MISS` | `0.8` | miss-rate threshold for `auto` (moving average of a layer's step misses) |
 | `TACHYON_MOE_SPEC_LAG` | `1` | layers between a mapped step and the check of its ids |
 | `TACHYON_MOE_WARM` | `0` | `1` reads at load every expert of the layers whose cache share holds all of them |
-| `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies |
+| `TACHYON_MOE_TRACE` | unset | file that receives the routed expert ids of every counted layer step, for offline replay of eviction policies; the portable host backends write the same format for every layer step |
 
 ## Prefix reuse
 

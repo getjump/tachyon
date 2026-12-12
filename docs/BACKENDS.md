@@ -73,11 +73,16 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
   weights (1.25 GB outside the routed experts, every step, plus 8 experts in
   each of 40 layers), so in less RAM than that every step goes back to disk.
   To keep the disk busy with large requests instead of one page fault at a
-  time, two threads hint the weights of the next two layers, and of the
-  experts a step routed to right after routing, with `MADV_WILLNEED`, and the
-  expert banks and host tables are marked `MADV_RANDOM` so a fault does not
-  read the neighbouring experts or table rows (`TACHYON_PORTABLE_PREFETCH`,
-  docs/CONFIG.md).
+  time, two threads hint ranges with `MADV_WILLNEED`: first the experts a
+  step routed to, which it waits for, then the weights of the next two
+  layers. The expert banks and host tables are marked `MADV_RANDOM` so a
+  fault does not read the neighbouring experts or table rows
+  (`TACHYON_PORTABLE_PREFETCH`, docs/CONFIG.md).
+
+  With `TACHYON_PORTABLE_RESIDENT=1` the 1.25 GB every step reads is copied
+  into process memory at load and its file pages are dropped, so under a
+  cap only experts and table rows compete for the page cache. The process
+  then needs about 1.5 GB of its own, so this is for caps from 2 GB.
 
   Measured on a 4-core Zen 2 APU with 14 GB and a PCIe 3 NVMe SSD (2.2 GB/s
   sequential), the 35B checkpoint, a 32-token prompt and 16 decode steps,
@@ -85,18 +90,34 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
   pages dropped from the page cache before each cold run; same greedy tokens
   in every run:
 
-  | memory cap | decode tok/s, read-ahead off | on | disk read per token, off | on | prefill 32 tokens, off | on |
-  |---|---|---|---|---|---|---|
-  | 1 GB | 0.33 | 0.71 | 2.30 GB | 1.62 GB | 12.5 s | 9.6 s |
-  | 2 GB | 0.45 | 1.49 | 1.42 GB | 0.48 GB | 12.4 s | 8.7 s |
-  | 3 GB | 1.08 | 1.85 | 0.49 GB | 0.31 GB | 12.1 s | 8.7 s |
-  | none, cold | 2.04 | 2.41 | 0.09 GB | 0.07 GB | 11.7 s | 8.2 s |
-  | none, warm | 2.59 | 2.50 | 0 | 0 | 5.9 s | 5.8 s |
+  | memory cap | decode tok/s, read-ahead off | on | on + resident | disk read per token, off | on | on + resident | prefill 32 tokens, off | on |
+  |---|---|---|---|---|---|---|---|---|
+  | 1 GB | 0.29 | 0.88 | - | 2.32 GB | 1.52 GB | - | 13.8 s | 7.9 s |
+  | 2 GB | 0.46 | 1.61 | 1.63 | 1.28 GB | 0.52 GB | 0.45 GB | 13.6 s | 7.6 s |
+  | 2.5 GB | 0.86 | 1.86 | 1.87 | 0.64 GB | 0.41 GB | 0.34 GB | 13.9 s | 7.7 s |
+  | 3 GB | 1.08 | 1.95 | 2.06 | 0.47 GB | 0.30 GB | 0.26 GB | 13.7 s | 7.4 s |
+  | none, cold | 2.00 | 2.56 | | 0.10 GB | 0.07 GB | | 13.3 s | 7.6 s |
+  | none, warm | 2.78 | 2.73 | 2.76 | 0 | 0 | 0 | 5.8 s | 5.6 s |
 
-  With everything in the page cache read-ahead costs 3-4% of decode speed
-  (the hints still walk the cache): `TACHYON_PORTABLE_PREFETCH=0` on a
-  machine that holds the whole checkpoint. A slower disk scales the capped
-  rows by its bandwidth: in 1 GB every step reads about 1.6 GB.
+  With everything in the page cache read-ahead costs about 2% of decode
+  speed (the hints still walk the cache); resident weights take that back,
+  since only experts are then hinted. A slower disk scales the capped rows by
+  its bandwidth: in 1 GB every step reads about 1.5 GB.
+
+  Reading the next layer's experts ahead from a router prediction does not
+  pay off here: the next layer's router on this layer's MoE input names 58%
+  of the experts it then picks, and its own MLP input mixed before the
+  mixer names 74%, but the wrong picks cost as much disk time and cache as
+  the right ones save. Replayed on a routing trace, a decayed use count (LFU)
+  keeps no more hits than recency (LRU) at any per-layer cache size, and the
+  page cache already evicts roughly by recency.
+
+  Holding the routed experts in process memory instead does not beat the
+  page cache either. A per-layer cache that reads each missing expert with
+  direct I/O and runs it as it arrives, while the cached ones run, reads the
+  same bytes per token and decodes 3-10% slower in 2-3 GB, within noise of
+  it in 1 GB, and 15% slower with RAM to spare, since direct reads skip pages
+  that are already cached.
 - **Experts in one batch**: a step submits the gate and up projections of
   every selected expert as one parallel batch, then their down projections,
   so the 8 experts of a token share two thread-pool rounds instead of 24.

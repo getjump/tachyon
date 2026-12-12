@@ -7,12 +7,17 @@
 //! them with large requests while the current layer computes. It changes when
 //! pages arrive, never what they hold.
 //!
+//! Requests come at two priorities: the experts a step routed to, which it
+//! waits for, are read before the next layers' weights, which are read ahead.
+//! Requests are queued in slices, so a thread busy with a large weight turns
+//! to an urgent request soon.
+//!
 //! `TACHYON_PORTABLE_PREFETCH=N` sets its threads (default 2); `0` turns it
 //! off together with the random-access hints on the expert banks and host
-//! tables.
+//! tables. `TACHYON_PORTABLE_RESIDENT` is read here too; see [`resident`].
 
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use crate::weights::{Access, Bytes, advise};
@@ -21,6 +26,10 @@ use crate::weights::{Access, Bytes, advise};
 /// also reclaims one for it, so a single thread lags the disk: in 1 GB, two
 /// threads decode about 20% faster than one; more add nothing.
 const DEFAULT_THREADS: usize = 2;
+
+/// Requests are queued in slices of at most this many bytes, so a thread
+/// busy with a large weight picks up an urgent request soon.
+const SLICE: usize = 1 << 20;
 
 /// Read-ahead threads from `TACHYON_PORTABLE_PREFETCH`: `0` turns read-ahead
 /// and the access hints off, `N` runs N threads. Always 0 without `madvise`.
@@ -39,55 +48,109 @@ pub(crate) fn enabled() -> bool {
     threads() > 0
 }
 
-/// Background threads that hint ranges as `WillNeed`, each request whole,
-/// requests taken in order.
+/// `TACHYON_PORTABLE_RESIDENT=1`: copy the weights every step reads into
+/// process memory at load (see [`crate::weights::Bytes::resident`]).
+pub(crate) fn resident() -> bool {
+    std::env::var("TACHYON_PORTABLE_RESIDENT").is_ok_and(|v| v.trim() == "1")
+}
+
+/// How soon a request is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Priority {
+    /// The step waits for it now.
+    Now,
+    /// Ahead of use: taken when nothing is due now.
+    Ahead,
+}
+
+#[derive(Default)]
+struct Queue {
+    now: VecDeque<Bytes>,
+    ahead: VecDeque<Bytes>,
+    closed: bool,
+}
+
+/// Background threads that hint ranges as `WillNeed`, urgent requests
+/// first, each priority in order.
 pub(crate) struct Prefetcher {
-    tx: Option<Sender<Vec<Bytes>>>,
+    shared: Arc<(Mutex<Queue>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Prefetcher {
     /// `None` when no thread starts: the model then runs on faults.
     pub(crate) fn start(threads: usize) -> Option<Self> {
-        let (tx, rx) = channel::<Vec<Bytes>>();
-        let rx: Arc<Mutex<Receiver<Vec<Bytes>>>> = Arc::new(Mutex::new(rx));
+        let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let workers: Vec<JoinHandle<()>> = (0..threads)
             .filter_map(|i| {
-                let rx = rx.clone();
+                let shared = shared.clone();
                 std::thread::Builder::new()
                     .name(format!("tachyon-prefetch-{i}"))
-                    .spawn(move || {
-                        loop {
-                            let next = rx.lock().map(|r| r.recv());
-                            match next {
-                                Ok(Ok(ranges)) => advise(&ranges, Access::WillNeed),
-                                _ => break,
-                            }
-                        }
-                    })
+                    .spawn(move || work(&shared))
                     .ok()
             })
             .collect();
         if workers.is_empty() {
             return None;
         }
-        Some(Self {
-            tx: Some(tx),
-            workers,
-        })
+        Some(Self { shared, workers })
     }
 
-    /// Queues `ranges`; returns at once.
-    pub(crate) fn request(&self, ranges: Vec<Bytes>) {
-        if let (false, Some(tx)) = (ranges.is_empty(), &self.tx) {
-            let _ = tx.send(ranges);
+    /// Queues `ranges` at `priority`; returns at once.
+    pub(crate) fn request(&self, ranges: Vec<Bytes>, priority: Priority) {
+        if ranges.is_empty() {
+            return;
         }
+        let (lock, wake) = &*self.shared;
+        let Ok(mut q) = lock.lock() else { return };
+        let queue = match priority {
+            Priority::Now => &mut q.now,
+            Priority::Ahead => &mut q.ahead,
+        };
+        for r in ranges {
+            let mut at = 0;
+            while at < r.len() {
+                let n = SLICE.min(r.len() - at);
+                queue.push_back(r.slice(at, n));
+                at += n;
+            }
+        }
+        drop(q);
+        wake.notify_all();
+    }
+}
+
+fn work(shared: &(Mutex<Queue>, Condvar)) {
+    let (lock, wake) = shared;
+    loop {
+        let next = {
+            let Ok(mut q) = lock.lock() else { return };
+            loop {
+                if let Some(r) = q.now.pop_front().or_else(|| q.ahead.pop_front()) {
+                    break r;
+                }
+                if q.closed {
+                    return;
+                }
+                q = match wake.wait(q) {
+                    Ok(q) => q,
+                    Err(_) => return,
+                };
+            }
+        };
+        advise(std::slice::from_ref(&next), Access::WillNeed);
     }
 }
 
 impl Drop for Prefetcher {
     fn drop(&mut self) {
-        self.tx.take();
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            q.now.clear();
+            q.ahead.clear();
+        }
+        wake.notify_all();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
