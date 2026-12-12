@@ -21,6 +21,15 @@ import hashlib
 import json
 from pathlib import Path
 
+
+def model_label(path: Path) -> str:
+    path = path.expanduser().resolve()
+    try:
+        return "~/" + path.relative_to(Path.home()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
 BENCH_PROMPT = "Write a short Python function that reverses a linked list."
 ARTIFACTS = (
     "prompt_ids.json",
@@ -112,7 +121,7 @@ def main() -> None:
         "min": float(raw.min()),
         "max": float(raw.max()),
         "prompt_ids": inputs,
-        "model": str(Path(args.model).resolve()),
+        "model": model_label(Path(args.model)),
         "mlx": mx.__version__,
     }
     (out / "logits8.meta.json").write_text(json.dumps(meta, indent=2) + "\n")

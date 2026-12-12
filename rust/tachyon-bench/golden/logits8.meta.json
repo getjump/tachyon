@@ -20,6 +20,6 @@
     369,
     716
   ],
-  "model": "/Users/getjump/.cache/qwen4-35b",
+  "model": "~/.cache/qwen4-35b",
   "mlx": "0.32.5"
 }
