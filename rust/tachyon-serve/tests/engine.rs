@@ -254,8 +254,15 @@ async fn client_disconnect_stops_the_engine_thread() {
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
     let mut body = response.into_body();
-    let frame = body.frame().await.expect("first frame").expect("frame");
-    assert!(frame.into_data().unwrap().starts_with(b"data: "));
+    // The first frame (the assistant role) is written before the engine
+    // thread takes the request. A client gone by then is dropped from the
+    // queue without a run (a_request_cancelled_while_queued_never_runs), so
+    // `stopped` would never be set: leave only once the engine has emitted.
+    let role = body.frame().await.expect("role frame").expect("frame");
+    assert!(role.into_data().unwrap().starts_with(b"data: "));
+    let emitted = body.frame().await.expect("engine frame").expect("frame");
+    let emitted = String::from_utf8(emitted.into_data().unwrap().to_vec()).unwrap();
+    assert!(emitted.contains(r#""content":"x"#), "{emitted}");
     drop(body);
 
     wait_until(|| stopped.load(Ordering::SeqCst)).await;
