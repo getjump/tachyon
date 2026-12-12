@@ -1,7 +1,9 @@
 //! Sharing a server on the local network. The server keeps listening on
 //! loopback; this app listens on all interfaces and lets a request through
-//! when it carries the token of a named client ([`crate::gate`]). The service
-//! is announced over mDNS as `_tachyon._tcp`, so other Tachyon apps find it.
+//! when it carries the token of a named client ([`crate::gate`]). The one
+//! exception is the phone page ([`crate::web`]): a request for one of its
+//! fixed files is answered without a token. The service is announced over
+//! mDNS as `_tachyon._tcp`, so other Tachyon apps find it.
 
 use crate::gate;
 use serde::Serialize;
@@ -25,7 +27,7 @@ impl Running {
 
     /// New client tokens take effect at once, without a restart.
     pub fn set_access(&self, access: gate::Access) {
-        *self.listener.access.write().unwrap() = access;
+        *self.listener.access.write().unwrap() = gate::Access { page: true, ..access };
     }
 
     pub fn stop(self) {
@@ -60,7 +62,7 @@ pub fn mdns_host(host: &str) -> String {
 /// Binds the port and starts serving; `key` identifies the settings it runs
 /// with, so a change restarts it.
 pub fn start(key: String, port: u16, access: gate::Access, up: Arc<dyn gate::Upstream>, model: &str, announce: bool) -> Result<Running, String> {
-    let listener = gate::Listener::bind(&format!("0.0.0.0:{port}"), access, up)?;
+    let listener = gate::Listener::bind(&format!("0.0.0.0:{port}"), gate::Access { page: true, ..access }, up)?;
     let mdns = announce.then(mdns_sd::ServiceDaemon::new).and_then(Result::ok).and_then(|d| {
         let host = mdns_host(&host_name());
         let props = [("v", "1"), ("path", "/v1"), ("model", model), ("auth", "bearer")];
@@ -115,6 +117,12 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
     Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
 }
 
+/// The address a phone opens to use this server: the phone page, with the
+/// token in the fragment, which a browser never sends to any server.
+pub fn phone_url(port: u16, token: &str) -> Option<String> {
+    lan_ip().map(|ip| format!("http://{ip}:{port}/#token={token}"))
+}
+
 pub fn qr_svg(text: &str) -> String {
     use qrcode::render::svg;
     qrcode::QrCode::new(text.as_bytes())
@@ -137,6 +145,14 @@ mod tests {
         assert_eq!(mdns_host("Pavels-MacBook-Pro"), "tachyon-pavels-macbook-pro.local.");
         assert_eq!(mdns_host("My Mac (2)"), "tachyon-my-mac--2.local.");
         assert_ne!(mdns_host("box"), "box.local.");
+    }
+
+    #[test]
+    fn the_phone_link_keeps_the_token_out_of_the_query() {
+        if let Some(u) = phone_url(9001, "abc") {
+            assert!(u.ends_with(":9001/#token=abc"));
+            assert!(!u.contains('?'));
+        }
     }
 
     #[test]

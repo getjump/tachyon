@@ -131,7 +131,7 @@ removing one or changing what it means raises the version.
 
 **Share.** With Share on the network on, the app listens on all interfaces
 (default port 9001) and passes requests to the server, which stays on
-loopback. Every request needs a token, as `Authorization: Bearer <token>` or
+loopback. Every API request needs a token, as `Authorization: Bearer <token>` or
 `x-api-key: <token>`: the share token from Preferences, or a client token
 from `tachyon-desktop clients add NAME`. The proxy sets `x-tachyon-client` to
 the client's name (see [Clients and metrics](#clients-and-metrics)) and
@@ -148,8 +148,22 @@ host name, `tachyon-<host>.local`, with these TXT records:
 | `model` | model id |
 | `auth` | `bearer`: requests need a token |
 
-The QR code in Preferences encodes `http://<address>:<port>/v1`; the token is
-shown next to it.
+**Phone page.** `GET` and `HEAD` of exactly `/`, `/mobile.css`, `/mobile.js`,
+`/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico` are answered
+without a token, on the share listener only. They are fixed files built into
+the app: no secrets, no per-installation data, nothing read from disk, no
+other path. The page sends the API requests above with the token it keeps in
+`localStorage`. It is answered with a `Content-Security-Policy` that allows
+only its own files and this origin, and `Referrer-Policy: no-referrer`.
+Connections that have not shown a token yet are limited (128 at once, 16
+from one address) and must send their request head within 10 seconds.
+
+**Token in the link.** The QR code in Preferences encodes
+`http://<address>:<port>/#token=<token>`. The token travels in the fragment,
+which a browser does not send, and never in the query string: the page reads
+it once, stores it and removes it from the address bar, and a query string is
+ignored. A pasted token works as well; the token is also shown next to the
+code.
 
 **Agents.** `tachyon-desktop agents --json` prints the ACP agents that run on
 this server, for an ACP host (an editor, Tern, a gateway that serves a phone)

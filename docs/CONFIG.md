@@ -218,6 +218,15 @@ measured slower than plain decoding.
 
 `tachyon-desktop --hidden` starts in the tray without opening the window.
 
+Building the Android app with `--features ondevice` reads these
+(`rust/tachyon-ggml/README.md`):
+
+| variable | default | meaning |
+|---|---|---|
+| `TACHYON_GGML_VENDOR` | `rust/tachyon-ggml/vendor` | llama.cpp, KleidiAI and OpenCL-Headers sources fetched by `fetch.sh` |
+| `TACHYON_GGML_ARM_ARCH` | `armv8.2-a+dotprod+fp16` | `-march` of ggml's CPU code; the app refuses on-device mode on a CPU without these features |
+| `NDK_HOME`, `ANDROID_NDK_HOME` | unset | the NDK |
+
 ## Tests
 
 | variable | default | meaning |

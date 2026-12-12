@@ -3,16 +3,23 @@ name = "tachyon-desktop"
 version = "0.0.1"
 edition = "2024"
 license = "Apache-2.0"
-description = "Tray app for tachyon: model downloads, server settings, agent wiring"
+description = "Tray app for tachyon: model downloads, server settings, agent wiring; on Android a client for a shared server"
 
 [workspace]
+
+[lib]
+name = "tachyon_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+ondevice = ["dep:tachyon-ggml"]
+npu = ["ondevice", "tachyon-ggml/hexagon"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
@@ -21,23 +28,27 @@ tokio = { version = "1", features = ["fs", "io-util", "time", "sync", "macros", 
 sha2 = "0.10"
 sysinfo = { version = "0.37", default-features = false, features = ["system", "disk"] }
 dirs = "6"
-tauri-plugin-notification = "2"
-tauri-plugin-autostart = "2"
-tauri-plugin-global-shortcut = "2"
 mdns-sd = "0.22.1"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-
+tachyon-ggml = { path = "../tachyon-ggml", optional = true }
 flate2 = "1"
 tar = "0.4"
 minisign-verify = "0.2"
 base64 = "0.22"
 
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-updater = "2"
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-updater = "2"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
 
 [profile.release]
 opt-level = "s"

@@ -137,6 +137,7 @@ rust/
   tachyon-torch/     libtorch backend (experimental, library only)
   tachyon-io/        file and SSD I/O helpers
   tachyon-desktop/   tray app: downloads, runs and configures the server (own workspace)
+  tachyon-ggml/      llama.cpp for the Android app's on-device mode (own workspace)
 bench/               mlx-lm comparison and agent-session replay scripts
 harness/             on-demand LaunchAgent, quality and soak harnesses
 tools/               bench guard, ANE model builder
@@ -157,14 +158,19 @@ docs/                user and contributor docs, ADRs
 | `docs/BACKENDS.md` | backends, build matrix, adding an accelerator |
 | `docs/ZAYA.md` | ZAYA1.5-8B: architecture as implemented, decode path, parity |
 | `docs/MESH.md` | splitting a model across machines |
-| `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents |
+| `rust/tachyon-desktop/README.md` | tray app: models, server, profiles, coding agents; Android app and phone page |
+| `rust/tachyon-ggml/README.md` | the phone's own model: llama.cpp on the CPU and the Adreno GPU |
 | `docs/adr/` | architecture decisions |
 | `CONTRIBUTING.md` | tests, exactness and benchmark rules |
 | `SECURITY.md` | network exposure, MCP control, reporting issues |
 
 ## Non-goals
 
-Training, fine-tuning, mobile, a model hub.
+Training, fine-tuning, a model hub, running the tachyon engine on a phone. A
+phone is a client: the Android app and the page that Safari opens talk to a
+server on a Mac (`rust/tachyon-desktop/README.md`). An Android build with the
+`ondevice` feature also runs a small model on the phone itself, through
+llama.cpp rather than the tachyon engine (`rust/tachyon-ggml/README.md`).
 
 ## License
 

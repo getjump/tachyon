@@ -1,0 +1,353 @@
+//! The phone app: a client of a tachyon server that a desktop app shares on
+//! the network. It finds servers over mDNS, pairs with the share token, keeps
+//! the link in the app's private storage and passes chat and status requests
+//! on with the token. The token never reaches the page: the webview asks for
+//! "the linked server" and this side adds the credentials. A model on the
+//! phone itself is `local`. Command names carry a `phone_` prefix because `tauri::command`
+//! exports one macro per name for the whole crate, and the desktop commands
+//! (`chat_send`, ...) live in the same crate.
+
+#![cfg_attr(desktop, allow(dead_code))]
+
+use crate::chat::{self, Event};
+use crate::{config, share};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::State;
+use tauri::ipc::Channel;
+
+type Res<T> = Result<T, String>;
+
+/// The server this phone is paired with.
+#[derive(Clone, Serialize, Deserialize)]
+struct Link {
+    name: String,
+    base: String,
+    token: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct LinkView {
+    name: String,
+    base: String,
+}
+
+pub struct Phone {
+    path: PathBuf,
+    link: Mutex<Option<Link>>,
+    chats: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    http: reqwest::Client,
+}
+
+impl Phone {
+    pub fn load(path: PathBuf) -> Self {
+        let link = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().expect("http client");
+        Self { path, link: Mutex::new(link), chats: Mutex::new(HashMap::new()), http }
+    }
+
+    fn link(&self) -> Res<Link> {
+        self.link.lock().unwrap().clone().ok_or_else(|| "Not connected to a server.".to_string())
+    }
+
+    fn save(&self, link: Option<Link>) -> Res<()> {
+        match &link {
+            Some(l) => config::write_private(&self.path, &serde_json::to_vec(l).unwrap()).map_err(|e| format!("cannot save the link: {e}"))?,
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        *self.link.lock().unwrap() = link;
+        Ok(())
+    }
+}
+
+/// `scheme://host:port` of what a person typed or scanned: a bare address, a
+/// base URL with `/v1`, a link with a fragment.
+pub fn base_of(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let full = if raw.contains("://") { raw.to_string() } else { format!("http://{raw}") };
+    let url = reqwest::Url::parse(&full).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn message_of(body: &[u8], fallback: String) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(String::from))
+        .unwrap_or(fallback)
+}
+
+/// Asks the server for its model id with the token; this is also the check
+/// that an address and a token belong together.
+async fn check(http: &reqwest::Client, base: &str, token: &str) -> Res<String> {
+    let resp = http
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Cannot reach {base}: {}", e.without_url()))?;
+    let status = resp.status();
+    let body = resp.bytes().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("The server refused the token. Use the current token of the sharing app.".into());
+    }
+    if !status.is_success() {
+        return Err(message_of(&body, format!("The server answered {status}.")));
+    }
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["data"][0]["id"].as_str().map(String::from))
+        .ok_or_else(|| "That address answers, but it does not look like a tachyon server.".to_string())
+}
+
+#[tauri::command]
+pub async fn phone_link(phone: State<'_, Phone>) -> Res<Option<LinkView>> {
+    Ok(phone.link.lock().unwrap().as_ref().map(|l| LinkView { name: l.name.clone(), base: l.base.clone() }))
+}
+
+/// Pairs with a server: the address and token must work together before they
+/// are kept.
+#[tauri::command]
+pub async fn phone_connect(phone: State<'_, Phone>, url: String, token: String, name: Option<String>) -> Res<LinkView> {
+    let base = base_of(&url).ok_or("Enter the address of the computer, for example 192.168.1.20:9001.")?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("Enter the token shown by the sharing app.".into());
+    }
+    check(&phone.http, &base, &token).await?;
+    let name = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| base.split("://").nth(1).unwrap_or(&base).to_string());
+    phone.save(Some(Link { name: name.clone(), base: base.clone(), token }))?;
+    Ok(LinkView { name, base })
+}
+
+#[tauri::command]
+pub async fn phone_forget(phone: State<'_, Phone>) -> Res<()> {
+    phone.save(None)
+}
+
+#[derive(Serialize)]
+pub struct Seen {
+    name: String,
+    base: String,
+    model: String,
+}
+
+/// Tachyon servers announced on the network.
+#[tauri::command]
+pub async fn phone_find() -> Res<Vec<Seen>> {
+    let found = tauri::async_runtime::spawn_blocking(|| share::discover(Duration::from_millis(2500), None))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(found.into_iter().filter_map(|f| Some(Seen { base: base_of(&f.url)?, name: f.name, model: f.model })).collect())
+}
+
+#[derive(Serialize)]
+pub struct Reply {
+    status: u16,
+    body: String,
+}
+
+/// Status pages of the linked server. Only these paths are passed on.
+#[tauri::command]
+pub async fn phone_get(phone: State<'_, Phone>, path: String) -> Res<Reply> {
+    if !matches!(path.as_str(), "/health" | "/ready" | "/metrics" | "/v1/models") {
+        return Err(format!("{path} is not a status page."));
+    }
+    let link = phone.link()?;
+    let resp = phone
+        .http
+        .get(format!("{}{path}", link.base))
+        .bearer_auth(&link.token)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|e| format!("Cannot reach {}: {}", link.base, e.without_url()))?;
+    Ok(Reply { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() })
+}
+
+#[derive(Deserialize)]
+pub struct ChatReq {
+    id: u64,
+    model: Option<String>,
+    messages: Vec<serde_json::Value>,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    /// `none`, `low`, `medium` or `high`; empty keeps the server default.
+    reasoning: Option<String>,
+}
+
+#[tauri::command]
+pub async fn phone_chat(phone: State<'_, Phone>, req: ChatReq, on_event: Channel<Event>) -> Res<()> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    phone.chats.lock().unwrap().insert(req.id, cancel.clone());
+    let send = |e: Event| {
+        let _ = on_event.send(e);
+    };
+    let out = async {
+        let link = phone.link()?;
+        let model = match req.model.as_deref().filter(|m| !m.is_empty()) {
+            Some(m) => m.to_string(),
+            None => check(&phone.http, &link.base, &link.token).await?,
+        };
+        let mut body = serde_json::json!({ "model": model, "messages": req.messages });
+        if let Some(t) = req.temperature {
+            body["temperature"] = t.into();
+        }
+        if let Some(m) = req.max_tokens.filter(|m| *m > 0) {
+            body["max_tokens"] = m.into();
+        }
+        if let Some(r) = req.reasoning.as_deref().filter(|r| !r.is_empty()) {
+            body["reasoning_effort"] = r.into();
+        }
+        let t0 = Instant::now();
+        let progress = crate::work::Progress::begin(format!("Answering on {}", link.name), false);
+        let stats = chat::stream(&link.base, &link.token, "phone", body, &cancel, |c, r| {
+            progress.token();
+            send(Event::Delta { content: c.into(), reasoning: r.into() })
+        })
+        .await?;
+        drop(progress);
+        send(Event::Done {
+            tokens: Some(stats.tokens()),
+            ms: t0.elapsed().as_millis() as u64,
+            ttft_ms: stats.ttft.map(|d| d.as_millis() as u64),
+            tps: stats.decode_tps(),
+        });
+        Ok::<(), String>(())
+    }
+    .await;
+    phone.chats.lock().unwrap().remove(&req.id);
+    if let Err(message) = out {
+        send(Event::Error { message });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn phone_stop(phone: State<'_, Phone>, local: State<'_, crate::local::Local>, id: u64) -> Res<()> {
+    if let Some(c) = phone.chats.lock().unwrap().get(&id) {
+        c.store(true, Ordering::Relaxed);
+    }
+    local.stop(id);
+    Ok(())
+}
+
+#[cfg(mobile)]
+pub fn run() {
+    use tauri::Manager;
+    tauri::Builder::default()
+        .setup(|app| {
+            app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
+            #[cfg(target_os = "android")]
+            app.handle().plugin(crate::work::init())?;
+            let handle = app.handle().clone();
+            crate::work::on_stop(move || {
+                if let Some(phone) = handle.try_state::<Phone>() {
+                    for cancel in phone.chats.lock().unwrap().values() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                if let Some(local) = handle.try_state::<crate::local::Local>() {
+                    local.stop_all();
+                }
+            });
+            let config = app.path().app_config_dir()?;
+            app.manage(Phone::load(config.join("phone.json")));
+            #[cfg(feature = "ondevice")]
+            tachyon_ggml::set_kernel_cache(&app.path().app_cache_dir()?.join("opencl"));
+            let models = app.path().app_data_dir()?.join("models");
+            app.manage(crate::local::Local::new(models, app.path().download_dir().ok(), config.join("local.json")));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            phone_link,
+            phone_connect,
+            phone_forget,
+            phone_find,
+            phone_get,
+            phone_chat,
+            phone_stop,
+            crate::local::phone_local_state,
+            crate::local::phone_local_backend,
+            crate::local::phone_local_download,
+            crate::local::phone_local_cancel,
+            crate::local::phone_local_delete,
+            crate::local::phone_local_chat
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run the app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn addresses_reduce_to_an_origin() {
+        assert_eq!(base_of("192.168.1.20:9001").as_deref(), Some("http://192.168.1.20:9001"));
+        assert_eq!(base_of("http://mac.local:9001/v1/").as_deref(), Some("http://mac.local:9001"));
+        assert_eq!(base_of(" http://10.0.2.2:9001/#token=abc ").as_deref(), Some("http://10.0.2.2:9001"));
+        assert_eq!(base_of("https://x.example/v1").as_deref(), Some("https://x.example"));
+        assert_eq!(base_of("mac.local").as_deref(), Some("http://mac.local"));
+        assert_eq!(base_of(""), None);
+        assert_eq!(base_of("ftp://host"), None);
+        assert_eq!(base_of("http://"), None);
+    }
+
+    /// One answer per connection, whatever is asked.
+    fn stub(status: &str, body: &str) -> String {
+        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(answer.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn check_tells_a_bad_token_from_a_wrong_server() {
+        let http = reqwest::Client::new();
+        let ok = stub("200 OK", r#"{"data":[{"id":"qwen4-35b"}]}"#);
+        assert_eq!(check(&http, &ok, "t").await.unwrap(), "qwen4-35b");
+        let denied = stub("401 Unauthorized", "{}");
+        assert!(check(&http, &denied, "t").await.unwrap_err().contains("refused the token"));
+        let down = stub("502 Bad Gateway", r#"{"error":{"message":"The tachyon server is not running."}}"#);
+        assert_eq!(check(&http, &down, "t").await.unwrap_err(), "The tachyon server is not running.");
+        let other = stub("200 OK", "hi");
+        assert!(check(&http, &other, "t").await.unwrap_err().contains("does not look like"));
+        assert!(check(&http, "http://127.0.0.1:1", "t").await.unwrap_err().starts_with("Cannot reach"));
+    }
+
+    #[test]
+    fn the_link_survives_a_restart_and_forgetting_removes_it() {
+        let dir = std::env::temp_dir().join(format!("tachyon-phone-{}", std::process::id()));
+        let path = dir.join("phone.json");
+        let phone = Phone::load(path.clone());
+        assert!(phone.link().is_err());
+        phone.save(Some(Link { name: "mac".into(), base: "http://10.0.0.2:9001".into(), token: "t".into() })).unwrap();
+        assert_eq!(Phone::load(path.clone()).link().unwrap().base, "http://10.0.0.2:9001");
+        phone.save(None).unwrap();
+        assert!(Phone::load(path).link().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

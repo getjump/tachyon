@@ -1,0 +1,17 @@
+[package]
+name = "tachyon-ggml"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+description = "On-device inference for the phone app: llama.cpp/ggml with KleidiAI on the CPU and OpenCL on Adreno GPUs"
+links = "tachyon_ggml"
+
+[features]
+# The Hexagon NPU on Snapdragon phones; needs the files hexagon.sh makes.
+hexagon = []
+
+[workspace]
+
+[build-dependencies]
+cmake = "0.1.54"
+cc = "1.2"

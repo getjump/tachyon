@@ -1383,9 +1383,11 @@ const prefsPage = {
             <div class="row"><span class="mono selectable">${esc(sh.url || "no network address")}</span><button class="btn icon ghost" data-act="share-copy-url" title="Copy">${ICON.copy}</button></div>
             <div class="small muted">API key</div>
             <div class="row"><span class="mono selectable">${esc(sh.token.slice(0, 6))}...${esc(sh.token.slice(-4))}</span><button class="btn icon ghost" data-act="share-copy-token" title="Copy">${ICON.copy}</button><button class="btn ghost" data-act="share-new">New token</button></div>
+            <div class="small muted">Phone</div>
+            <div class="row"><span class="small">Scan the code with a phone camera, or copy the link.</span><button class="btn icon ghost" data-act="share-copy-phone" title="Copy the phone link (it holds the token)">${ICON.copy}</button></div>
             <div class="row small muted">Port <input type="number" id="share-port" min="1024" max="65535" value="${sh.port}" style="width:90px"><button class="btn ghost" data-act="share-port">Apply</button></div>
           </div>
-          ${sh.qr ? `<div class="qr" title="Base URL">${sh.qr}</div>` : ""}
+          ${sh.qr ? `<div class="qr" title="Opens the phone page with the token">${sh.qr}</div>` : ""}
         </div>`;
     morph($("#share-card"), `<div class="row"><h3>Share on the network</h3>${sh.running ? `<span class="chip ok">On</span>` : ""}<span class="spacer"></span>
       <label class="switch"><input type="checkbox" id="share-on" ${sh.on ? "checked" : ""} ${sh.remote ? "disabled" : ""}><span></span></label></div>${body}`);
@@ -1448,6 +1450,7 @@ prefsPage.el.addEventListener("click", async (e) => {
     }
     case "share-copy-url": return copy(sh.url || "");
     case "share-copy-token": return copy(sh.token);
+    case "share-copy-phone": return copy(sh.phone_url || "");
     case "share-new":
       if (!(await ask({ title: "Make a new token?", body: "Clients that use the current token stop working until they get the new one.", ok: "New token" }))) return;
       await run(() => invoke("share_set", { on: true, port: sh.port, newToken: true }), "New token made.");

@@ -90,7 +90,7 @@ pub fn access(cfg: &Config, open: bool) -> gate::Access {
     if !cfg.share_token.is_empty() {
         clients.push(("shared".into(), cfg.share_token.clone()));
     }
-    gate::Access { clients, open }
+    gate::Access { clients, open, page: false }
 }
 
 /// `host:port` of the server once it is ready. With `wake`, a stopped server

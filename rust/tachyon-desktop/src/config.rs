@@ -108,6 +108,8 @@ impl Default for Config {
     }
 }
 
+pub const ENGINE_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
 pub fn presets() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     let mut agents = vec![(
         "TACHYON_SAMPLING_DEFAULTS",
@@ -115,7 +117,7 @@ pub fn presets() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     )];
     // The prefix budget and the buffer cache are the mlx engine's; the cpu
     // backend reads only the sampling defaults.
-    if crate::sys::ENGINE_SUPPORTED {
+    if ENGINE_SUPPORTED {
         agents.extend([
             ("TACHYON_PREFIX_BUDGET", "196608"),
             ("TACHYON_IDLE_CLEAR_CACHE", "1"),
@@ -130,7 +132,7 @@ pub fn presets() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     // Both knobs are the mlx engine's. The cpu backend reads what does not
     // fit in memory from disk and has no prefix slots, so there the profile
     // would be Default under another name.
-    if crate::sys::ENGINE_SUPPORTED {
+    if ENGINE_SUPPORTED {
         out.insert(2, ("Low memory", vec![("TACHYON_MEM_BUDGET", "20"), ("TACHYON_PREFIX_SLOTS", "2")]));
     }
     out
@@ -304,7 +306,7 @@ mod tests {
         ];
         let keys: Vec<&str> = presets().into_iter().flat_map(|(_, v)| v.into_iter().map(|(k, _)| k)).collect();
         for key in MLX_ONLY {
-            assert_eq!(keys.contains(&key), crate::sys::ENGINE_SUPPORTED, "{key}");
+            assert_eq!(keys.contains(&key), ENGINE_SUPPORTED, "{key}");
         }
         assert!(keys.contains(&"TACHYON_SAMPLING_DEFAULTS"));
     }

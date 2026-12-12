@@ -13,14 +13,27 @@
 //! The server address comes from an [`Upstream`], which may start the server
 //! first. Requests that only look (health, readiness, model lists) never
 //! start it: while it is stopped they get an answer from here.
+//!
+//! Connections that have not yet shown who they are hold a place among at
+//! most [`MAX_PENDING`], [`MAX_PENDING_PER_PEER`] from one address, and must
+//! send their whole request head within [`HEAD_DEADLINE`].
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_HEAD: usize = 64 * 1024;
+/// All of a request head must arrive within this time, however slowly.
+const HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Connections that have not yet shown a token, at most; more are dropped.
+const MAX_PENDING: usize = 128;
+/// The same, from one address, so that one machine cannot take every slot.
+const MAX_PENDING_PER_PEER: usize = 16;
 /// Request bodies kept per client for pinning, at most.
 pub const MAX_KEPT: usize = 8 * 1024 * 1024;
 
@@ -50,6 +63,66 @@ pub struct Access {
     pub clients: Vec<(String, String)>,
     /// Requests without a known token are let through (loopback).
     pub open: bool,
+    /// The phone page's fixed files ([`crate::web`]) are answered without a
+    /// token.
+    pub page: bool,
+}
+
+type Peers = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+/// A place among the connections that have not yet shown a token; freed on drop.
+pub struct Pending {
+    _slot: OwnedSemaphorePermit,
+    peer: IpAddr,
+    peers: Peers,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = peers.get_mut(&self.peer) {
+            *n -= 1;
+            if *n == 0 {
+                peers.remove(&self.peer);
+            }
+        }
+    }
+}
+
+fn admit(slots: &Arc<Semaphore>, peers: &Peers, peer: IpAddr) -> Option<Pending> {
+    let mut count = peers.lock().unwrap_or_else(|e| e.into_inner());
+    if count.get(&peer).copied().unwrap_or(0) >= MAX_PENDING_PER_PEER {
+        return None;
+    }
+    let slot = slots.clone().try_acquire_owned().ok()?;
+    *count.entry(peer).or_insert(0) += 1;
+    Some(Pending { _slot: slot, peer, peers: peers.clone() })
+}
+
+/// Sends an answer given before the client is known, within the head
+/// deadline, so a client that does not read cannot keep its place.
+async fn answer(conn: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    let sent = async {
+        conn.write_all(bytes).await?;
+        conn.shutdown().await
+    };
+    tokio::time::timeout(HEAD_DEADLINE, sent).await.unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
+}
+
+/// Reads up to the end of the request head, whose offset it returns; `None`
+/// when the client closes first.
+async fn read_head(conn: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
+    loop {
+        if conn.read_buf(buf).await? == 0 {
+            return Ok(None);
+        }
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok(Some(i));
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        }
+    }
 }
 
 /// Compares in time that does not depend on where the inputs differ.
@@ -213,36 +286,39 @@ fn content_length(head: &str) -> Option<usize> {
     header(head, "content-length")?.parse().ok()
 }
 
-/// Serves one connection.
-pub async fn handle(mut conn: TcpStream, access: Arc<RwLock<Access>>, up: Arc<dyn Upstream>) -> std::io::Result<()> {
+/// Serves one connection; `pending` is its place until the client is known.
+pub async fn handle(mut conn: TcpStream, access: Arc<RwLock<Access>>, up: Arc<dyn Upstream>, pending: Pending) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
-    let end = loop {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(20), conn.read_buf(&mut buf))
-            .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-        if n == 0 {
-            return Ok(());
+    let end = match tokio::time::timeout(HEAD_DEADLINE, read_head(&mut conn, &mut buf)).await {
+        Err(_) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return answer(&mut conn, &error("431 Request Header Fields Too Large", "invalid_request_error", "request head too large")).await;
         }
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
-        }
-        if buf.len() > MAX_HEAD {
-            return conn.write_all(&error("431 Request Header Fields Too Large", "invalid_request_error", "request head too large")).await;
-        }
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Ok(Some(i))) => i,
     };
     // The head goes on to the server as it came, so it is refused rather
     // than repaired when the two could read it differently.
     let head = match std::str::from_utf8(&buf[..end]) {
         Ok(h) if well_formed(h) => h.to_string(),
-        _ => return conn.write_all(&error("400 Bad Request", "invalid_request_error", "malformed request head")).await,
+        _ => return answer(&mut conn, &error("400 Bad Request", "invalid_request_error", "malformed request head")).await,
     };
     let mut rest = buf.split_off(end + 4);
     let access = access.read().unwrap().clone();
+    if access.page
+        && let Some(page) = crate::web::respond(&head)
+    {
+        return answer(&mut conn, &page).await;
+    }
     let Some(name) = client(&head, &access) else {
-        return conn
-            .write_all(&error("401 Unauthorized", "authentication_error", "This tachyon server is shared with a token. Send it as a bearer token."))
-            .await;
+        return answer(
+            &mut conn,
+            &error("401 Unauthorized", "authentication_error", "This tachyon server is shared with a token. Send it as a bearer token."),
+        )
+        .await;
     };
+    drop(pending);
     let mut parts = head.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/").to_string());
     let looking = looks_only(method, &path);
@@ -302,9 +378,12 @@ impl Listener {
         let shared = access.clone();
         let task = tauri::async_runtime::spawn(async move {
             let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else { return };
-            while let Ok((sock, _)) = listener.accept().await {
+            let slots = Arc::new(Semaphore::new(MAX_PENDING));
+            let peers: Peers = Arc::default();
+            while let Ok((sock, from)) = listener.accept().await {
+                let Some(pending) = admit(&slots, &peers, from.ip()) else { continue };
                 let _ = sock.set_nodelay(true);
-                tokio::spawn(handle(sock, shared.clone(), up.clone()));
+                tokio::spawn(handle(sock, shared.clone(), up.clone(), pending));
             }
         });
         Ok(Self { task, access })
@@ -326,7 +405,7 @@ mod tests {
 
     #[test]
     fn names_clients_by_token_then_header_then_agent() {
-        let shared = Access { clients: vec![("laptop".into(), "s3cret".into())], open: false };
+        let shared = Access { clients: vec![("laptop".into(), "s3cret".into())], open: false, page: false };
         assert_eq!(client(&head("Authorization: Bearer s3cret"), &shared).as_deref(), Some("laptop"));
         assert_eq!(client(&head("x-api-key: s3cret"), &shared).as_deref(), Some("laptop"));
         assert_eq!(client(&head("authorization: bearer s3cre"), &shared), None);
@@ -355,7 +434,7 @@ mod tests {
 
     #[test]
     fn client_names_are_short_and_printable() {
-        let local = Access { clients: vec![], open: true };
+        let local = Access { clients: vec![], open: true, page: false };
         let long = "a".repeat(5000);
         assert_eq!(client(&head(&format!("x-tachyon-client: {long}")), &local).map(|n| n.len()), Some(64));
         assert_eq!(client(&head("x-tachyon-client: \u{7f}\u{1}\r\nuser-agent: omp/1"), &local).as_deref(), Some("omp"));
@@ -427,7 +506,7 @@ mod tests {
             }
         });
         let up = Arc::new(Fixed { addr: Some(up_addr), on_demand: false, seen: Mutex::new(Vec::new()) });
-        let access = Access { clients: vec![("laptop".into(), "tok".into())], open: false };
+        let access = Access { clients: vec![("laptop".into(), "tok".into())], open: false, page: false };
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -457,6 +536,53 @@ mod tests {
     fn free() -> u16 {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         probe.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn page_is_public_only_where_allowed_and_carries_no_api() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut s in upstream.incoming().flatten() {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nsecret");
+            }
+        });
+        let up = Arc::new(Fixed { addr: Some(up_addr), on_demand: false, seen: Mutex::new(Vec::new()) });
+        let port = free();
+        let access = Access { clients: vec![("shared".into(), "tok".into())], open: false, page: true };
+        let l = Listener::bind(&format!("127.0.0.1:{port}"), access, up.clone()).unwrap();
+        let page = ask_port(port, "GET / HTTP/1.1\r\nhost: x\r\n\r\n").await;
+        assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("<html"), "{page}");
+        assert!(!page.contains("secret"));
+        assert!(ask_port(port, "GET /v1/models HTTP/1.1\r\nhost: x\r\n\r\n").await.starts_with("HTTP/1.1 401"));
+        assert!(ask_port(port, "GET /metrics?token=tok HTTP/1.1\r\nhost: x\r\n\r\n").await.starts_with("HTTP/1.1 401"));
+        let piggyback = ask_port(port, "GET / HTTP/1.1\r\nhost: x\r\n\r\nGET /v1/models HTTP/1.1\r\nhost: x\r\n\r\n").await;
+        assert!(!piggyback.contains("secret"));
+        assert_eq!(piggyback.matches("HTTP/1.1").count(), 1);
+        l.stop();
+
+        let port = free();
+        let l = Listener::bind(&format!("127.0.0.1:{port}"), Access { clients: vec![], open: false, page: false }, up).unwrap();
+        assert!(ask_port(port, "GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.starts_with("HTTP/1.1 401"));
+        l.stop();
+    }
+
+    #[test]
+    fn one_peer_cannot_take_every_waiting_place() {
+        let slots = Arc::new(Semaphore::new(MAX_PENDING));
+        let peers: Peers = Arc::default();
+        let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let held: Vec<_> = (0..MAX_PENDING_PER_PEER).map(|_| admit(&slots, &peers, a).unwrap()).collect();
+        assert!(admit(&slots, &peers, a).is_none());
+        let other = admit(&slots, &peers, b);
+        assert!(other.is_some());
+        drop(held);
+        assert!(admit(&slots, &peers, a).is_some());
+        drop(other);
+        assert!(peers.lock().unwrap().get(&b).is_none());
     }
 
     #[tokio::test]

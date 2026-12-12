@@ -129,7 +129,7 @@ pub struct SystemView {
     pub server_mapped: Option<u64>,
 }
 
-pub const ENGINE_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+pub use crate::config::ENGINE_SUPPORTED;
 
 pub struct Probe {
     sys: sysinfo::System,
