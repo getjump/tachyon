@@ -621,7 +621,8 @@ fn a_worker_without_the_checkpoint_gets_its_layers_from_the_head() {
     let scratch = std::env::temp_dir().join(format!("tachyon-mesh-deliver-{}", std::process::id()));
     let ckpt = byte_checkpoint(&scratch.join("head"));
     let cache_dir = scratch.join("cache");
-    let loads: Arc<Mutex<Vec<(std::path::PathBuf, Range<usize>)>>> = Arc::default();
+    type Loads = Vec<(std::path::PathBuf, Range<usize>)>;
+    let loads: Arc<Mutex<Loads>> = Arc::default();
     let (listener, addr) = listen();
     {
         let loads = Arc::clone(&loads);

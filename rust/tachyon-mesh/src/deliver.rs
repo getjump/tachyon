@@ -761,7 +761,7 @@ fn layer_count(config: &Path) -> io::Result<usize> {
 fn write_index(dir: &Path, files: &[String]) -> io::Result<()> {
     let mut map = Map::new();
     for file in files {
-        let header = shard_header(&dir.join(&file)).map_err(|e| invalid(e.to_string()))?;
+        let header = shard_header(&dir.join(file)).map_err(|e| invalid(e.to_string()))?;
         let v: Value =
             serde_json::from_slice(&header).map_err(|e| invalid(format!("{file}: {e}")))?;
         for name in v.as_object().into_iter().flat_map(|o| o.keys()) {
