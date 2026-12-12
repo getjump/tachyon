@@ -923,6 +923,42 @@ mod tests {
     }
 
     #[test]
+    fn worker_settings_are_shown_and_checked_on_every_backend_and_kept_from_serve() {
+        let token = &"t".repeat(20);
+        for b in BACKENDS {
+            let p = profile(&[
+                ("--backend", b),
+                ("TACHYON_MESH_TOKEN", token),
+                ("--listen", "0.0.0.0:9101"),
+                ("--mem-gb", "0.5"),
+                ("--cache-gb", "4"),
+            ]);
+            let issues = validate(&p);
+            assert!(
+                issues.iter().any(|i| i.key == "--mem-gb" && i.error),
+                "{b}: {issues:?}"
+            );
+            assert!(
+                !issues.iter().any(|i| i.message.contains("ignored")),
+                "{b}: {issues:?}"
+            );
+            for k in ["TACHYON_MESH_TOKEN", "--listen", "--mem-gb", "--cache-gb"] {
+                assert!(find(k).is_some_and(|s| s.in_use(b)), "{b}: {k}");
+            }
+            let l = compose(&p, Some("/m"));
+            assert!(l.env.is_empty(), "{b}: {:?}", l.env);
+            assert!(
+                !l.args
+                    .iter()
+                    .any(|a| ["--listen", "--mem-gb", "--cache-gb"].contains(&a.as_str())),
+                "{b}: {:?}",
+                l.args
+            );
+        }
+        assert!(!find("TACHYON_MESH_TOKEN").unwrap().applies("cpu"), "only an mlx head reads it in serve");
+    }
+
+    #[test]
     fn every_setting_names_backends_it_can_run_on() {
         for s in SCHEMA {
             assert!(
