@@ -270,7 +270,7 @@ impl Ablation {
             meta.insert("source".to_string(), self.source.clone());
         }
         let bytes =
-            serialize(views, &Some(meta)).map_err(|e| Error::Io(format!("ablation: {e}")))?;
+            serialize(views, Some(meta)).map_err(|e| Error::Io(format!("ablation: {e}")))?;
         std::fs::write(path.as_ref(), bytes)
             .map_err(|e| Error::Io(format!("ablation write {}: {e}", path.as_ref().display())))
     }
