@@ -1195,6 +1195,77 @@ int64_t ple_row_width(const PleW& p) {
 
 // The host half of a PLE site: the n-gram table rows of the new tokens,
 // dequantized, [S, ple_row_width] bf16 on the CPU. Advances the token history.
+// One affine group value as ATen's dequant computes it: q * scale and + bias
+// as separate f32 operations (no fused multiply-add), then bf16.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline c10::BFloat16 ple_value(uint32_t q, float scale, float bias) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const float prod = static_cast<float>(q) * scale;
+  return c10::BFloat16(prod + bias);
+}
+
+template <typename T>
+bool ple_scalar(const Tensor& t, int64_t i, float& out) {
+  if (t.scalar_type() != c10::CppTypeToScalarType<T>::value) {
+    return false;
+  }
+  out = static_cast<float>(t.data_ptr<T>()[i]);
+  return true;
+}
+
+// The rows of the host PLE tables (`rows[head][t]`) dequantized into
+// [S, width] bf16 with plain loops: a decode token needs a few thousand values,
+// and the ATen route spends about a millisecond in op dispatch on them.
+// Undefined when a table is not the CPU layout these loops read.
+Tensor ple_rows_direct(const PleW& p, const std::vector<std::vector<int64_t>>& rows, int64_t S, int64_t group) {
+  int64_t width = 0;
+  for (const HostTable& tab : p.tables) {
+    const bool ok = tab.q.device().is_cpu() && tab.q.scalar_type() == at::kInt && tab.q.is_contiguous() &&
+                    tab.s.is_contiguous() && tab.b.is_contiguous() && tab.s.scalar_type() == tab.b.scalar_type() &&
+                    (tab.s.scalar_type() == at::kBFloat16 || tab.s.scalar_type() == at::kHalf ||
+                     tab.s.scalar_type() == at::kFloat) &&
+                    tab.s.size(1) * group == tab.q.size(1) * 8;
+    if (!ok) {
+      return Tensor();
+    }
+    width += tab.q.size(1) * 8;
+  }
+  auto out = at::empty({S, width}, at::TensorOptions().dtype(at::kBFloat16));
+  auto* o = out.data_ptr<c10::BFloat16>();
+  int64_t col = 0;
+  for (size_t h = 0; h < p.tables.size(); ++h) {
+    const HostTable& tab = p.tables[h];
+    const int64_t words = tab.q.size(1);
+    const int64_t groups = tab.s.size(1);
+    const auto* q = tab.q.data_ptr<int32_t>();
+    for (int64_t t = 0; t < S; ++t) {
+      const int64_t r = rows[h][t];
+      c10::BFloat16* dst = o + t * width + col;
+      for (int64_t gi = 0; gi < groups; ++gi) {
+        float sc = 0.0f, bi = 0.0f;
+        const int64_t at_ = r * groups + gi;
+        if (!(ple_scalar<c10::BFloat16>(tab.s, at_, sc) || ple_scalar<c10::Half>(tab.s, at_, sc) ||
+              ple_scalar<float>(tab.s, at_, sc)) ||
+            !(ple_scalar<c10::BFloat16>(tab.b, at_, bi) || ple_scalar<c10::Half>(tab.b, at_, bi) ||
+              ple_scalar<float>(tab.b, at_, bi))) {
+          return Tensor();
+        }
+        for (int64_t j = 0; j < group; ++j) {
+          const int64_t e = gi * group + j;
+          const auto w = static_cast<uint32_t>(q[r * words + e / 8]);
+          dst[e] = ple_value((w >> (4 * (e % 8))) & 15u, sc, bi);
+        }
+      }
+    }
+    col += words * 8;
+  }
+  return out;
+}
+
 Tensor ple_host_rows(
     const MI& m,
     const PleW& p,
@@ -1229,6 +1300,12 @@ Tensor ple_host_rows(
         rows[head][t] = mixed % c.sizes[head];
       }
     }
+  }
+  if (auto fast = ple_rows_direct(p, rows, S, m.group); fast.defined()) {
+    if (commit) {
+      st.ple_prev.assign(hist.end() - (n - 1), hist.end());
+    }
+    return fast;
   }
   std::vector<Tensor> parts;
   parts.reserve(heads);
