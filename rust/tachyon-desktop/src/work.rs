@@ -40,7 +40,7 @@ pub fn on_stop(f: impl Fn() + Send + Sync + 'static) {
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_tachyon_mobile_WorkService_nativeStop(
+pub extern "system" fn Java_me_getjump_tachyon_WorkService_nativeStop(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
 ) {
