@@ -19,11 +19,19 @@
 #endif
 
 #if defined(TACHYON_TORCH_CUDA_GRAPH)
+#if defined(TACHYON_TORCH_HIP)
+#include <ATen/hip/HIPGraph.h>
+#include <c10/hip/HIPCachingAllocator.h>
+#include <c10/hip/HIPFunctions.h>
+#include <c10/hip/HIPGuard.h>
+#include <c10/hip/HIPStream.h>
+#else
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#endif
 #endif
 
 #include <cmath>
@@ -114,7 +122,18 @@ at::ScalarType parse_dtype(const std::string& d) {
 
 // x * rsqrt(mean(x^2) + eps) in f32, rounded to the input dtype (mx.fast.rms_norm
 // without a weight).
+bool fused_norm_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("TACHYON_TORCH_FUSED_NORM");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  return on;
+}
+
 Tensor rms(const Tensor& x, double eps) {
+  if (fused_norm_enabled()) {
+    return at::rms_norm(x, {x.size(-1)}, std::nullopt, eps);
+  }
   auto xf = x.to(at::kFloat);
   return (xf * at::rsqrt(xf.pow(2).mean(-1, true) + eps)).to(x.scalar_type());
 }
@@ -246,6 +265,7 @@ struct GatedRes {
   QLinear down;
   QLinear up;
   bool combine = true;
+  bool down_folded = false;  // `down` already carries the 1 / hc factor
 };
 
 struct HostTable {
@@ -291,6 +311,7 @@ struct Layer {
   QLinear qkv, z, b, a, out;
   Tensor conv;  // [C, K] f32
   Tensor a_log;
+  Tensor neg_a;  // -exp(A_log) as [1, n_v] f32
   Tensor dt_bias;
   Tensor gdn_norm;
   // attention
@@ -418,6 +439,15 @@ struct Model::Impl {
     g.down = linear(prefix + ".input_mix_weight_down");
     g.up = linear(prefix + ".input_mix_weight_up");
     g.combine = combine;
+    if (hc > 0 && (hc & (hc - 1)) == 0) {
+      const double f = 1.0 / static_cast<double>(hc);
+      if (g.down.mode == 0) {
+        g.down.w = g.down.w * f;
+      } else {
+        g.down.sz = g.down.sz * f;
+      }
+      g.down_folded = true;
+    }
     const int64_t want = lowrank + (combine ? hc : 0);
     if (g.down.n != want) {
       fail(prefix + ".input_mix_weight_down has " + std::to_string(g.down.n) +
@@ -456,6 +486,7 @@ struct Model::Impl {
       L.out = linear(a + ".out_proj");
       L.conv = conv_weight(a + ".conv1d.weight");
       L.a_log = dev(a + ".A_log", at::kFloat);
+      L.neg_a = -at::exp(L.a_log).unsqueeze(0);
       L.dt_bias = dev(a + ".dt_bias", at::kBFloat16);
       L.gdn_norm = dev(a + ".norm.weight", at::kBFloat16);
     }
@@ -677,12 +708,20 @@ std::pair<Tensor, Tensor> gated_residual(const MI& m, const GatedRes& g, const T
   const int64_t S = hyper.size(0);
   auto normed = rms_group(hyper, g.norm, m.d, m.eps);
   auto down = g.down(normed);
-  auto w = at::silu(down.narrow(-1, 0, m.lowrank) / m.hc);
+  auto low = down.narrow(-1, 0, m.lowrank);
+  if (!g.down_folded) {
+    low = low / m.hc;
+  }
+  auto w = at::silu(low);
   w = at::sigmoid(g.up(w)).view({S, m.hc, m.d});
   auto mixed = (w * normed.view({S, m.hc, m.d})).mean(1);
   Tensor inject;
   if (g.combine) {
-    inject = 2 * at::sigmoid(down.narrow(-1, m.lowrank, m.hc) / m.hc);
+    auto comb = down.narrow(-1, m.lowrank, m.hc);
+    if (!g.down_folded) {
+      comb = comb / m.hc;
+    }
+    inject = 2 * at::sigmoid(comb);
   }
   return {mixed, inject};
 }
@@ -882,7 +921,7 @@ Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x, GdnTrac
   auto beta = at::sigmoid(b).to(at::kFloat);
   // softplus in bf16 (MLX logaddexp on a bf16 array), then f32.
   auto sp = at::softplus((a + L.dt_bias).to(at::kFloat)).to(at::kBFloat16).to(at::kFloat);
-  auto lg = -at::exp(L.a_log).unsqueeze(0) * sp;  // log decay [S, n_v]
+  auto lg = L.neg_a * sp;  // log decay [S, n_v]
   auto g = at::exp(lg);
 
   const int64_t rep = m.n_v / m.n_k;
@@ -963,7 +1002,6 @@ Tensor moe(const MI& m, const Layer& L, const Tensor& x, bool force_gather = fal
   auto logits = at::matmul(x.to(at::kFloat), L.router.t());
   auto top = logits.topk(k, -1);
   auto w = at::softmax(std::get<0>(top), -1);
-  auto acc = at::zeros({S, m.d}, x.options().dtype(at::kFloat));
   if (S == 1 && L.gate_st.w.defined() && (force_gather || moe_gather_enabled())) {
     auto id = std::get<1>(top).reshape({-1});
     const int64_t d_out = L.down.front().n;
@@ -972,11 +1010,11 @@ Tensor moe(const MI& m, const Layer& L, const Tensor& x, bool force_gather = fal
     auto a = (at::silu(g.view({k, -1})) * u.view({k, -1}));
     auto all = gathered_linear(L.down_st, L.down.front(), id, a).view({k, k, d_out});
     auto mine = all.diagonal(0, 0, 1).transpose(0, 1);
-    acc = (mine.to(at::kFloat) * w.view({k, 1})).sum(0, true);
-    auto out = acc.to(at::kBFloat16);
+    auto out = (mine.to(at::kFloat) * w.view({k, 1})).sum(0, true).to(at::kBFloat16);
     auto shared = L.sh_down(at::silu(L.sh_gate(x)) * L.sh_up(x));
     return out + at::sigmoid(L.sh_g(x)) * shared;
   }
+  auto acc = at::zeros({S, m.d}, x.options().dtype(at::kFloat));
   if (S == 1) {
     auto idx = std::get<1>(top).to(at::kCPU).contiguous();
     const int64_t* ip = idx.data_ptr<int64_t>();

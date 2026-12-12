@@ -75,9 +75,10 @@ decoding. Those stay with `mlx`.
 
 `rust/tachyon-torch`. The forward pass is C++ ATen over libtorch, on CUDA or
 CPU, reading the same 4-bit affine checkpoint. A ROCm libtorch is detected at
-build time (`torch_hip`, device string `cuda`); it has not been run yet. Quantized linears run on
+build time (`torch_hip`, device string `cuda`) and runs the same code on an
+MI300X-class GPU (gfx942). Quantized linears run on
 torch's int4 pack (`_weight_int4pack_mm`, compute capability 8.0 or newer on
-NVIDIA); the n-gram tables stay in the host mapping.
+NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
 
 - Build with `--features torch`; libtorch comes from `TORCH_ROOT` or the
   Python in `TACHYON_TORCH_PYTHON` (`RUN.md`). Without it the crate builds a
@@ -86,6 +87,15 @@ NVIDIA); the n-gram tables stay in the host mapping.
 - One sequence at a time; every prefill starts over. Not supported: prefix
   snapshots, device sampling, probes, steering, ablation, QSA sparse
   attention. Speculative decoding exists for greedy decode only (below).
+- On ROCm the graph path is compiled in only when the build sees
+  `TACHYON_TORCH_HIP_GRAPH=1` (it needs the HIP headers: `ROCM_PATH`, else
+  `/opt/rocm`); `TACHYON_TORCH_GRAPH=1` then works as on CUDA. If the loader
+  cannot find `libamdhip64.so.N`, link that soname to the `libamdhip64.so`
+  next to libtorch. Kernel launches cost more on AMD than on NVIDIA, so the
+  graph matters more there.
+- `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
+  instead of seven small ones: far fewer launches per token, rounding-level
+  differences from the default (opt-in, like the graph).
 - On CUDA, `TACHYON_TORCH_GRAPH=1` captures a single-token decode step in a
   CUDA graph (the build needs the CUDA toolkit: `CUDA_HOME`, else
   `/usr/local/cuda`; without it the switch fails with a message). The step keeps no shape or host value that changes per token:

@@ -24,6 +24,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TACHYON_TORCH_PYTHON");
     println!("cargo:rerun-if-env-changed=TACHYON_TORCH_DISABLE");
     println!("cargo:rerun-if-env-changed=TACHYON_TORCH_CXX11_ABI");
+    println!("cargo:rerun-if-env-changed=TACHYON_TORCH_HIP_GRAPH");
     println!("cargo:rerun-if-changed=src/torch_bridge.cc");
     println!("cargo:rerun-if-changed=src/torch_bridge.h");
     println!("cargo:rerun-if-changed=src/ffi.rs");
@@ -76,6 +77,24 @@ fn main() {
             cuda_runtime = Some(root.join("lib64"));
         }
     }
+    let mut hip_graph = false;
+    if torch.hip && linux {
+        let rocm = ["ROCM_PATH", "ROCM_HOME"]
+            .iter()
+            .find_map(|v| std::env::var_os(v))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+        if rocm.join("include/hip/hip_runtime_api.h").exists()
+            && std::env::var_os("TACHYON_TORCH_HIP_GRAPH").is_some_and(|v| v == "1")
+        {
+            build.include(rocm.join("include"));
+            build.define("__HIP_PLATFORM_AMD__", Some("1"));
+            build.define("USE_ROCM", Some("1"));
+            build.define("TACHYON_TORCH_HIP", Some("1"));
+            build.define("TACHYON_TORCH_CUDA_GRAPH", Some("1"));
+            hip_graph = true;
+        }
+    }
     let (c10_gpu, torch_gpu) = if torch.hip {
         ("c10_hip", "torch_hip")
     } else {
@@ -88,6 +107,9 @@ fn main() {
     build.compile("tachyon_torch_bridge");
 
     println!("cargo:rustc-link-search=native={}", lib.display());
+    if hip_graph {
+        println!("cargo:rustc-link-lib=dylib=amdhip64");
+    }
     for name in ["c10", "torch_cpu", "torch"] {
         println!("cargo:rustc-link-lib=dylib={name}");
     }
