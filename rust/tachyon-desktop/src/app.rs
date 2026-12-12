@@ -1,7 +1,7 @@
 use crate::catalog::{self, Kind, Status};
 use crate::config::{self, Config, Profile, Store};
 use crate::server::{self, Phase, Server, Spawn};
-use crate::{acp, agents, connect, front, hf, mesh, settings, share, storage, sys, tern, update, watch};
+use crate::{acp, agents, connect, front, hf, mesh, settings, share, storage, sys, terminal, tern, update, watch};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -687,6 +687,7 @@ pub struct Prefs {
     hf_token_source: &'static str,
     remote_url: String,
     agent_cwd: String,
+    terminal: String,
     stop_on_quit: bool,
     config_path: String,
     memory_guard: String,
@@ -723,6 +724,7 @@ pub async fn prefs_get(app: AppHandle, state: State<'_, App>) -> Res<Prefs> {
         hf_token_source: source,
         remote_url: cfg.remote_url.clone(),
         agent_cwd: cfg.agent_cwd.clone(),
+        terminal: cfg.terminal.clone(),
         stop_on_quit: cfg.stop_on_quit,
         config_path: state.data_dir.display().to_string(),
         memory_guard: cfg.memory_guard.clone(),
@@ -750,6 +752,7 @@ pub struct PrefsIn {
     remote_url: Option<String>,
     remote_token: Option<String>,
     agent_cwd: Option<String>,
+    terminal: Option<String>,
     stop_on_quit: Option<bool>,
     memory_guard: Option<String>,
     idle_stop_min: Option<u32>,
@@ -794,6 +797,7 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
         }
         if let Some(v) = trim(prefs.remote_token) { c.remote_token = v; }
         if let Some(v) = trim(prefs.agent_cwd) { c.agent_cwd = v; }
+        if let Some(v) = trim(prefs.terminal) { c.terminal = v; }
         if let Some(v) = prefs.stop_on_quit { c.stop_on_quit = v; }
         if let Some(v) = prefs.memory_guard { c.memory_guard = v; }
         if let Some(v) = prefs.idle_stop_min { c.idle_stop_min = v.min(24 * 60); }
@@ -1226,9 +1230,16 @@ fn agent_target(state: &App, cfg: &Config) -> agents::Target {
 pub fn agent_list(state: &App) -> Vec<agents::Agent> {
     let cfg = state.store.get();
     let path = state.path_env();
-    agents::catalog(&agent_target(state, &cfg), &state.data_dir.join("agents/omp"), |b| {
-        sys::which(b, &path).is_some()
-    })
+    let t = agent_target(state, &cfg);
+    let own = omp_own_profile(&t);
+    let omp_dir = state.data_dir.join("agents/omp");
+    agents::catalog(&t, (!own).then_some(omp_dir.as_path()), |b| sys::which(b, &path).is_some())
+}
+
+/// Make default put tachyon into the user's own omp profile, so the omp
+/// entry runs with that profile instead of the app's separate one.
+fn omp_own_profile(t: &agents::Target) -> bool {
+    connect::status("omp", &config::home(), t, None).connected
 }
 
 #[tauri::command]
@@ -1267,7 +1278,7 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
     if !agent.installed {
         return Err(format!("{} is not installed (no `{}` on PATH).", agent.name, launch.program));
     }
-    if id == "omp" {
+    if id == "omp" && launch.env.iter().any(|(k, _)| k == "PI_CODING_AGENT_DIR") {
         agents::omp_profile(&state.data_dir.join("agents/omp"), &agent_target(&state, &cfg))
             .map_err(|e| format!("cannot write the omp profile: {e}"))?;
     }
@@ -1284,8 +1295,8 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
     let remote = !remote_base(&cfg.remote_url).is_empty();
     match state.server.phase() {
         Phase::Ready | Phase::External => {
-            agents::open_in_terminal(&scripts, id, &cwd, &launch, Some(&path))?;
-            Ok(done(format!("{} opened in a terminal.", agent.name)))
+            let term = agents::open_in_terminal(&scripts, id, &cwd, &launch, Some(&path), &cfg.terminal)?;
+            Ok(done(format!("{} opened in {term}.", agent.name)))
         }
         _ if remote => Err("The remote server does not answer.".into()),
         phase => {
@@ -1298,13 +1309,14 @@ pub fn launch_agent(app: &AppHandle, id: &str, cwd: Option<String>, trust_foreig
             let app = app.clone();
             let name = agent.name;
             let id = id.to_string();
+            let terminal = cfg.terminal.clone();
             std::thread::spawn(move || {
                 let state = app.state::<App>();
                 let deadline = Instant::now() + Duration::from_secs(900);
                 while Instant::now() < deadline {
                     match state.server.phase() {
                         Phase::Ready => {
-                            if let Err(e) = agents::open_in_terminal(&scripts, &id, &cwd, &launch, Some(&path)) {
+                            if let Err(e) = agents::open_in_terminal(&scripts, &id, &cwd, &launch, Some(&path), &terminal) {
                                 state.notify("error", e, None);
                             }
                             return;
@@ -1403,6 +1415,12 @@ pub async fn agent_launch(app: AppHandle, id: String, cwd: Option<String>, trust
     launch_agent(&app, &id, cwd, trust_foreign.unwrap_or(false))
 }
 
+/// The terminals the Agents page offers, and the one automatic picks.
+#[tauri::command]
+pub async fn terminals(state: State<'_, App>) -> Res<terminal::Choices> {
+    Ok(terminal::choices(&state.path_env()))
+}
+
 #[tauri::command]
 pub async fn connect_list(state: State<'_, App>) -> Res<Vec<connect::Status>> {
     let cfg = state.store.get();
@@ -1437,6 +1455,7 @@ fn connect_name(id: &str) -> &'static str {
     match id {
         "claude" => "Claude Code",
         "codex" => "Codex",
+        "omp" => "omp",
         _ => "OpenCode",
     }
 }

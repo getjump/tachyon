@@ -1,6 +1,6 @@
 use crate::settings::shell_quote;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -74,14 +74,22 @@ pub fn command_line(l: &Launch) -> String {
     }
 }
 
-pub fn omp_profile(dir: &Path, t: &Target) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+/// The `tachyon` entry of omp's `providers:` map, each line indented by
+/// `pad`. `x-tachyon-session` carries omp's session id, so the server keys
+/// its prefix cache per session.
+pub fn omp_provider(t: &Target, pad: &str) -> String {
     let auth = if t.key == "local" { "auth: none".to_string() } else { format!("apiKey: {}", t.key) };
-    let models = format!(
-        "providers:\n  tachyon:\n    baseUrl: {v1}\n    api: openai-completions\n    {auth}\n    models:\n      - id: {id}\n        name: {id} (tachyon)\n        api: openai-completions\n        reasoning: true\n        input: [text]\n        supportsTools: true\n        cost:\n          input: 0\n          output: 0\n          cacheRead: 0\n          cacheWrite: 0\n        contextWindow: 32768\n        maxTokens: 8192\n",
+    let entry = format!(
+        "tachyon:\n  baseUrl: {v1}\n  api: openai-completions\n  {auth}\n  models:\n    - id: {id}\n      name: {id} (tachyon)\n      api: openai-completions\n      reasoning: true\n      input: [text]\n      supportsTools: true\n      cost:\n        input: 0\n        output: 0\n        cacheRead: 0\n        cacheWrite: 0\n      contextWindow: 32768\n      maxTokens: 8192\n      compat:\n        sessionHeader: x-tachyon-session\n",
         v1 = t.v1(),
         id = t.model_id
     );
+    entry.lines().map(|l| format!("{pad}{l}\n")).collect()
+}
+
+pub fn omp_profile(dir: &Path, t: &Target) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let models = format!("providers:\n{}", omp_provider(t, "  "));
     crate::config::write_private(&dir.join("models.yml"), models.as_bytes())?;
     let cfg = dir.join("config.yml");
     if !cfg.exists() {
@@ -151,7 +159,9 @@ fn mcp_bridge_json(t: &Target) -> String {
     .unwrap()
 }
 
-pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<Agent> {
+/// `omp_dir` is the separate omp profile the omp entry runs with, or `None`
+/// when Make default put tachyon in the user's own profile.
+pub fn catalog(t: &Target, omp_dir: Option<&Path>, found: impl Fn(&str) -> bool) -> Vec<Agent> {
     let mut out = Vec::new();
     let token_header = t
         .mcp_token
@@ -274,26 +284,19 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
         id: "omp",
         name: "omp",
         wire: "OpenAI Chat",
-        note: format!(
-            "Runs with its own profile in {}, separate from ~/.omp.",
-            omp_dir.display()
-        ),
+        note: match omp_dir {
+            Some(dir) => format!("Runs with its own profile in {}, separate from ~/.omp.", dir.display()),
+            None => "Runs with your own omp profile, where Make default added the tachyon provider.".into(),
+        },
         binary: Some("omp"),
         installed: found("omp"),
         launch: Some(Launch {
             program: "omp".into(),
             args: vec!["--model".into(), format!("tachyon/{id}")],
-            env: vec![("PI_CODING_AGENT_DIR".into(), omp_dir.display().to_string())],
+            env: omp_dir.map(|d| vec![("PI_CODING_AGENT_DIR".into(), d.display().to_string())]).unwrap_or_default(),
             unset: vec![],
         }),
-        snippets: vec![snip(
-            "Provider (models.yml)",
-            "yaml",
-            format!(
-                "providers:\n  tachyon:\n    baseUrl: {}\n    api: openai-completions\n    auth: none\n    models:\n      - id: {id}\n        reasoning: true\n        supportsTools: true\n        contextWindow: 32768",
-                t.v1()
-            ),
-        )],
+        snippets: vec![snip("Provider (models.yml)", "yaml", format!("providers:\n{}", omp_provider(t, "  ")))],
     });
 
     out.push(Agent {
@@ -371,17 +374,20 @@ pub fn catalog(t: &Target, omp_dir: &Path, found: impl Fn(&str) -> bool) -> Vec<
     out
 }
 
-/// Writes a launcher script and opens it in a terminal window.
+/// Writes a launcher script and opens it in a terminal window: `terminal`
+/// is the Preferences choice (see [`crate::terminal`]). Returns the name of
+/// the terminal that opened it.
 pub fn open_in_terminal(
     scripts_dir: &Path,
     name: &str,
     cwd: &Path,
     launch: &Launch,
     path_env: Option<&str>,
-) -> Result<PathBuf, String> {
+    terminal: &str,
+) -> Result<String, String> {
     std::fs::create_dir_all(scripts_dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
-    {
+    let script = {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(scripts_dir, std::fs::Permissions::from_mode(0o700));
         let script = scripts_dir.join(format!("{name}.command"));
@@ -402,11 +408,10 @@ pub fn open_in_terminal(
         crate::config::write_private(&script, body.as_bytes()).map_err(|e| e.to_string())?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
-        open_unix_terminal(&script)?;
-        Ok(script)
-    }
+        script
+    };
     #[cfg(windows)]
-    {
+    let script = {
         let script = scripts_dir.join(format!("{name}.cmd"));
         let mut body = String::from("@echo off\r\n");
         for u in &launch.unset {
@@ -426,52 +431,10 @@ pub fn open_in_terminal(
         }));
         body.push_str(&format!("{}\r\n", cmd.join(" ")));
         std::fs::write(&script, body).map_err(|e| e.to_string())?;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", "cmd", "/K"])
-            .arg(&script)
-            .spawn()
-            .map_err(|e| format!("cannot open a terminal: {e}"))?;
-        Ok(script)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn open_unix_terminal(script: &Path) -> Result<(), String> {
-    std::process::Command::new("open")
-        .arg(script)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot open a terminal: {e}"))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn open_unix_terminal(script: &Path) -> Result<(), String> {
-    let s = script.display().to_string();
-    let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
-    if let Ok(t) = std::env::var("TERMINAL") {
-        candidates.push((t, vec!["-e".into(), s.clone()]));
-    }
-    for (bin, pre) in [
-        ("x-terminal-emulator", vec!["-e"]),
-        ("gnome-terminal", vec!["--"]),
-        ("konsole", vec!["-e"]),
-        ("xfce4-terminal", vec!["-x"]),
-        ("kitty", vec![]),
-        ("alacritty", vec!["-e"]),
-        ("wezterm", vec!["start", "--"]),
-        ("foot", vec![]),
-        ("xterm", vec!["-e"]),
-    ] {
-        let mut args: Vec<String> = pre.into_iter().map(String::from).collect();
-        args.push(s.clone());
-        candidates.push((bin.into(), args));
-    }
-    for (bin, args) in candidates {
-        if std::process::Command::new(&bin).args(&args).spawn().is_ok() {
-            return Ok(());
-        }
-    }
-    Err("no terminal emulator found; set $TERMINAL or copy the command".into())
+        script
+    };
+    let path = path_env.map(str::to_string).unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+    crate::terminal::open(&script, cwd, terminal, &path)
 }
 
 #[cfg(test)]
@@ -491,7 +454,7 @@ mod tests {
 
     #[test]
     fn catalog_points_every_agent_at_the_server() {
-        let agents = catalog(&target(true), Path::new("/data/omp"), |b| b == "claude");
+        let agents = catalog(&target(true), Some(Path::new("/data/omp")), |b| b == "claude");
         let claude = agents.iter().find(|a| a.id == "claude").unwrap();
         assert!(claude.installed);
         let l = claude.launch.as_ref().unwrap();

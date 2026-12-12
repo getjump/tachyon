@@ -686,6 +686,7 @@ const modelsPage = {
       else if (m.status === "missing") primary = `<button class="btn primary" data-act="download">Download</button>`;
       else if (m.status === "partial") primary = `<button class="btn primary" data-act="download">Resume</button>`;
       else if (m.kind !== "other" && (!m.in_use || m.kind === "dflash")) primary = `<button class="btn ${m.in_use ? "" : "primary"}" data-act="use">${useLabel}</button>`;
+      else if (m.in_use) primary = `<button class="btn" disabled title="The active profile serves this model">Active</button>`;
       const size = d && d.total ? d.total : m.size_gb * 1e9;
       const progress = d && d.total > 0 && (active || d.phase === "failed" || d.phase === "cancelled") ? `
         <div class="progress">
@@ -1127,12 +1128,32 @@ const agentsPage = {
           <div style="flex:1;min-width:240px"><h3>Working folder</h3><div class="small muted">Agents open in a new terminal window in this folder, pointed at the local server. Your own agent configs are not changed.</div></div>
           <input type="text" id="agent-cwd" style="width:340px" placeholder="home folder" spellcheck="false">
         </div>
+        <div class="card row wrap">
+          <div style="flex:1;min-width:240px"><h3>Terminal</h3><div class="small muted">Where Open in terminal starts an agent. A command of your own gets the launcher script as <code>{script}</code> (else as its last word) and the folder as <code>{cwd}</code>.</div></div>
+          <div class="row wrap"><select id="agent-term"></select>
+          <input type="text" id="agent-term-cmd" style="width:340px" placeholder="wezterm start --cwd {cwd} -- {script}" spellcheck="false" hidden></div>
+        </div>
         <div id="agent-list" class="stack"></div>`;
       this.list = $("#agent-list", this.el);
       S.prefs = await invoke("prefs_get");
       $("#agent-cwd").value = S.prefs.agent_cwd || "";
+      this.terminals();
     }
     this.refresh();
+  },
+  async terminals() {
+    try { S.terms = await invoke("terminals"); } catch { S.terms = { terminals: [], auto: null }; }
+    const cur = S.prefs.terminal || "";
+    const known = S.terms.terminals;
+    const custom = cur !== "" && !known.some((t) => t.id === cur);
+    const auto = known.find((t) => t.id === S.terms.auto)?.name;
+    const shown = known.filter((t) => t.found || t.id === cur);
+    $("#agent-term").innerHTML = [`<option value="">Automatic${auto ? ` (${esc(auto)})` : ""}</option>`]
+      .concat(shown.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}${t.found ? "" : " (not found)"}</option>`))
+      .concat([`<option value="custom">Custom command</option>`]).join("");
+    $("#agent-term").value = custom ? "custom" : cur;
+    $("#agent-term-cmd").hidden = !custom;
+    $("#agent-term-cmd").value = custom ? cur : "";
   },
   tick() {
     if (Date.now() - this.timer > 5000) this.refresh();
@@ -1146,9 +1167,9 @@ const agentsPage = {
     const conOf = (a) => S.connect.find((c) => c.id === a.id);
     morph(this.list, ternCard(S.tern) + S.agents.map((a) => {
       const con = conOf(a);
-      const conChip = con?.connected ? (con.stale ? `<span class="chip warn">Default, out of date</span>` : `<span class="chip accent">Default</span>`) : "";
+      const conChip = con?.connected && con.stale ? `<span class="chip warn">Default, out of date</span>` : "";
       const conBtns = !con || !a.installed ? "" : con.connected
-        ? `${con.stale ? `<button class="btn primary" data-act="connect">Update</button>` : ""}<button class="btn ghost" data-act="disconnect">Disconnect</button>`
+        ? `${con.stale ? `<button class="btn primary" data-act="connect">Update</button>` : `<button class="btn" disabled title="${esc(a.name)} uses tachyon by default">Active</button>`}<button class="btn ghost" data-act="disconnect">Disconnect</button>`
         : `<button class="btn ghost" data-act="connect" ${con.blocked ? "disabled" : ""} title="Write the tachyon settings into ${esc(con.file)}">Make default</button>`;
       return `
       <div class="card agent" data-key="${a.id}" data-id="${a.id}">
@@ -1184,9 +1205,12 @@ agentsPage.el.addEventListener("click", async (e) => {
   if (b.dataset.act === "connect" || b.dataset.act === "disconnect") {
     const on = b.dataset.act === "connect";
     const con = S.connect.find((c) => c.id === id);
+    const body = id === "omp"
+      ? `Adds a tachyon provider to <span class="mono">${esc(con.file)}</span> and makes it the default model in <span class="mono">config.yml</span> next to it, so <code>omp</code> started anywhere, with your own profile, talks to tachyon. A provider of your own named tachyon is commented out until Disconnect, which also puts the default model back. Copies of both files as they are now stay next to them (<span class="mono">.before-tachyon</span>).`
+      : `Writes the server address and model into <span class="mono">${esc(con.file)}</span>, so <code>${esc(a.binary)}</code> started anywhere talks to tachyon. A copy of the file as it is now stays next to it (<span class="mono">.before-tachyon</span>), and Disconnect puts back the values it replaced.`;
     if (on && !con.connected && !(await ask({
       title: `Make tachyon the default for ${a.name}?`,
-      body: `Writes the server address and model into <span class="mono">${esc(con.file)}</span>, so <code>${esc(a.binary)}</code> started anywhere talks to tachyon. A copy of the file as it is now stays next to it (<span class="mono">.before-tachyon</span>), and Disconnect puts back the values it replaced.`,
+      body,
       ok: "Make default",
     }))) return;
     await run(() => invoke("agent_connect", { id, on }), (m) => m);
@@ -1200,8 +1224,19 @@ agentsPage.el.addEventListener("click", async (e) => {
   }
 });
 $("#page-agents").addEventListener("change", async (e) => {
-  if (e.target.id !== "agent-cwd") return;
-  await run(() => invoke("prefs_set", { prefs: { agent_cwd: e.target.value } }));
+  const id = e.target.id;
+  if (id === "agent-cwd") return run(() => invoke("prefs_set", { prefs: { agent_cwd: e.target.value } }));
+  if (id !== "agent-term" && id !== "agent-term-cmd") return;
+  const cmd = $("#agent-term-cmd");
+  if (id === "agent-term" && e.target.value === "custom") {
+    cmd.hidden = false;
+    return cmd.focus();
+  }
+  const v = id === "agent-term" ? e.target.value : cmd.value.trim();
+  if (id === "agent-term") cmd.hidden = true;
+  if ((await run(() => invoke("prefs_set", { prefs: { terminal: v } }))) === undefined) return;
+  S.prefs.terminal = v;
+  agentsPage.terminals();
 });
 
 /* ---------- chat page ---------- */

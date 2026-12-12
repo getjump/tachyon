@@ -53,6 +53,8 @@ mod storage;
 #[cfg(desktop)]
 mod sys;
 #[cfg(desktop)]
+mod terminal;
+#[cfg(desktop)]
 mod tern;
 #[cfg(desktop)]
 mod tray;
@@ -196,6 +198,7 @@ pub fn run() {
             app::tern_state,
             app::tern_apply,
             app::connect_list,
+            app::terminals,
             app::agent_connect,
             app::storage_get,
             app::prefix_clear,

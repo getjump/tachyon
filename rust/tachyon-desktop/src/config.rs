@@ -15,6 +15,9 @@ pub struct Config {
     pub hf_endpoint: String,
     pub remote_url: String,
     pub agent_cwd: String,
+    /// Terminal for agents: empty for automatic, a known id, or a command
+    /// with `{script}` (see `terminal.rs`).
+    pub terminal: String,
     pub stop_on_quit: bool,
     pub active_profile: String,
     pub profiles: BTreeMap<String, Profile>,
@@ -86,6 +89,7 @@ impl Default for Config {
             hf_endpoint: String::new(),
             remote_url: String::new(),
             agent_cwd: String::new(),
+            terminal: String::new(),
             stop_on_quit: true,
             active_profile: DEFAULT_PROFILE.into(),
             profiles,
