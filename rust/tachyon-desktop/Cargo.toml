@@ -1,6 +1,7 @@
 [package]
 name = "tachyon-desktop"
 version = "0.0.1"
+publish = false
 edition = "2024"
 # Floor set by the locked dependencies (the webview crates).
 rust-version = "1.92"
