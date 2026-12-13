@@ -196,12 +196,14 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           targets: ${{ matrix.target }}
+      # libasound2-dev: cpal's ALSA bindings (Tachy's microphone and voice).
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf \
+            libasound2-dev
       - name: Tauri CLI
         run: cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
       - name: release channel and key
@@ -210,15 +212,20 @@ jobs:
           echo "TACHYON_RELEASES_REPO=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
           echo "TACHYON_UPDATE_PUBKEY=$(tr -d '[:space:]' < tools/release/release-key.pub)" >> "$GITHUB_ENV"
       # The crate's build script downloads sherpa-onnx's static library
-      # without a check; this fetches the pinned archive instead.
+      # without a check; this fetches the pinned archive instead. The
+      # assignment fails the step when the script fails; inside echo it would not.
       - name: sherpa-onnx archive, checked against its pinned SHA-256
-        run: echo "SHERPA_ONNX_ARCHIVE_DIR=$(tools/release/sherpa-archive.sh "$TARGET" "$RUNNER_TEMP/sherpa")" >> "$GITHUB_ENV"
+        run: |
+          dir=$(tools/release/sherpa-archive.sh "$TARGET" "$RUNNER_TEMP/sherpa")
+          echo "SHERPA_ONNX_ARCHIVE_DIR=$dir" >> "$GITHUB_ENV"
       # A stable certificate keeps the app's identity across updates, so macOS
       # keeps its microphone, Accessibility and Keychain grants. Without one
       # (a fork, a prerelease dry run) the config's ad-hoc signature applies.
       - name: macOS signing certificate
         id: signing
         if: runner.os == 'macOS'
+        # A trust prompt nobody can answer would hold the runner for hours.
+        timeout-minutes: 5
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -256,8 +263,11 @@ jobs:
             got=$(openssl x509 -in "$RUNNER_TEMP/signing.pem" -noout -fingerprint -sha256 | sed 's/^.*=//')
             want=$(sed -n 's/^SHA256: *//p' tools/release/macos-cert.sha256)
             [ "$got" = "$want" ] || { echo "::error::the certificate is neither trusted nor the project's own (SHA-256 $got)"; exit 1; }
-            sudo security authorizationdb write com.apple.trust-settings.admin allow
-            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k "$keychain" "$RUNNER_TEMP/signing.pem"
+            # macOS 15 refuses the authorizationdb change that used to allow
+            # this (-60005); a first add of a certificate to the System
+            # keychain in the admin domain needs no prompt on a hosted runner.
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign \
+              -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem"
             grep -q '^ *[0-9]*) ' < <(security find-identity -v -p codesigning "$keychain") \
               || { echo "::error::the self-signed certificate is still not trusted for code signing"; exit 1; }
             kind=self-signed

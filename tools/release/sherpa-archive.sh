@@ -34,10 +34,12 @@ mkdir -p "$dir"
 curl --fail --silent --show-error --location --retry 3 --output "$dir/$name" \
   "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$version/$name"
 
+# Hashed from stdin: given a path with a backslash (Windows), sha256sum
+# escapes its output line and the hash gains a leading backslash.
 if command -v sha256sum > /dev/null; then
-  got=$(sha256sum "$dir/$name" | cut -d' ' -f1)
+  got=$(sha256sum < "$dir/$name" | cut -d' ' -f1)
 else
-  got=$(shasum -a 256 "$dir/$name" | cut -d' ' -f1)
+  got=$(shasum -a 256 < "$dir/$name" | cut -d' ' -f1)
 fi
 if [ "$got" != "$want" ]; then
   rm -f "$dir/$name"

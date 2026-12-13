@@ -226,9 +226,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust/tachyon-desktop
+      # rust-cache keeps target/sherpa-onnx-prebuilt as empty folders, and the
+      # crate's build script takes an existing lib/ folder as the unpacked
+      # library: a rerun then links nothing. Without the folder a rerun unpacks
+      # the pinned archive.
       - name: sherpa-onnx archive, checked against its pinned SHA-256
         working-directory: .
-        run: echo "SHERPA_ONNX_ARCHIVE_DIR=$(tools/release/sherpa-archive.sh aarch64-apple-darwin "$RUNNER_TEMP/sherpa")" >> "$GITHUB_ENV"
+        run: |
+          rm -rf rust/tachyon-desktop/target/sherpa-onnx-prebuilt
+          dir=$(tools/release/sherpa-archive.sh aarch64-apple-darwin "$RUNNER_TEMP/sherpa")
+          echo "SHERPA_ONNX_ARCHIVE_DIR=$dir" >> "$GITHUB_ENV"
       - name: build
         run: cargo build --locked
       - name: test
@@ -266,9 +273,14 @@ jobs:
         run: |
           [[ "$(cargo tauri --version 2> /dev/null)" == *" $TAURI_CLI_VERSION" ]] \
             || cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+      # Without the cached folder a build script rerun unpacks the pinned
+      # archive (see the desktop job).
       - name: sherpa-onnx archive, checked against its pinned SHA-256
         working-directory: .
-        run: echo "SHERPA_ONNX_ARCHIVE_DIR=$(tools/release/sherpa-archive.sh aarch64-apple-darwin "$RUNNER_TEMP/sherpa")" >> "$GITHUB_ENV"
+        run: |
+          rm -rf rust/tachyon-desktop/target/sherpa-onnx-prebuilt
+          dir=$(tools/release/sherpa-archive.sh aarch64-apple-darwin "$RUNNER_TEMP/sherpa")
+          echo "SHERPA_ONNX_ARCHIVE_DIR=$dir" >> "$GITHUB_ENV"
       - name: bundle
         run: cargo tauri build --debug --bundles app --ci
       - name: signature, microphone entitlement and usage text, minimum macOS
