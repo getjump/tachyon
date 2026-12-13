@@ -1,17 +1,62 @@
 //! Screen control of the Mac for a coding agent, the counterpart of the
-//! phone's accessibility service: the frontmost app's window is read through
+//! phone's accessibility service: the windows on the screen are read through
 //! the Accessibility API as numbered elements, and actions refer to them by
-//! number. Hand-written FFI to ApplicationServices and CoreFoundation, so no
-//! crate is needed.
+//! number. What has no text there (a picture, a video, a game) is seen in a
+//! screenshot by the cloud model chosen to look ([`look`]). Hand-written FFI
+//! to ApplicationServices, CoreGraphics and CoreFoundation, so no crate is
+//! needed.
 
 // `trusted` is for the app that wires the permission prompt.
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
-pub use mac::{click, key, open_app, read, scroll, trusted, type_text};
+pub use mac::{Shot, click, key, open_app, read, scroll, shot, trusted, type_text};
 
 #[cfg(not(target_os = "macos"))]
 #[allow(unused_imports)]
-pub use other::{click, key, open_app, read, scroll, trusted, type_text};
+pub use other::{Shot, click, key, open_app, read, scroll, shot, trusted, type_text};
+
+const NO_EYES: &str = "No model looks at the screen yet: the user picks one that takes pictures under Tachy's Eyes, or in Preferences, Cloud models, Seeing the screen.";
+
+/// The screen, or its front window (`part` "window"), as the chosen cloud
+/// model sees it, asked `question`, or described when there is none. The
+/// screenshot goes to that model's provider.
+pub async fn look(
+    cloud: &crate::cloud::Cloud,
+    question: &str,
+    part: &str,
+) -> Result<String, String> {
+    let model = cloud.screen_model();
+    if model.is_empty() {
+        return Err(NO_EYES.into());
+    }
+    let part = part.to_string();
+    let shot = tokio::task::spawn_blocking(move || shot(&part))
+        .await
+        .map_err(|e| e.to_string())??;
+    let ask = match question.trim() {
+        "" => {
+            "Describe what is on it: the apps and windows, the text you can read, and what the pictures, videos, games or drawings show. Be specific and complete, but brief."
+        }
+        q => q,
+    };
+    let prompt = format!(
+        "This is a screenshot of {}, {}x{} pixels. A small round creature, with a chat panel above it, may float over it: that is Tachy, the assistant asking; leave it out. When you mention where something is, give its position as percents of the picture from the left and from the top, like (40%, 12%).\n\n{ask}",
+        shot.what, shot.width, shot.height
+    );
+    let seen = cloud.see(&model, &prompt, &shot.jpeg).await?;
+    let name = cloud.name(&model).unwrap_or(model);
+    Ok(format!(
+        "{} as {name} sees it:\n{seen}",
+        capital(&shot.what)
+    ))
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
 
 #[cfg(not(target_os = "macos"))]
 mod other {
@@ -38,6 +83,17 @@ mod other {
     pub fn open_app(_name: &str) -> Result<String, String> {
         Err(NOT_MAC.into())
     }
+
+    pub struct Shot {
+        pub jpeg: Vec<u8>,
+        pub width: u32,
+        pub height: u32,
+        pub what: String,
+    }
+
+    pub fn shot(_part: &str) -> Result<Shot, String> {
+        Err(NOT_MAC.into())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -47,6 +103,10 @@ mod mac {
     use std::time::{Duration, Instant};
 
     const NO_ACCESS: &str = "Tachyon needs Accessibility access: System Settings, Privacy & Security, Accessibility, then turn on Tachyon.";
+    const NO_RECORDING: &str = "Tachyon needs Screen Recording to see the screen as a picture: System Settings, Privacy & Security, Screen & System Audio Recording, then turn on Tachyon and open it again.";
+    /// The longest side of a picture the model gets: more costs more and
+    /// shows it little more.
+    const SHOT_SIDE: u32 = 1600;
     /// Time for an app to react before the screen is read again.
     const SETTLE: Duration = Duration::from_millis(400);
     const LAUNCH_SETTLE: Duration = Duration::from_millis(1500);
@@ -145,6 +205,17 @@ mod mac {
         static kCGWindowBounds: CFTypeRef;
         static kCGWindowAlpha: CFTypeRef;
         fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+        fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
     }
 
     unsafe extern "C" {
@@ -1035,6 +1106,172 @@ mod mac {
         }
         st.els = w.els;
         Ok(text.trim_end().to_string())
+    }
+
+    pub struct Shot {
+        pub jpeg: Vec<u8>,
+        pub width: u32,
+        pub height: u32,
+        /// "the screen" or "the window of Safari", for the model and the agent.
+        pub what: String,
+    }
+
+    /// The displays, by where they are.
+    fn displays() -> Vec<Rect> {
+        let mut ids = [0u32; 16];
+        let mut n = 0u32;
+        // SAFETY: `ids` holds `ids.len()` displays; `n` gets how many were written.
+        if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
+            return Vec::new();
+        }
+        ids[..n.min(16) as usize]
+            .iter()
+            .map(|&d| {
+                // SAFETY: an id the system just listed.
+                let r = unsafe { CGDisplayBounds(d) };
+                Rect {
+                    x: r.origin.x,
+                    y: r.origin.y,
+                    w: r.size.width,
+                    h: r.size.height,
+                }
+            })
+            .collect()
+    }
+
+    /// A JPEG of the display the front window is on (the main one without a
+    /// window), or with `part` "window" of that window alone; Tachyon's own
+    /// windows show in it where they float over the others.
+    pub fn shot(part: &str) -> Result<Shot, String> {
+        // SAFETY: no arguments; it only asks the system.
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            // The system's dialog shows the first time; later only the settings help.
+            // SAFETY: as above.
+            unsafe { CGRequestScreenCaptureAccess() };
+            return Err(NO_RECORDING.into());
+        }
+        let front = screen_windows().into_iter().next();
+        let screens = displays();
+        let (area, what) = match (part, front) {
+            ("window", Some((pid, r))) => {
+                // SAFETY: returns a +1 element, or null for a gone app.
+                let app = Cf::owned(unsafe { AXUIElementCreateApplication(pid) });
+                let name = app
+                    .and_then(|a| attr_string(a.0, "AXTitle"))
+                    .unwrap_or_else(|| "an app".into());
+                (r, format!("the window of {name}"))
+            }
+            (_, front) => {
+                let on = front.and_then(|(_, w)| {
+                    let c = w.center();
+                    screens
+                        .iter()
+                        .copied()
+                        .find(|s| c.x >= s.x && c.x < s.x + s.w && c.y >= s.y && c.y < s.y + s.h)
+                });
+                let area = on
+                    .or_else(|| screens.first().copied())
+                    .ok_or("No display was found.")?;
+                (area, "the screen".to_string())
+            }
+        };
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "tachyon-look-{}-{}.jpg",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // The screenshot is the user's screen: it goes as soon as it is read.
+        struct Gone<'a>(&'a std::path::Path);
+        impl Drop for Gone<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _gone = Gone(&path);
+        let region = format!(
+            "{},{},{},{}",
+            area.x.round(),
+            area.y.round(),
+            area.w.round(),
+            area.h.round()
+        );
+        let run = |cmd: &str, args: &[&std::ffi::OsStr]| -> Result<String, String> {
+            let out = std::process::Command::new(cmd)
+                .args(args)
+                .output()
+                .map_err(|e| format!("Could not run {cmd}: {e}"))?;
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            } else {
+                Err(format!(
+                    "{cmd} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        };
+        let p = path.as_os_str();
+        run(
+            "/usr/sbin/screencapture",
+            &[
+                "-x".as_ref(),
+                "-t".as_ref(),
+                "jpg".as_ref(),
+                "-R".as_ref(),
+                region.as_ref(),
+                p,
+            ],
+        )?;
+        let size = |text: &str, key: &str| {
+            text.lines()
+                .find_map(|l| l.trim().strip_prefix(key)?.trim().parse::<u32>().ok())
+        };
+        let dims = run(
+            "/usr/bin/sips",
+            &[
+                "-g".as_ref(),
+                "pixelWidth".as_ref(),
+                "-g".as_ref(),
+                "pixelHeight".as_ref(),
+                p,
+            ],
+        )?;
+        let (mut width, mut height) = (
+            size(&dims, "pixelWidth:").unwrap_or(0),
+            size(&dims, "pixelHeight:").unwrap_or(0),
+        );
+        if width.max(height) > SHOT_SIDE {
+            let side = SHOT_SIDE.to_string();
+            run(
+                "/usr/bin/sips",
+                &[
+                    "-Z".as_ref(),
+                    side.as_ref(),
+                    "-s".as_ref(),
+                    "formatOptions".as_ref(),
+                    "75".as_ref(),
+                    p,
+                    "--out".as_ref(),
+                    p,
+                ],
+            )?;
+            let scale = SHOT_SIDE as f64 / width.max(height) as f64;
+            (width, height) = (
+                (width as f64 * scale).round() as u32,
+                (height as f64 * scale).round() as u32,
+            );
+        }
+        let jpeg =
+            std::fs::read(&path).map_err(|e| format!("Could not read the screenshot: {e}"))?;
+        if jpeg.is_empty() {
+            return Err("The screenshot came out empty.".into());
+        }
+        Ok(Shot {
+            jpeg,
+            width,
+            height,
+            what,
+        })
     }
 
     fn element(st: &State, n: usize) -> Result<Cf, String> {

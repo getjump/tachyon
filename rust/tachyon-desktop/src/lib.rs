@@ -169,7 +169,7 @@ pub fn run() {
     // The MCP server a coding agent spawns for screen control; it speaks on
     // stdio and never opens a window.
     if argv.first().is_some_and(|c| c == "mac-mcp") {
-        mac_mcp::serve();
+        mac_mcp::serve(&argv[1..]);
         std::process::exit(0);
     }
     if argv
@@ -313,6 +313,7 @@ pub fn run() {
             tachy::tachy_open_app,
             builtin_agent::builtin_choices,
             builtin_agent::builtin_choose,
+            cloud::cloud_screen_set,
         ])
         .setup(move |app| {
             let config_dir = app.path().app_config_dir()?;

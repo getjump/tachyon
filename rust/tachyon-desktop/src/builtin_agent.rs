@@ -33,7 +33,12 @@ const SERVER: &str = "server";
 pub fn agents(app: &AppHandle, config: &Path, data: &Path) -> Agents {
     let model = Arc::new(DeskModel::new(app.clone(), config.join("agent-model.json")));
     app.manage(Next(model.clone()));
-    Agents::new_on(Place::Computer, model, screen(), data.join("agent"))
+    Agents::new_on(
+        Place::Computer,
+        model,
+        screen(app.clone()),
+        data.join("agent"),
+    )
 }
 
 /// What the next session starts with, kept beside the model choice.
@@ -180,13 +185,23 @@ fn now() -> String {
 }
 
 /// The screen tools, as `mac-mcp` serves them to other agents.
-fn screen() -> Device {
-    Arc::new(|cmd: &str, a: Value| -> Res<Value> {
+fn screen(app: AppHandle) -> Device {
+    Arc::new(move |cmd: &str, a: Value| -> Res<Value> {
         use crate::mac_screen as m;
         let element = a["element"].as_u64().map(|n| n as usize);
         let text = |k: &str| a[k].as_str().unwrap_or_default().to_string();
         let done = match (cmd, a["action"].as_str().unwrap_or_default()) {
             ("screen", _) => return Ok(json!({ "screen": m::read()? })),
+            // A blocking thread of the runtime (the agent's `spawn_blocking`): it may wait here.
+            ("screenLook", _) => {
+                let cloud = app.state::<crate::cloud::Cloud>().inner().clone();
+                let seen = tauri::async_runtime::block_on(m::look(
+                    &cloud,
+                    &text("question"),
+                    &text("part"),
+                ))?;
+                return Ok(json!({ "screen": seen }));
+            }
             ("screenAct", "click" | "tap") => {
                 m::click(element.ok_or("Which element? Give its number.")?)
             }

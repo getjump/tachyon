@@ -24,7 +24,7 @@
       const q = P.filter.trim().toLowerCase();
       const all = P.list.models.filter((m) => !q || m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q));
       const rows = all.slice(0, SHOWN).map((m) => `<label class="row small cloud-model">
-          <input type="checkbox" data-cloud="toggle" data-id="${esc(m.id)}" data-name="${esc(m.name)}" data-context="${m.context || ""}" data-levels="${esc(JSON.stringify(m.levels ?? null))}" ${have.has(m.id) ? "checked" : ""}>
+          <input type="checkbox" data-cloud="toggle" data-id="${esc(m.id)}" data-name="${esc(m.name)}" data-context="${m.context || ""}" data-levels="${esc(JSON.stringify(m.levels ?? null))}" data-vision="${m.vision ?? ""}" ${have.has(m.id) ? "checked" : ""}>
           <span>${esc(m.name)}${m.name !== m.id ? ` <span class="faint mono">${esc(m.id)}</span>` : ""}</span>
           ${m.context ? `<span class="spacer"></span><span class="faint">${Math.round(m.context / 1000)}K</span>` : ""}</label>`).join("");
       const more = all.length > SHOWN ? `<div class="small faint">${all.length - SHOWN} more: narrow the search.</div>` : "";
@@ -41,6 +41,15 @@
       return `<div class="stack"><b class="small">Voice conversation</b>
         <div class="small muted">Talk in a chat speaks with this model: your voice goes to OpenAI and it answers aloud. The full model costs about three times the mini one per minute.</div>
         <div class="row">${sel("talk-model", t.models.map((m) => [m.id, m.name]), t.model)}${sel("talk-voice", t.voices.map((v) => [v, v[0].toUpperCase() + v.slice(1)]), t.voice)}</div></div>`;
+    }
+
+    // The model that sees the Mac's screen as a picture (`screen_look`).
+    function screenHtml() {
+      const s = P.view.screen;
+      const items = [["", "None"], ...s.models.map((m) => [m.id, m.name])];
+      return `<div class="stack cloud-provider"><b>Seeing the screen</b>
+        <div class="small muted">When the text of the screen is not enough (a picture, a video, a game), Tachy's agent looks at a screenshot with this model. Each look sends the screenshot to the model's provider. Pick a model that takes pictures above first; the ones OpenRouter lists as text only are left out.</div>
+        <select data-cloud="screen">${items.map(([v, l]) => `<option value="${esc(v)}" ${v === s.model ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>`;
     }
 
     function providerHtml(p) {
@@ -72,6 +81,7 @@
       if (!v) { el.innerHTML = ""; return; }
       el.innerHTML = `<div class="small muted">Chat with a provider's models using your own key. The key stays in ${esc(v.place)}; the messages of a chat that uses a cloud model go to that provider.</div>
         ${v.providers.map(providerHtml).join("")}
+        ${v.screen ? screenHtml() : ""}
         ${P.adding ? `<div class="stack cloud-provider">
             <b>A server of your own</b>
             <div class="small muted">Any server with OpenAI's chat API: LM Studio, a llama.cpp server, a company gateway. The address is the part before /chat/completions.</div>
@@ -156,13 +166,18 @@
         if (await act(() => opts.invoke("cloud_talk_set", { model, voice }))) { await refresh(); opts.changed?.(); }
         return;
       }
+      if (t.dataset.cloud === "screen") {
+        if (await act(() => opts.invoke("cloud_screen_set", { model: t.value }))) { await refresh(); opts.changed?.(); }
+        return;
+      }
       if (t.dataset.cloud !== "toggle") return;
       const p = provider(t.closest(".cloud-provider").dataset.p);
       const rest = p.models.filter((m) => m.id !== t.dataset.id);
       const context = Number(t.dataset.context) || undefined;
       let levels;
       try { levels = JSON.parse(t.dataset.levels || "null") ?? undefined; } catch {}
-      pick(p.id, t.checked ? [...rest, { id: t.dataset.id, name: t.dataset.name, context, levels }] : rest);
+      const vision = t.dataset.vision === "" ? undefined : t.dataset.vision === "true";
+      pick(p.id, t.checked ? [...rest, { id: t.dataset.id, name: t.dataset.name, context, levels, vision }] : rest);
     });
 
     el.addEventListener("input", (e) => {

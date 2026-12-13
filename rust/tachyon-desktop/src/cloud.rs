@@ -136,6 +136,9 @@ pub struct Pick {
     /// provider lists them; empty when it has none to choose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub levels: Option<Vec<String>>,
+    /// Whether the model takes pictures, as its provider lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }
 
 /// A provider set up by the user: a preset, or a server of their own.
@@ -154,6 +157,9 @@ struct Entry {
 struct Saved {
     providers: Vec<Entry>,
     realtime: Talk,
+    /// The cloud model that looks at the computer's screen as a picture
+    /// (`screen_look`); empty for none.
+    screen: String,
 }
 
 /// Talking with OpenAI's realtime models: speech in and out over WebRTC from
@@ -198,6 +204,8 @@ pub struct Listed {
     pub context: Option<u64>,
     /// As [`Pick::levels`]; None when the list does not say.
     pub levels: Option<Vec<String>>,
+    /// As [`Pick::vision`]; None when the list does not say.
+    pub vision: Option<bool>,
 }
 
 /// Where the keys are kept. Calls may block (the Android plugin, a Keychain
@@ -568,7 +576,16 @@ impl Cloud {
             "voices": TALK_VOICES,
             "ready": self.0.keys.has("openai"),
         });
-        json!({ "providers": out, "place": self.0.keys.place(), "talk": talk })
+        let mut v = json!({ "providers": out, "place": self.0.keys.place(), "talk": talk });
+        // Only the Mac's screen can be looked at so far (`mac_screen::look`).
+        if cfg!(target_os = "macos") {
+            v["screen"] = json!({
+                "model": saved.screen,
+                "models": self.screen_models().into_iter()
+                    .map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+            });
+        }
+        v
     }
 
     fn known(&self, provider: &str) -> Res<()> {
@@ -651,6 +668,7 @@ impl Cloud {
                         .filter(|l| LEVELS.iter().any(|(x, _)| x == l))
                         .collect()
                 }),
+                vision: m.vision,
             })
             .collect();
         match saved.providers.iter_mut().find(|e| e.id == provider) {
@@ -820,12 +838,13 @@ impl Cloud {
         let mut changed = false;
         for m in &mut e.models {
             if let Some(l) = listed.iter().find(|l| l.id == m.id) {
-                let (context, levels) = (
+                let (context, levels, vision) = (
                     l.context.or(m.context),
                     l.levels.clone().or(m.levels.take()),
+                    l.vision.or(m.vision),
                 );
-                changed |= context != m.context || levels != m.levels;
-                (m.context, m.levels) = (context, levels);
+                changed |= context != m.context || levels != m.levels || vision != m.vision;
+                (m.context, m.levels, m.vision) = (context, levels, vision);
             }
         }
         if changed && let Err(e) = self.save(saved) {
@@ -1029,11 +1048,16 @@ fn listed(v: &Value) -> Vec<Listed> {
                 .or(m["context_window"].as_u64())
                 .or(m["max_input_tokens"].as_u64());
             let levels = levels_of(m, says);
+            // OpenRouter's shape; the others do not say.
+            let vision = m["architecture"]["input_modalities"]
+                .as_array()
+                .map(|a| a.iter().any(|x| x == "image"));
             Some(Listed {
                 id,
                 name,
                 context,
                 levels,
+                vision,
             })
         })
         .collect();
@@ -1042,6 +1066,78 @@ fn listed(v: &Value) -> Vec<Listed> {
 }
 
 impl Cloud {
+    /// The model that looks at the screen; empty for none.
+    pub fn screen_model(&self) -> String {
+        let id = self.0.saved.lock().unwrap().screen.clone();
+        // A model no longer picked looks no more.
+        if self.name(&id).is_some() {
+            id
+        } else {
+            String::new()
+        }
+    }
+
+    /// The picked models that may look at a picture: all but those their
+    /// provider lists as text only.
+    pub fn screen_models(&self) -> Vec<(String, String)> {
+        let saved = self.0.saved.lock().unwrap();
+        let text_only: Vec<String> = saved
+            .providers
+            .iter()
+            .flat_map(|e| {
+                e.models
+                    .iter()
+                    // DeepSeek's own API takes no pictures at all.
+                    .filter(|m| m.vision == Some(false) || e.id == "deepseek")
+                    .map(move |m| format!("{PREFIX}{}/{}", e.id, m.id))
+            })
+            .collect();
+        drop(saved);
+        self.models()
+            .into_iter()
+            .filter(|(id, _)| !text_only.contains(id))
+            .collect()
+    }
+
+    pub fn set_screen(&self, id: &str) -> Res<()> {
+        if !id.is_empty() && !self.screen_models().iter().any(|(m, _)| m == id) {
+            return Err("That model is not picked, or does not take pictures.".into());
+        }
+        let mut saved = self.0.saved.lock().unwrap().clone();
+        saved.screen = id.to_string();
+        self.save(saved)
+    }
+
+    /// What cloud model `id` says of a JPEG picture, asked `prompt`.
+    pub async fn see(&self, id: &str, prompt: &str, jpeg: &[u8]) -> Res<String> {
+        use base64::Engine as _;
+        let url = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(jpeg)
+        );
+        let ask = Ask {
+            messages: vec![json!({ "role": "user", "content": [
+                { "type": "text", "text": prompt },
+                { "type": "image_url", "image_url": { "url": url } },
+            ] })],
+            thinking: String::new(),
+            max_tokens: Some(2000),
+            temperature: None,
+        };
+        let mut out = String::new();
+        let never = AtomicBool::new(false);
+        let answer = self.answer(id, ask, &never, |text, _| out.push_str(text));
+        tokio::time::timeout(Duration::from_secs(120), answer)
+            .await
+            .map_err(|_| "The model took too long to look at the screen.".to_string())??;
+        let out = out.trim();
+        if out.is_empty() {
+            Err("The model said nothing about the picture.".into())
+        } else {
+            Ok(out.to_string())
+        }
+    }
+
     pub fn set_talk(&self, model: &str, voice: &str) -> Res<()> {
         if !TALK_MODELS.iter().any(|(id, _)| *id == model) {
             return Err(format!("There is no realtime model {model}."));
@@ -1154,6 +1250,11 @@ pub async fn cloud_talk_set(cloud: St<'_>, model: String, voice: String) -> Res<
 }
 
 /// A short-lived key for one voice conversation (`ui/realtime.js`).
+#[tauri::command]
+pub async fn cloud_screen_set(cloud: St<'_>, model: String) -> Res<()> {
+    cloud.set_screen(&model)
+}
+
 #[tauri::command]
 pub async fn cloud_talk_key(cloud: St<'_>, instructions: Option<String>) -> Res<Value> {
     cloud
@@ -1276,6 +1377,7 @@ mod tests {
                 name: "Claude Sonnet 5.5".into(),
                 context: Some(1_000_000),
                 levels: None,
+                vision: None,
             }],
         )
         .unwrap();
@@ -1322,6 +1424,7 @@ mod tests {
                 name: String::new(),
                 context: None,
                 levels: None,
+                vision: None,
             }],
         )
         .unwrap();
@@ -1338,10 +1441,36 @@ mod tests {
                 name: String::new(),
                 context: None,
                 levels: None,
+                vision: None,
             }],
         )
         .unwrap();
         let t = c.target(&format!("cloud:{id}/qwen")).unwrap();
+        // The screen looks with a picked model that may take pictures only.
+        c.pick(
+            &id,
+            vec![
+                Pick {
+                    id: "qwen".into(),
+                    vision: Some(false),
+                    ..Pick::default()
+                },
+                Pick {
+                    id: "qwen-vl".into(),
+                    vision: None,
+                    ..Pick::default()
+                },
+            ],
+        )
+        .unwrap();
+        let ids: Vec<String> = c.screen_models().into_iter().map(|(m, _)| m).collect();
+        assert!(ids.contains(&format!("cloud:{id}/qwen-vl")), "{ids:?}");
+        assert!(!ids.contains(&format!("cloud:{id}/qwen")), "{ids:?}");
+        assert!(c.set_screen(&format!("cloud:{id}/qwen")).is_err());
+        c.set_screen(&format!("cloud:{id}/qwen-vl")).unwrap();
+        assert_eq!(c.screen_model(), format!("cloud:{id}/qwen-vl"));
+        c.pick(&id, Vec::new()).unwrap();
+        assert_eq!(c.screen_model(), "", "an unpicked model looks no more");
         assert_eq!(
             (t.api.as_str(), t.key.is_none()),
             ("http://192.168.1.5:1234/v1", true)
@@ -1420,6 +1549,14 @@ mod tests {
         assert!(of("plain").is_empty());
         // A list that does not say how its models think says nothing of any.
         assert_eq!(listed(&json!({ "data": [{ "id": "x" }] }))[0].levels, None);
+        // OpenRouter says which models take pictures; the others do not.
+        let v = json!({ "data": [
+            { "id": "see", "architecture": { "input_modalities": ["text", "image"] } },
+            { "id": "read", "architecture": { "input_modalities": ["text"] } },
+            { "id": "x" }
+        ]});
+        let vision: Vec<Option<bool>> = listed(&v).into_iter().map(|m| m.vision).collect();
+        assert_eq!(vision, [Some(false), Some(true), None]);
     }
 
     #[test]

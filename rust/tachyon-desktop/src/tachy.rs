@@ -634,6 +634,8 @@ impl Tachy {
                 }),
         );
         options.extend(self.voice_choices());
+        #[cfg(target_os = "macos")]
+        options.extend(self.eyes_choice());
         json!({
             "state": state, "status": status, "open": l.open,
             "listening": p.listening, "muted": p.muted, "level": l.level,
@@ -661,6 +663,23 @@ impl Tachy {
         });
         let _ = l;
         json!({ "id": "agent", "name": "Agent", "value": current, "values": values })
+    }
+
+    /// The cloud model that sees the screen as a picture (`screen_look`).
+    #[cfg(target_os = "macos")]
+    fn eyes_choice(&self) -> Option<Value> {
+        let cloud = self.app.try_state::<crate::cloud::Cloud>()?;
+        let mut values = vec![json!({ "value": "", "name": "None" })];
+        values.extend(
+            cloud
+                .screen_models()
+                .into_iter()
+                .map(|(id, name)| json!({ "value": id, "name": name })),
+        );
+        values.push(json!({ "value": CLOUD, "name": "Cloud models..." }));
+        Some(
+            json!({ "id": "screen-model", "name": "Eyes", "value": cloud.screen_model(), "values": values }),
+        )
     }
 
     fn voice_choices(&self) -> Vec<Value> {
@@ -772,7 +791,13 @@ impl Tachy {
                         false,
                         // The screen tools exist on macOS only.
                         #[cfg(target_os = "macos")]
-                        vec![crate::mac_mcp::acp_server()],
+                        vec![crate::mac_mcp::acp_server(
+                            &self
+                                .app
+                                .path()
+                                .app_config_dir()
+                                .map_err(|e| e.to_string())?,
+                        )],
                         #[cfg(not(target_os = "macos"))]
                         Vec::new(),
                     )
@@ -1178,9 +1203,13 @@ pub async fn tachy_option(t: State<'_, Tachy>, option: String, value: String) ->
                 }
             }
         }
-        "model" if value == CLOUD => {
+        "model" | "screen-model" if value == CLOUD => {
             crate::show_main(&t.app);
             let _ = t.app.emit_to("main", "go", "prefs");
+        }
+        "screen-model" => {
+            t.app.state::<crate::cloud::Cloud>().set_screen(&value)?;
+            t.show();
         }
         _ => {
             let (key, builtin) = {

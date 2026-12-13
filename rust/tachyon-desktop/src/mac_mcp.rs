@@ -15,9 +15,14 @@ pub trait Screen {
     fn key(&self, key: &str) -> Result<String, String>;
     fn scroll(&self, direction: &str, element: Option<usize>) -> Result<String, String>;
     fn open_app(&self, name: &str) -> Result<String, String>;
+    fn look(&self, question: &str, part: &str) -> Result<String, String>;
 }
 
-struct MacScreen;
+/// `config` is the app's config folder, where the model that looks at the
+/// screen is chosen (`cloud.json`); the key comes from the Keychain.
+struct MacScreen {
+    config: Option<std::path::PathBuf>,
+}
 
 impl Screen for MacScreen {
     fn read(&self) -> Result<String, String> {
@@ -38,20 +43,36 @@ impl Screen for MacScreen {
     fn open_app(&self, name: &str) -> Result<String, String> {
         mac_screen::open_app(name)
     }
+    fn look(&self, question: &str, part: &str) -> Result<String, String> {
+        let dir = self
+            .config
+            .as_ref()
+            .ok_or("This server was started without --config, so it has no model to look with.")?;
+        // Read now: the choice may have changed since this server started.
+        let cloud = crate::cloud::Cloud::new(dir, crate::cloud::system_keys(dir));
+        tauri::async_runtime::block_on(mac_screen::look(&cloud, question, part))
+    }
 }
 
 /// The `session/new` entry that makes an ACP agent spawn this server.
 #[cfg(target_os = "macos")]
-pub fn acp_server() -> Value {
+pub fn acp_server(config: &std::path::Path) -> Value {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "tachyon-desktop".into());
-    json!({ "name": "mac", "command": exe, "args": ["mac-mcp"], "env": [] })
+    json!({ "name": "mac", "command": exe,
+            "args": ["mac-mcp", "--config", config.to_string_lossy()], "env": [] })
 }
 
 /// Serves requests from stdin until it closes. Only stderr takes logs: stdout
 /// is the protocol channel.
-pub fn serve() {
+pub fn serve(args: &[String]) {
+    let config = args
+        .iter()
+        .position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from);
+    let screen = MacScreen { config };
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut out = std::io::stdout().lock();
@@ -67,7 +88,7 @@ pub fn serve() {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(reply) = handle(&MacScreen, &line)
+        if let Some(reply) = handle(&screen, &line)
             && writeln!(out, "{reply}").and_then(|_| out.flush()).is_err()
         {
             break;
@@ -135,6 +156,18 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": { "name": s("The app's name, such as Safari or System Settings") },
                 "required": ["name"],
+            },
+        },
+        {
+            "name": "screen_look",
+            "description": "See the Mac's screen as a picture, for what screen_read cannot show: pictures, videos, games, drawings, or how something looks. The model the user chose in Tachyon to look at the screen sees a screenshot and answers the question, or describes the screen; it gives positions as percents from the left and the top. The screenshot goes to that model's provider.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": s("What to find out from the picture; leave out for a description"),
+                    "part": { "type": "string", "enum": ["screen", "window"],
+                              "description": "The whole screen (the display the front window is on), or the front window alone, larger" },
+                },
             },
         },
     ])
@@ -206,16 +239,21 @@ fn call(screen: &dyn Screen, name: &str, args: &Value) -> Option<Result<String, 
                 screen.scroll(d, element_arg(args)?)
             }
             "open_app" => screen.open_app(str_arg(args, "name")?),
+            "screen_look" => {
+                let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
+                screen.look(text("question"), text("part"))
+            }
             _ => unreachable!(),
         }
     };
-    const NAMES: [&str; 6] = [
+    const NAMES: [&str; 7] = [
         "screen_read",
         "screen_click",
         "screen_type",
         "screen_key",
         "screen_scroll",
         "open_app",
+        "screen_look",
     ];
     NAMES.contains(&name).then(run)
 }
@@ -308,6 +346,9 @@ mod tests {
         fn open_app(&self, n: &str) -> Result<String, String> {
             self.log(format!("open {n}"))
         }
+        fn look(&self, q: &str, part: &str) -> Result<String, String> {
+            self.log(format!("look {q} {part}"))
+        }
     }
 
     fn rpc(f: &Fake, v: Value) -> Option<Value> {
@@ -393,7 +434,8 @@ mod tests {
                 "screen_type",
                 "screen_key",
                 "screen_scroll",
-                "open_app"
+                "open_app",
+                "screen_look"
             ]
         );
     }
@@ -413,6 +455,11 @@ mod tests {
         call_tool(&f, "screen_scroll", json!({"direction": "down"}));
         call_tool(&f, "screen_key", json!({"key": "cmd+c"}));
         call_tool(&f, "open_app", json!({"name": "Safari"}));
+        call_tool(
+            &f,
+            "screen_look",
+            json!({"question": "what game", "part": "window"}),
+        );
         call_tool(&f, "screen_read", json!({}));
         assert_eq!(
             *f.calls.lock().unwrap(),
@@ -423,6 +470,7 @@ mod tests {
                 "scroll down None",
                 "key cmd+c",
                 "open Safari",
+                "look what game window",
                 "read"
             ]
         );
@@ -460,9 +508,10 @@ mod tests {
 
     #[test]
     fn acp_entry_names_the_subcommand() {
-        let e = acp_server();
+        let e = acp_server(std::path::Path::new("/conf"));
         assert_eq!(e["name"], "mac");
-        assert_eq!(e["args"], json!(["mac-mcp"]));
+        // The folder holds the choice of the model that looks at the screen.
+        assert_eq!(e["args"], json!(["mac-mcp", "--config", "/conf"]));
         assert_eq!(e["env"], json!([]));
         assert!(e["command"].as_str().is_some_and(|c| !c.is_empty()));
     }

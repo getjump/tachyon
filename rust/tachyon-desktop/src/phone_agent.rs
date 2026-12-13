@@ -501,6 +501,16 @@ fn computer_screen_tools() -> Vec<ToolDef> {
             &[],
         ),
         builtin(
+            "screen_look",
+            "See the screen as a picture, for what screen_read cannot show: pictures, videos, games, drawings, or how something looks. A model that sees images looks at a screenshot and answers the question, or describes the screen; it gives positions as percents from the left and the top. The screenshot goes to that model's provider.",
+            "read",
+            false,
+            json!({ "question": s("What to find out from the picture; leave out for a description"),
+                    "part": { "type": "string", "enum": ["screen", "window"],
+                              "description": "The whole screen (the display the front window is on), or the front window alone, larger" } }),
+            &[],
+        ),
+        builtin(
             "screen_click",
             "Press an element on the screen by its number from the last screen.",
             "other",
@@ -574,7 +584,7 @@ fn computer_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> Strin
     let mut s = tools_prompt(tools);
     if pet {
         s.push_str(&format!(
-            "\n\nYou are Tachy, a small helper that floats over the apps on the user's computer. You can see its screen, every window on it, and use it like the user: screen_read shows the windows' elements with numbers; click, type, press keys, scroll and open apps with the other screen functions, one step at a time. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the computer, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{at}"
+            "\n\nYou are Tachy, a small helper that floats over the apps on the user's computer. You can see its screen, every window on it, and use it like the user: screen_read shows the windows' elements with numbers; click, type, press keys, scroll and open apps with the other screen functions, one step at a time. What screen_read does not show as text, such as a picture, a video, a game or how something looks, screen_look sees in a screenshot. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the computer, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{at}"
         ));
     } else {
         s.push_str(&format!(
@@ -1108,6 +1118,10 @@ fn title_of(def: &ToolDef, args: &Value) -> String {
             short(args["expression"].as_str().unwrap_or(""), 60)
         ),
         "screen_read" => "Look at the screen".into(),
+        "screen_look" => match args["question"].as_str().map(str::trim) {
+            Some(q) if !q.is_empty() => format!("See on the screen: {}", short(q, 50)),
+            _ => "See the screen as a picture".into(),
+        },
         "screen_tap" => format!("Tap [{}]", args["element"].to_string().trim_matches('"')),
         "screen_type" => format!(
             "Type \"{}\"",
@@ -1239,7 +1253,7 @@ impl Inner {
                     let v = tokio::task::spawn_blocking(move || device(cmd, a)).await.map_err(|e| e.to_string())??;
                     Ok(Outcome::ok(if v.is_null() || v == json!({}) { "Done.".into() } else { v.to_string() }))
                 }
-                (None, "screen_read" | "screen_tap" | "screen_click" | "screen_type" | "screen_scroll" | "screen_key" | "open_app") => {
+                (None, "screen_read" | "screen_look" | "screen_tap" | "screen_click" | "screen_type" | "screen_scroll" | "screen_key" | "open_app") => {
                     let device = self.device.clone();
                     let element = args["element"].as_u64().or_else(|| {
                         args["element"].as_str().and_then(|v| v.trim().trim_matches(|c| c == '[' || c == ']').parse().ok())
@@ -1247,6 +1261,7 @@ impl Inner {
                     let enter = args["enter"].as_bool().unwrap_or_else(|| args["enter"].as_str().is_some_and(|v| v.trim() == "true"));
                     let (cmd, a) = match def.name.as_str() {
                         "screen_read" => ("screen", json!({})),
+                        "screen_look" => ("screenLook", json!({ "question": arg("question"), "part": arg("part") })),
                         n => (
                             "screenAct",
                             json!({ "action": n.trim_start_matches("screen_"), "element": element, "text": arg("text"),
@@ -2688,6 +2703,7 @@ mod tests {
         assert_eq!(ask("delete_file"), Some(true));
         let pet: Vec<String> = computer_pet_tools().into_iter().map(|t| t.name).collect();
         assert!(pet.contains(&"screen_click".to_string()), "{pet:?}");
+        assert!(pet.contains(&"screen_look".to_string()), "{pet:?}");
         assert!(!pet.contains(&"screen_tap".to_string()), "{pet:?}");
         assert!(!pet.contains(&"write_file".to_string()), "{pet:?}");
     }
