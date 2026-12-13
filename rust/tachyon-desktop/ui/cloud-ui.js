@@ -93,6 +93,14 @@
       }
     }
 
+    async function list(pid) {
+      P.busy = `list:${pid}`; P.list = null; paint();
+      try { P.list = { provider: pid, models: await opts.invoke("cloud_list", { provider: pid }) }; }
+      catch (err) { opts.say(String(err?.message ?? err), true); }
+      P.busy = "";
+      paint();
+    }
+
     function provider(pid) { return P.view?.providers.find((p) => p.id === pid); }
 
     el.addEventListener("click", async (e) => {
@@ -109,16 +117,13 @@
           const key = input.value.trim();
           if (!key) return opts.say("Paste the key first.", true);
           P.busy = `save:${pid}`; paint();
-          await act(() => opts.invoke("cloud_key", { provider: pid, key }), "Key saved.");
+          const saved = await act(() => opts.invoke("cloud_key", { provider: pid, key }), "Key saved.");
           P.busy = "";
-          return refresh();
+          await refresh();
+          // What to pick comes next: the provider's models, at once.
+          return saved ? list(pid) : undefined;
         }
-        case "list":
-          P.busy = `list:${pid}`; P.list = null; paint();
-          try { P.list = { provider: pid, models: await opts.invoke("cloud_list", { provider: pid }) }; }
-          catch (err) { opts.say(String(err?.message ?? err), true); }
-          P.busy = "";
-          return paint();
+        case "list": return list(pid);
         case "unpick": return pick(pid, p.models.filter((m) => m.id !== b.dataset.id));
         case "addid": {
           const id = box.querySelector('[data-cloud="byid"]').value.trim();

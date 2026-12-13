@@ -1818,14 +1818,17 @@ const chatPage = {
   renderAll() {
     morph($("#chat-items"), S.chats.map((c) => `<button class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}" data-act="chat-open" data-id="${c.id}">${esc(c.title)}</button>`).join("") || `<div class="small faint">No chats yet.</div>`);
     const c = this.current(false);
+    // Before the first message the choice is the next chat's model.
+    const model = c ? c.model : S.chatModel;
     const models = [["", S.snap?.remote ? "Remote server" : "Tachyon server"], ...(S.cloudModels || []).map((m) => [m.id, m.name])];
-    if (c?.model && !models.some(([v]) => v === c.model)) models.push([c.model, `${c.model} (no longer picked)`]);
+    if (model && !models.some(([v]) => v === model)) models.push([model, `${model} (no longer picked)`]);
+    const pick = `<label class="small muted row">Model <select data-opt="model">${models.map(([v, l]) => `<option value="${esc(v)}" ${(model || "") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}${CLOUD_OPTION}</select></label>`;
     $("#chat-head").innerHTML = c ? `<b class="chat-title">${esc(c.title)}</b>
-      <label class="small muted row">Model <select data-opt="model">${models.map(([v, l]) => `<option value="${esc(v)}" ${(c.model || "") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}${CLOUD_OPTION}</select></label>
+      ${pick}
       ${this.reasoning(c)}
       <label class="small muted row">Temp <input type="number" step="0.1" min="0" max="2" data-opt="temperature" value="${esc(c.temperature)}" placeholder="auto"></label>
       <label class="small muted row">Max <input type="number" step="64" min="0" data-opt="maxTokens" value="${esc(c.maxTokens)}" placeholder="none"></label>
-      <button class="btn ghost danger" data-act="chat-delete">Delete</button>` : `<span class="muted small">Chats stay in memory${S.prefs?.chat_save ? " and on disk" : ""}. Turn on saving in Preferences to keep them.</span>`;
+      <button class="btn ghost danger" data-act="chat-delete">Delete</button>` : `${pick}<span class="muted small">Chats stay in memory${S.prefs?.chat_save ? " and on disk" : ""}. Turn on saving in Preferences to keep them.</span>`;
     this.renderLog();
     this.hint();
   },
@@ -1845,7 +1848,7 @@ const chatPage = {
     const log = $("#chat-log");
     const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
     if (!c || !c.messages.length) {
-      morph(log, `<div class="chat-empty"><svg class="mark big" viewBox="0 0 48 48" aria-hidden="true">${$(".brand .mark").innerHTML}</svg><div class="muted">${c?.model ? `Ask ${esc(cloudName(c.model))}. The chat's messages go to that provider.` : `Ask the model running in tachyon. Nothing leaves this computer${S.snap?.remote ? " except to your remote server" : ""}.`}</div></div>`);
+      morph(log, `<div class="chat-empty"><svg class="mark big" viewBox="0 0 48 48" aria-hidden="true">${$(".brand .mark").innerHTML}</svg><div class="muted">${(c ? c.model : S.chatModel) ? `Ask ${esc(cloudName(c ? c.model : S.chatModel))}. The chat's messages go to that provider.` : `Ask the model running in tachyon. Nothing leaves this computer${S.snap?.remote ? " except to your remote server" : ""}.`}</div></div>`);
       return;
     }
     morph(log, c.messages.map((m, i) => this.message(m, i, i === c.messages.length - 1)).join(""));
@@ -1933,9 +1936,13 @@ chatPage.el.addEventListener("click", async (e) => {
 });
 chatPage.el.addEventListener("change", (e) => {
   const k = e.target.dataset.opt;
-  const c = chatPage.current(false);
-  if (!k || !c) return;
+  if (!k) return;
   if (e.target.value === CLOUD_PICK) { chatPage.renderAll(); go("prefs"); return; }
+  const c = chatPage.current(false);
+  if (!c) {
+    if (k === "model") { S.chatModel = e.target.value; chatPage.renderAll(); }
+    return;
+  }
   c[k] = e.target.value;
   // A new chat starts with the model picked last.
   if (k === "model") { S.chatModel = c.model; chatPage.hint(); }
