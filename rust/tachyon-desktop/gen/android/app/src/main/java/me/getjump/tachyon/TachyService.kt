@@ -53,7 +53,7 @@ import kotlin.math.roundToInt
  * settings gives it a window over every app, the text of the screen, and taps. It hears
  * and speaks through [TachyVoice].
  */
-class TachyService : AccessibilityService(), TachyVoice.Ear {
+class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener {
   companion object {
     @Volatile var instance: TachyService? = null
     const val OFF = "Tachy is off: turn it on in the phone's Settings, Accessibility, Tachy."
@@ -88,6 +88,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
   private lateinit var action: ImageView
   private lateinit var mute: ImageView
   private lateinit var ears: ImageView
+  private lateinit var talkButton: ImageView
   private lateinit var chip: TextView
   private lateinit var choiceBox: LinearLayout
   private var shown = false
@@ -101,6 +102,11 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
   private var doneUntil = 0L
   private var lastActive = SystemClock.uptimeMillis()
   private var agentStatus = ""
+
+  /** A voice conversation with OpenAI's realtime model (TachyTalk), and what it is doing. */
+  private lateinit var talk: TachyTalk
+  private var talking = false
+  private var talkState = ""
 
   /** A word from Tachy itself, such as why it did not hear; gone with the next message. */
   private var note = ""
@@ -116,6 +122,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     instance = this
     wm = getSystemService(WINDOW_SERVICE) as WindowManager
     voice = TachyVoice(this, main, this)
+    talk = TachyTalk(this, main, this)
     voice.muted = prefs.getBoolean("muted", false)
     // The voices chosen in the app, as `voiceSet` last gave them.
     prefs.getString("voice", null)?.let { runCatching { voice.configure(JSONObject(it)) } }
@@ -145,6 +152,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
   private fun gone() {
     if (instance === this) instance = null
     main.removeCallbacks(tick)
+    if (::talk.isInitialized) talk.stop()
     if (::voice.isInitialized) voice.close()
     if (open) runCatching { wm.removeView(panel) }
     if (shown) runCatching { wm.removeView(bubble) }
@@ -256,10 +264,12 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       prefs.edit().putBoolean("listeningChosen", true).apply()
       setAlways(!voice.always)
     }
+    talkButton = icon(R.drawable.tachy_talk, "Talk with OpenAI") { if (talking) talk.stop() else startTalk() }
     val head = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
       addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+      addView(talkButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(6) })
       addView(ears, LinearLayout.LayoutParams(dp(44), dp(44)))
       addView(mute, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
       addView(icon(R.drawable.tachy_new, "New conversation") { fresh() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
@@ -402,6 +412,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       open = true
     }
     bubble.news = false
+    paintTalk()
     Pet.send("choices") { put("thinking", thinking) }
     scrollDown()
   }
@@ -520,6 +531,8 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
   // --- listening and speaking (TachyVoice.Ear) ---
 
   private fun listen() {
+    // In a voice conversation the call already hears: holding Tachy only stops it speaking.
+    if (talking) return talk.hush()
     if (!voice.mayListen()) {
       failed(TachyVoice.NO_MIC)
       openTachyon()
@@ -569,6 +582,78 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     paintEars()
   }
 
+  // --- a voice conversation (TachyTalk.Listener) ---
+
+  /** The button shows once an OpenAI key is saved in the app, and glows while the conversation runs. */
+  private fun paintTalk() {
+    if (!::talkButton.isInitialized) return
+    talkButton.visibility = if (talking || TachyTalk.available(this)) View.VISIBLE else View.GONE
+    talkButton.contentDescription = if (talking) "End the conversation" else "Talk with OpenAI"
+    talkButton.imageTintList = ColorStateList.valueOf(Color.parseColor(if (talking) "#2fc4f2" else "#e4e7ec"))
+    talkButton.background = rounded("#1d232d", 22, if (talking) "#2fc4f2" else "#2a313c")
+  }
+
+  private fun startTalk() {
+    if (!voice.mayListen()) {
+      failed(TachyVoice.NO_MIC)
+      openTachyon()
+      return
+    }
+    // What was said last goes along, before the panel clears for the conversation.
+    val before = if (said.text.isBlank()) "" else "${said.text}\n${reply.text}".trim()
+    // The call has the microphone and the speaker: Tachy's own ears and voice wait.
+    voice.hush()
+    voice.pause(true)
+    talking = true
+    note = ""
+    talkState = "Connecting"
+    said.text = ""
+    said.visibility = View.GONE
+    reply.text = "Talk to me. Your voice goes to OpenAI."
+    paintTalk()
+    restate()
+    talk.start(
+      "You are Tachy, a small assistant that lives on the user's phone, talking with them by voice. " +
+        "Answer briefly and naturally, in the language the user speaks." +
+        if (before.isEmpty()) "" else "\n\nWhat was said last:\n$before",
+    )
+  }
+
+  override fun talkState(text: String) {
+    talkState = text
+    restate()
+  }
+
+  override fun talkHeard(text: String) {
+    said.text = text
+    said.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+    if (open) scrollDown()
+  }
+
+  override fun talkReply(text: String) {
+    reply.text = text
+    if (open) scrollDown()
+  }
+
+  override fun talkSpeaking(on: Boolean) {
+    speaking = on
+    restate()
+  }
+
+  override fun talkMouth(level: Float) = mouth(level)
+
+  override fun talkFailed(why: String) = failed(why)
+
+  override fun talkEnded() {
+    if (!talking) return
+    talking = false
+    speaking = false
+    talkState = ""
+    voice.pause(false)
+    paintTalk()
+    restate()
+  }
+
   /** The app itself, for what only it can ask, such as the microphone. */
   private fun openTachyon() {
     val i = packageManager.getLaunchIntentForPackage(packageName) ?: return
@@ -595,6 +680,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     if (!::bubble.isInitialized) return
     val now = SystemClock.uptimeMillis()
     bubble.state = when {
+      talking -> if (speaking) TachyView.State.SPEAKING else TachyView.State.LISTENING
       asking -> TachyView.State.ASKING
       voice.listening -> TachyView.State.LISTENING
       speaking -> TachyView.State.SPEAKING
@@ -607,6 +693,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     main.removeCallbacks(undone)
     if (now < doneUntil) main.postDelayed(undone, doneUntil - now + 20)
     status.text = when {
+      talking -> note.ifEmpty { talkState }
       voice.listening -> "Listening"
       note.isNotEmpty() -> note
       agentStatus.isNotEmpty() -> agentStatus
