@@ -52,6 +52,7 @@
     "category": "DeveloperTool",
     "macOS": {
       "signingIdentity": "-",
+      "entitlements": "Tachyon.entitlements",
       "minimumSystemVersion": "15.0"
     },
     "shortDescription": "Local LLM server control",

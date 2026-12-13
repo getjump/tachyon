@@ -157,7 +157,7 @@
       if (closed) return null;
       await pc.setRemoteDescription({ type: "answer", sdp: body });
     } catch (err) {
-      const message = err?.name === "NotAllowedError" ? "The app may not use the microphone." : String(err?.message ?? err);
+      const message = err?.name === "NotAllowedError" ? "The app may not use the microphone: allow Tachyon in the system's privacy settings (on a Mac, Privacy & Security, Microphone), then start again." : String(err?.message ?? err);
       on({ kind: "error", message });
       stop();
       return null;
