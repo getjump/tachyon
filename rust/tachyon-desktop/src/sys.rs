@@ -1,5 +1,7 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+// Only the login-shell lookup, which is Unix-only, waits on it.
+#[cfg(unix)]
 use std::time::Duration;
 
 /// A GUI app started from the Finder, a desktop file or the Start menu gets
@@ -9,7 +11,7 @@ pub fn user_path() -> String {
     #[cfg(unix)]
     let shell = login_shell_path();
     #[cfg(not(unix))]
-    let shell = None;
+    let shell: Option<String> = None;
     compose_path(shell.as_deref())
 }
 

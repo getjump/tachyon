@@ -424,6 +424,8 @@ impl Server {
     /// after the grace period.
     pub fn stop(self: &Arc<Self>) {
         let mut i = self.inner.lock().unwrap();
+        // Windows stops the child through its handle, not by pid.
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let Some(pid) = i.pid else {
             if matches!(i.phase, Phase::Failed) {
                 i.phase = Phase::Stopped;
