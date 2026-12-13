@@ -53,6 +53,12 @@ mod mac {
     const MAX_ELEMENTS: usize = 300;
     /// Nodes looked at, shown or not: a huge table must not hold the agent up.
     const MAX_VISITS: usize = 2500;
+    /// Windows read, front first; the front one gets most of the budget.
+    const MAX_WINDOWS: usize = 8;
+    const FRONT_ELEMENTS: usize = 200;
+    const BACK_ELEMENTS: usize = 60;
+    const FRONT_VISITS: usize = 1600;
+    const BACK_VISITS: usize = 400;
     const MAX_DEPTH: usize = 30;
     const MAX_TEXT: usize = 90;
     const MAX_OUTPUT: usize = 24_000;
@@ -129,6 +135,20 @@ mod mac {
             key_callbacks: *const c_void,
             value_callbacks: *const c_void,
         ) -> CFTypeRef;
+        fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGWindowOwnerPID: CFTypeRef;
+        static kCGWindowLayer: CFTypeRef;
+        static kCGWindowBounds: CFTypeRef;
+        static kCGWindowAlpha: CFTypeRef;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
+    }
+
+    unsafe extern "C" {
+        fn proc_pidpath(pid: i32, buf: *mut c_void, size: u32) -> i32;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -136,6 +156,8 @@ mod mac {
         static kAXTrustedCheckOptionPrompt: CFTypeRef;
         fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> Boolean;
         fn AXUIElementCreateSystemWide() -> CFTypeRef;
+        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+        fn AXUIElementGetPid(el: CFTypeRef, pid: *mut i32) -> AXError;
         fn AXUIElementSetMessagingTimeout(el: CFTypeRef, secs: f32) -> AXError;
         fn AXUIElementCopyAttributeValue(
             el: CFTypeRef,
@@ -363,6 +385,19 @@ mod mac {
                 && self.y < o.y + o.h
                 && self.y + self.h > o.y
         }
+        /// Whether `o` lies wholly inside this one.
+        fn holds(&self, o: &Rect) -> bool {
+            o.x >= self.x
+                && o.y >= self.y
+                && o.x + o.w <= self.x + self.w
+                && o.y + o.h <= self.y + self.h
+        }
+        /// The same place, give or take a point of rounding.
+        fn same(&self, o: &Rect) -> bool {
+            [(self.x, o.x), (self.y, o.y), (self.w, o.w), (self.h, o.h)]
+                .iter()
+                .all(|(a, b)| (a - b).abs() < 2.0)
+        }
     }
 
     // --- a node, fetched with one IPC round trip ---
@@ -509,10 +544,30 @@ mod mac {
         visits: usize,
         deadline: Instant,
         bounds: Option<Rect>,
+        /// Windows in front of the one read: what they cover is not shown.
+        covered: Vec<Cover>,
+        /// The app whose window is read.
+        pid: i32,
+        /// Where the window being read stops: elements and visits so far.
+        el_limit: usize,
+        visit_limit: usize,
         cut: bool,
     }
 
+    /// A window in front. One with no Accessibility window of its own, such
+    /// as a sheet, holds its app's elements: it hides only other apps' windows.
+    struct Cover {
+        place: Rect,
+        except: Option<i32>,
+    }
+
     impl Walk {
+        fn hidden(&self, r: &Rect) -> bool {
+            self.covered
+                .iter()
+                .any(|c| c.except != Some(self.pid) && c.place.holds(r))
+        }
+
         fn fetch(&self, el: CFTypeRef) -> Option<Node> {
             let mut out: CFTypeRef = std::ptr::null();
             // SAFETY: `out` receives a +1 CFArray on success only.
@@ -525,8 +580,8 @@ mod mac {
         }
 
         fn spent(&mut self, depth: usize) -> bool {
-            if self.els.len() >= MAX_ELEMENTS
-                || self.visits >= MAX_VISITS
+            if self.els.len() >= self.el_limit
+                || self.visits >= self.visit_limit
                 || Instant::now() > self.deadline
             {
                 self.cut = true;
@@ -543,7 +598,7 @@ mod mac {
             for &c in children {
                 // Each fetch is a round trip to the app: they count against the read's budget.
                 if out.chars().count() > MAX_TEXT
-                    || self.visits >= MAX_VISITS
+                    || self.visits >= self.visit_limit
                     || Instant::now() > self.deadline
                 {
                     return;
@@ -576,7 +631,7 @@ mod mac {
             let Some(r) = n.rect().filter(|r| r.w > 0.0 && r.h > 0.0) else {
                 return;
             };
-            if self.bounds.is_some_and(|b| !r.meets(&b)) {
+            if self.bounds.is_some_and(|b| !r.meets(&b)) || self.hidden(&r) {
                 return;
             }
             let role = n.string(A_ROLE).unwrap_or_default();
@@ -684,12 +739,15 @@ mod mac {
 
     struct State {
         els: Vec<Cf>,
+        /// The front window read last, and its app.
         window: Option<Rect>,
+        front: Option<i32>,
     }
 
     static STATE: Mutex<State> = Mutex::new(State {
         els: Vec::new(),
         window: None,
+        front: None,
     });
 
     fn state() -> MutexGuard<'static, State> {
@@ -741,42 +799,136 @@ mod mac {
         s
     }
 
-    fn frontmost_app(sys: &Cf) -> Option<Cf> {
-        copy_attr(sys.0, "AXFocusedApplication").ok()
+    fn pid_of(el: CFTypeRef) -> Option<i32> {
+        let mut pid = 0;
+        // SAFETY: `el` is live; `pid` is written on success only.
+        (unsafe { AXUIElementGetPid(el, &mut pid) } == 0).then_some(pid)
     }
 
-    fn front_window(app: &Cf) -> Option<Cf> {
-        copy_attr(app.0, "AXFocusedWindow")
-            .or_else(|_| copy_attr(app.0, "AXMainWindow"))
-            .ok()
-            .or_else(|| {
-                let list = copy_attr(app.0, "AXWindows").ok()?;
-                array_items(list.0).first().map(|&w| Cf::retained(w))
-            })
+    /// Whether `pid` is Tachyon: this process, or the app when this is its
+    /// `mac-mcp` helper, which is the same executable.
+    fn ours(pid: i32) -> bool {
+        static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        if pid == std::process::id() as i32 {
+            return true;
+        }
+        let Some(exe) = EXE.get_or_init(|| std::env::current_exe().ok()?.canonicalize().ok())
+        else {
+            return false;
+        };
+        let mut buf = [0u8; 4096];
+        // SAFETY: `buf` is writable for its whole length; the call writes at most that.
+        let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        n > 0
+            && std::str::from_utf8(&buf[..n as usize])
+                .ok()
+                .and_then(|p| std::path::Path::new(p).canonicalize().ok())
+                .is_some_and(|p| &p == exe)
     }
 
-    /// The screen as text: the app, its window, then its elements, each with a
-    /// number for the actions.
+    /// The app in front, Tachyon itself included.
+    fn frontmost_pid() -> Option<i32> {
+        let sys = system_wide();
+        let app = copy_attr(sys.0, "AXFocusedApplication").ok()?;
+        pid_of(app.0)
+    }
+
+    /// Makes `pid` the app in front, so keys go there and not to Tachyon.
+    fn bring_forward(pid: i32) {
+        if frontmost_pid() == Some(pid) {
+            return;
+        }
+        // SAFETY: returns a +1 element, or null for a gone app.
+        if let Some(app) = Cf::owned(unsafe { AXUIElementCreateApplication(pid) }) {
+            // SAFETY: a constant exported by CoreFoundation.
+            set_attr(app.0, "AXFrontmost", unsafe { kCFBooleanTrue });
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Keys without an element go to the app in front: when that is Tachyon
+    /// (its panel was just used), to the app read in front instead.
+    fn keys_to_front(st: &State) {
+        if frontmost_pid().is_some_and(ours)
+            && let Some(p) = st.front
+        {
+            bring_forward(p);
+        }
+    }
+
+    /// The other apps' windows on the screen, front first: pid and place.
+    fn screen_windows() -> Vec<(i32, Rect)> {
+        const ON_SCREEN_ONLY: u32 = 1;
+        const NO_DESKTOP: u32 = 1 << 4;
+        // SAFETY: returns a +1 CFArray of CFDictionary, or null.
+        let Some(list) =
+            Cf::owned(unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | NO_DESKTOP, 0) })
+        else {
+            return Vec::new();
+        };
+        let num = |d: CFTypeRef, k: CFTypeRef| {
+            // SAFETY: `d` is a live dictionary; the value is borrowed.
+            as_num(unsafe { CFDictionaryGetValue(d, k) })
+        };
+        let mut out = Vec::new();
+        for d in array_items(list.0) {
+            // SAFETY: CoreGraphics constants, used as keys of `d`.
+            let (pid, layer, alpha, bounds) = unsafe {
+                (
+                    num(d, kCGWindowOwnerPID),
+                    num(d, kCGWindowLayer),
+                    num(d, kCGWindowAlpha),
+                    CFDictionaryGetValue(d, kCGWindowBounds),
+                )
+            };
+            // Ordinary windows only: not menus, the Dock or overlays.
+            if layer != Some(0.0) || alpha == Some(0.0) || bounds.is_null() {
+                continue;
+            }
+            let Some(pid) = pid.map(|p| p as i32).filter(|p| !ours(*p)) else {
+                continue;
+            };
+            let key = |k: &str| {
+                let k = cfstr(k);
+                num(bounds, k.0)
+            };
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (key("X"), key("Y"), key("Width"), key("Height"))
+            else {
+                continue;
+            };
+            if w >= 40.0 && h >= 40.0 {
+                out.push((pid, Rect { x, y, w, h }));
+            }
+        }
+        out
+    }
+
+    /// The Accessibility window of `pid` at `place`.
+    fn ax_window(app: &Cf, place: &Rect) -> Option<Cf> {
+        let list = copy_attr(app.0, "AXWindows").ok()?;
+        array_items(list.0)
+            .into_iter()
+            .find(|&w| frame(w).is_some_and(|r| r.same(place)))
+            .map(Cf::retained)
+    }
+
+    /// The screen as text: each window on it, front first, with its app and
+    /// its elements, each with a number for the actions. Tachyon's own
+    /// windows are left out; what a window in front covers is not shown.
     pub fn read() -> Result<String, String> {
         guard()?;
         let mut st = state();
         // The previous numbers are void from here on.
         st.els.clear();
         st.window = None;
-        let sys = system_wide();
-        let app = frontmost_app(&sys).ok_or(
-            "Nothing can be read on the screen now (no app in front; the Mac may be locked).",
-        )?;
-        let app_name = attr_string(app.0, "AXTitle").unwrap_or_else(|| "?".into());
-        let mut text = format!("App: {app_name}\n");
-        let Some(win) = front_window(&app) else {
-            text.push_str("(no window is open in this app)");
-            return Ok(text);
-        };
-        if let Some(t) = attr_string(win.0, "AXTitle").filter(|t| !t.is_empty()) {
-            text.push_str(&format!("Window: \"{}\"\n", clean(&t)));
+        st.front = None;
+        // Sets the timeout every element below gets: a hung app must not hang the agent.
+        let _sys = system_wide();
+        let windows = screen_windows();
+        if windows.is_empty() {
+            return Ok("(no window is open on the screen; the Mac may be locked)".into());
         }
-        let bounds = frame(win.0);
         let strs: Vec<Cf> = ATTRS.iter().map(|a| cfstr(a)).collect();
         let ptrs: Vec<CFTypeRef> = strs.iter().map(|c| c.0).collect();
         // SAFETY: the array retains its items (CFType callbacks), so `strs`
@@ -796,19 +948,89 @@ mod mac {
             els: Vec::new(),
             visits: 0,
             deadline: Instant::now() + READ_BUDGET,
-            bounds,
+            bounds: None,
+            covered: Vec::new(),
+            pid: 0,
+            el_limit: 0,
+            visit_limit: 0,
             cut: false,
         };
-        w.visit(win.0, 0, false);
-        st.window = bounds;
-        text.push_str(&w.out);
-        if w.els.is_empty() {
-            text.push_str("(no text or buttons to read here)\n");
+        let mut apps: Vec<(i32, Cf)> = Vec::new();
+        let mut shown = 0;
+        let mut left_out = 0;
+        for (pid, place) in windows {
+            w.pid = pid;
+            let hidden = w.hidden(&place);
+            let spent = w.els.len() >= MAX_ELEMENTS
+                || w.visits >= MAX_VISITS
+                || w.out.len() > MAX_OUTPUT
+                || Instant::now() > w.deadline;
+            if hidden || spent || shown >= MAX_WINDOWS {
+                left_out += usize::from(!hidden);
+                w.covered.push(Cover {
+                    place,
+                    except: None,
+                });
+                continue;
+            }
+            let app = match apps.iter().find(|(p, _)| *p == pid) {
+                Some((_, a)) => a.clone(),
+                None => {
+                    // SAFETY: returns a +1 element, or null for a gone app.
+                    let Some(a) = Cf::owned(unsafe { AXUIElementCreateApplication(pid) }) else {
+                        continue;
+                    };
+                    apps.push((pid, a.clone()));
+                    a
+                }
+            };
+            let Some(win) = ax_window(&app, &place) else {
+                w.covered.push(Cover {
+                    place,
+                    except: Some(pid),
+                });
+                continue;
+            };
+            let app_name = attr_string(app.0, "AXTitle").unwrap_or_else(|| "?".into());
+            w.out.push_str(&format!("App: {app_name}\n"));
+            if let Some(t) = attr_string(win.0, "AXTitle").filter(|t| !t.is_empty()) {
+                w.out.push_str(&format!("Window: \"{}\"\n", clean(&t)));
+            }
+            let (els, visits) = if shown == 0 {
+                (FRONT_ELEMENTS, FRONT_VISITS)
+            } else {
+                (BACK_ELEMENTS, BACK_VISITS)
+            };
+            w.el_limit = (w.els.len() + els).min(MAX_ELEMENTS);
+            w.visit_limit = (w.visits + visits).min(MAX_VISITS);
+            w.bounds = Some(place);
+            w.cut = false;
+            let before = w.els.len();
+            w.visit(win.0, 0, false);
+            if w.els.len() == before {
+                w.out.push_str("(no text or buttons to read here)\n");
+            }
+            if w.cut {
+                w.out
+                    .push_str("(cut: scroll or open a part of this window to see the rest)\n");
+            }
+            if shown == 0 {
+                st.window = Some(place);
+                st.front = Some(pid);
+            }
+            shown += 1;
+            w.covered.push(Cover {
+                place,
+                except: None,
+            });
         }
-        if w.cut {
+        let mut text = w.out;
+        if shown == 0 {
+            text.push_str("(the windows on the screen could not be read)\n");
+        }
+        if left_out > 0 {
             text.push_str(&format!(
-                "(cut: the first {} elements are shown; scroll or open a part of the app to see the rest)\n",
-                w.els.len()
+                "({left_out} more windows behind these were not read)\n"
             ));
         }
         st.els = w.els;
@@ -984,6 +1206,9 @@ mod mac {
             let st = state();
             if let Some(n) = element_no {
                 let el = element(&st, n)?;
+                if let Some(p) = pid_of(el.0) {
+                    bring_forward(p);
+                }
                 // SAFETY: a constant exported by CoreFoundation.
                 set_attr(el.0, "AXFocused", unsafe { kCFBooleanTrue });
                 let direct = settable(el.0, "AXValue") && {
@@ -1001,6 +1226,7 @@ mod mac {
                     type_unicode(text)?;
                 }
             } else {
+                keys_to_front(&st);
                 type_unicode(text)?;
             }
             if enter {
@@ -1013,6 +1239,7 @@ mod mac {
     pub fn key(name: &str) -> Result<String, String> {
         guard()?;
         let (code, flags) = parse_key(name)?;
+        keys_to_front(&state());
         press(code, flags)?;
         settle_and_read(SETTLE)
     }
@@ -1141,10 +1368,52 @@ mod mac {
         }
 
         #[test]
+        fn a_window_in_front_hides_what_it_covers() {
+            let front = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+            };
+            let inside = Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 20.0,
+                h: 20.0,
+            };
+            let across = Rect {
+                x: 90.0,
+                y: 10.0,
+                w: 20.0,
+                h: 20.0,
+            };
+            assert!(front.holds(&inside));
+            assert!(!front.holds(&across));
+            // A window's Accessibility frame and its place on the screen may differ by rounding.
+            let rounded = Rect {
+                x: 0.5,
+                y: -0.5,
+                w: 100.0,
+                h: 101.0,
+            };
+            assert!(front.same(&rounded));
+            assert!(!front.same(&inside));
+        }
+
+        #[test]
+        fn tachyon_knows_its_own_processes() {
+            assert!(ours(std::process::id() as i32));
+            // launchd: another executable.
+            assert!(!ours(1));
+            assert!(!ours(-1));
+        }
+
+        #[test]
         fn element_needs_a_read_first() {
             let st = State {
                 els: Vec::new(),
                 window: None,
+                front: None,
             };
             assert!(element(&st, 1).unwrap_err().contains("screen_read"));
         }

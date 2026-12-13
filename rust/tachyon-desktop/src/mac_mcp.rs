@@ -82,7 +82,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "screen_read",
-            "description": "See what is on the Mac's screen now: the frontmost app and its window, and its buttons, fields and texts, each with a number for the other screen functions.",
+            "description": "See what is on the Mac's screen now: every window on it, the front one first, with its app and its buttons, fields and texts, each with a number for the other screen functions. Tachyon's own windows are left out.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {

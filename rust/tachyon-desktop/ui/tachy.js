@@ -502,7 +502,8 @@
     const session = await window.Realtime.start({
       invoke: (c, a) => tauri.core.invoke(c, a),
       instructions: window.Realtime.context(soFar, 6000, VOICE),
-      tools: [window.Realtime.ASK_AGENT],
+      // The phone's words do not fit here: this agent has the Mac's screen.
+      tools: [{ ...window.Realtime.ASK_AGENT, description: "Hands a request to Tachy's agent, which sees every window on this Mac's screen and can click, type, press keys, scroll and open apps there, fetch pages and run JavaScript; it answers in text. Use it for anything beyond conversation: anything on the screen or in the user's apps, doing something, looking something up, or facts you are not sure of." }],
       call: (name, args) => (name === "ask_agent"
         ? tauri.core.invoke("tachy_ask", { text: String(args.request || "") }).catch((e) => String(e))
         : "There is no such function."),

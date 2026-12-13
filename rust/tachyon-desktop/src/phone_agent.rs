@@ -494,7 +494,7 @@ fn computer_screen_tools() -> Vec<ToolDef> {
     vec![
         builtin(
             "screen_read",
-            "See the computer's front window: the app, and its buttons, fields, links and texts, each with a number for the other screen functions.",
+            "See the computer's screen: every window on it, the front one first, with its app and its buttons, fields, links and texts, each with a number for the other screen functions.",
             "read",
             false,
             json!({}),
@@ -502,7 +502,7 @@ fn computer_screen_tools() -> Vec<ToolDef> {
         ),
         builtin(
             "screen_click",
-            "Press an element of the front window by its number from the last screen.",
+            "Press an element on the screen by its number from the last screen.",
             "other",
             true,
             json!({ "element": n("The element's number, as in [12]") }),
@@ -528,7 +528,7 @@ fn computer_screen_tools() -> Vec<ToolDef> {
         ),
         builtin(
             "screen_scroll",
-            "Scroll the front window, or an element of it, to see more.",
+            "Scroll the front window, or an element on the screen, to see more.",
             "other",
             false,
             json!({ "direction": { "type": "string", "enum": ["down", "up", "left", "right"] },
@@ -574,7 +574,7 @@ fn computer_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> Strin
     let mut s = tools_prompt(tools);
     if pet {
         s.push_str(&format!(
-            "\n\nYou are Tachy, a small helper that floats over the apps on the user's computer. You can see its front window and use it like the user: screen_read shows the app's elements with numbers; click, type, press keys, scroll and open apps with the other screen functions, one step at a time. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the computer, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{at}"
+            "\n\nYou are Tachy, a small helper that floats over the apps on the user's computer. You can see its screen, every window on it, and use it like the user: screen_read shows the windows' elements with numbers; click, type, press keys, scroll and open apps with the other screen functions, one step at a time. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the computer, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{at}"
         ));
     } else {
         s.push_str(&format!(

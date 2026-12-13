@@ -497,6 +497,23 @@ fn float_apart(app: &AppHandle, w: &tauri::WebviewWindow) {
     });
 }
 
+/// Puts Tachy's window on the screen when it is hidden, without keeping
+/// that as the choice.
+fn reveal(app: &AppHandle) {
+    match app.get_webview_window(LABEL) {
+        Some(w) => {
+            if !w.is_visible().unwrap_or(true) {
+                let _ = w.show();
+            }
+        }
+        None => {
+            if let Err(e) = create(app) {
+                eprintln!("tachy window: {e}");
+            }
+        }
+    }
+}
+
 /// Shows Tachy's window, or hides it; the choice is kept.
 pub fn toggle(app: &AppHandle) {
     let Some(t) = app.try_state::<Tachy>() else {
@@ -1006,8 +1023,9 @@ pub async fn tachy_talk(t: State<'_, Tachy>, on: bool) -> Res<()> {
     Ok(())
 }
 
-/// What the voice conversation hands to Tachy's agent: sent as if said, and
-/// answered with the agent's words once its turn ends.
+/// What a voice conversation, in the panel or the main window, hands to
+/// Tachy's agent: sent as if said, and answered with the agent's words once
+/// its turn ends.
 #[tauri::command]
 pub async fn tachy_ask(t: State<'_, Tachy>, text: String) -> Res<String> {
     let t = t.inner().clone();
@@ -1019,6 +1037,8 @@ pub async fn tachy_ask(t: State<'_, Tachy>, text: String) -> Res<String> {
         l.next_id
     };
     t.say(&text).await?;
+    // Asked from the main window too: its cards and questions must be seen.
+    reveal(&t.app);
     t.show();
     let mine = |i: &Value| {
         i["kind"] == "user"

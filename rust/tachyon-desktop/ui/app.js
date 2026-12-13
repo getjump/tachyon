@@ -1323,6 +1323,20 @@ const CLOUD_OPTION = `<option value="${CLOUD_PICK}">Cloud models...</option>`;
 /* The Tachyon agent (`src/builtin_agent.rs`): its id, and its sessions' keys. */
 const BUILTIN = "tachyon-builtin";
 const isBuiltin = (key) => key > 1048576;
+/* On the computer the screen is Tachy's: the main window's voice hands
+   anything about it to Tachy's agent (`tachy_ask`), which shows its cards
+   and questions in Tachy's panel. */
+const REQUEST = { type: "object", properties: { request: { type: "string", description: "What the user wants, in full, in the user's own language." } }, required: ["request"] };
+const ASK_TACHY = {
+  type: "function",
+  name: "ask_tachy",
+  description: "Hands a request to Tachy, the helper on this Mac that sees every window on its screen and can click, type, press keys, scroll and open apps there; it answers in text. Use it for anything about what is on the screen or in the user's other apps.",
+  parameters: REQUEST,
+};
+const TACHY_LINE = "You can also see and use the user's Mac: for anything about its screen or the apps on it, call ask_tachy with the request in full and, before it answers, say in a few words that you are on it; then tell the result briefly.";
+// Tachy reads the screen on macOS only (`src/mac_screen.rs`).
+const SCREEN = document.documentElement.classList.contains("mac");
+const askTachy = (args) => invoke("tachy_ask", { text: String(args.request || "") }).catch((e) => errText(e));
 
 const WAVE = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8.5v3"/><path d="M6.5 6v8"/><path d="M10 3.5v13"/><path d="M13.5 6v8"/><path d="M17 8.5v3"/></svg>`;
 // How far each bar may grow: the short outer ones most.
@@ -1369,7 +1383,11 @@ const voice = {
     this.session?.stop();
     this.session = null;
     this.set("");
+    this.rest(false);
   },
+  /* Tachy's own ears and voice rest while this one talks, and its agent
+     answers ask_tachy only then (`tachy_talk`). */
+  rest(on) { invoke("tachy_talk", { on }).catch(() => {}); },
   /* `o`: instructions, tools, call (a function the model calls) and on (its
      events, after the button's own). */
   async start(page, o) {
@@ -1377,6 +1395,7 @@ const voice = {
     const el = $(page === "agent" ? "#acp-text" : "#chat-text");
     this.holder = el ? { el, text: el.placeholder } : null;
     this.set("Connecting");
+    this.rest(true);
     const session = await window.Realtime.start({
       invoke,
       instructions: o.instructions,
@@ -1386,13 +1405,13 @@ const voice = {
         if (ev.kind === "level") this.bars(Math.max(ev.you, ev.them));
         else if (ev.kind === "state") { if (this.state) this.set(ev.text); }
         else if (ev.kind === "error") toast("error", ev.message);
-        else if (ev.kind === "closed") { this.session = null; this.set(""); }
+        else if (ev.kind === "closed") { this.session = null; this.set(""); this.rest(false); }
         o.on?.(ev);
       },
     });
     // Ended with a tap while it was still connecting: the call that came up goes too.
     if (session && this.state) this.session = session;
-    else session?.stop();
+    else { session?.stop(); if (!this.state) this.rest(false); }
   },
 };
 
@@ -1626,9 +1645,12 @@ const agentPage = {
       .filter((i) => i.type === "user" || i.type === "text")
       .map((i) => ({ role: i.type === "user" ? "user" : "assistant", content: i.text }));
     return voice.start("agent", {
-      instructions: window.Realtime.context(soFar, 6000, window.Realtime.AGENT_VOICE),
-      tools: [window.Realtime.ASK_AGENT],
-      call: (name, args) => (name === "ask_agent" ? this.ask(String(args.request || "")) : "There is no such function."),
+      instructions: window.Realtime.context(soFar, 6000, SCREEN ? `${window.Realtime.AGENT_VOICE} ${TACHY_LINE}` : window.Realtime.AGENT_VOICE),
+      tools: [
+        { ...window.Realtime.ASK_AGENT, description: "Hands a request to the agent of this session, which works on the files in its folder, fetches pages and runs JavaScript (a coding agent also runs commands there); it answers in text. Use it for anything about the files or the work in hand." },
+        ...(SCREEN ? [ASK_TACHY] : []),
+      ],
+      call: (name, args) => (name === "ask_agent" ? this.ask(String(args.request || "")) : name === "ask_tachy" ? askTachy(args) : "There is no such function."),
     });
   },
   // A request the voice hands to the agent: sent as if typed, and answered
@@ -1790,7 +1812,9 @@ const chatPage = {
     let at = -1;
     this.renderAll();
     return voice.start("chat", {
-      instructions: window.Realtime.context(c.messages),
+      instructions: window.Realtime.context(c.messages, 6000, SCREEN ? `You are talking with the user by voice. Answer briefly and naturally, in the language the user speaks. ${TACHY_LINE}` : undefined),
+      tools: SCREEN ? [ASK_TACHY] : [],
+      call: (name, args) => (name === "ask_tachy" ? askTachy(args) : "There is no such function."),
       on: (ev) => {
         if (ev.kind === "level") return;
         if (ev.kind === "turn") at = c.messages.length;
