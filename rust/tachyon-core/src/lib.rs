@@ -4,6 +4,7 @@ pub mod architecture;
 pub mod config;
 pub mod fs;
 pub mod knobs;
+pub mod memory_plan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DType {

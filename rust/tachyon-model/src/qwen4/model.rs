@@ -21,7 +21,7 @@ use tachyon_mlx::MlxArray;
 
 use crate::load::{SanitizeOptions, load_dir, sanitize};
 
-use super::budget::{self, BudgetRequest, ModelSizes, Plan};
+use super::budget::{self, BudgetRequest, Plan};
 use super::cache::Cache;
 use super::cache::LayerCache;
 use super::config::Qwen4Config;
@@ -60,7 +60,7 @@ impl Model {
     /// `TACHYON_MEM_BUDGET` applies only when the cache is on.
     pub fn load_dir_with_moe_cache(dir: impl AsRef<Path>, enabled: bool) -> Result<Self, Error> {
         let budget = if enabled {
-            BudgetRequest::from_env()?
+            budget::request_from_env()?
         } else {
             None
         };
@@ -89,7 +89,7 @@ impl Model {
         }
         if span != (0..cfg.n_layers) {
             let refused = [
-                ("TACHYON_MEM_BUDGET", BudgetRequest::from_env()?.is_some()),
+                ("TACHYON_MEM_BUDGET", budget::request_from_env()?.is_some()),
                 ("TACHYON_ANE_PREFILL", super::ane::flag_from_env()),
                 ("TACHYON_ABLATION", env_ablation().is_some()),
             ];
@@ -115,7 +115,7 @@ impl Model {
 
     /// `TACHYON_MEM_BUDGET` implies the expert cache.
     fn load_dir_env_cache(dir: &Path, ablation: Option<&Path>) -> Result<Self, Error> {
-        let budget = BudgetRequest::from_env()?;
+        let budget = budget::request_from_env()?;
         let cached = budget.is_some();
         Self::load_dir_impl(dir, cached, budget, ablation, None)
     }
@@ -264,7 +264,7 @@ impl Model {
         let context_cap =
             budget::context_cap(self.cfg.indexer_budget, dense_long_cap(), self.qsa_active());
         let sizes =
-            ModelSizes::from_model(&self.cfg, cache.borrow().layout(), dense, context_cap, host)?;
+            budget::sizes_from_model(&self.cfg, cache.borrow().layout(), dense, context_cap, host)?;
         let plan = budget::plan(&request, &sizes)?;
         {
             let mut c = cache.borrow_mut();

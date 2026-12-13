@@ -10,8 +10,8 @@ use tachyon_model::load::aligned::Sidecar;
 use tachyon_model::load::{SanitizeOptions, Store, WeightMap, load_dir, sanitize};
 use tachyon_model::qwen4::Qwen4Config;
 use tachyon_model::qwen4::budget::{
-    ACT_BYTES_PER_ROW, BudgetRequest, DEFAULT_MAX_CONTEXT, ModelSizes, OVERHEAD_BYTES,
-    Plan as Split, context_cap, process_footprint,
+    ACT_BYTES_PER_ROW, DEFAULT_MAX_CONTEXT, ModelSizes, OVERHEAD_BYTES, Plan as Split, context_cap,
+    process_footprint, request_from_env, sizes_from_model,
 };
 use tachyon_model::qwen4::moe_cache::{ExpertLayout, SideMode};
 use tachyon_model::qwen4::weights::{MMAP_MIN_BYTES, weights_mmap_enabled};
@@ -267,7 +267,7 @@ pub fn resolve(dir: &Path) -> Result<Plan, PlanError> {
     .map_err(|_| gap("the checkpoint's dense bytes do not fit this build"))?;
     let host = process_footprint().unwrap_or(0);
     let sizes =
-        ModelSizes::from_model(&cfg, &layout, dense, context_for(&cfg, &map), host).map_err(gap)?;
+        sizes_from_model(&cfg, &layout, dense, context_for(&cfg, &map), host).map_err(gap)?;
     let sizes = Sizes {
         model: sizes,
         expert_bytes,
@@ -288,7 +288,7 @@ fn plan_for(
 ) -> Result<Plan, PlanError> {
     // A malformed knob is the user's to fix, and the loader would reject it
     // too; a budget the model cannot fit is a computed verdict.
-    match BudgetRequest::from_env().map_err(|e| PlanError::Invalid(e.to_string()))? {
+    match request_from_env().map_err(|e| PlanError::Invalid(e.to_string()))? {
         Some(request) => {
             let split = tachyon_model::qwen4::budget::plan(&request, &sizes.model)
                 .map_err(|e| PlanError::DoesNotFit(e.to_string()))?;
@@ -309,6 +309,7 @@ fn plan_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tachyon_model::qwen4::budget::BudgetRequest;
 
     /// Qwen4-35B-A3B's numbers, as `budget.rs` tests them.
     fn sizes() -> Sizes {

@@ -58,6 +58,7 @@ use crate::load::{Store, TensorView, WeightMap};
 
 use super::config::Qwen4Config;
 use super::weights::{QuantLinear, i32_bytes};
+pub use tachyon_core::memory_plan::{DEFAULT_PREFETCH_BYTES, SideMode};
 
 pub type R<T> = Result<T, Error>;
 
@@ -88,30 +89,6 @@ fn dtype_from_name(name: &str) -> DType {
         "int32" => DType::I32,
         "uint32" => DType::U32,
         _ => DType::F32,
-    }
-}
-
-/// Where a record's scales/biases come from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SideMode {
-    /// Each layer's full scales/biases stacks (~50 MB a layer, ~2 GB for 40
-    /// layers) are read once and stay resident; a record holds only its
-    /// packed weights, so a miss is three large reads.
-    Layer,
-    /// Every record carries its own scales/biases rows. Nothing is pinned per
-    /// layer, so the budget can go below the stacks' 2 GB; a miss costs six
-    /// extra small reads (~192 KB together).
-    Expert,
-}
-
-impl SideMode {
-    /// `TACHYON_MOE_SIDE=layer|expert`; unset means "let the budget decide".
-    pub fn from_env() -> Option<Self> {
-        match std::env::var("TACHYON_MOE_SIDE").ok()?.as_str() {
-            "layer" => Some(Self::Layer),
-            "expert" => Some(Self::Expert),
-            _ => None,
-        }
     }
 }
 
@@ -1044,8 +1021,6 @@ struct Lookahead {
 /// Defaults: one layer ahead, the router's own top-k plus a margin.
 const DEFAULT_LOOKAHEAD_DEPTH: usize = 1;
 const DEFAULT_LOOKAHEAD_EXTRA: usize = 4;
-/// Prefetch never holds more than this many host bytes in flight.
-pub const DEFAULT_PREFETCH_BYTES: usize = 256 << 20;
 
 /// The union of experts one forward routes to, plus the cache's copies of
 /// their packed matrices.
