@@ -904,65 +904,122 @@
     agentSend(text);
   });
   /* Talk: a voice conversation with OpenAI's realtime model (`ui/realtime.js`)
-     on this phone's own OpenAI key, from the chat or the agent. Its words show
-     in a sheet; the chat on screen is its context. */
-  const T = { session: null, state: "", ready: false };
+     on this phone's own OpenAI key, from the chat or the agent. No sheet: the
+     wave button lights up, its bars move with the voices, and a second tap ends
+     it; the input's placeholder says what it does. In the chat the words land
+     as messages and the chat on screen is its context. In the agent the voice
+     is the agent's: what needs doing it hands to the session on screen
+     (`ask_agent`), whose model and tools do it there, and it says the answer. */
+  const T = { session: null, state: "", ready: false, level: 0, holders: new Map() };
+  // How far each bar of the wave may grow: the short outer ones most.
+  const BAR_MAX = [2.6, 1.6, 1.25, 1.6, 2.6];
   async function talkReady() {
     if (!native || !window.Realtime) return;
     try { T.ready = !!(await core.invoke("cloud_state")).talk?.ready; } catch { T.ready = false; }
-    document.querySelectorAll("[data-talk]").forEach((b) => { b.hidden = !T.ready; });
+    talkPaint();
   }
-  function talkLine(cls, text) {
-    const p = document.createElement("p");
-    p.className = cls;
-    p.textContent = text;
-    $("#talk-log").append(p);
-    return p;
+  function talkPaint() {
+    const on = !!T.state;
+    document.querySelectorAll("[data-talk]").forEach((b) => {
+      b.hidden = !T.ready && !on;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+      b.setAttribute("aria-label", on ? `End the voice conversation (${T.state.toLowerCase()})` : "Talk by voice");
+      if (!on) b.querySelectorAll("path").forEach((p) => { p.style.transform = ""; });
+    });
+    for (const el of [input, agentInput]) {
+      if (on && !T.holders.has(el)) T.holders.set(el, el.placeholder);
+      if (on) el.placeholder = `${T.state}...`;
+      else if (T.holders.has(el)) { el.placeholder = T.holders.get(el); T.holders.delete(el); }
+    }
+  }
+  // Every frame while it runs: each bar follows the loudness, with a slow wave
+  // of its own so it stays alive while the model thinks.
+  function talkBars(level) {
+    T.level = T.level * 0.6 + level * 0.4;
+    const t = performance.now() / 260;
+    document.querySelectorAll("[data-talk].on path").forEach((p, n) => {
+      const i = n % BAR_MAX.length;
+      const idle = 0.55 + 0.18 * Math.sin(t + i * 1.1);
+      const live = T.level * (0.75 + 0.25 * Math.sin(t * 2.3 + i * 2));
+      p.style.transform = `scaleY(${Math.min(BAR_MAX[i], idle + live * BAR_MAX[i]).toFixed(3)})`;
+    });
   }
   function talkEnd() {
     T.session?.stop();
     T.session = null;
     T.state = "";
-    if ($("#talk-dialog").open) $("#talk-dialog").close();
+    talkPaint();
+  }
+  // A request the voice hands to the agent: sent as if typed, and answered
+  // with the agent's words once its turn ends.
+  async function askAgent(text) {
+    text = text.trim();
+    if (!text) return "The request was empty.";
+    const busy = agentCurrent();
+    if (busy && busy.st.busy) return "The agent is still busy with the last request.";
+    await agentSend(text);
+    const s = agentCurrent();
+    if (!s) return "The agent did not start.";
+    while (s.st.busy && T.state) await new Promise((r) => setTimeout(r, 300));
+    const items = s.st.items;
+    let from = items.length;
+    while (from > 0 && items[from - 1].type !== "user") from--;
+    const words = items.slice(from).filter((i) => i.type === "text" || (i.type === "note" && i.level === "err")).map((i) => i.text).join("\n").trim();
+    return (words || "The agent finished without saying anything.").slice(0, 6000);
+  }
+  // The agent session's talk so far, for the voice to go on from it.
+  function agentTalk() {
+    const s = agentCurrent();
+    return (s ? s.st.items : [])
+      .filter((i) => i.type === "user" || i.type === "text")
+      .map((i) => ({ role: i.type === "user" ? "user" : "assistant", content: i.text }));
   }
   async function talkStart() {
-    if (T.session || T.state) return;
-    const lines = new Map();
-    let at = null;
-    $("#talk-log").replaceChildren();
-    $("#talk-hint").textContent = "Speak when it says Listening: your voice goes to OpenAI and it answers aloud. Speaking over it stops it.";
-    $("#talk-dialog").showModal();
-    const state = (t) => { T.state = t; $("#talk-state").textContent = t; };
+    if (T.session || T.state) return talkEnd();
+    const inChat = S.view === "chat";
+    const inAgent = S.view === "agent";
+    const heard = new Map();
+    const said = new Map();
+    let at = -1;
+    const state = (t) => { T.state = t; talkPaint(); };
     state("Connecting");
-    const context = S.view === "chat" ? S.msgs : [];
     const session = await window.Realtime.start({
       invoke: (c, a) => core.invoke(c, a),
-      instructions: window.Realtime.context(context),
+      instructions: inAgent
+        ? window.Realtime.context(agentTalk(), 6000, window.Realtime.AGENT_VOICE)
+        : window.Realtime.context(inChat ? S.msgs : []),
+      tools: inAgent ? [window.Realtime.ASK_AGENT] : [],
+      call: (name, args) => (name === "ask_agent" ? askAgent(String(args.request || "")) : "There is no such function."),
       on: (ev) => {
-        if (ev.kind === "state") state(ev.text);
-        else if (ev.kind === "turn") at = talkLine("you", "...");
-        else if (ev.kind === "you" || ev.kind === "reply") {
-          let p = lines.get(ev.id);
-          if (!p) {
+        if (ev.kind === "level") talkBars(Math.max(ev.you, ev.them));
+        else if (ev.kind === "state") { if (T.state) state(ev.text); }
+        else if (ev.kind === "turn") at = S.msgs.length;
+        else if (inChat && (ev.kind === "you" || ev.kind === "reply")) {
+          const map = ev.kind === "you" ? heard : said;
+          let m = map.get(ev.id);
+          if (!m) {
             if (!ev.text) return;
+            m = { role: ev.kind === "you" ? "user" : "assistant", content: "" };
+            map.set(ev.id, m);
             // The words of a turn can come after the answer to it has begun.
-            p = ev.kind === "you" && at ? at : talkLine(ev.kind === "you" ? "you" : "reply", "");
-            if (ev.kind === "you") at = null;
-            lines.set(ev.id, p);
+            if (ev.kind === "you" && at >= 0 && at < S.msgs.length) S.msgs.splice(at, 0, m);
+            else S.msgs.push(m);
+            if (ev.kind === "you") at = -1;
           }
-          p.textContent = ev.kind === "you" ? `You: ${ev.text}` : ev.text;
-          $("#talk-log").scrollTop = $("#talk-log").scrollHeight;
-        } else if (ev.kind === "error") { toast(ev.message); }
-        else if (ev.kind === "closed") { T.session = null; state(""); }
+          m.content = ev.text;
+          renderLog();
+          scrollEnd();
+          if (ev.done) persist();
+        } else if (ev.kind === "error") toast(ev.message);
+        else if (ev.kind === "closed") { T.session = null; T.state = ""; talkPaint(); if (inChat) persist(); }
       },
     });
+    // Ended with a tap while it was still connecting: the call that came up goes too.
     if (session && T.state) T.session = session;
-    else if (!session) { at?.remove(); }
+    else session?.stop();
   }
   document.querySelectorAll("[data-talk]").forEach((b) => b.addEventListener("click", talkStart));
-  $("#talk-end").addEventListener("click", talkEnd);
-  $("#talk-hush").addEventListener("click", () => T.session?.hush());
-  $("#talk-dialog").addEventListener("close", () => { if (T.session || T.state) talkEnd(); });
   talkReady();
 
   // Dictation: one phrase into the input, heard by Tachy's ears (`phone_dictate`).

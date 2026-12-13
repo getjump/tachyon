@@ -44,6 +44,9 @@ class TachyTalk(private val ctx: Context, private val main: Handler, private val
     fun talkMouth(level: Float)
     fun talkFailed(why: String)
     fun talkEnded()
+
+    /** The voice hands a request to Tachy's agent (`ask_agent`); answer it with [answerCall]. */
+    fun talkCall(id: String, name: String, args: JSONObject)
   }
 
   companion object {
@@ -53,6 +56,24 @@ class TachyTalk(private val ctx: Context, private val main: Handler, private val
     private const val UP = RATE / 10
     private const val DOWN = RATE / 50
     const val NO_KEY = "Add your OpenAI key in the app: Models, Cloud models."
+
+    /** The one function the voice has: Tachy's agent does the work and answers in text. */
+    private val ASK_AGENT = JSONObject()
+      .put("type", "function")
+      .put("name", "ask_agent")
+      .put(
+        "description",
+        "Hands a request to Tachy's agent, which can use this phone (its screen and apps, the web, its location, " +
+          "JavaScript) and answers in text. Use it for anything beyond conversation: doing something on the phone, " +
+          "looking something up, or facts you are not sure of.",
+      )
+      .put(
+        "parameters",
+        JSONObject()
+          .put("type", "object")
+          .put("properties", JSONObject().put("request", JSONObject().put("type", "string").put("description", "What the user wants, in full, in the user's own language.")))
+          .put("required", JSONArray().put("request")),
+      )
 
     fun available(ctx: Context) = Secrets.get(ctx, "cloud.openai") != null
   }
@@ -77,6 +98,7 @@ class TachyTalk(private val ctx: Context, private val main: Handler, private val
   @Volatile private var written = 0L
   @Volatile private var dropped: String? = null
   @Volatile private var speaking = false
+  @Volatile private var working = 0
   private val heard = HashMap<String, String>()
   private val said = HashMap<String, String>()
 
@@ -92,6 +114,7 @@ class TachyTalk(private val ctx: Context, private val main: Handler, private val
     val model = chosen?.optString("model").orEmpty().ifEmpty { "gpt-realtime-2.1-mini" }
     val voice = chosen?.optString("voice").orEmpty().ifEmpty { "marin" }
     running = true
+    working = 0
     heard.clear()
     said.clear()
     to.talkState("Connecting")
@@ -141,12 +164,23 @@ class TachyTalk(private val ctx: Context, private val main: Handler, private val
   /** Stops Tachy mid-sentence, as speaking over it does. */
   fun hush() = cut()
 
+  /** The agent's answer to call `id`: the voice goes on from it. */
+  fun answerCall(id: String, output: String) {
+    if (working > 0) working--
+    if (!running) return
+    send(JSONObject().put("type", "conversation.item.create").put("item", JSONObject().put("type", "function_call_output").put("call_id", id).put("output", output)))
+    send(JSONObject().put("type", "response.create"))
+    main.post { to.talkState("Thinking") }
+  }
+
   private fun session(voice: String, instructions: String) = JSONObject().apply {
     put("type", "session.update")
     put("session", JSONObject().apply {
       put("type", "realtime")
       put("output_modalities", JSONArray().put("audio"))
       if (instructions.isNotBlank()) put("instructions", instructions)
+      put("tools", JSONArray().put(ASK_AGENT))
+      put("tool_choice", "auto")
       val pcm = JSONObject().put("type", "audio/pcm").put("rate", RATE)
       put("audio", JSONObject().apply {
         put("input", JSONObject().apply {
@@ -199,6 +233,21 @@ class TachyTalk(private val ctx: Context, private val main: Handler, private val
         val t = e.optString("transcript", said[id] ?: "")
         main.post { to.talkReply(t) }
       }
+      "response.done" -> {
+        val out = e.optJSONObject("response")?.optJSONArray("output") ?: return
+        for (i in 0 until out.length()) {
+          val item = out.optJSONObject(i) ?: continue
+          if (item.optString("type") != "function_call") continue
+          working++
+          val args = runCatching { JSONObject(item.optString("arguments", "{}")) }.getOrDefault(JSONObject())
+          val id = item.optString("call_id")
+          val name = item.optString("name")
+          main.post {
+            to.talkState("Working")
+            to.talkCall(id, name, args)
+          }
+        }
+      }
       "error" -> {
         val why = e.optJSONObject("error")?.optString("message").orEmpty().ifEmpty { "OpenAI reported an error." }
         main.post { to.talkFailed(why) }
@@ -232,6 +281,7 @@ class TachyTalk(private val ctx: Context, private val main: Handler, private val
     main.post {
       to.talkMouth(0f)
       to.talkSpeaking(false)
+      to.talkState(if (working > 0) "Working" else "Listening")
     }
   }
 

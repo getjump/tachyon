@@ -223,8 +223,9 @@ body:not(.no-tabs) .agent-composer { padding-bottom: var(--space-2); }
 #agent-log .plan { max-width: none; margin-left: 0; margin-right: 0; }
 .agent-start .error { margin: 0; }
 
-/* Talk: a voice conversation with a cloud realtime model (ui/realtime.js). */
-.talk-log { display: grid; gap: var(--space-2); max-height: 50dvh; overflow: auto; }
-.talk-log p { margin: 0; }
-.talk-log .you { color: var(--ink-muted); }
+/* Talk: a voice conversation with a cloud realtime model (ui/realtime.js). While it
+   runs the wave lights up and each bar follows the voices' loudness (mobile.js). */
 .composer .talk-btn { width: 44px; height: 44px; flex: none; }
+.talk-btn path { transform-box: fill-box; transform-origin: center; }
+.icon.talk-btn.on { background: var(--accent-wash); }
+.icon.talk-btn.on svg { stroke: var(--accent); }

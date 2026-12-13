@@ -109,6 +109,10 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   private var talking = false
   private var talkState = ""
 
+  /** The voice's request in Tachy's agent: answered with the agent's words once its turn ends. */
+  private var pendingCall: String? = null
+  private var callBusy = false
+
   /** A word from Tachy itself, such as why it did not hear; gone with the next message. */
   private var note = ""
 
@@ -676,8 +680,10 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     paintTalk()
     restate()
     talk.start(
-      "You are Tachy, a small assistant that lives on the user's phone, talking with them by voice. " +
-        "Answer briefly and naturally, in the language the user speaks." +
+      "You are the voice of Tachy, a small assistant that lives on the user's phone: you hear the user and speak " +
+        "for it. For anything beyond conversation, call ask_agent with the user's request in full and, before it " +
+        "answers, say in a few words that you are on it. When it answers, tell the user the result briefly and " +
+        "naturally, in the language the user speaks; do not read long lists, links or code aloud." +
         if (before.isEmpty()) "" else "\n\nWhat was said last:\n$before",
     )
   }
@@ -707,7 +713,22 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
 
   override fun talkFailed(why: String) = failed(why)
 
+  override fun talkCall(id: String, name: String, args: JSONObject) {
+    val request = args.optString("request").trim()
+    when {
+      name != "ask_agent" -> talk.answerCall(id, "There is no such function.")
+      request.isEmpty() -> talk.answerCall(id, "The request was empty.")
+      busy -> talk.answerCall(id, "Tachy is still busy with the last request.")
+      else -> {
+        pendingCall = id
+        callBusy = false
+        submit(request)
+      }
+    }
+  }
+
   override fun talkEnded() {
+    pendingCall = null
     if (!talking) return
     talking = false
     speaking = false
@@ -743,6 +764,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     if (!::bubble.isInitialized) return
     val now = SystemClock.uptimeMillis()
     bubble.state = when {
+      talking && pendingCall != null && busy -> if (working) TachyView.State.WORKING else TachyView.State.THINKING
       talking -> if (speaking) TachyView.State.SPEAKING else TachyView.State.LISTENING
       asking -> TachyView.State.ASKING
       voice.listening -> TachyView.State.LISTENING
@@ -756,7 +778,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     main.removeCallbacks(undone)
     if (now < doneUntil) main.postDelayed(undone, doneUntil - now + 20)
     status.text = when {
-      talking -> note.ifEmpty { talkState }
+      talking -> note.ifEmpty { if (pendingCall != null && agentStatus.isNotEmpty()) agentStatus else talkState }
       voice.listening -> "Listening"
       note.isNotEmpty() -> note
       agentStatus.isNotEmpty() -> agentStatus
@@ -888,7 +910,16 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
         askButtons.addView(b, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
       }
     }
-    if (quiet) voice.heardAlready(user, answer) else voice.along(user, answer, !busy)
+    // In a voice conversation the voice says the answer: Tachy's own does not read it.
+    if (quiet || talking) voice.heardAlready(user, answer) else voice.along(user, answer, !busy)
+    pendingCall?.let { id ->
+      if (busy) {
+        callBusy = true
+      } else if (callBusy) {
+        pendingCall = null
+        talk.answerCall(id, answer.ifEmpty { "Tachy finished without saying anything." }.take(6000))
+      }
+    }
     if (wasBusy && !busy && answer.isNotEmpty() && ask == null) doneUntil = SystemClock.uptimeMillis() + DONE_MS
     // A question needs the user's eyes; a finished answer gets a dot until they look.
     if (ask != null) show()
