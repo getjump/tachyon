@@ -838,6 +838,9 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_SORTED_ONLY",
     "TACHYON_SORTED_S",
     "TACHYON_TOKENIZER",
+    // Where the rows verify splits its graph for the GPU: evaluation
+    // boundaries change no kernel, and verify runs at decode, not prefill.
+    "TACHYON_VERIFY_EVAL_LAYERS",
     "TACHYON_WEIGHTS_ALIGNED",
     "TACHYON_WEIGHTS_MMAP",
     "TACHYON_WIRED_MB",
@@ -858,16 +861,20 @@ fn env_literals(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
         } else if path.extension().is_some_and(|e| {
             ["rs", "cc", "cpp", "h", "hpp", "m", "mm"].contains(&e.to_str().unwrap_or(""))
         }) {
-            let text = fs::read_to_string(&path).unwrap();
-            for (at, _) in text.match_indices("\"TACHYON_") {
-                let name: String = text[at + 1..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
-                    .collect();
-                if text[at + 1 + name.len()..].starts_with('"') {
-                    out.insert(name);
-                }
-            }
+            file_literals(&path, out);
+        }
+    }
+}
+
+fn file_literals(path: &Path, out: &mut std::collections::BTreeSet<String>) {
+    let text = fs::read_to_string(path).unwrap();
+    for (at, _) in text.match_indices("\"TACHYON_") {
+        let name: String = text[at + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+            .collect();
+        if text[at + 1 + name.len()..].starts_with('"') {
+            out.insert(name);
         }
     }
 }
@@ -878,6 +885,9 @@ fn every_model_variable_is_classified_for_the_prefix_identity() {
     let mut read = std::collections::BTreeSet::new();
     env_literals(&rust.join("tachyon-model/src"), &mut read);
     env_literals(&rust.join("tachyon-mlx/src"), &mut read);
+    // The model's memory plan lives in tachyon-core, without MLX, so the
+    // desktop can run it too; the model reads its variables through it.
+    file_literals(&rust.join("tachyon-core/src/memory_plan.rs"), &mut read);
     read.remove("TACHYON_NUMERICS_SRC");
     let unclassified: Vec<_> = read
         .iter()
