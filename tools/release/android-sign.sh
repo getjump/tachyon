@@ -38,8 +38,10 @@ for f in "${apks[@]}"; do
     --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
     --v4-signing-enabled false --out "$signed" "$f"
   "$bt/zipalign" -c -P 16 4 "$signed" || { echo "android-sign: $signed lost its alignment" >&2; rm -f "$signed"; exit 1; }
+  # Build-tools 37 labels the line "V3.0 Signer: certificate SHA-256 digest:".
   got=$("$bt/apksigner" verify --min-sdk-version 24 --print-certs "$signed" \
-    | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+    | sed -n 's/.*certificate SHA-256 digest: *//p' | sed -n '1p' | tr -d '[:space:]:' \
+    | tr '[:upper:]' '[:lower:]')
   if [ "$got" != "$want" ]; then
     echo "android-sign: $signed is signed by certificate $got, expected $want ($cert)" >&2
     rm -f "$signed"
