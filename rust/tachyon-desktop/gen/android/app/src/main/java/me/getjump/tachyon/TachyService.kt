@@ -35,6 +35,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import app.tauri.plugin.JSObject
 import org.json.JSONArray
 import org.json.JSONObject
@@ -154,6 +155,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     main.removeCallbacks(tick)
     if (::talk.isInitialized) talk.stop()
     if (::voice.isInitialized) voice.close()
+    hideDismiss()
     if (open) runCatching { wm.removeView(panel) }
     if (shown) runCatching { wm.removeView(bubble) }
     open = false
@@ -265,15 +267,18 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
       setAlways(!voice.always)
     }
     talkButton = icon(R.drawable.tachy_talk, "Talk with OpenAI") { if (talking) talk.stop() else startTalk() }
+    // The head is about the conversation and where to go: a new one, the app, back to the bubble.
+    // Hiding Tachy itself is dropping the bubble on the cross that shows while it is dragged.
     val head = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
       addView(name, LinearLayout.LayoutParams(0, -2, 1f))
-      addView(talkButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(6) })
-      addView(ears, LinearLayout.LayoutParams(dp(44), dp(44)))
-      addView(mute, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
-      addView(icon(R.drawable.tachy_new, "New conversation") { fresh() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
-      addView(icon(R.drawable.tachy_hide, "Hide Tachy") { hide() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
+      addView(icon(R.drawable.tachy_new, "New conversation") { fresh() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+      addView(icon(R.drawable.tachy_open, "Open Tachyon") {
+        close()
+        openTachyon()
+      }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
+      addView(icon(R.drawable.tachy_hide, "Close") { close() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
     }
 
     askTitle = label("", 14f, "#e4e7ec")
@@ -347,6 +352,16 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
         }
       }
     }
+    // Above the box: the model, and the voice's switches beside the mic they go with.
+    val chipBox = LinearLayout(this).apply { addView(chip, LinearLayout.LayoutParams(-2, -2)) }
+    val tools = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      addView(chipBox, LinearLayout.LayoutParams(0, -2, 1f))
+      addView(talkButton, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(6) })
+      addView(ears, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(6) })
+      addView(mute, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(6) })
+    }
     val row = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -370,7 +385,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
       addView(head)
       addView(scroll, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
       addView(askBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-      addView(chip, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
+      addView(tools, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
       addView(choiceBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
       addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
     }
@@ -395,12 +410,60 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     stir()
   }
 
+  /** Puts Tachy away, bubble and all, until the Agent tab's Show (`petWake`). */
   private fun hide() {
     close()
+    if (talking) talk.stop()
     voice.cancel()
     voice.hush()
     if (shown) wm.removeView(bubble)
     shown = false
+    Toast.makeText(this, "Tachy is hidden. To bring it back: Tachyon, the Agent tab, Show.", Toast.LENGTH_LONG).show()
+  }
+
+  // --- the cross that shows at the bottom while the bubble is dragged: dropped there, Tachy hides ---
+
+  private var dismiss: ImageView? = null
+  private lateinit var dismissAt: WindowManager.LayoutParams
+
+  private fun showDismiss() {
+    if (dismiss != null) return
+    val (w, h) = screenSize()
+    val size = dp(64)
+    val v = ImageView(this).apply {
+      setImageResource(R.drawable.tachy_dismiss)
+      contentDescription = "Drop here to hide Tachy"
+      imageTintList = ColorStateList.valueOf(Color.parseColor("#e4e7ec"))
+      setPadding(dp(20), dp(20), dp(20), dp(20))
+    }
+    dismissAt = layer(size, size, false).apply {
+      flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+      x = (w - size) / 2
+      y = h - size - dp(96)
+    }
+    paintDismiss(v, false)
+    runCatching { wm.addView(v, dismissAt) }.onSuccess { dismiss = v }
+  }
+
+  private fun paintDismiss(v: ImageView, over: Boolean) {
+    v.background = rounded(if (over) "#e5484d" else "#1d232d", 32, if (over) "#ff8a8d" else "#2a313c")
+    v.scaleX = if (over) 1.15f else 1f
+    v.scaleY = v.scaleX
+  }
+
+  /** Whether the bubble, by its middle, is over the cross; paints the cross to say so. */
+  private fun overDismiss(): Boolean {
+    val v = dismiss ?: return false
+    val bx = bubbleAt.x + bubble.width / 2f
+    val by = bubbleAt.y + bubble.height / 2f
+    val over = hypot(bx - (dismissAt.x + dp(32)), by - (dismissAt.y + dp(32))) < dp(72)
+    paintDismiss(v, over)
+    return over
+  }
+
+  private fun hideDismiss() {
+    dismiss?.let { runCatching { wm.removeView(it) } }
+    dismiss = null
   }
 
   private fun toggle() = if (open) close() else show()
@@ -869,16 +932,26 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
             main.removeCallbacks(hold)
           }
           if (moved) {
+            showDismiss()
             bubbleAt.x = startX + dx.toInt()
             bubbleAt.y = startY + dy.toInt()
             wm.updateViewLayout(bubble, bubbleAt)
+            overDismiss()
           }
         }
         MotionEvent.ACTION_UP -> {
           main.removeCallbacks(hold)
           when {
             held -> voice.stop()
+            moved && overDismiss() -> {
+              hideDismiss()
+              // Shown again where the drag began, not on the cross.
+              bubbleAt.x = startX
+              bubbleAt.y = startY
+              hide()
+            }
             moved -> {
+              hideDismiss()
               val (w, h) = screenSize()
               bubbleAt.x = if (bubbleAt.x + v.width / 2 < w / 2) dp(2) else w - v.width - dp(2)
               bubbleAt.y = bubbleAt.y.coerceIn(dp(40), h - v.height - dp(40))
@@ -890,6 +963,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
         }
         MotionEvent.ACTION_CANCEL -> {
           main.removeCallbacks(hold)
+          hideDismiss()
           if (held) voice.cancel()
         }
       }
