@@ -369,7 +369,10 @@ async fn sampling_fields_reach_the_engine() {
     assert_eq!(s.top_p, Some(0.9));
     assert_eq!(s.top_k, Some(40));
     assert_eq!(s.min_p, Some(0.05));
-    assert_eq!((s.presence_penalty, s.frequency_penalty), (0.5, 0.25));
+    assert_eq!(
+        (s.presence_penalty, s.frequency_penalty),
+        (Some(0.5), Some(0.25))
+    );
     assert_eq!(s.repetition_penalty, Some(1.1));
     assert_eq!(s.seed, Some(42));
     assert_eq!(s.logit_bias, vec![(17, -100.0)]);
@@ -500,7 +503,8 @@ async fn model_lookup_and_embeddings_answer_in_openai_envelopes() {
         r#"{"model":"tachyon-mock","input":"hi"}"#,
     )
     .await;
-    assert_eq!(sent.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(sent.status, StatusCode::BAD_REQUEST);
+    assert_eq!(sent.json()["error"]["type"], "invalid_request_error");
     assert_eq!(sent.json()["error"]["code"], "unsupported_endpoint");
     assert!(
         sent.json()["error"]["message"]

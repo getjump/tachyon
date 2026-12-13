@@ -262,6 +262,9 @@ struct Session {
     asks: Mutex<HashMap<String, oneshot::Sender<Option<String>>>>,
     /// Tools the user allowed for the rest of the session.
     allowed: Mutex<HashSet<String>>,
+    /// This turn has read content the user did not type (screen, web, files,
+    /// a voice request): a consequential screen action asks again.
+    tainted: AtomicBool,
     calls: AtomicU64,
 }
 
@@ -1122,9 +1125,10 @@ impl Session {
         choices(model, &self.thinking.lock().unwrap())
     }
 
-    /// Asks the user about a call; `true` to go ahead.
-    async fn allow(&self, def: &ToolDef, id: &str, title: &str, args: &Value) -> bool {
-        if !def.ask || self.allowed.lock().unwrap().contains(&def.name) {
+    /// Asks the user about a call; `true` to go ahead. `fresh` asks even a
+    /// tool the user allowed before: the call follows untrusted content.
+    async fn allow(&self, def: &ToolDef, id: &str, title: &str, args: &Value, fresh: bool) -> bool {
+        if !fresh && (!def.ask || self.allowed.lock().unwrap().contains(&def.name)) {
             return true;
         }
         let (tx, rx) = oneshot::channel();
@@ -1149,6 +1153,16 @@ impl Session {
             _ => false,
         }
     }
+}
+
+/// A tool whose result can carry text someone else wrote: the screen, the
+/// web, files on disk, or JavaScript that read them. After one, a turn is
+/// tainted.
+fn untrusted_result(name: &str) -> bool {
+    matches!(
+        name,
+        "screen_read" | "screen_look" | "fetch_url" | "read_file" | "list_files" | "run_js"
+    )
 }
 
 fn title_of(def: &ToolDef, args: &Value) -> String {
@@ -1512,7 +1526,10 @@ impl Inner {
 
     /// One user message: model answers and tool calls until the model
     /// answers without a call.
-    async fn turn(self: Arc<Self>, s: Arc<Session>, text: String) {
+    async fn turn(self: Arc<Self>, s: Arc<Session>, text: String, untrusted: bool) {
+        // A voice request starts tainted; a typed one starts clean and may
+        // turn tainted when a tool brings in screen or web text.
+        s.tainted.store(untrusted, Ordering::SeqCst);
         let text = Self::name_long(&s, text, Some("prompt"));
         s.history
             .lock()
@@ -1666,7 +1683,12 @@ impl Inner {
                 if s.cancel.load(Ordering::SeqCst) {
                     break;
                 }
-                if !s.allow(&def, &id, &title, &call.args).await {
+                // A consequential screen action that follows text the user did
+                // not type (screen, web, files, voice) asks again, even a tool
+                // already allowed for the session.
+                let fresh = s.tainted.load(Ordering::SeqCst)
+                    && matches!(def.name.as_str(), "open_app" | "screen_type");
+                if !s.allow(&def, &id, &title, &call.args, fresh).await {
                     let why = if s.cancel.load(Ordering::SeqCst) {
                         "Stopped."
                     } else {
@@ -1680,6 +1702,9 @@ impl Inner {
                 }
                 s.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress" }));
                 let out = self.run_tool(&s, &def, &call.args).await;
+                if out.ok && untrusted_result(&def.name) {
+                    s.tainted.store(true, Ordering::SeqCst);
+                }
                 trace(|| match out.ok {
                     true => format!("agent {}: {}: ok", s.key, def.name),
                     false => format!(
@@ -1914,6 +1939,7 @@ impl Agents {
             servers,
             asks: Mutex::new(HashMap::new()),
             allowed: Mutex::new(HashSet::new()),
+            tainted: AtomicBool::new(false),
             calls: AtomicU64::new(0),
         });
         let info = json!({
@@ -1929,6 +1955,17 @@ impl Agents {
     }
 
     pub(crate) fn prompt(&self, key: u32, text: &str) -> Res<()> {
+        self.prompt_in(key, text, false)
+    }
+
+    /// A prompt whose text came from a voice conversation rather than the
+    /// user typing; the turn it starts asks before a consequential screen
+    /// action even if that tool was allowed before.
+    pub(crate) fn prompt_untrusted(&self, key: u32, text: &str) -> Res<()> {
+        self.prompt_in(key, text, true)
+    }
+
+    fn prompt_in(&self, key: u32, text: &str, untrusted: bool) -> Res<()> {
         let s = self.get(key)?;
         if text.trim().is_empty() {
             return Err("There is nothing to send.".into());
@@ -1951,7 +1988,7 @@ impl Agents {
         }
         s.emit(json!({ "kind": "prompt", "text": text }));
         let inner = self.0.clone();
-        tauri::async_runtime::spawn(inner.turn(s, text.to_string()));
+        tauri::async_runtime::spawn(inner.turn(s, text.to_string(), untrusted));
         Ok(())
     }
 

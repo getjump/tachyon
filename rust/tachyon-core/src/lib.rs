@@ -5,6 +5,7 @@ pub mod config;
 pub mod fs;
 pub mod knobs;
 pub mod memory_plan;
+pub mod mlx_env;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DType {

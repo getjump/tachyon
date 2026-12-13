@@ -70,24 +70,24 @@
 
     function providerHtml(p) {
       const busy = P.busy.endsWith(`:${p.id}`);
-      const chips = p.models.map((m) => `<span class="cloud-chip small">${esc(m.name)}<button type="button" class="btn ghost" data-cloud="unpick" data-p="${p.id}" data-id="${esc(m.id)}" aria-label="Remove">x</button></span>`).join("");
+      const chips = p.models.map((m) => `<span class="cloud-chip small">${esc(m.name)}<button type="button" class="btn ghost" data-cloud="unpick" data-p="${esc(p.id)}" data-id="${esc(m.id)}" aria-label="Remove">x</button></span>`).join("");
       const state = p.key ? "Key saved" : p.own ? "No key (optional)" : "No key";
       const keyLink = p.keys
         ? (opts.open ? `<button type="button" class="btn ghost" data-cloud="keys" data-url="${esc(p.keys)}">Get a key</button>` : `<span class="small faint mono selectable">${esc(p.keys)}</span>`)
         : "";
       const open = P.open === p.id;
-      return `<div class="stack cloud-provider" data-p="${p.id}">
+      return `<div class="stack cloud-provider" data-p="${esc(p.id)}">
         <div class="row"><b>${esc(p.name)}</b>${p.own ? ` <span class="small faint mono">${esc(p.api)}</span>` : ""}<span class="spacer"></span><span class="small muted">${state}</span></div>
         ${open ? `<div class="row cloud-key">
             <input type="password" data-cloud="key" placeholder="${p.key ? "A new key replaces the saved one" : "API key"}" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn" data-cloud="save" data-p="${p.id}" ${busy ? "disabled" : ""}>Save</button></div>
+            <button type="button" class="btn" data-cloud="save" data-p="${esc(p.id)}" ${busy ? "disabled" : ""}>Save</button></div>
           <div class="row">${keyLink}<span class="spacer"></span>
-            ${p.key || p.own ? `<button type="button" class="btn" data-cloud="list" data-p="${p.id}" ${busy ? "disabled" : ""}>Models</button>` : ""}
-            ${p.key || p.models.length || p.own ? `<button type="button" class="btn ghost danger" data-cloud="forget" data-p="${p.id}">${p.own ? "Remove" : "Forget"}</button>` : ""}</div>
+            ${p.key || p.own ? `<button type="button" class="btn" data-cloud="list" data-p="${esc(p.id)}" ${busy ? "disabled" : ""}>Models</button>` : ""}
+            ${p.key || p.models.length || p.own ? `<button type="button" class="btn ghost danger" data-cloud="forget" data-p="${esc(p.id)}">${p.own ? "Remove" : "Forget"}</button>` : ""}</div>
           ${listHtml(p)}
-          <div class="row"><input type="text" data-cloud="byid" placeholder="Or a model's id" autocomplete="off" spellcheck="false"><button type="button" class="btn ghost" data-cloud="addid" data-p="${p.id}">Add</button></div>
+          <div class="row"><input type="text" data-cloud="byid" placeholder="Or a model's id" autocomplete="off" spellcheck="false"><button type="button" class="btn ghost" data-cloud="addid" data-p="${esc(p.id)}">Add</button></div>
           ${p.id === "openai" && p.key ? talkHtml() : ""}`
-        : `<div class="row">${chips || `<span class="small faint">${p.key ? "No models picked." : ""}</span>`}<span class="spacer"></span><button type="button" class="btn ghost" data-cloud="open" data-p="${p.id}">${p.key || p.models.length ? "Change" : "Set up"}</button></div>`}
+        : `<div class="row">${chips || `<span class="small faint">${p.key ? "No models picked." : ""}</span>`}<span class="spacer"></span><button type="button" class="btn ghost" data-cloud="open" data-p="${esc(p.id)}">${p.key || p.models.length ? "Change" : "Set up"}</button></div>`}
         ${open && chips ? `<div class="row cloud-chips">${chips}</div>` : ""}
       </div>`;
     }

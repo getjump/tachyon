@@ -30,30 +30,9 @@ const DEFAULT_ABLATION: &str = "ablation.safetensors";
 #[cfg(any(feature = "mlx", feature = "portable", feature = "torch"))]
 const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-#[cfg(feature = "mlx")]
-/// MLX command-buffer caps the speed work was measured with (docs/CONFIG.md;
-/// `MLX_MAX_MB_PER_BUFFER=2048` is +11.9-13.7% on MoE decode). MLX reads both once, when its Metal device is
-/// created, so a value set later is never seen.
-/// A value already in the environment wins (A/B without a rebuild).
-const MLX_BUFFER_CAPS: [(&str, &str); 2] = [
-    ("MLX_MAX_MB_PER_BUFFER", "2048"),
-    ("MLX_MAX_OPS_PER_BUFFER", "60"),
-];
-
-#[cfg(feature = "mlx")]
-fn default_mlx_buffer_caps() {
-    for (key, value) in MLX_BUFFER_CAPS {
-        if std::env::var_os(key).is_none() {
-            // SAFETY: first statement of `main`: no other thread exists yet
-            // and MLX has not read its environment.
-            unsafe { std::env::set_var(key, value) };
-        }
-    }
-}
-
 fn main() {
     #[cfg(feature = "mlx")]
-    default_mlx_buffer_caps();
+    tachyon_core::mlx_env::init_buffer_caps();
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
     if matches!(
         cmd.as_str(),
@@ -305,7 +284,7 @@ fn serve() {
     #[cfg(feature = "mlx")]
     eprintln!(
         "mlx buffer caps: {}",
-        MLX_BUFFER_CAPS
+        tachyon_core::mlx_env::BUFFER_CAPS
             .iter()
             .map(|(k, _)| format!("{k}={}", std::env::var(k).unwrap_or_default()))
             .collect::<Vec<_>>()

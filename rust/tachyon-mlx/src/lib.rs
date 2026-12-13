@@ -623,6 +623,9 @@ impl HostRows {
         check(ffi::host_rows_new(
             &names, part_rows, &files, &offsets, &row_bytes, &dtypes, &mut out,
         ))?;
+        if out.is_null() {
+            return Err(Error::Mlx("host_rows_new returned no table".into()));
+        }
         Ok(Self { inner: out })
     }
 
@@ -967,6 +970,10 @@ impl Compiled {
         if let Err(e) = check(ffi::compiled_new(key, shapeless, &mut out)) {
             TRACES.with(|t| t.borrow_mut().remove(&key));
             return Err(e);
+        }
+        if out.is_null() {
+            TRACES.with(|t| t.borrow_mut().remove(&key));
+            return Err(Error::Mlx("compiled_new returned no function".into()));
         }
         Ok(Self {
             inner: out,
@@ -2005,6 +2012,9 @@ impl Event {
     pub fn new() -> Result<Self> {
         let mut out = cxx::UniquePtr::null();
         check(ffi::ane_event_new(&mut out))?;
+        if out.is_null() {
+            return Err(Error::Mlx("ane_event_new returned no event".into()));
+        }
         Ok(Self { inner: out })
     }
 

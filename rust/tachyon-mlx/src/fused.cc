@@ -115,10 +115,15 @@ class AneSync : public mx::Primitive {
  public:
   AneSync(mx::Stream stream, MTL::SharedEvent* event, bool signal)
       : mx::Primitive(stream), event_(event), signal_(signal) {
+    if (event_ == nullptr) {
+      throw std::runtime_error("AneSync: null shared event");
+    }
     event_->retain();
   }
   ~AneSync() override {
-    event_->release();
+    if (event_ != nullptr) {
+      event_->release();
+    }
   }
 
   void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
@@ -153,13 +158,22 @@ class AneSync : public mx::Primitive {
 } // namespace
 
 struct AneEvent::Impl {
-  MTL::SharedEvent* event;
+  MTL::SharedEvent* event = nullptr;
   Impl() {
     mx::Device gpu(mx::Device::gpu);
-    event = mx::metal::device(gpu).mtl_device()->newSharedEvent();
+    auto* mtl = mx::metal::device(gpu).mtl_device();
+    if (mtl == nullptr) {
+      throw std::runtime_error("ANE event: Metal device is null");
+    }
+    event = mtl->newSharedEvent();
+    if (event == nullptr) {
+      throw std::runtime_error("ANE event: newSharedEvent returned null");
+    }
   }
   ~Impl() {
-    event->release();
+    if (event != nullptr) {
+      event->release();
+    }
   }
 };
 

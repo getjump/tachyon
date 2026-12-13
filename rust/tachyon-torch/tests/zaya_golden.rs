@@ -89,18 +89,16 @@ fn min_greedy() -> f64 {
 /// top-64, the router's choice in every layer, then the reference's 64 greedy
 /// tokens teacher-forced.
 #[test]
+#[ignore = "loads the 18 GB ZAYA checkpoint with libtorch; set TACHYON_RUN_ZAYA=1"]
 fn prefill_and_greedy_match_the_reference() {
-    if !enabled() {
-        eprintln!("skipped: set TACHYON_RUN_ZAYA=1 (needs libtorch)");
-        return;
-    }
+    assert!(enabled(), "set TACHYON_RUN_ZAYA=1 (needs libtorch)");
     let mut graph = load();
     let vocab = graph.model().config().vocab_size;
     let prompt = ids(&golden("prompt.json")["ids"]);
     let tail = golden("prefill_top.json");
     let tail = tail.as_array().unwrap();
 
-    graph.reset();
+    let _ = graph.reset();
     graph.set_trace(true);
     let (rows, first) = graph.extend_rows(&prompt, tail.len()).unwrap();
     graph.set_trace(false);
@@ -208,11 +206,9 @@ fn prefill_and_greedy_match_the_reference() {
 /// near-tie flip legitimately ends it) and that a second run gives the same
 /// text.
 #[test]
+#[ignore = "loads the 18 GB ZAYA checkpoint with libtorch; set TACHYON_RUN_ZAYA=1"]
 fn free_running_greedy_is_repeatable() {
-    if !enabled() {
-        eprintln!("skipped: set TACHYON_RUN_ZAYA=1 (needs libtorch)");
-        return;
-    }
+    assert!(enabled(), "set TACHYON_RUN_ZAYA=1 (needs libtorch)");
     let mut graph = load();
     let prompt = ids(&golden("prompt.json")["ids"]);
     let want = ids(&golden("greedy.json")["tokens"]);

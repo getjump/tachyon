@@ -267,9 +267,12 @@ impl TorchZayaGraph {
         self.len() == 0
     }
 
-    pub fn reset(&mut self) {
+    /// Resets the sequence. A failure leaves the state poisoned, so the next
+    /// forward reports it.
+    pub fn reset(&mut self) -> Result<(), Error> {
         #[cfg(tachyon_torch)]
-        bridge::zaya_state_reset(self.state.pin_mut());
+        check(bridge::zaya_state_reset(self.state.pin_mut()))?;
+        Ok(())
     }
 
     /// Runs single rows through the captured graph (`true`) or eagerly, from
@@ -365,13 +368,13 @@ impl TorchZayaGraph {
 
     /// Resets, runs the prompt, returns the next-token logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, Error> {
-        self.reset();
+        self.reset()?;
         Ok(self.extend_rows(tokens, 1)?.0)
     }
 
     /// Resets, runs the prompt, returns the greedy next token (no logits copy).
     pub fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, Error> {
-        self.reset();
+        self.reset()?;
         Ok(self.extend_rows(tokens, 0)?.1)
     }
 

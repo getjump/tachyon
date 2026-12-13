@@ -740,7 +740,14 @@ impl TorchGraph {
     /// run the recurrence.
     pub fn set_gdn_chunk(&mut self, chunk: u32) {
         #[cfg(tachyon_torch)]
-        bridge::model_set_gdn_chunk(self.model.model.pin_mut(), chunk);
+        {
+            if let Err(e) = check(bridge::model_set_gdn_chunk(
+                self.model.model.pin_mut(),
+                chunk,
+            )) {
+                eprintln!("tachyon-torch: set_gdn_chunk: {e}");
+            }
+        }
         #[cfg(not(tachyon_torch))]
         let _ = chunk;
     }
@@ -761,10 +768,13 @@ impl TorchGraph {
         self.len() == 0
     }
 
-    pub fn reset(&mut self) {
+    /// Resets the sequence. A failure leaves the state poisoned, so the next
+    /// forward or verify reports it.
+    pub fn reset(&mut self) -> Result<(), Error> {
         self.spec = SpecRun::default();
         #[cfg(tachyon_torch)]
-        bridge::state_reset(self.state.pin_mut());
+        check(bridge::state_reset(self.state.pin_mut()))?;
+        Ok(())
     }
 
     /// Runs `tokens` after the current ones; returns the last position's
@@ -797,7 +807,7 @@ impl TorchGraph {
 impl TorchGraph {
     /// Resets, runs the prompt, returns the next-token logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, Error> {
-        self.reset();
+        self.reset()?;
         Ok(self.extend(tokens, true)?.0)
     }
 
@@ -814,7 +824,7 @@ impl TorchGraph {
             };
             return Ok(first);
         }
-        self.reset();
+        self.reset()?;
         Ok(self.extend(tokens, false)?.1)
     }
 

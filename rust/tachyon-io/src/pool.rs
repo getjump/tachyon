@@ -185,6 +185,9 @@ pub struct IoPool {
 
 /// Default reader threads: enough queue depth for an NVMe drive.
 pub const DEFAULT_THREADS: usize = 8;
+/// Most reader threads a pool starts: beyond this they only contend for the
+/// device queue.
+pub const MAX_THREADS: usize = 64;
 /// Default largest coalesced read.
 pub const DEFAULT_MAX_LEN: usize = 16 << 20;
 /// Default gap read through when merging (bytes).
@@ -221,10 +224,16 @@ impl IoPool {
             max_gap,
             max_len: max_len.max(1),
         });
-        let handles = (0..threads.max(1))
-            .map(|_| {
+        // A thread that fails to start only leaves the pool with fewer: with
+        // none, `submit` runs the reads on the calling thread.
+        let threads = threads.clamp(1, MAX_THREADS);
+        let handles: Vec<JoinHandle<()>> = (0..threads)
+            .filter_map(|_| {
                 let shared = Arc::clone(&shared);
-                std::thread::spawn(move || worker(&shared))
+                std::thread::Builder::new()
+                    .name("tachyon-io".into())
+                    .spawn(move || worker(&shared))
+                    .ok()
             })
             .collect();
         Self { shared, handles }
@@ -235,6 +244,7 @@ impl IoPool {
         env_usize("TACHYON_IO_THREADS")
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_THREADS)
+            .min(MAX_THREADS)
     }
 
     pub fn files(&self) -> &[ReadFile] {
@@ -284,6 +294,11 @@ impl IoPool {
             }
         }
         self.shared.cv.notify_all();
+        if self.handles.is_empty() {
+            // No reader thread could start (out of threads): serve the queue
+            // here rather than leave every ticket waiting forever.
+            drain(&self.shared);
+        }
         ticket
     }
 
@@ -397,26 +412,43 @@ fn worker(shared: &Shared) {
             }
         };
         let Some(task) = task else { return };
-        let t0 = Instant::now();
-        let seg = task.merged.seg;
-        let result = shared.files[seg.file]
-            .read_at(seg.offset, seg.len)
-            .map(|chunk| {
-                task.merged
-                    .parts
-                    .iter()
-                    .map(|&(i, off, len)| (i, chunk.sub(off, len)))
-                    .collect::<Vec<_>>()
-            });
-        let c = &shared.counters;
-        c.busy_ns
-            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if result.is_ok() {
-            c.reads.fetch_add(1, Ordering::Relaxed);
-            c.bytes.fetch_add(seg.len as u64, Ordering::Relaxed);
-        }
-        task.ticket.complete(result);
+        perform(shared, task);
     }
+}
+
+/// Serves every queued read on this thread, for a pool without workers.
+fn drain(shared: &Shared) {
+    loop {
+        let task = {
+            let mut q = shared.queue.lock().unwrap();
+            q.high.pop_front().or_else(|| q.low.pop_front())
+        };
+        let Some(task) = task else { return };
+        perform(shared, task);
+    }
+}
+
+/// One physical read of `task`'s merged range, then its ticket completes.
+fn perform(shared: &Shared, task: Task) {
+    let t0 = Instant::now();
+    let seg = task.merged.seg;
+    let result = shared.files[seg.file]
+        .read_at(seg.offset, seg.len)
+        .map(|chunk| {
+            task.merged
+                .parts
+                .iter()
+                .map(|&(i, off, len)| (i, chunk.sub(off, len)))
+                .collect::<Vec<_>>()
+        });
+    let c = &shared.counters;
+    c.busy_ns
+        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if result.is_ok() {
+        c.reads.fetch_add(1, Ordering::Relaxed);
+        c.bytes.fetch_add(seg.len as u64, Ordering::Relaxed);
+    }
+    task.ticket.complete(result);
 }
 
 #[cfg(test)]

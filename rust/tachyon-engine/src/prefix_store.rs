@@ -756,8 +756,9 @@ pub enum Poll {
     Waiting,
     /// The writer is still busy with the previous snapshot.
     Busy,
-    /// The volume has less than `TACHYON_PREFIX_DISK_RESERVE_GB` (default 8)
-    /// free.
+    /// The snapshot is over `TACHYON_PREFIX_DISK_GB` (default 16), or the
+    /// volume would keep less than `TACHYON_PREFIX_DISK_RESERVE_GB`
+    /// (default 8) free once it is written.
     NoRoom,
     /// Export it and call [`PrefixDisk::submit`].
     Write,
@@ -1073,14 +1074,20 @@ impl PrefixDisk {
     }
 
     /// Decide what to do about the longest snapshot `tokens` (computed under
-    /// the split points `splits`). `now` skips the idle delay (shutdown). The
-    /// delay restarts whenever the candidate changes, so a busy session keeps
-    /// deferring and an idle one writes.
+    /// the split points `splits`; its image is `need` bytes, the caller's
+    /// estimate). `now` skips the idle delay (shutdown). The delay restarts
+    /// whenever the candidate changes, so a busy session keeps deferring and
+    /// an idle one writes.
+    ///
+    /// The budget and free-space test runs here, on `need` alone, so an
+    /// oversized snapshot is refused before it is exported: [`Self::submit`]
+    /// repeats the test on the exact image as a backstop.
     pub fn poll(
         &mut self,
         identity: u64,
         tokens: &[u32],
         splits: &[usize],
+        need: u64,
         now: bool,
     ) -> (u64, Poll) {
         let key = key_of(identity, tokens, splits);
@@ -1107,14 +1114,16 @@ impl PrefixDisk {
                 return (key, Poll::Waiting);
             }
         }
-        if free_bytes(&self.dir) < self.reserve {
+        if need > self.budget || free_bytes(&self.dir) < need.saturating_add(self.reserve) {
             return (key, Poll::NoRoom);
         }
         (key, Poll::Write)
     }
 
     /// Hand an exported snapshot to the writer thread. Without `block` a busy
-    /// writer returns the job back (`Err(Poll::Busy)`); with it the call waits.
+    /// writer returns the job back (`Err(Poll::Busy)`), and an image over the
+    /// budget or too large for the free space is refused (`Err(Poll::NoRoom)`)
+    /// instead of exported.
     pub fn submit(
         &mut self,
         key: u64,
@@ -1131,7 +1140,7 @@ impl PrefixDisk {
                 "tachyon: prefix snapshot of {:.2} GB not written: over the budget or the volume is nearly full",
                 need as f64 / 1e9
             );
-            return Ok(());
+            return Err(Poll::NoRoom);
         }
         let job = Job::Write {
             key,

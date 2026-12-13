@@ -10,6 +10,9 @@ use std::process::Command;
 
 struct Torch {
     root: PathBuf,
+    /// `torch.__version__` or libtorch's `build-version`; compared with the
+    /// headers in `model_finalize`.
+    version: Option<String>,
     /// `torch._C._GLIBCXX_USE_CXX11_ABI`; only meaningful with libstdc++.
     cxx11_abi: bool,
     cuda: bool,
@@ -70,6 +73,12 @@ fn main() {
         build.define(
             "_GLIBCXX_USE_CXX11_ABI",
             Some(if torch.cxx11_abi { "1" } else { "0" }),
+        );
+    }
+    if let Some(version) = &torch.version {
+        build.define(
+            "TACHYON_TORCH_PKG_VERSION",
+            Some(format!("\"{version}\"").as_str()),
         );
     }
     if torch.cuda {
@@ -360,8 +369,10 @@ fn find_torch() -> Option<Torch> {
         let hip = has_lib(&root.join("lib"), "torch_hip");
         let cuda = hip || has_lib(&root.join("lib"), "torch_cuda");
         let cxx11_abi = std::env::var("TACHYON_TORCH_CXX11_ABI").map_or(true, |v| v != "0");
+        let version = read_version(&root);
         return Some(Torch {
             root,
+            version,
             cxx11_abi,
             cuda,
             hip,
@@ -386,7 +397,8 @@ fn query(python: &Path) -> Option<Torch> {
                   print(os.path.dirname(torch.__file__))\n\
                   print(int(torch._C._GLIBCXX_USE_CXX11_ABI))\n\
                   print(torch.version.cuda or '')\n\
-                  print(torch.version.hip or '')";
+                  print(torch.version.hip or '')\n\
+                  print(torch.__version__)";
     let out = Command::new(python).args(["-c", script]).output().ok()?;
     if !out.status.success() {
         return None;
@@ -397,6 +409,11 @@ fn query(python: &Path) -> Option<Torch> {
     let cxx11_abi = lines.next()?.trim() == "1";
     let cuda_version = lines.next().unwrap_or("").trim().to_owned();
     let hip_version = lines.next().unwrap_or("").trim().to_owned();
+    let version = lines
+        .next()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
     if !valid_root(&root) {
         return None;
     }
@@ -404,10 +421,33 @@ fn query(python: &Path) -> Option<Torch> {
     let cuda = hip || (!cuda_version.is_empty() && has_lib(&root.join("lib"), "torch_cuda"));
     Some(Torch {
         root,
+        version,
         cxx11_abi,
         cuda,
         hip,
     })
+}
+
+/// The torch version next to `include/`: libtorch puts it in `build-version`,
+/// a pip `torch` package in `version.py` (the `TORCH_ROOT` path); the Python
+/// lookup returns `torch.__version__` directly.
+fn read_version(root: &Path) -> Option<String> {
+    let build = root.join("build-version");
+    println!("cargo:rerun-if-changed={}", build.display());
+    if let Ok(v) = std::fs::read_to_string(&build) {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(v.to_owned());
+        }
+    }
+    let py = root.join("version.py");
+    println!("cargo:rerun-if-changed={}", py.display());
+    let text = std::fs::read_to_string(py).ok()?;
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("__version__"))?;
+    let v = line.split('"').nth(1).or_else(|| line.split('\'').nth(1))?;
+    (!v.is_empty()).then(|| v.to_owned())
 }
 
 fn valid_root(root: &Path) -> bool {

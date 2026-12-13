@@ -119,11 +119,16 @@ impl ZayaGraph {
         self.cache.reserve(tokens.len() + 4096);
         let mut logits = None;
         for (i, chunk) in rest.chunks(PREFILL_CHUNK).enumerate() {
-            if i > 0
-                && let Some(flag) = &self.cancel
-                && flag.load(Ordering::Relaxed)
-            {
-                // The cache holds every chunk so far; it stays valid.
+            let cancelled = i > 0
+                && self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed));
+            if cancelled {
+                // Half a prompt is not a state to decode from: drop it with
+                // everything else, as `ModelGraph::abort_prefill` does for a
+                // cancelled chunked prefill.
+                self.reset();
                 return Err(Error::Cancelled);
             }
             let last = self.model.forward_last(&mut self.cache, chunk)?;
@@ -432,5 +437,35 @@ mod tests {
             .max_by(|x, y| x.1.total_cmp(y.1))
             .unwrap()
             .0
+    }
+
+    /// A cancelled prefill leaves no half prompt to decode from: the cache and
+    /// the token list are reset as `ModelGraph::abort_prefill` resets them,
+    /// and the same prompt prefilled afterwards gives a clean run's token.
+    #[test]
+    fn cancelled_prefill_leaves_a_consistent_graph() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        if std::env::var("TACHYON_RUN_ZAYA").map_or(true, |v| v != "1") {
+            eprintln!("skipped: set TACHYON_RUN_ZAYA=1");
+            return;
+        }
+        let opts = ZayaLoad::from_env().unwrap();
+        let mut g = ZayaGraph::load(dir(), &opts).unwrap();
+        // More than one prefill chunk, so the poll runs mid-way.
+        let prompt: Vec<u32> = (0..PREFILL_CHUNK as u32 * 2 + 64)
+            .map(|i| 100 + i * 7 % 30_000)
+            .collect();
+        let want = g.prefill_token(&prompt).unwrap();
+        g.reset();
+        let flag = Arc::new(AtomicBool::new(true));
+        g.set_cancel(Some(Arc::clone(&flag)));
+        let out = g.prefill_token(&prompt);
+        assert!(matches!(out, Err(Error::Cancelled)), "{out:?}");
+        assert_eq!(g.cached_len(), 0, "half a prompt left in the cache");
+        assert!(matches!(g.decode_token(1), Err(Error::InvalidConfig(_))));
+        g.set_cancel(None);
+        assert_eq!(g.prefill_token(&prompt).unwrap(), want);
     }
 }

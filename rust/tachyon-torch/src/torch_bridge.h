@@ -57,10 +57,10 @@ Status model_finalize(Model& model);
 rust::String model_device(const Model& model);
 uint64_t model_device_bytes(const Model& model);
 rust::String model_summary(const Model& model);
-void model_set_gdn_chunk(Model& model, uint32_t chunk);
+Status model_set_gdn_chunk(Model& model, uint32_t chunk);
 
 Status state_new(const Model& model, std::unique_ptr<State>& out);
-void state_reset(State& state);
+Status state_reset(State& state);
 uint64_t state_len(const State& state);
 
 Status forward(

@@ -1,6 +1,7 @@
 # Weekly fuzzing of everything that parses untrusted bytes: model-file headers
-# (GGUF, safetensors), tokenizer.json and config.json. Each target runs for a
-# fixed time from its checked-in corpus; a crash fails the run and its input is
+# (GGUF, safetensors), GGUF K-quant dequantization, tokenizer.json and
+# config.json. Each target runs for a fixed time from its checked-in corpus; a
+# crash fails the run and its input is
 # kept as an artifact. Reproduce one locally with
 # `cargo fuzz run <target> <artifact>` in the crate's fuzz/ directory.
 name: fuzz
@@ -36,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [gguf_parse, safetensors_parse]
+        target: [gguf_parse, safetensors_parse, dequant]
     defaults:
       run:
         working-directory: rust/tachyon-formats/fuzz
@@ -58,6 +59,31 @@ jobs:
         with:
           name: crash-formats-${{ matrix.target }}
           path: rust/tachyon-formats/fuzz/artifacts/
+          if-no-files-found: ignore
+
+  mesh:
+    name: mesh / wire_read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rust/tachyon-mesh/fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: nightly
+      - name: cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: fuzz
+        run: cargo fuzz run wire_read -- -max_total_time="$SECONDS_PER_TARGET" -print_final_stats=1
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-mesh-wire_read
+          path: rust/tachyon-mesh/fuzz/artifacts/
           if-no-files-found: ignore
 
   testkit:

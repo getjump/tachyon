@@ -24,6 +24,16 @@ pub struct MlxStage {
 
 impl MlxStage {
     pub fn load(dir: &Path, span: Range<usize>) -> Result<Self, Error> {
+        // The same handles the engine's `ModelGraph::load` takes: cap the MLX
+        // cache of freed buffers (default 1024 MB, else it keeps the peak of
+        // the longest prompt for the life of the worker) and honour
+        // `TACHYON_WIRED_MB`.
+        let mb = std::env::var("TACHYON_CACHE_LIMIT_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1024);
+        tachyon_mlx::memory_set_cache_limit(mb << 20);
+        tachyon_mlx::wired_limit_from_env();
         let model = Model::load_dir_span(dir, span.clone())?;
         let cache = model.new_cache();
         let n_layers = model.cfg.n_layers;

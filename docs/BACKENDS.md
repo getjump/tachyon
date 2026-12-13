@@ -168,10 +168,21 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
 - Build with `--features torch`; libtorch comes from `TORCH_ROOT` or the
   Python in `TACHYON_TORCH_PYTHON` (`RUN.md`). Without it the crate builds a
   stub and the backend is absent from `probe`.
-- `TACHYON_TORCH_DEVICE` picks `cpu`, `cuda[:N]` or `mps`.
+- `TACHYON_TORCH_DEVICE` picks `cpu`, `cuda[:N]` or `mps`; unset picks
+  `cuda` (device 0) when a CUDA or ROCm build has one, else `cpu`. `mps` runs
+  only when set explicitly.
 - One sequence at a time; every prefill starts over. Not supported: prefix
   snapshots, device sampling, probes, steering, ablation, QSA sparse
   attention. Speculative decoding exists for greedy decode only (below).
+- `TACHYON_TORCH_INT4=1` packs a linear only when its shape allows it; one
+  that cannot be packed (a dimension the int4 layout does not take) warns
+  once on stderr and runs dense bf16 for that linear instead of failing the
+  load. `TACHYON_TORCH_DISABLE=1` builds the crate as a stub, and
+  `TACHYON_TORCH_CXX11_ABI=0` builds the bridge with the old C++ ABI
+  (`docs/CONFIG.md`).
+- A failed state reset returns an error and poisons the sequence state: the
+  next forward or verify reports it (`reset it`) instead of decoding from a
+  half-rebuilt cache. A later successful reset or a reload clears it.
 - On ROCm the graph path is compiled in only when the build sees
   `TACHYON_TORCH_HIP_GRAPH=1` (it needs the HIP headers: `ROCM_PATH`, else
   `/opt/rocm`); `TACHYON_TORCH_GRAPH=1` then works as on CUDA. If the loader

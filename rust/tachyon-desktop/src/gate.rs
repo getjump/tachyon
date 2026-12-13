@@ -530,7 +530,7 @@ async fn agent(
             &error(
                 "403 Forbidden",
                 "permission_error",
-                "Coding agents are not shared here. In Tachyon on the computer, turn on Coding agents under Settings, Share on the network, and connect with its share token.",
+                "Coding agents are not shared here. In Tachyon on the computer, turn on Coding agents under Settings, Share on the network, and connect with its agent token (not the share token in the QR code).",
             ),
         )
         .await;
@@ -793,12 +793,12 @@ mod tests {
         let port = free();
         let access = Access {
             clients: vec![
-                ("shared".into(), "tok".into()),
+                ("shared".into(), "share".into()),
                 ("editor".into(), "ed".into()),
             ],
             open: true,
             page: true,
-            agents: Some("tok".into()),
+            agents: Some("agent".into()),
         };
         let l = Listener::bind(&format!("127.0.0.1:{port}"), access, Arc::new(Agents)).unwrap();
         let post = |auth: &str| {
@@ -806,21 +806,28 @@ mod tests {
                 "POST /agent/prompt HTTP/1.1\r\nhost: x\r\n{auth}content-length: 13\r\n\r\n{{\"text\":\"hi\"}}"
             )
         };
-        let ok = ask_port(port, &post("authorization: Bearer tok\r\n")).await;
+        let ok = ask_port(port, &post("authorization: Bearer agent\r\n")).await;
         assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
         assert!(
             ok.contains(r#""body":"{\"text\":\"hi\"}""#)
                 && ok.contains(r#""path":"/agent/prompt""#),
             "{ok}"
         );
-        // Another client's token, and loopback without one, may use the model but not the agents.
+        // The share token (what the QR link carries) and another client's
+        // token may use the model but not the agents; nor may loopback
+        // without a token.
+        assert!(
+            ask_port(port, &post("authorization: Bearer share\r\n"))
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
         assert!(
             ask_port(port, &post("authorization: Bearer ed\r\n"))
                 .await
                 .starts_with("HTTP/1.1 403")
         );
         assert!(ask_port(port, &post("")).await.starts_with("HTTP/1.1 403"));
-        let big = "POST /agent/prompt HTTP/1.1\r\nhost: x\r\nauthorization: Bearer tok\r\ncontent-length: 999999\r\n\r\n";
+        let big = "POST /agent/prompt HTTP/1.1\r\nhost: x\r\nauthorization: Bearer agent\r\ncontent-length: 999999\r\n\r\n";
         assert!(ask_port(port, big).await.starts_with("HTTP/1.1 413"));
         l.stop();
     }

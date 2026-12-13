@@ -103,13 +103,23 @@ fn dflash_of(rounds: &mut Option<Rounds>, capture: bool) -> Option<&mut DflashRo
 }
 
 /// One prefill piece's last-row logits; through the draft's capture when
-/// `draft` is set.
+/// `draft` is set. With `hidden`, the piece's streams before the final mixer
+/// go to the MTP head instead, so the piece runs through
+/// [`Model::forward_cached_hidden`] (a draft never coexists with that head),
+/// whose head runs on every row: the model has no head-last entry point that
+/// also returns the streams, and the MTP rounds prefill pays the same.
 fn prefill_forward(
     model: &Model,
     cache: &mut Cache,
     tokens: &[u32],
     draft: Option<&mut DflashRounds>,
+    hidden: &mut Option<&mut Vec<MlxArray>>,
 ) -> Result<MlxArray, Error> {
+    if let Some(store) = hidden.as_mut() {
+        let (logits, streams) = model.forward_cached_hidden(cache, tokens)?;
+        store.push(streams);
+        return last_row_array(&logits, tokens.len());
+    }
     match draft {
         Some(d) => d.prefill_piece(model, cache, tokens),
         None => model.forward_cached_last(cache, tokens),
@@ -293,7 +303,9 @@ pub enum PrefixPersist {
     Waiting,
     /// The writer thread is still on the previous snapshot.
     Busy,
-    /// Less free space on the volume than the reserve.
+    /// The snapshot is over the disk budget, or the volume would keep less
+    /// free space than the reserve once it is written: refused before the
+    /// export.
     NoRoom,
     /// Exported and handed to the writer (tokens).
     Queued(usize),
@@ -806,7 +818,7 @@ impl ModelGraph {
         tokens: &[u32],
         params: Option<&SampleParams>,
     ) -> Result<u32, Error> {
-        let logits = self.prefill_logits_with(tokens, true)?;
+        let logits = self.prefill_logits_with(tokens, true, &mut None)?;
         let rounds = self.rounds.as_mut().expect("rounds enabled");
         let Drafter::Dflash(d) = &mut rounds.inner else {
             unreachable!("drafts_dflash checked the drafter");
@@ -817,7 +829,11 @@ impl ModelGraph {
     }
 
     /// Prefill with [`MtpRounds`]: the plain prefill's chunk grid, then the
-    /// head over every position.
+    /// head over every position, with the caller's cancel flag polled between
+    /// chunks. The head needs its own streams of every position, which a
+    /// restored prefix snapshot does not carry, so prefix reuse stays off on
+    /// this path and the report says so; the plain and DFlash turns still
+    /// reuse the snapshots it takes.
     fn prefill_rounds(&mut self, tokens: &[u32]) -> Result<u32, Error> {
         if self.drafts_dflash() {
             return self.prefill_dflash(tokens, None);
@@ -826,11 +842,24 @@ impl ModelGraph {
         self.prefix_hit = 0;
         self.report = Some(PrefixReport::disabled(tokens.len()));
         let chunk = self.prefill_chunk;
+        let cancel = self.cancel.clone();
         let rounds = self.rounds.as_mut().expect("rounds enabled");
         rounds.clear();
-        let first = rounds
-            .inner
-            .prefill(&self.model, &mut self.cache, tokens, chunk)?;
+        let Drafter::Mtp(mtp) = &mut rounds.inner else {
+            unreachable!("prefill_dflash handled the DFlash drafter");
+        };
+        let first = match mtp.prefill_with(&self.model, &mut self.cache, tokens, chunk, || {
+            cancel.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+        }) {
+            Ok(first) => first,
+            Err(e) => {
+                // The rounds stopped themselves; drop the half prompt like
+                // `abort_prefill` does, so nothing decodes from it.
+                self.cache = self.model.new_cache();
+                self.tokens.clear();
+                return Err(e);
+            }
+        };
         rounds.expect = Some(first);
         self.tokens.clear();
         self.tokens.extend_from_slice(tokens);
@@ -899,36 +928,30 @@ impl ModelGraph {
     /// Prefill with the MTP head: the main cache and the head's cache both
     /// cover `tokens`, and the head drafts the position after the first
     /// generated token.
+    ///
+    /// Runs the plain chunked prefill, so its chunk plan, cancel polls and
+    /// snapshot capture apply, and collects every piece's streams before the
+    /// final mixer for the head. Prefix reuse stays off on this path: a
+    /// restored snapshot carries no streams to feed the head, so only a cold
+    /// grid can do it; the snapshots this prefill takes remain valid for
+    /// plain and DFlash turns, which share the same grid.
     fn prefill_spec(&mut self, tokens: &[u32]) -> Result<u32, Error> {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
-        self.ahead = None;
         self.prefill_splits = None;
         self.prefix_use = PrefixUse::Auto;
-        self.prefix_hit = 0;
-        self.report = Some(PrefixReport::disabled(tokens.len()));
-        self.cache = self.model.new_cache();
-        let split = tokens.len() - 1;
-        let mut hidden = Vec::with_capacity(2);
-        if split > 0 {
-            let (_, h) = self
-                .model
-                .forward_cached_hidden(&mut self.cache, &tokens[..split])?;
-            hidden.push(h);
-        }
-        let (logits, h) = self
-            .model
-            .forward_cached_hidden(&mut self.cache, &tokens[split..])?;
-        hidden.push(h);
+        let mut streams = Vec::new();
+        let logits = self.prefill_logits_with(tokens, false, &mut Some(&mut streams))?;
         let first = logits.argmax()?.item_i32()? as u32;
-        self.tokens.clear();
-        self.tokens.extend_from_slice(tokens);
-        let hidden = if hidden.len() == 1 {
-            hidden.remove(0)
-        } else {
-            tachyon_mlx::concatenate(&[&hidden[0], &hidden[1]], 1)?
+        let hidden = match streams.len() {
+            1 => streams.remove(0),
+            _ => {
+                let refs: Vec<&MlxArray> = streams.iter().collect();
+                tachyon_mlx::concatenate(&refs, 1)?
+            }
         };
+        self.report = Some(PrefixReport::disabled(tokens.len()));
         let spec = self.spec.as_mut().expect("spec enabled");
         spec.cache = spec.mtp.new_cache();
         let mut ids = tokens[1..].to_vec();
@@ -1185,17 +1208,30 @@ impl ModelGraph {
     }
 
     fn prefill_logits(&mut self, tokens: &[u32]) -> Result<MlxArray, Error> {
-        self.prefill_logits_with(tokens, false)
+        self.prefill_logits_with(tokens, false, &mut None)
     }
 
     /// The plain prefill (chunk plan, prefix snapshots and their reuse);
     /// with `capture`, every piece also feeds the DFlash draft's context,
     /// which starts at the restored prefix ([`DflashRounds::start_prefill`]).
-    fn prefill_logits_with(&mut self, tokens: &[u32], capture: bool) -> Result<MlxArray, Error> {
+    /// With `hidden`, every piece's streams before the final mixer are
+    /// appended to it instead (the MTP head's input), which turns prefix
+    /// reuse off: a restored snapshot carries no streams to feed the head
+    /// ([`Self::prefill_spec`]).
+    fn prefill_logits_with(
+        &mut self,
+        tokens: &[u32],
+        capture: bool,
+        hidden: &mut Option<&mut Vec<MlxArray>>,
+    ) -> Result<MlxArray, Error> {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
-        let live = self.live_prefix(tokens, capture)?;
+        let reuse = hidden.is_none();
+        let live = match reuse {
+            true => self.live_prefix(tokens, capture)?,
+            false => None,
+        };
         self.ahead = None;
         let usage = std::mem::take(&mut self.prefix_use);
         if let Some(spec) = &mut self.spec {
@@ -1238,7 +1274,7 @@ impl ModelGraph {
             hit_draft = draft;
             done = true;
             source = "live";
-        } else if self.prefix_enabled && split > 0 {
+        } else if reuse && self.prefix_enabled && split > 0 {
             if let Some(i) = self.prefix.iter().position(|s| {
                 s.anchor
                     && s.ablated == self.ablation_on
@@ -1340,6 +1376,7 @@ impl ModelGraph {
                 &mut self.cache,
                 tokens,
                 dflash_of(&mut self.rounds, capture),
+                hidden,
             )?
         } else {
             let mut at = if done { prefix_len } else { 0 };
@@ -1359,6 +1396,7 @@ impl ModelGraph {
                     &mut self.cache,
                     &tokens[at..end],
                     dflash_of(&mut self.rounds, capture),
+                    hidden,
                 )?;
                 // This chunk's PLE rows were read while its graph was built.
                 // Start reading the next chunk's (or the last token's) now,
@@ -1427,6 +1465,7 @@ impl ModelGraph {
                 &mut self.cache,
                 &tokens[head..],
                 dflash_of(&mut self.rounds, capture),
+                hidden,
             )?;
             if let (Some(trace), Some(t0)) = (self.trace.as_mut(), t0) {
                 logits.eval()?;
@@ -2284,7 +2323,15 @@ impl ModelGraph {
             return PrefixPersist::Off;
         };
         let snap = &self.prefix[i];
-        let (key, poll) = disk.poll(ident, &snap.tokens, &snap.splits, now);
+        // The image size the poll gate needs, without exporting: the cache's
+        // array bytes are what the image carries (plus a few headers).
+        let need: u64 = snap
+            .cache
+            .arrays()
+            .into_iter()
+            .map(array_bytes)
+            .sum::<usize>() as u64;
+        let (key, poll) = disk.poll(ident, &snap.tokens, &snap.splits, need, now);
         match poll {
             Poll::OnDisk => PrefixPersist::OnDisk,
             Poll::Waiting => PrefixPersist::Waiting,
@@ -2301,6 +2348,7 @@ impl ModelGraph {
                 Ok(image) => {
                     match disk.submit(key, ident, &snap.tokens, &snap.splits, image, now) {
                         Ok(()) => PrefixPersist::Queued(snap.tokens.len()),
+                        Err(Poll::NoRoom) => PrefixPersist::NoRoom,
                         Err(_) => PrefixPersist::Busy,
                     }
                 }
@@ -3372,6 +3420,54 @@ mod tests {
         t.join().unwrap();
         assert!(matches!(out, Err(Error::Cancelled)), "{out:?}");
         eprintln!("cancelled after {:?}", started.elapsed());
+        assert!(graph.sequence().is_empty());
+        assert!(matches!(
+            graph.decode_token(1),
+            Err(Error::InvalidConfig(_))
+        ));
+
+        graph.set_cancel(None);
+        let got = graph.prefill_token(&prompt).expect("prefill after cancel");
+        assert_eq!(got, want);
+    }
+
+    /// [`qwen4_cancelled_prefill_leaves_a_consistent_graph`] with the MTP head:
+    /// the chunked MTP prefill polls the flag (before its first chunk too),
+    /// drops the half prompt, and the next clean prefill gives the same token.
+    /// The MTP path reuses no prefix (the head needs streams a snapshot does
+    /// not carry).
+    #[test]
+    #[ignore = "loads the 32 GB Qwen4 checkpoint and the MTP head"]
+    fn qwen4_mtp_cancelled_prefill_leaves_a_consistent_graph() {
+        if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
+            eprintln!("qwen4 mtp cancel: set TACHYON_RUN_QWEN4=1");
+            return;
+        }
+        let dir = checkpoint_dir();
+        if !dir.join("model.safetensors.index.json").is_file() {
+            eprintln!("qwen4 mtp cancel: checkpoint absent, skipped");
+            return;
+        }
+        let mtp_dir = std::env::var_os("TACHYON_MTP")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".cache/qwen4-35b-mtp/q4"));
+        if !mtp_dir.join("MTP.json").is_file() {
+            eprintln!("qwen4 mtp cancel: no MTP head at {}", mtp_dir.display());
+            return;
+        }
+        let prompt: Vec<u32> = (0..6000u32).map(|i| 100 + i * 7 % 5000).collect();
+        let mut graph = ModelGraph::load(&dir).expect("load");
+        graph.enable_mtp(&mtp_dir).expect("load MTP head");
+        let want = graph.prefill_token(&prompt).expect("clean prefill");
+        assert_eq!(graph.prefix_hit(), 0, "MTP prefill reused a prefix");
+        graph.clear_prefix();
+
+        // Set before the prompt: the chunk loop checks it before every chunk.
+        let flag = Arc::new(AtomicBool::new(true));
+        graph.set_cancel(Some(Arc::clone(&flag)));
+        let out = graph.prefill_token(&prompt);
+        assert!(matches!(out, Err(Error::Cancelled)), "{out:?}");
         assert!(graph.sequence().is_empty());
         assert!(matches!(
             graph.decode_token(1),

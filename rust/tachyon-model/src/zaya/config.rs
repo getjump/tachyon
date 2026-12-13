@@ -59,14 +59,30 @@ fn f32_of(v: &Value, key: &str) -> Result<f32, Error> {
         .ok_or_else(|| Error::InvalidConfig(format!("zaya config: {key} is not a number")))
 }
 
-fn ids_of(v: &Value) -> Vec<u32> {
+fn u32_of(v: &Value, key: &str) -> Result<u32, Error> {
+    let n = field(v, key)?
+        .as_u64()
+        .ok_or_else(|| Error::InvalidConfig(format!("zaya config: {key} is not an integer")))?;
+    u32::try_from(n)
+        .map_err(|_| Error::InvalidConfig(format!("zaya config: {key} {n} exceeds u32")))
+}
+
+/// `eos_token_id` as a number or an array of numbers. Values above
+/// `u32::MAX` are rejected rather than truncated.
+fn ids_of(v: &Value) -> Result<Vec<u32>, Error> {
+    let one = |x: &Value| {
+        let n = x.as_u64().ok_or_else(|| {
+            Error::InvalidConfig("zaya config: eos_token_id is not an integer".into())
+        })?;
+        u32::try_from(n)
+            .map_err(|_| Error::InvalidConfig(format!("zaya config: eos_token_id {n} exceeds u32")))
+    };
     match v {
-        Value::Number(n) => n.as_u64().map(|n| vec![n as u32]).unwrap_or_default(),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(|x| x.as_u64().map(|n| n as u32))
-            .collect(),
-        _ => Vec::new(),
+        Value::Number(_) => Ok(vec![one(v)?]),
+        Value::Array(a) => a.iter().map(one).collect(),
+        _ => Err(Error::InvalidConfig(
+            "zaya config: eos_token_id is not an integer or an array".into(),
+        )),
     }
 }
 
@@ -77,15 +93,34 @@ impl ZayaConfig {
             .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         let mut cfg = Self::from_json_str(&text)?;
         let gen_path = dir.join("generation_config.json");
-        if let Ok(gen_text) = std::fs::read_to_string(&gen_path)
-            && let Ok(generation) = serde_json::from_str::<Value>(&gen_text)
-            && let Some(eos) = generation.get("eos_token_id")
-        {
-            let ids = ids_of(eos);
-            if !ids.is_empty() {
-                cfg.eos_token_ids = ids;
-            }
+        match std::fs::read(&gen_path) {
+            // Absent is normal: config.json's eos is the fallback.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!(
+                "warning: {}: {e}; using config.json eos_token_id",
+                gen_path.display()
+            ),
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(generation) => {
+                    if let Some(eos) = generation.get("eos_token_id") {
+                        match ids_of(eos) {
+                            Ok(ids) if !ids.is_empty() => cfg.eos_token_ids = ids,
+                            Ok(_) => {}
+                            Err(e) => eprintln!(
+                                "warning: {}: {e}; using config.json eos_token_id",
+                                gen_path.display()
+                            ),
+                        }
+                    }
+                }
+                // One warning, then the config's own eos, not a silent drop.
+                Err(e) => eprintln!(
+                    "warning: {}: {e}; using config.json eos_token_id",
+                    gen_path.display()
+                ),
+            },
         }
+        cfg.validate_token_ids()?;
         Ok(cfg)
     }
 
@@ -139,12 +174,12 @@ impl ZayaConfig {
         let single_forward = match v.get("single_forward") {
             Some(sf) if sf.is_object() => Some(SingleForward {
                 block_size: usize_of(sf, "block_size")?,
-                mask_token_id: usize_of(sf, "mask_token_id")? as u32,
+                mask_token_id: u32_of(sf, "mask_token_id")?,
                 markov_rank: usize_of(sf, "markov_rank")?,
             }),
             _ => None,
         };
-        Ok(Self {
+        let cfg = Self {
             vocab_size: usize_of(&v, "vocab_size")?,
             hidden: usize_of(&v, "hidden_size")?,
             n_layers: usize_of(&v, "num_hidden_layers")?,
@@ -164,10 +199,40 @@ impl ZayaConfig {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
             max_position_embeddings: usize_of(&v, "max_position_embeddings")?,
-            bos_token_id: usize_of(&v, "bos_token_id")? as u32,
-            eos_token_ids: ids_of(field(&v, "eos_token_id")?),
+            bos_token_id: u32_of(&v, "bos_token_id")?,
+            eos_token_ids: ids_of(field(&v, "eos_token_id")?)?,
             single_forward,
-        })
+        };
+        cfg.validate_token_ids()?;
+        Ok(cfg)
+    }
+
+    /// Every special id must address a row of the vocabulary; otherwise a
+    /// sampled id indexes past the embedding and the error surfaces deep in
+    /// the graph.
+    fn validate_token_ids(&self) -> Result<(), Error> {
+        if self.eos_token_ids.is_empty() {
+            return Err(Error::InvalidConfig(
+                "zaya config: eos_token_id is empty".into(),
+            ));
+        }
+        let check = |id: u32, what: &str| {
+            if id as usize >= self.vocab_size {
+                return Err(Error::InvalidConfig(format!(
+                    "zaya config: {what} {id} >= vocab_size {}",
+                    self.vocab_size
+                )));
+            }
+            Ok(())
+        };
+        check(self.bos_token_id, "bos_token_id")?;
+        for &id in &self.eos_token_ids {
+            check(id, "eos_token_id")?;
+        }
+        if let Some(sf) = &self.single_forward {
+            check(sf.mask_token_id, "single_forward.mask_token_id")?;
+        }
+        Ok(())
     }
 
     /// q and k channels that go through the CCA convolutions.
@@ -217,5 +282,69 @@ mod tests {
         assert!(ZayaConfig::from_json_str(&sliding).is_err());
         let top2 = CONFIG.replace(r#""num_experts_per_tok": 1"#, r#""num_experts_per_tok": 2"#);
         assert!(ZayaConfig::from_json_str(&top2).is_err());
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "tachyon-zaya-config-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn malformed_generation_config_warns_and_keeps_config_eos() {
+        let dir = temp_dir("bad-gen");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), CONFIG).unwrap();
+        std::fs::write(dir.join("generation_config.json"), "{ not json").unwrap();
+        let cfg = ZayaConfig::from_dir(&dir).expect("malformed generation_config is not fatal");
+        assert_eq!(cfg.eos_token_ids, vec![106]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generation_config_overrides_eos() {
+        let dir = temp_dir("gen");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), CONFIG).unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": [1, 106]}"#,
+        )
+        .unwrap();
+        let cfg = ZayaConfig::from_dir(&dir).unwrap();
+        assert_eq!(cfg.eos_token_ids, vec![1, 106]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_token_ids_beyond_u32_and_vocab() {
+        let huge = CONFIG.replace(r#""eos_token_id": 106"#, r#""eos_token_id": 4294967296"#);
+        assert!(ZayaConfig::from_json_str(&huge).is_err(), "u32 overflow");
+        let out_of_vocab = CONFIG.replace(r#""eos_token_id": 106"#, r#""eos_token_id": 999999"#);
+        assert!(
+            ZayaConfig::from_json_str(&out_of_vocab).is_err(),
+            "eos >= vocab_size"
+        );
+        let bad_gen = CONFIG.replace(r#""eos_token_id": 106"#, r#""eos_token_id": [1, "two"]"#);
+        assert!(
+            ZayaConfig::from_json_str(&bad_gen).is_err(),
+            "not an integer"
+        );
+    }
+
+    #[test]
+    fn missing_eos_with_malformed_generation_config_is_an_error() {
+        let dir = temp_dir("no-eos");
+        std::fs::create_dir_all(&dir).unwrap();
+        let no_eos = CONFIG.replace(r#""eos_token_id": 106, "#, "");
+        std::fs::write(dir.join("config.json"), no_eos).unwrap();
+        std::fs::write(dir.join("generation_config.json"), "{ not json").unwrap();
+        assert!(ZayaConfig::from_dir(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

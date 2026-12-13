@@ -2,12 +2,13 @@
 //!
 //! Custom tools (`tools` with `input_schema`), `tool_choice`, `tool_use` and
 //! `tool_result` blocks in the history, and `thinking` blocks are mapped onto
-//! the same output parser the Chat adapter uses ([`crate::chat::run_single`]):
+//! the same output parser the Chat adapter uses ([`crate::chat::run_single_streaming`]):
 //! the model's reasoning comes back as `thinking` blocks and its calls as
-//! `tool_use` blocks. Server tools (a `type` other than `custom`) are not
-//! offered to the model.
+//! `tool_use` blocks, streamed as they are parsed. Server tools (a `type`
+//! other than `custom`) are not offered to the model.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -19,9 +20,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::backend::{
-    CancelToken, GenerateRequest, Message, Role, Sampling, Thinking, ToolCall, ToolSpec, Usage,
+    CancelToken, FinishReason, GenerateRequest, Message, Role, Sampling, Thinking, ToolCall,
+    ToolSpec, Usage,
 };
-use crate::chat::{Out, OutStream, call_seed, chat_tools, run_single};
+use crate::chat::{
+    EventStream, StreamEvent, call_seed, chat_tools, check_context, run_single_streaming,
+};
 use crate::error::ApiError;
 use crate::output::{TOOL_CLOSE, ZAYA_TOOL_CLOSE};
 use crate::proxy;
@@ -408,6 +412,12 @@ fn validate(mut req: MessagesRequest, state: &AppState) -> Result<ValidatedMessa
     for (i, message) in std::mem::take(&mut req.messages).into_iter().enumerate() {
         lower_message(i, message, &mut messages)?;
     }
+    check_context(
+        state,
+        state.backend.count_tokens(&messages),
+        max_tokens,
+        "max_tokens",
+    )?;
 
     let tools = lower_tools(std::mem::take(&mut req.tools))?;
     let choice = lower_tool_choice(req.tool_choice.take(), &tools)?;
@@ -433,13 +443,6 @@ fn validate(mut req: MessagesRequest, state: &AppState) -> Result<ValidatedMessa
     if stop.iter().any(|s| s.is_empty()) {
         return Err(ApiError::invalid_request(
             "stop sequences must not be empty",
-            "stop_sequences",
-        )
-        .with_code("invalid_stop"));
-    }
-    if stop.len() > 4 {
-        return Err(ApiError::invalid_request(
-            "at most 4 stop sequences are supported",
             "stop_sequences",
         )
         .with_code("invalid_stop"));
@@ -549,7 +552,10 @@ async fn inner(
         ReasoningOutput::Hidden => ReasoningOutput::Hidden,
         _ => ReasoningOutput::Field,
     };
-    let (model, mut out) = run_single(
+    let stops = validated.request.stop.clone();
+    let matched = Arc::clone(&validated.request.stop_matched);
+    let streaming = validated.stream;
+    let (model, mut out) = run_single_streaming(
         &state,
         validated.request,
         validated.parse_tools,
@@ -557,30 +563,74 @@ async fn inner(
         call_seed(&id),
     )?;
 
-    if validated.stream {
-        return Ok(message_sse(state, id, model, input_tokens, out));
+    if streaming {
+        return Ok(message_sse(
+            state,
+            id,
+            model,
+            input_tokens,
+            out,
+            stops,
+            matched,
+        ));
     }
     let mut blocks: Vec<Block> = Vec::new();
+    // Arguments of the tool_use block being filled; the block's `input` is
+    // set from them once the call ends.
+    let mut open_args: Option<String> = None;
     let mut finish = None;
     while let Some(item) = out.next().await {
         match item? {
-            Out::Content(t) => match blocks.last_mut() {
-                Some(Block::Text { text }) => text.push_str(&t),
-                _ => blocks.push(Block::Text { text: t }),
-            },
-            Out::Reasoning(t) => match blocks.last_mut() {
-                Some(Block::Thinking { thinking, .. }) => thinking.push_str(&t),
-                _ => blocks.push(Block::Thinking {
-                    thinking: t,
-                    signature: String::new(),
-                }),
-            },
-            Out::Tool { name, arguments } => blocks.push(Block::ToolUse {
-                id: state.ids.next("toolu_"),
-                name,
-                input: tool_input(&arguments),
-            }),
-            Out::Finish(reason, usage) => finish = Some((reason, usage)),
+            StreamEvent::Content(t) => {
+                close_call(&mut blocks, &mut open_args);
+                match blocks.last_mut() {
+                    Some(Block::Text { text }) => text.push_str(&t),
+                    _ => blocks.push(Block::Text { text: t }),
+                }
+            }
+            StreamEvent::Reasoning(t) => {
+                close_call(&mut blocks, &mut open_args);
+                match blocks.last_mut() {
+                    Some(Block::Thinking { thinking, .. }) => thinking.push_str(&t),
+                    _ => blocks.push(Block::Thinking {
+                        thinking: t,
+                        signature: String::new(),
+                    }),
+                }
+            }
+            StreamEvent::ToolStart { name, .. } => {
+                close_call(&mut blocks, &mut open_args);
+                blocks.push(Block::ToolUse {
+                    id: state.ids.next("toolu_"),
+                    name,
+                    input: json!({}),
+                });
+                open_args = Some(String::new());
+            }
+            StreamEvent::ToolArgs { delta, .. } => {
+                if let Some(args) = open_args.as_mut() {
+                    args.push_str(&delta);
+                }
+            }
+            // Complete calls come from the buffered stream this adapter does
+            // not use.
+            StreamEvent::Tool { .. } => {}
+            StreamEvent::Finish {
+                reason,
+                usage,
+                truncated_call,
+            } => {
+                close_call(&mut blocks, &mut open_args);
+                // max_tokens cut the call: its argument JSON never completed,
+                // so the message carries no tool_use block for it.
+                if matches!(reason, FinishReason::Length)
+                    && truncated_call
+                    && matches!(blocks.last(), Some(Block::ToolUse { .. }))
+                {
+                    blocks.pop();
+                }
+                finish = Some((reason, usage));
+            }
         }
     }
     let (reason, usage) = finish
@@ -597,7 +647,7 @@ async fn inner(
         model,
         content: blocks,
         stop_reason: reason.anthropic_str(),
-        stop_sequence: None,
+        stop_sequence: matched_stop(reason, &stops, &matched),
         usage: AnthropicUsage::from(usage),
     })
     .into_response())
@@ -609,6 +659,33 @@ fn tool_input(arguments: &str) -> Value {
         Ok(v @ Value::Object(_)) => v,
         _ => json!({}),
     }
+}
+
+/// Finish a streaming call: its buffered arguments become the block's input.
+fn close_call(blocks: &mut [Block], open: &mut Option<String>) {
+    let Some(arguments) = open.take() else {
+        return;
+    };
+    if let Some(Block::ToolUse { input, .. }) = blocks.last_mut() {
+        *input = tool_input(&arguments);
+    }
+}
+
+/// The stop sequence that ended the message, for `stop_sequence`. The engine
+/// records the match (the output is truncated there); a single declared stop
+/// is unambiguous when an older backend reported only the reason.
+fn matched_stop(
+    reason: FinishReason,
+    stops: &[String],
+    matched: &Arc<Mutex<Option<String>>>,
+) -> Option<String> {
+    if reason != FinishReason::StopSequence {
+        return None;
+    }
+    if let Some(stop) = matched.lock().expect("stop slot").clone() {
+        return Some(stop);
+    }
+    (stops.len() == 1).then(|| stops[0].clone())
 }
 
 /// A content block, `type` first as on the wire.
@@ -735,17 +812,26 @@ enum Open {
     None,
     Text,
     Thinking,
+    Tool(u32),
 }
 
 /// Turns the output stream into Messages events: blocks open lazily, a new
-/// kind of output closes the previous block, calls are whole blocks.
+/// kind of output closes the previous block, and a tool call opens as soon as
+/// its name arrives and streams its arguments as `input_json_delta`s.
 struct MessageStream {
     state: AppState,
-    out: OutStream,
+    out: EventStream,
     frames: VecDeque<Bytes>,
     open: Open,
+    /// A call whose name arrived and whose block has not opened yet: a call
+    /// cut before its first argument can still be dropped whole.
+    pending_tool: Option<(String, String)>,
     /// Index of the next block.
     next: u32,
+    /// The request's stop sequences, for `stop_sequence`.
+    stops: Vec<String>,
+    /// The stop the engine matched (see [`matched_stop`]).
+    matched: Arc<Mutex<Option<String>>>,
     done: bool,
 }
 
@@ -756,11 +842,15 @@ impl MessageStream {
     }
 
     fn close(&mut self) {
-        if self.open != Open::None {
-            let index = self.next - 1;
-            self.emit(Event::ContentBlockStop { index });
-            self.open = Open::None;
+        match self.open {
+            Open::None => return,
+            Open::Tool(index) => self.emit(Event::ContentBlockStop { index }),
+            Open::Text | Open::Thinking => {
+                let index = self.next - 1;
+                self.emit(Event::ContentBlockStop { index });
+            }
         }
+        self.open = Open::None;
     }
 
     fn start(&mut self, content_block: Block, open: Open) -> u32 {
@@ -775,9 +865,40 @@ impl MessageStream {
         index
     }
 
-    fn on(&mut self, item: Result<Out, ApiError>) {
+    /// Open the `tool_use` block of a call whose name is known.
+    fn start_tool(&mut self, id: String, name: String) -> u32 {
+        self.close();
+        let index = self.next;
+        self.next += 1;
+        self.emit(Event::ContentBlockStart {
+            index,
+            content_block: Block::ToolUse {
+                id,
+                name,
+                input: json!({}),
+            },
+        });
+        self.open = Open::Tool(index);
+        index
+    }
+
+    /// Finish a call that streamed no argument. `dropped` means max_tokens cut
+    /// it before any argument, so the incomplete call is left out entirely.
+    fn settle_pending_tool(&mut self, dropped: bool) {
+        let Some((id, name)) = self.pending_tool.take() else {
+            return;
+        };
+        if dropped {
+            return;
+        }
+        self.start_tool(id, name);
+        self.close();
+    }
+
+    fn on(&mut self, item: Result<StreamEvent, ApiError>) {
         match item {
-            Ok(Out::Content(text)) => {
+            Ok(StreamEvent::Content(text)) => {
+                self.settle_pending_tool(false);
                 if self.open != Open::Text {
                     let empty = Block::Text {
                         text: String::new(),
@@ -790,7 +911,8 @@ impl MessageStream {
                     delta: BlockDelta::TextDelta { text },
                 });
             }
-            Ok(Out::Reasoning(thinking)) => {
+            Ok(StreamEvent::Reasoning(thinking)) => {
+                self.settle_pending_tool(false);
                 if self.open != Open::Thinking {
                     let empty = Block::Thinking {
                         thinking: String::new(),
@@ -804,22 +926,37 @@ impl MessageStream {
                     delta: BlockDelta::ThinkingDelta { thinking },
                 });
             }
-            Ok(Out::Tool { name, arguments }) => {
-                let id = self.state.ids.next("toolu_");
-                let block = Block::ToolUse {
-                    id,
-                    name,
-                    input: json!({}),
+            Ok(StreamEvent::ToolStart { name, .. }) => {
+                // A new call starts only after the previous one closed.
+                self.settle_pending_tool(false);
+                self.close();
+                self.pending_tool = Some((self.state.ids.next("toolu_"), name));
+            }
+            Ok(StreamEvent::ToolArgs { delta, .. }) => {
+                let index = match self.open {
+                    Open::Tool(index) => index,
+                    _ => match self.pending_tool.take() {
+                        Some((id, name)) => self.start_tool(id, name),
+                        None => return,
+                    },
                 };
-                let index = self.start(block, Open::None);
-                let partial_json = tool_input(&arguments).to_string();
                 self.emit(Event::ContentBlockDelta {
                     index,
-                    delta: BlockDelta::InputJsonDelta { partial_json },
+                    delta: BlockDelta::InputJsonDelta {
+                        partial_json: delta,
+                    },
                 });
-                self.emit(Event::ContentBlockStop { index });
             }
-            Ok(Out::Finish(reason, usage)) => {
+            // Complete calls come from the buffered stream this adapter does
+            // not use.
+            Ok(StreamEvent::Tool { .. }) => {}
+            Ok(StreamEvent::Finish {
+                reason,
+                usage,
+                truncated_call,
+            }) => {
+                let dropped = matches!(reason, FinishReason::Length) && truncated_call;
+                self.settle_pending_tool(dropped);
                 if self.next == 0 {
                     let empty = Block::Text {
                         text: String::new(),
@@ -830,7 +967,7 @@ impl MessageStream {
                 self.emit(Event::MessageDelta {
                     delta: StopReason {
                         stop_reason: reason.anthropic_str(),
-                        stop_sequence: None,
+                        stop_sequence: matched_stop(reason, &self.stops, &self.matched),
                     },
                     usage: OutputUsage {
                         output_tokens: usage.output_tokens,
@@ -853,14 +990,19 @@ fn message_sse(
     id: String,
     model: String,
     input_tokens: u32,
-    out: OutStream,
+    out: EventStream,
+    stops: Vec<String>,
+    matched: Arc<Mutex<Option<String>>>,
 ) -> Response {
     let mut stream = MessageStream {
         state,
         out,
         frames: VecDeque::new(),
         open: Open::None,
+        pending_tool: None,
         next: 0,
+        stops,
+        matched,
         done: false,
     };
     stream.emit(Event::MessageStart {

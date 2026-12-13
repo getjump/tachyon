@@ -37,6 +37,8 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
     println!("cargo:rustc-env=TACHYON_MLX_ROOT={}", mlx.display());
+    println!("cargo:rerun-if-changed=src/bridge.cc");
+    println!("cargo:rerun-if-changed=src/bridge.h");
     println!("cargo:rerun-if-changed=src/direct.cc");
     println!("cargo:rerun-if-changed=src/fused.cc");
     println!("cargo:rerun-if-changed=src/no_metal.cc");

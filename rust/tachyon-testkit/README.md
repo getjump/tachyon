@@ -49,8 +49,11 @@ cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test differential_t
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test chaos_faults
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test fuzz_smoke
 
-# Opt-in MLX runtime checks (initialises Metal; still no model load).
-TACHYON_RUN_MLX=1 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml --test mlx_smoke
+# Opt-in MLX runtime checks (initialises Metal; still no model load). They are
+# `#[ignore]`d, so `-- --ignored` is what selects them; TACHYON_RUN_MLX=1 gates
+# the probe inside the test.
+TACHYON_RUN_MLX=1 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml \
+  --test mlx_smoke -- --ignored
 
 # Concise output.
 cargo test --manifest-path rust/tachyon-testkit/Cargo.toml -- --nocapture
@@ -67,17 +70,25 @@ The crate is a workspace member, so the same commands work from `rust/` as
 
 ```toml
 [dependencies]
-tachyon-core = { path = "../tachyon-core", version = "0.0.1" }
-tachyon-engine = { path = "../tachyon-engine", version = "0.0.1" }
-tachyon-model = { path = "../tachyon-model", version = "0.0.1" }
-tachyon-mlx = { path = "../tachyon-mlx", version = "0.0.1" }
+tachyon-core = { path = "../tachyon-core", version = "0.0.2" }
+tachyon-engine = { path = "../tachyon-engine", version = "0.0.2", default-features = false }
+tachyon-model = { path = "../tachyon-model", version = "0.0.2", default-features = false }
+tachyon-mlx = { path = "../tachyon-mlx", version = "0.0.2", optional = true }
 serde_json = "1"
 
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
-tokenizers = "0.21"
+tokenizers = "0.23"
+
+[features]
+default = ["mlx"]
+mlx = ["dep:tachyon-mlx", "tachyon-engine/mlx", "tachyon-model/mlx"]
 ```
+
+`tachyon-mlx` and the `mlx` feature are optional so
+`cargo test -p tachyon-testkit --no-default-features` builds and runs on a
+runner with no MLX install.
 
 `tokenizers` is only used by the differential test to compare token *strings*
 against the Python golden (the wrapper in `tachyon-model` exposes ids/decoded
@@ -110,9 +121,8 @@ corpus to a scratch directory) before committing.
 
 ### Known finding: tokenizer decoder deserialization panic
 
-A 10 s `tokenizer` run found a panic inside the pinned `tokenizers` 0.21.4
-deserializer (`decoders/mod.rs:90`, `.expect("Helper")`) on a crafted
-`decoder` object. The minimised input is checked in as
+A 10 s `tokenizer` run found a panic inside the `tokenizers` deserializer
+(`decoders/mod.rs`, `.expect("Helper")`) on a crafted `decoder` object. The minimised input is checked in as
 `fuzz/findings/tokenizer_decoder_panic.json` and is deliberately **not** in the
 corpus so the hermetic smoke test stays green:
 

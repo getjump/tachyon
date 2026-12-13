@@ -37,12 +37,16 @@ curl -fsSL https://tachyon.getjump.me/install.sh | sh -s -- --desktop
 curl -fsSL https://tachyon.getjump.me/install.sh | sh -s -- --cli --desktop
 ```
 
-The script checks every file against the release's `SHA256SUMS`.
+The script verifies every file's minisign signature against the release key
+embedded in the script, so `minisign` must be installed. A mirror
+(`TACHYON_DOWNLOAD_BASE`) must serve the `.sig` files beside the files. An
+install swaps into place atomically: a failed unpack or move leaves the
+installed version untouched.
 
 - `--cli` (the default) unpacks the engine into
   `~/.local/share/tachyon/VERSION`, points `current` at it, links
-  `tachyon-cli` and `tachyon-worker` into `~/.local/bin` and removes older
-  versions.
+  `tachyon-cli` and `tachyon-worker` into `~/.local/bin` and keeps the newest
+  `TACHYON_KEEP_VERSIONS` versions (default 2), removing older ones.
 - `--desktop` puts `Tachyon.app` into `/Applications` (`~/Applications` when
   that is not writable) on macOS. On Linux it puts the AppImage at
   `~/.local/share/tachyon/Tachyon.AppImage` and links it as
@@ -57,7 +61,8 @@ Gatekeeper prompt.
 | `TACHYON_PREFIX` | `~/.local/share/tachyon` | where versions are unpacked |
 | `TACHYON_BIN_DIR` | `~/.local/bin` | where the binaries are linked |
 | `TACHYON_APP_DIR` | `/Applications` | where `Tachyon.app` goes on macOS |
-| `TACHYON_DOWNLOAD_BASE` | GitHub release downloads | a mirror with `vVERSION/FILE` paths; needs `TACHYON_VERSION` |
+| `TACHYON_KEEP_VERSIONS` | `2` | engine versions kept under `TACHYON_PREFIX`; older ones are removed, newest first |
+| `TACHYON_DOWNLOAD_BASE` | GitHub release downloads | a mirror with `vVERSION/FILE` paths; needs `TACHYON_VERSION`, and each `FILE` must have its `FILE.sig` |
 
 ## Homebrew (engine)
 
@@ -82,11 +87,14 @@ The install script avoids the macOS prompt.
 
 ## Checking a download
 
-Every file has a `FILE.sig` beside it, a minisign signature by the release
-key, and build provenance from GitHub:
+Every file has a `FILE.sig` beside it, a base64-encoded minisign signature
+by the release key (`tools/release/release-key.pub`, also base64), and build
+provenance from GitHub:
 
 ```bash
-shasum -a 256 -c SHA256SUMS --ignore-missing
+base64 -d tools/release/release-key.pub > release.pub
+base64 -d tachyon-X.Y.Z-TARGET.tar.gz.sig > file.sig
+minisign -V -p release.pub -x file.sig -m tachyon-X.Y.Z-TARGET.tar.gz
 gh attestation verify tachyon-X.Y.Z-TARGET.tar.gz --repo getjump/tachyon
 ```
 

@@ -33,6 +33,7 @@ fn golden(name: &str) -> Vec<u32> {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let dir = tachyon_model::default_checkpoint_dir();
     let prompt = golden("prompt_ids.json");

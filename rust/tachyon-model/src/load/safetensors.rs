@@ -136,6 +136,22 @@ fn read_segments(store: &Store, segments: &[Segment], out: &mut [u8]) -> Result<
                     path: shard.path.clone(),
                     message: e.to_string(),
                 })?;
+                // The header was validated against `file_len`; a shard that
+                // changed since would serve bytes the header never described.
+                let now = f.metadata().map_err(|e| LoadError::Io {
+                    path: shard.path.clone(),
+                    message: e.to_string(),
+                })?;
+                if now.len() != shard.file_len {
+                    return Err(LoadError::Format {
+                        path: shard.path.clone(),
+                        message: format!(
+                            "shard changed size since its header was read ({} -> {})",
+                            shard.file_len,
+                            now.len()
+                        ),
+                    });
+                }
                 v.insert(f)
             }
         };
@@ -221,8 +237,9 @@ fn json_err(path: &Path, e: serde_json::Error) -> LoadError {
 }
 
 /// Refuse pickle/zip containers before interpreting their first 8 bytes as a
-/// header length.
-fn reject_pickle(path: &Path) -> Result<(), LoadError> {
+/// header length. Reads the magic from the already-open handle and rewinds it,
+/// so the length and the header below come from the same file the magic did.
+fn reject_pickle(path: &Path, f: &mut File) -> Result<(), LoadError> {
     const PICKLE_EXTS: [&str; 6] = ["bin", "pt", "pth", "ckpt", "pickle", "pkl"];
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
         && PICKLE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
@@ -231,9 +248,10 @@ fn reject_pickle(path: &Path) -> Result<(), LoadError> {
             path: path.to_path_buf(),
         });
     }
-    let mut f = File::open(path).map_err(|e| io_err(path, e))?;
     let mut magic = [0u8; 2];
-    if f.read_exact(&mut magic).is_ok() && (magic[0] == 0x80 || &magic == b"PK") {
+    let read = f.read_exact(&mut magic).is_ok();
+    f.seek(SeekFrom::Start(0)).map_err(|e| io_err(path, e))?;
+    if read && (magic[0] == 0x80 || &magic == b"PK") {
         return Err(LoadError::Pickle {
             path: path.to_path_buf(),
         });
@@ -243,14 +261,17 @@ fn reject_pickle(path: &Path) -> Result<(), LoadError> {
 
 /// Parse one shard's header. Reads `8 + header_len` bytes and nothing else.
 pub fn read_shard(path: &Path) -> Result<Shard, LoadError> {
-    reject_pickle(path)?;
+    // One open handle for the length, the magic and the header: reopening the
+    // path between the checks would let a replacement slip in after the
+    // metadata was trusted.
+    let mut f = File::open(path).map_err(|e| io_err(path, e))?;
+    let file_len = f.metadata().map_err(|e| io_err(path, e))?.len();
+    reject_pickle(path, &mut f)?;
 
-    let file_len = std::fs::metadata(path).map_err(|e| io_err(path, e))?.len();
     if file_len < 9 {
         return Err(format_err(path, "file is shorter than a header + data"));
     }
 
-    let mut f = File::open(path).map_err(|e| io_err(path, e))?;
     let mut len_bytes = [0u8; 8];
     f.read_exact(&mut len_bytes).map_err(|e| io_err(path, e))?;
     let header_len = u64::from_le_bytes(len_bytes);
@@ -465,4 +486,49 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Store, LoadError> {
         index_total_bytes: Some(total),
         index_total_parameters: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "tachyon-shard-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn read_rejects_a_shard_that_changed_after_load() {
+        let dir = temp_dir("changed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        let header = br#"{"t":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(header).unwrap();
+        f.write_all(&[0u8; 4]).unwrap();
+        f.flush().unwrap();
+
+        let store = load_file(&path).unwrap();
+        assert_eq!(store.read_raw("t").unwrap(), vec![0u8; 4]);
+
+        // Truncate behind the store's back: the recorded length no longer
+        // describes the file being read.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(9)
+            .unwrap();
+        let err = store.read_raw("t").unwrap_err();
+        assert!(format!("{err}").contains("changed size"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

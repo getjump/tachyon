@@ -1,9 +1,16 @@
 //! Optional MLX runtime smoke test.
 //!
-//! Off by default: it initialises Metal. It never loads a checkpoint. Enable
-//! with `TACHYON_RUN_MLX=1 cargo test --test mlx_smoke`.
+//! Off by default: it initialises Metal. It never loads a checkpoint. Needs
+//! the `mlx` feature (default) and an explicit opt-in:
+//! `TACHYON_RUN_MLX=1 cargo test -p tachyon-testkit --test mlx_smoke -- --ignored`.
+//!
+//! `#[ignore]` rather than a silent early return: a test that returns without
+//! doing anything still reports `ok`, which hides the fact that nothing ran.
+
+#![cfg(feature = "mlx")]
 
 #[test]
+#[ignore = "starts Metal and needs an MLX install; set TACHYON_RUN_MLX=1"]
 fn mlx_probe_reports_a_runtime() {
     if std::env::var("TACHYON_RUN_MLX").as_deref() != Ok("1") {
         eprintln!("skipping MLX probe; set TACHYON_RUN_MLX=1 to run");
@@ -16,6 +23,7 @@ fn mlx_probe_reports_a_runtime() {
 }
 
 #[test]
+#[ignore = "starts Metal and needs an MLX install; set TACHYON_RUN_MLX=1"]
 fn mlx_array_shape_and_roundtrip() {
     if std::env::var("TACHYON_RUN_MLX").as_deref() != Ok("1") {
         eprintln!("skipping MLX array roundtrip; set TACHYON_RUN_MLX=1 to run");

@@ -1,7 +1,8 @@
 //! The cxx bridge to the ATen forward pass in `torch_bridge.cc`.
 //!
-//! Every C++ entry point catches its exceptions and reports a [`Status`]; no
-//! exception crosses the bridge.
+//! Entry points do not let exceptions cross cxx: fallible ones report a
+//! [`Status`], the accessors that cannot return one warn and return zero or
+//! empty, and the plain setters only assign a field.
 
 #[cxx::bridge(namespace = "tachyon_torch")]
 pub(crate) mod bridge {
@@ -155,10 +156,12 @@ pub(crate) mod bridge {
         /// Bytes of device-resident weights (int4 packs, scales, dense rest).
         fn model_device_bytes(model: &Model) -> u64;
         fn model_summary(model: &Model) -> String;
-        fn model_set_gdn_chunk(model: Pin<&mut Model>, chunk: u32);
+        fn model_set_gdn_chunk(model: Pin<&mut Model>, chunk: u32) -> Status;
 
         fn state_new(model: &Model, out: &mut UniquePtr<State>) -> Status;
-        fn state_reset(state: Pin<&mut State>);
+        /// Rebuilds the caches; a non-zero status leaves the state poisoned
+        /// (the next forward or verify reports it until a reset succeeds).
+        fn state_reset(state: Pin<&mut State>) -> Status;
         fn state_len(state: &State) -> u64;
 
         /// Runs `tokens` after the state's tokens. With `want_logits`, fills
@@ -242,7 +245,8 @@ pub(crate) mod bridge {
         fn zaya_summary(model: &ZayaModel) -> String;
 
         fn zaya_state_new(model: &ZayaModel, out: &mut UniquePtr<ZayaState>) -> Status;
-        fn zaya_state_reset(state: Pin<&mut ZayaState>);
+        /// Rebuilds the caches; a non-zero status leaves the state poisoned.
+        fn zaya_state_reset(state: Pin<&mut ZayaState>) -> Status;
         fn zaya_state_len(state: &ZayaState) -> u64;
         /// Records the expert each layer picked for every row of the next
         /// forwards (see [`zaya_trace`]).

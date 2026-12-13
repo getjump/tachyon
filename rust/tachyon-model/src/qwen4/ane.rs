@@ -169,6 +169,19 @@ fn load_lib(path: &Path) -> R<Lib> {
     }
 }
 
+/// The dlopen'd Core ML model handle, refcounted so a queued ANE job keeps it
+/// open after the owning `Group` is dropped (model detach or shutdown).
+struct GroupHandle {
+    lib: Lib,
+    h: usize,
+}
+
+impl Drop for GroupHandle {
+    fn drop(&mut self) {
+        unsafe { (self.lib.close)(self.h as *mut c_void) };
+    }
+}
+
 enum Job {
     /// run now on raw addresses, reply on the result channel
     Sync { h: usize, x: usize, dst: Vec<usize> },
@@ -179,6 +192,8 @@ enum Job {
         dst: Vec<usize>,
         ev_in: Arc<Event>,
         ev_out: Arc<Event>,
+        /// Keeps the Core ML model open until this job has run.
+        _keep: Arc<GroupHandle>,
     },
 }
 
@@ -206,7 +221,7 @@ fn runtime(lib: Lib) -> &'static Runtime {
                             let rc = unsafe { (lib.run_into)(h as *mut c_void, x as *const c_void, d.as_ptr(), &mut ms) };
                             let _ = dtx.send(if rc == 0 { Ok(ms) } else { Err(rc) });
                         }
-                        Job::Event { h, x, dst, ev_in, ev_out } => {
+                        Job::Event { h, x, dst, ev_in, ev_out, _keep } => {
                             let fatal = |what: &str| -> ! {
                                 eprintln!("tachyon: ANE prefill: {what}; aborting (the GPU stream cannot be unblocked with valid data)");
                                 std::process::abort()
@@ -271,19 +286,12 @@ struct Part {
 
 /// One Core ML model: the ANE columns of one projection, or of two that share their input.
 pub(crate) struct Group {
-    lib: Lib,
-    h: usize,
+    handle: Arc<GroupHandle>,
     k: usize,
     s: usize,
     block_rows: Vec<usize>,
     rows: usize,
     parts: Vec<Part>,
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        unsafe { (self.lib.close)(self.h as *mut c_void) };
-    }
 }
 
 fn slice_rows(a: &MlxArray, rows: usize) -> R<MlxArray> {
@@ -341,8 +349,7 @@ impl Group {
             .collect();
         let rows: usize = block_rows.iter().sum();
         let mut g = Self {
-            lib,
-            h: h as usize,
+            handle: Arc::new(GroupHandle { lib, h: h as usize }),
             k: entry.k,
             s: entry.s,
             block_rows,
@@ -406,8 +413,9 @@ impl Group {
             offs.push(off * s * 2);
             off += r;
         }
-        let dst_w;
+        let mut dst_w;
         let _xt_w;
+        let mut pending_job = None;
         if event_handoff() {
             // No drain: the producers are submitted, a signal is queued behind them, the GPU half follows, and the stream is
             // told to wait for the worker's signal before anything that reads `dst`. The model thread never blocks.
@@ -421,16 +429,27 @@ impl Group {
             }
             let base = dst_s.buffer_id()? as usize;
             let ptrs: Vec<usize> = offs.iter().map(|o| base + o).collect();
-            rt.submit(Job::Event {
-                h: self.h,
+            // Defer the handoff until the whole lazy output graph is built:
+            // the returned arrays keep `xt` and `dst` alive, so a failure
+            // while building them must not leave a queued job on freed memory.
+            pending_job = Some(Job::Event {
+                h: self.handle.h,
                 x: xt_s.buffer_id()? as usize,
                 dst: ptrs,
                 ev_in,
                 ev_out: ev_out.clone(),
-            })?;
+                _keep: Arc::clone(&self.handle),
+            });
             let mut w = ev_out.wait_before(&[&xt_s, &dst_s])?;
             dst_w = w.pop().ok_or_else(|| err("wait node"))?;
             _xt_w = w.pop().ok_or_else(|| err("wait node"))?;
+            // The worker reads `xt`'s raw buffer after `ev_out` is signaled.
+            // Make the downstream graph depend on that array so the buffer
+            // cannot be recycled before the wait node's consumer runs (which
+            // is after the worker signaled `ev_out`).
+            dst_w = tachyon_mlx::depends(&[&dst_w], &[&xt])?
+                .pop()
+                .ok_or_else(|| err("depends node"))?;
             STATS.lock().unwrap().calls += 1;
         } else {
             // One eval boundary produces the Core ML input and the output buffer; then the GPU half is queued.
@@ -441,7 +460,7 @@ impl Group {
             let base = dst.buffer_id()? as usize;
             let ptrs: Vec<usize> = offs.iter().map(|o| base + o).collect();
             let t1 = Instant::now();
-            let ms = rt.run(self.h, xt.buffer_id()? as usize, ptrs)?;
+            let ms = rt.run(self.handle.h, xt.buffer_id()? as usize, ptrs)?;
             let t2 = Instant::now();
             let mut st = STATS.lock().unwrap();
             st.calls += 1;
@@ -465,6 +484,9 @@ impl Group {
             let mut os: Vec<usize> = lead.to_vec();
             os.push(p.n);
             out.push(reshape(&full, &os)?);
+        }
+        if let Some(job) = pending_job {
+            rt.submit(job)?;
         }
         Ok(out)
     }

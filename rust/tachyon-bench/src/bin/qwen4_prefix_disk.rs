@@ -113,6 +113,7 @@ fn store_residency(warm: bool) {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let step = tachyon_bench::guard::args().next().unwrap_or_default();
     let dir = tachyon_model::default_checkpoint_dir();
@@ -171,7 +172,7 @@ fn main() {
             );
             assert!(matches!(
                 status,
-                PrefixPersist::Queued(_) | PrefixPersist::OnDisk
+                PrefixPersist::Queued(_) | PrefixPersist::OnDisk | PrefixPersist::NoRoom
             ));
             if let Some((stats, dir, _)) = graph.prefix_disk_stats() {
                 println!("store {} {stats:?}", dir.display());

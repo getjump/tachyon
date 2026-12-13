@@ -34,6 +34,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let guard = tachyon_bench::guard::start();
     let dir = checkpoint();
     if !dir.join("model.safetensors.index.json").is_file() {

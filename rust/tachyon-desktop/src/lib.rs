@@ -243,8 +243,7 @@ pub fn run() {
     // The MCP server a coding agent spawns for screen control; it speaks on
     // stdio and never opens a window.
     if argv.first().is_some_and(|c| c == "mac-mcp") {
-        mac_mcp::serve(&argv[1..]);
-        std::process::exit(0);
+        std::process::exit(mac_mcp::serve(&argv[1..]));
     }
     if argv
         .first()

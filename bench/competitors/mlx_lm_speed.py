@@ -68,7 +68,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=str(Path.home() / ".cache/qwen4-35b"))
     ap.add_argument("--tokens", type=int, default=128)
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--lengths", default="34,128,512,1024,2040")
     ap.add_argument("--plan-mb", type=int,
                     default=int(os.environ.get("GUARD_PLAN_MB", "32768")),

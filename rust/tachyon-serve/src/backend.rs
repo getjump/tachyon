@@ -89,8 +89,10 @@ pub struct Sampling {
     pub top_p: Option<f32>,
     pub top_k: Option<u32>,
     pub min_p: Option<f32>,
-    pub presence_penalty: f32,
-    pub frequency_penalty: f32,
+    /// `Some(0.0)` overrides a non-zero engine default; `None` keeps it.
+    pub presence_penalty: Option<f32>,
+    /// `Some(0.0)` overrides a non-zero engine default; `None` keeps it.
+    pub frequency_penalty: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub seed: Option<u64>,
     /// Additive logit bias per token id, each in `-100..=100`.
@@ -280,6 +282,10 @@ pub enum BackendError {
     Unavailable(String),
     /// Admission refused the request because the engine is saturated.
     Overloaded(String),
+    /// The request cannot be served as asked (a prompt longer than the
+    /// model's context, an unsupported combination): a client error, not an
+    /// engine failure.
+    InvalidRequest { message: String, code: String },
     /// Internal engine failure.
     Internal(String),
 }
@@ -289,6 +295,9 @@ impl fmt::Display for BackendError {
         match self {
             BackendError::Unavailable(m) => write!(f, "unavailable: {m}"),
             BackendError::Overloaded(m) => write!(f, "overloaded: {m}"),
+            BackendError::InvalidRequest { message, code } => {
+                write!(f, "invalid request ({code}): {message}")
+            }
             BackendError::Internal(m) => write!(f, "internal: {m}"),
         }
     }
@@ -410,6 +419,11 @@ pub struct GenerateRequest {
     /// How the request uses the engine's prefix snapshot store, as the client
     /// declared it ([`crate::chat::prefix_use`]).
     pub prefix_use: tachyon_engine::worker::PrefixUse,
+    /// The stop sequence that ended the stream, written by the backend when it
+    /// finishes with [`FinishReason::StopSequence`]. Adapters that report the
+    /// matched sequence (Anthropic `stop_sequence`) read it; the engine
+    /// truncates the output at the match, so the text alone cannot name it.
+    pub stop_matched: Arc<Mutex<Option<String>>>,
 }
 
 /// An introspection or control operation for the engine (MCP tools). `op`
@@ -496,6 +510,14 @@ pub trait Backend: Send + Sync + 'static {
             .map(|m| word_count(&m.content))
             .sum::<u32>()
             .max(1)
+    }
+
+    /// Longest context the model can hold (prompt plus generated tokens), or
+    /// `None` when the backend does not know. Adapters reject over-long
+    /// requests with it before starting a stream; the engine enforces the
+    /// same limit at prefill with the exact prompt length.
+    fn context_len(&self) -> Option<usize> {
+        None
     }
 
     /// Start a streamed generation. Must be called inside a tokio runtime.
@@ -607,6 +629,8 @@ struct MockInner {
     stats: Arc<Stats>,
     /// Fixed snapshot for [`MockBackend::with_metrics`]; `None` tracks producers.
     metrics: Option<Metrics>,
+    /// Context length served by [`Backend::context_len`].
+    context_len: Option<usize>,
     queue: Arc<AtomicU64>,
     requests: Arc<Mutex<Vec<GenerateRequest>>>,
 }
@@ -637,6 +661,7 @@ impl MockBackend {
                 delay: Duration::ZERO,
                 stats: Arc::new(Stats::default()),
                 metrics: None,
+                context_len: None,
                 queue: Arc::new(AtomicU64::new(0)),
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
@@ -678,6 +703,12 @@ impl MockBackend {
         self
     }
 
+    /// Report `len` from [`Backend::context_len`], for adapter pre-checks.
+    pub fn with_context_len(mut self, len: usize) -> Self {
+        Arc::make_mut(&mut self.inner).context_len = Some(len);
+        self
+    }
+
     /// The normalized request the engine saw last, for adapter mapping tests.
     pub fn last_request(&self) -> Option<GenerateRequest> {
         self.inner
@@ -710,6 +741,10 @@ impl Backend for MockBackend {
             queue_depth: self.inner.queue.load(Ordering::SeqCst),
             ..Metrics::demo()
         })
+    }
+
+    fn context_len(&self) -> Option<usize> {
+        self.inner.context_len
     }
 
     fn stream(&self, req: GenerateRequest) -> Result<BoxStream, BackendError> {
@@ -855,11 +890,17 @@ fn echo_script(req: &GenerateRequest, input_tokens: u32) -> Script {
     };
 
     let mut stopped = false;
-    for stop in &req.stop {
-        if let Some(pos) = text.find(stop.as_str()) {
-            text.truncate(pos);
-            stopped = true;
-        }
+    // The earliest match wins; on a tie the longer sequence is the one the
+    // engine's incremental match reports.
+    if let Some((pos, stop)) = req
+        .stop
+        .iter()
+        .filter_map(|stop| text.find(stop.as_str()).map(|pos| (pos, stop)))
+        .min_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len())))
+    {
+        text.truncate(pos);
+        stopped = true;
+        *req.stop_matched.lock().expect("stop slot") = Some(stop.clone());
     }
 
     let mut chunks = chunk_text(&text);

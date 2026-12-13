@@ -27,14 +27,20 @@ cargo test -p tachyon-portable -p tachyon-core
 cargo test --no-default-features -p tachyon-model -p tachyon-engine -p tachyon-serve
 ```
 
-`cargo test --workspace` needs no model. Tests that load the 32 GB
-checkpoint are opt-in (`TACHYON_RUN_QWEN4=1`); run them alone, one process,
-never beside another process that holds the model.
+`cargo test --workspace` needs no model, but on a Mac with MLX it includes
+the MLX-linked crates; `CONTRIBUTING.md` gives the without-MLX commands CI
+runs. Tests that load the 32 GB checkpoint are `#[ignore]`d and opt-in:
+`TACHYON_RUN_QWEN4=1 cargo test -p tachyon-model -- --ignored
+--test-threads=1` runs them. Run them alone, one process, never beside
+another process that holds the model.
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with `-D warnings`, the
-portable tests on Linux, Windows and macOS, the MLX build, the desktop app,
-the Python harness tests, cargo-deny and a secret scan. Run the matching
-commands before you call a change done.
+portable tests on five OSes, the format decoders, `tachyon-io` where it
+builds (not Windows), the test kit without MLX, the portable backend with the
+mesh transport, the MLX build and clippy with the tests compiled only, the
+desktop app, the Python harness tests, cargo-deny and a secret scan. The
+Metal/checkpoint job is opt-in and commented out. Run the matching commands
+before you call a change done.
 
 ## Rules
 

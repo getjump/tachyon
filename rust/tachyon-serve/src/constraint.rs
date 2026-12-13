@@ -9,8 +9,11 @@
 //! Supported schema keywords: `type` (string or list), `properties`,
 //! `required`, `additionalProperties` (bool or schema), `items`, `minItems`,
 //! `maxItems`, `enum`, `const`, `anyOf`/`oneOf`, `allOf` with one member,
-//! `nullable`, `$ref` into `#/$defs` / `#/definitions` / `#`. String formats,
-//! `pattern`, numeric bounds and string lengths are not enforced.
+//! `nullable`, `$ref` into `#/$defs` / `#/definitions` / `#`. `oneOf` demands
+//! exactly one matching alternative. String formats, `pattern`, numeric
+//! bounds, string lengths, `prefixItems`, `uniqueItems`, `not` and
+//! `dependentRequired` are not enforced; with `strict: true` a schema that
+//! uses any of them is rejected instead of silently ignored.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -97,8 +100,32 @@ const T_ALL: u8 = 127;
 const MAX_WS_RUN: u8 = 24;
 const MAX_STRING: usize = 16 * 1024;
 const MAX_NUMBER: usize = 40;
+/// Hard ceiling on simultaneous alternatives. A schema whose worst case
+/// exceeds it is rejected at compile time: the sampler cannot keep the
+/// document valid by dropping branches, so failing closed beats a mask that
+/// silently refuses valid continuations.
 const MAX_ALTS: usize = 16;
+const MAX_FAN: usize = MAX_ALTS + 1;
+/// Keys and items a schema with unbounded growth may emit before the
+/// automaton dies (and the request ends with the no-token error).
+const MAX_OBJECT_PROPS: usize = 256;
+const MAX_ARRAY_ITEMS: usize = 1024;
 const MAX_DEPTH: usize = 64;
+
+/// Keywords the automaton does not enforce; `strict: true` rejects them
+/// instead of accepting an output that may violate the schema.
+const STRICT_UNSUPPORTED: [&str; 10] = [
+    "pattern",
+    "format",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "prefixItems",
+    "uniqueItems",
+    "not",
+    "dependentRequired",
+];
 
 type NodeId = usize;
 
@@ -113,11 +140,15 @@ enum Node {
     },
     Enum(Vec<Vec<u8>>),
     AnyOf(Vec<NodeId>),
+    /// Like `AnyOf`, but the document is valid only when exactly one
+    /// alternative accepts it.
+    OneOf(Vec<NodeId>),
     Alias(NodeId),
 }
 
 #[derive(Debug, Default)]
 struct Obj {
+    /// Property names as raw UTF-8 (decoded, unquoted) with their schema.
     props: Vec<(Vec<u8>, NodeId)>,
     required: Vec<usize>,
     /// Schema for keys outside `props`; `None` forbids them.
@@ -179,6 +210,7 @@ impl Compiled {
         let mut refs = HashMap::new();
         let root = c.compile(schema, schema, strict, &mut refs, 0)?;
         c.root = root;
+        c.check_alternatives(root)?;
         Ok(c)
     }
 
@@ -210,6 +242,15 @@ impl Compiled {
             Value::Object(map) => map,
             _ => return Err("schema must be an object or boolean".into()),
         };
+        if strict
+            && let Some(key) = STRICT_UNSUPPORTED
+                .iter()
+                .find(|key| map.contains_key(**key))
+        {
+            return Err(format!(
+                "schema keyword '{key}' is not supported with strict:true"
+            ));
+        }
         if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
             if let Some(&id) = refs.get(reference) {
                 return Ok(id);
@@ -236,20 +277,26 @@ impl Compiled {
                 .collect();
             return Ok(self.push(Node::Enum(texts)));
         }
-        for key in ["anyOf", "oneOf"] {
-            if let Some(alts) = map.get(key) {
-                let alts = alts
-                    .as_array()
-                    .ok_or_else(|| format!("{key} must be an array"))?;
-                if alts.is_empty() {
-                    return Err(format!("{key} must not be empty"));
-                }
-                let mut ids = Vec::with_capacity(alts.len());
-                for alt in alts {
-                    ids.push(self.compile(root, alt, strict, refs, depth + 1)?);
-                }
-                return Ok(self.push(Node::AnyOf(ids)));
+        let union = ["anyOf", "oneOf"]
+            .into_iter()
+            .find(|key| map.contains_key(*key));
+        if let Some(key) = union {
+            let alts = map[key]
+                .as_array()
+                .ok_or_else(|| format!("{key} must be an array"))?;
+            if alts.is_empty() {
+                return Err(format!("{key} must not be empty"));
             }
+            let mut ids = Vec::with_capacity(alts.len());
+            for alt in alts {
+                ids.push(self.compile(root, alt, strict, refs, depth + 1)?);
+            }
+            let node = if key == "oneOf" {
+                Node::OneOf(ids)
+            } else {
+                Node::AnyOf(ids)
+            };
+            return Ok(self.push(node));
         }
         if let Some(all) = map.get("allOf").and_then(Value::as_array) {
             if all.len() == 1 {
@@ -286,22 +333,19 @@ impl Compiled {
                 let props = props.as_object().ok_or("properties must be an object")?;
                 for (name, sub) in props {
                     let id = self.compile(root, sub, strict, refs, depth + 1)?;
-                    object.props.push((
-                        serde_json::to_vec(&Value::String(name.clone())).unwrap(),
-                        id,
-                    ));
+                    object.props.push((name.as_bytes().to_vec(), id));
                 }
             }
             if let Some(required) = map.get("required") {
                 let required = required.as_array().ok_or("required must be an array")?;
                 for name in required {
                     let name = name.as_str().ok_or("required entries must be strings")?;
-                    let quoted = serde_json::to_vec(&Value::String(name.to_string())).unwrap();
-                    match object.props.iter().position(|(k, _)| *k == quoted) {
+                    let bytes = name.as_bytes().to_vec();
+                    match object.props.iter().position(|(k, _)| *k == bytes) {
                         Some(i) => object.required.push(i),
                         None => {
                             let id = ANY;
-                            object.props.push((quoted, id));
+                            object.props.push((bytes, id));
                             object.required.push(object.props.len() - 1);
                         }
                     }
@@ -346,6 +390,97 @@ impl Compiled {
         }
         id
     }
+
+    /// Reject schemas whose worst case can exceed [`MAX_ALTS`] simultaneous
+    /// alternatives. `fan` is the most live automaton stacks one value of a
+    /// node can produce: alternatives add, object properties and bounded
+    /// arrays multiply, and an unbounded repeat of a branching node has no
+    /// finite bound at all.
+    fn check_alternatives(&self, root: NodeId) -> Result<(), String> {
+        let mut fan = vec![1usize; self.nodes.len()];
+        for _ in 0..4 * MAX_DEPTH {
+            let mut changed = false;
+            for id in 0..fan.len() {
+                let next = self.fan_of(id, &fan);
+                if next > fan[id] {
+                    fan[id] = next;
+                    changed = true;
+                }
+            }
+            if fan[root] > MAX_ALTS {
+                return Err(too_many_alternatives());
+            }
+            if !changed {
+                return Ok(());
+            }
+        }
+        // Values only grow and saturate at MAX_FAN, so a schema still changing
+        // after this many sweeps is cyclic and unbounded.
+        Err(too_many_alternatives())
+    }
+
+    fn fan_of(&self, id: NodeId, fan: &[usize]) -> usize {
+        match &self.nodes[id] {
+            Node::Pending => 1,
+            Node::Alias(target) => fan[*target],
+            Node::Enum(_) => 1,
+            Node::AnyOf(alts) | Node::OneOf(alts) => alts
+                .iter()
+                .fold(0usize, |sum, &alt| (sum + fan[alt]).min(MAX_FAN))
+                .max(1),
+            Node::Types {
+                types,
+                object,
+                array,
+            } => {
+                // Any scalar type, and a single match, contributes one stack.
+                let mut worst = 1usize;
+                if *types & T_OBJECT != 0 {
+                    let mut product = 1usize;
+                    for (_, child) in &object.props {
+                        product = (product * fan[*child].max(1)).min(MAX_FAN);
+                    }
+                    // Keys beyond `properties` are unbounded in number.
+                    if object.additional.is_some_and(|extra| fan[extra] > 1) {
+                        product = MAX_FAN;
+                    }
+                    worst = worst.max(product);
+                }
+                if *types & T_ARRAY != 0 {
+                    let item = fan[array.items].max(1);
+                    let count = match array.max {
+                        Some(max) => sat_pow(item, max),
+                        None if item > 1 => MAX_FAN,
+                        None => 1,
+                    };
+                    worst = worst.max(count);
+                }
+                worst
+            }
+        }
+    }
+}
+
+fn too_many_alternatives() -> String {
+    format!("schema can produce more than {MAX_ALTS} simultaneous alternatives")
+}
+
+/// `base.pow(exp)`, stopping at [`MAX_FAN`].
+fn sat_pow(mut base: usize, mut exp: usize) -> usize {
+    let mut acc = 1usize;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = (acc * base).min(MAX_FAN);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = (base * base).min(MAX_FAN);
+        }
+        if acc >= MAX_FAN {
+            return MAX_FAN;
+        }
+    }
+    acc
 }
 
 fn type_bit(name: &str) -> Result<u8, String> {
@@ -417,11 +552,16 @@ enum Frame {
         count: usize,
     },
     Str {
-        /// `Some(buf)` for an object key (kept for matching), `None` for a value.
+        /// `Some(buf)` for an object key (kept decoded, for matching), `None`
+        /// for a value.
         key: Option<Vec<u8>>,
         len: usize,
         /// 0 none, 1 after a backslash, 2..=5 hex digits still due.
         esc: u8,
+        /// Hex digits gathered for the current `\uXXXX`.
+        hex: u16,
+        /// A leading surrogate that still needs its trailing half.
+        high: u16,
     },
     Num {
         st: NumSt,
@@ -442,6 +582,9 @@ enum Frame {
 struct Stack {
     frames: Vec<Frame>,
     ws: u8,
+    /// `(oneOf node, alternative)` for every `oneOf` this derivation entered;
+    /// completed derivations must all agree on it.
+    chosen: Vec<(NodeId, u16)>,
 }
 
 /// Incremental JSON automaton for one generation.
@@ -459,6 +602,7 @@ impl JsonConstraint {
             alts: vec![Stack {
                 frames: vec![Frame::Value(root)],
                 ws: 0,
+                chosen: Vec::new(),
             }],
         }
     }
@@ -476,9 +620,6 @@ impl JsonConstraint {
             let mut next = Vec::with_capacity(self.alts.len());
             for stack in self.alts.drain(..) {
                 feed(&self.schema, stack, b, &mut next);
-                if next.len() > MAX_ALTS {
-                    next.truncate(MAX_ALTS);
-                }
             }
             self.alts = next;
             if self.alts.is_empty() {
@@ -490,16 +631,43 @@ impl JsonConstraint {
 
     /// A complete document has been produced (generation may stop here).
     pub fn is_complete(&self) -> bool {
-        self.alts.iter().any(|s| match s.frames.as_slice() {
-            [] => true,
-            [Frame::Num { st, .. }] => st.complete(),
-            _ => false,
-        })
+        self.alts.iter().any(stack_complete) && self.oneof_agrees(true)
     }
 
     /// The document is complete and nothing but whitespace can follow.
     pub fn is_closed(&self) -> bool {
-        self.alts.iter().all(|s| s.frames.is_empty())
+        self.alts.iter().all(|s| s.frames.is_empty()) && self.oneof_agrees(false)
+    }
+
+    /// Every considered derivation must have entered the same `oneOf`
+    /// alternatives: two different choices mean one `oneOf` matched more than
+    /// once, which its schema forbids.
+    fn oneof_agrees(&self, complete_only: bool) -> bool {
+        let mut agreed: Option<&[(NodeId, u16)]> = None;
+        for stack in &self.alts {
+            let qualifies = if complete_only {
+                stack_complete(stack)
+            } else {
+                stack.frames.is_empty()
+            };
+            if !qualifies {
+                continue;
+            }
+            match agreed {
+                None => agreed = Some(stack.chosen.as_slice()),
+                Some(choices) if choices == stack.chosen.as_slice() => {}
+                Some(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+fn stack_complete(stack: &Stack) -> bool {
+    match stack.frames.as_slice() {
+        [] => true,
+        [Frame::Num { st, .. }] => st.complete(),
+        _ => false,
     }
 }
 
@@ -535,6 +703,14 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
                         feed(schema, fork, b, out);
                     }
                 }
+                Node::OneOf(alts) => {
+                    for (i, &alt) in alts.iter().enumerate() {
+                        let mut fork = stack.clone();
+                        fork.chosen.push((node, i as u16));
+                        fork.frames.push(Frame::Value(alt));
+                        feed(schema, fork, b, out);
+                    }
+                }
                 Node::Enum(_) => {
                     stack.frames.push(Frame::Enum {
                         node,
@@ -561,6 +737,8 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
                             key: None,
                             len: 0,
                             esc: 0,
+                            hex: 0,
+                            high: 0,
                         },
                         b'-' if types & T_INTEGER != 0 => Frame::Num {
                             st: NumSt::Sign,
@@ -654,43 +832,135 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
                 None => {}
             }
         }
-        Frame::Str { key, len, esc } => {
+        Frame::Str {
+            key,
+            len,
+            esc,
+            mut hex,
+            mut high,
+        } => {
             let mut key = key;
-            let esc = match esc {
-                0 => match b {
-                    b'"' => {
-                        close_string(schema, stack, key, out);
-                        return;
+            // Decoding while buffering keeps escaped keys (`"\u006eame"`)
+            // equal to the canonical names in `object.props` / `seen`.
+            let next_esc = match esc {
+                0 => {
+                    if high != 0 {
+                        // A leading surrogate must be followed by a `\u` escape.
+                        if b != b'\\' {
+                            return;
+                        }
+                        1
+                    } else {
+                        match b {
+                            b'"' => {
+                                close_string(schema, stack, key, out);
+                                return;
+                            }
+                            b'\\' => {
+                                if !key_extends(schema, &stack, key.as_deref().unwrap_or(&[])) {
+                                    return;
+                                }
+                                1
+                            }
+                            0..=0x1f => return,
+                            _ => {
+                                push_key(&mut key, b);
+                                0
+                            }
+                        }
                     }
-                    b'\\' => 1,
-                    0..=0x1f => return,
-                    _ => 0,
-                },
-                1 => match b {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => 0,
-                    b'u' => 5,
-                    _ => return,
-                },
+                }
+                1 => {
+                    if high != 0 {
+                        if b != b'u' {
+                            return;
+                        }
+                        hex = 0;
+                        5
+                    } else {
+                        match b {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                                push_key(
+                                    &mut key,
+                                    match b {
+                                        b'"' => b'"',
+                                        b'\\' => b'\\',
+                                        b'/' => b'/',
+                                        b'b' => 0x08,
+                                        b'f' => 0x0c,
+                                        b'n' => b'\n',
+                                        b'r' => b'\r',
+                                        _ => b'\t',
+                                    },
+                                );
+                                0
+                            }
+                            b'u' => {
+                                if !key_extends(schema, &stack, key.as_deref().unwrap_or(&[])) {
+                                    return;
+                                }
+                                hex = 0;
+                                5
+                            }
+                            _ => return,
+                        }
+                    }
+                }
                 n => {
-                    if !b.is_ascii_hexdigit() {
+                    let Some(digit) = (b as char).to_digit(16) else {
                         return;
+                    };
+                    hex = (hex << 4) | digit as u16;
+                    if n > 2 {
+                        n - 1
+                    } else if high != 0 {
+                        let low = hex;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return;
+                        }
+                        let code =
+                            0x1_0000 + (((high as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                        let Some(ch) = char::from_u32(code) else {
+                            return;
+                        };
+                        push_char(&mut key, ch);
+                        high = 0;
+                        0
+                    } else if (0xD800..=0xDBFF).contains(&hex) {
+                        high = hex;
+                        0
+                    } else if (0xDC00..=0xDFFF).contains(&hex) {
+                        return;
+                    } else {
+                        let Some(ch) = char::from_u32(hex as u32) else {
+                            return;
+                        };
+                        push_char(&mut key, ch);
+                        0
                     }
-                    if n == 2 { 0 } else { n - 1 }
                 }
             };
             if len >= MAX_STRING {
                 return;
             }
-            if let Some(buf) = key.as_mut() {
-                buf.push(b);
-                if !key_viable(schema, &stack, buf) {
-                    return;
-                }
+            if let Some(buf) = key.as_deref()
+                && (2..=4).contains(&next_esc)
+                && high == 0
+                && !escape_viable(schema, &stack, buf, hex, u32::from(5 - next_esc))
+            {
+                return;
+            }
+            if let Some(buf) = key.as_mut()
+                && !key_viable(schema, &stack, buf)
+            {
+                return;
             }
             stack.frames.push(Frame::Str {
                 key,
                 len: len + 1,
-                esc,
+                esc: next_esc,
+                hex,
+                high,
             });
             out.push(stack);
         }
@@ -729,9 +999,11 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
                         key,
                     });
                     stack.frames.push(Frame::Str {
-                        key: Some(vec![b'"']),
+                        key: Some(Vec::new()),
                         len: 0,
                         esc: 0,
+                        hex: 0,
+                        high: 0,
                     });
                     out.push(stack);
                 }
@@ -802,7 +1074,7 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
                     }
                 }
                 (ArrSt::Value, b',') => {
-                    if array.max.is_none_or(|max| count < max) {
+                    if can_add_item(array, count) {
                         stack.ws = 0;
                         stack.frames.push(Frame::Arr {
                             node,
@@ -813,9 +1085,7 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
                     }
                 }
                 (ArrSt::Open | ArrSt::Item, _) => {
-                    if array.max.is_some_and(|max| count >= max)
-                        || stack.frames.len() > MAX_DEPTH * 2
-                    {
+                    if !can_add_item(array, count) || stack.frames.len() > MAX_DEPTH * 2 {
                         return;
                     }
                     stack.frames.push(Frame::Arr {
@@ -834,10 +1104,36 @@ fn feed(schema: &Compiled, mut stack: Stack, b: u8, out: &mut Vec<Stack>) {
 
 /// Another key may still be added to this object.
 fn more_keys(object: &Obj, seen: &[Vec<u8>]) -> bool {
-    object.additional.is_some() || object.props.iter().any(|(k, _)| !seen.contains(k))
+    match object.additional {
+        // Extra keys are unbounded in number; stop at a hard cap instead of
+        // generating until the token budget runs out.
+        Some(_) => seen.len() < MAX_OBJECT_PROPS.max(object.props.len()),
+        None => object.props.iter().any(|(k, _)| !seen.contains(k)),
+    }
 }
 
-/// The key prefix `buf` (with its opening quote) can still become a key the
+/// Another item may still be added to this array.
+fn can_add_item(array: &Arr, count: usize) -> bool {
+    match array.max {
+        Some(max) => count < max,
+        None => count < MAX_ARRAY_ITEMS,
+    }
+}
+
+fn push_key(key: &mut Option<Vec<u8>>, byte: u8) {
+    if let Some(buf) = key {
+        buf.push(byte);
+    }
+}
+
+fn push_char(key: &mut Option<Vec<u8>>, ch: char) {
+    if let Some(buf) = key {
+        let mut utf8 = [0u8; 4];
+        buf.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+    }
+}
+
+/// A key prefix `buf` (with its opening quote) can still become a key the
 /// enclosing object allows.
 fn key_viable(schema: &Compiled, stack: &Stack, buf: &[u8]) -> bool {
     let Some(Frame::Obj { node, seen, .. }) = stack.frames.last() else {
@@ -855,13 +1151,61 @@ fn key_viable(schema: &Compiled, stack: &Stack, buf: &[u8]) -> bool {
         .any(|(k, _)| !seen.contains(k) && k.starts_with(buf))
 }
 
+/// Some allowed key has more characters after `buf`, so an escape can still
+/// name it. An exact match (`buf` is a whole key) only accepts the closing
+/// quote: `\` and `u` keep the buffer unchanged, so without this check the
+/// derivation walks into a dead end after emitting half an escape.
+fn key_extends(schema: &Compiled, stack: &Stack, buf: &[u8]) -> bool {
+    let Some(Frame::Obj { node, seen, .. }) = stack.frames.last() else {
+        return false;
+    };
+    let Node::Types { object, .. } = &schema.nodes[*node] else {
+        return false;
+    };
+    if object.additional.is_some() {
+        return true;
+    }
+    object
+        .props
+        .iter()
+        .any(|(k, _)| !seen.contains(k) && k.len() > buf.len() && k.starts_with(buf))
+}
+
+/// While a `\uXXXX` escape carries only its first `digits` hex digits, the
+/// eventual code unit is fixed by that prefix; it must still match the next
+/// UTF-16 unit of some allowed key. Without this, `"\uc8…"` (a CJK escape)
+/// is accepted and the derivation dies two tokens later with no alternative.
+fn escape_viable(schema: &Compiled, stack: &Stack, buf: &[u8], unit: u16, digits: u32) -> bool {
+    let Some(Frame::Obj { node, seen, .. }) = stack.frames.last() else {
+        return false;
+    };
+    let Node::Types { object, .. } = &schema.nodes[*node] else {
+        return false;
+    };
+    if object.additional.is_some() {
+        return true;
+    }
+    let shift = 4 * (4 - digits);
+    object.props.iter().any(|(k, _)| {
+        if seen.contains(k) || !k.starts_with(buf) {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(&k[buf.len()..]) else {
+            return false;
+        };
+        let Some(ch) = text.chars().next() else {
+            return false;
+        };
+        (ch.encode_utf16(&mut [0; 2])[0] >> shift) == unit
+    })
+}
+
 fn close_string(schema: &Compiled, mut stack: Stack, key: Option<Vec<u8>>, out: &mut Vec<Stack>) {
-    let Some(mut buf) = key else {
+    let Some(buf) = key else {
         stack.ws = 0;
         out.push(stack);
         return;
     };
-    buf.push(b'"');
     let Some(Frame::Obj {
         node, seen, key, ..
     }) = stack.frames.last_mut()
@@ -904,6 +1248,29 @@ mod tests {
 
     fn run(c: &mut JsonConstraint, text: &str) -> bool {
         c.advance(text.as_bytes())
+    }
+
+    #[test]
+    fn escaped_keys_are_decoded_and_impossible_escapes_die_early() {
+        let object = json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "required": ["n"],
+            "additionalProperties": false
+        });
+        let mut c = schema(object.clone());
+        assert!(run(&mut c, "{\"\\u006e\":1}"));
+        assert!(c.is_complete());
+
+        // `\uc8…` can only become a CJK code unit, never an allowed key:
+        // rejected on the second hex digit, before it is emitted.
+        let mut c = schema(object.clone());
+        assert!(!run(&mut c, "{\"\\uc8"));
+
+        // A complete key only accepts its closing quote: an escape after it
+        // is rejected at the backslash, not six tokens later.
+        let mut c = schema(object);
+        assert!(!run(&mut c, "{\"n\":5,\"unit\\"));
     }
 
     #[test]
@@ -982,6 +1349,144 @@ mod tests {
             "required": ["kids"]
         }));
         assert!(c.accepts(b"{\"kids\": [{\"kids\": []}]}"));
+    }
+
+    #[test]
+    fn keys_accept_json_escapes() {
+        let c = schema(json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "a/b": {"type": "integer"},
+                "😀": {"type": "integer"}
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }));
+        let mut done = c.clone();
+        assert!(run(&mut done, "{\"\\u006eame\": \"x\"}"));
+        assert!(done.is_complete());
+        let mut done = c.clone();
+        assert!(run(
+            &mut done,
+            "{\"name\": \"x\", \"a\\/b\": 2, \"\\ud83d\\ude00\": 1}"
+        ));
+        assert!(done.is_complete());
+        // An escaped spelling is the same key as its literal form.
+        assert!(!c.accepts(b"{\"name\": \"x\", \"\\u006eame\": \"y\""));
+        assert!(!c.accepts(b"{\"\\u00zz"));
+
+        // Names that serde escapes when serializing still match when the
+        // document escapes them.
+        let escaped = schema(json!({
+            "type": "object",
+            "properties": {"a\"b": {"type": "boolean"}, "l\nn": {"type": "boolean"}},
+            "required": ["a\"b", "l\nn"],
+            "additionalProperties": false
+        }));
+        let mut done = escaped.clone();
+        assert!(run(&mut done, "{\"a\\\"b\": true, \"l\\nn\": true}"));
+        assert!(done.is_complete());
+    }
+
+    #[test]
+    fn too_many_alternatives_are_rejected_before_sampling() {
+        let alts = |n: usize| Value::Array((0..n).map(|_| json!({"type": "string"})).collect());
+        assert!(Compiled::new(&json!({"anyOf": alts(MAX_ALTS)}), true).is_ok());
+        let err = Compiled::new(&json!({"anyOf": alts(MAX_ALTS + 1)}), true).unwrap_err();
+        assert!(err.contains("alternatives"), "{err}");
+
+        // Unions in sibling properties multiply in the worst case.
+        let nested = json!({
+            "type": "object",
+            "properties": {"a": {"anyOf": alts(5)}, "b": {"anyOf": alts(4)}}
+        });
+        assert!(Compiled::new(&nested, true).is_err());
+
+        // An array without `maxItems` can repeat a union forever.
+        let array = json!({"type": "array", "items": {"anyOf": alts(2)}});
+        assert!(Compiled::new(&array, true).is_err());
+    }
+
+    #[test]
+    fn oneof_needs_exactly_one_match() {
+        let double = schema(json!({"oneOf": [{"type": "string"}, {"type": "string"}]}));
+        let mut doc = double.clone();
+        assert!(run(&mut doc, "\"x\""));
+        assert!(!doc.is_complete());
+        assert!(!doc.is_closed());
+
+        let disjoint = schema(json!({"oneOf": [{"type": "string"}, {"type": "integer"}]}));
+        let mut doc = disjoint.clone();
+        assert!(run(&mut doc, "\"x\""));
+        assert!(doc.is_complete());
+        assert!(doc.is_closed());
+        let mut doc = disjoint.clone();
+        assert!(run(&mut doc, "-12"));
+        assert!(doc.is_complete());
+
+        // A const and the type it satisfies both match `"a"`.
+        let overlap = schema(json!({
+            "type": "object",
+            "properties": {"x": {"oneOf": [{"const": "a"}, {"type": "string"}]}},
+            "required": ["x"]
+        }));
+        let mut doc = overlap.clone();
+        assert!(run(&mut doc, "{\"x\": \"a\"}"));
+        assert!(!doc.is_complete());
+        let mut doc = overlap.clone();
+        assert!(run(&mut doc, "{\"x\": \"b\"}"));
+        assert!(doc.is_complete());
+    }
+
+    #[test]
+    fn strict_rejects_unenforced_keywords() {
+        for key in STRICT_UNSUPPORTED {
+            let mut map = serde_json::Map::new();
+            map.insert("type".into(), json!("string"));
+            map.insert(key.into(), json!(1));
+            let value = Value::Object(map);
+            let err = Compiled::new(&value, true).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+            assert!(
+                Compiled::new(&value, false).is_ok(),
+                "non-strict ignores {key}"
+            );
+        }
+        let wire = json!({
+            "type": "json_schema",
+            "json_schema": {"schema": {"type": "string", "format": "uuid"}, "strict": true}
+        });
+        assert!(ResponseFormat::from_wire(&wire).is_err());
+    }
+
+    #[test]
+    fn unbounded_objects_and_arrays_stop_at_the_caps() {
+        let objects = schema(json!({"type": "object", "additionalProperties": true}));
+        let mut text = String::from("{");
+        for i in 0..MAX_OBJECT_PROPS {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("\"k{i}\":0"));
+        }
+        let mut full = objects.clone();
+        assert!(run(&mut full, &text));
+        assert!(!full.accepts(b","));
+        assert!(full.accepts(b"}"));
+
+        let arrays = schema(json!({"type": "array"}));
+        let mut text = String::from("[");
+        for i in 0..MAX_ARRAY_ITEMS {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push('0');
+        }
+        let mut full = arrays.clone();
+        assert!(run(&mut full, &text));
+        assert!(!full.accepts(b","));
+        assert!(full.accepts(b"]"));
     }
 
     #[test]

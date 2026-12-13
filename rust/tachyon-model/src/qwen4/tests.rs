@@ -63,6 +63,7 @@ fn argmax(values: &[f32]) -> usize {
 }
 
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn eight_token_logits_match_python() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 parity: set TACHYON_RUN_QWEN4=1 to load the 32 GB checkpoint");
@@ -106,6 +107,7 @@ fn eight_token_logits_match_python() {
 /// Per-layer hidden states against a Python capture (`QWEN4_LAYERS_DIR`), left at
 /// the layer that first drifts. Debug aid, skipped without a capture.
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn hidden_states_match_python_capture() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 layer parity: set TACHYON_RUN_QWEN4=1");
@@ -152,6 +154,7 @@ fn hidden_states_match_python_capture() {
 
 /// GDN-only parity at layer 0 on the Python capture's exact input.
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn layer0_gdn_matches_python_on_captured_input() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 gdn: set TACHYON_RUN_QWEN4=1");
@@ -198,6 +201,7 @@ fn layer0_gdn_matches_python_on_captured_input() {
 
 /// MoE-only parity at layer 0 on the Python capture's exact input.
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn layer0_moe_matches_python_on_captured_input() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 moe: set TACHYON_RUN_QWEN4=1");
@@ -245,6 +249,7 @@ fn layer0_moe_matches_python_on_captured_input() {
 /// Layer-0 sublayer parity; needs `QWEN4_STAGES_DIR` with `l0_attn.f32` and
 /// `l0_mlp.f32` from the Python capture.
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn layer0_stages_match_python_capture() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 stages: set TACHYON_RUN_QWEN4=1");
@@ -294,6 +299,7 @@ fn layer0_stages_match_python_capture() {
 /// Teacher-forced greedy parity: the first eight generated ids must match the
 /// Python `tokens128` capture, starting from the full 34-id chat prompt.
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn first_generated_tokens_match_python() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 greedy: set TACHYON_RUN_QWEN4=1");
@@ -343,6 +349,7 @@ fn read_f32(path: &Path) -> Option<Vec<f32>> {
 /// One load, every parity surface: per-layer hidden states against both Python
 /// paths, all eight logit rows, and the greedy token gate.
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn parity_report() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 report: set TACHYON_RUN_QWEN4=1");

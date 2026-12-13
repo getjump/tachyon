@@ -9,11 +9,15 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use std::collections::VecDeque;
+
 use crate::backend::{
     CancelOnDrop, CancelToken, Delta, FinishReason, GenerateRequest, Message, Role, Sampling,
     Thinking, Usage,
 };
+use crate::chat::check_context;
 use crate::error::ApiError;
+use crate::output::{OutEvent, OutputParser};
 use crate::proxy;
 use crate::server::{
     AppState, check_max_tokens, check_model, default_max_tokens, parse_body, peek_model,
@@ -35,6 +39,11 @@ pub struct ResponsesRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// Chat's penalty controls, honoured the same way when sent here.
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
     #[serde(default)]
     pub instructions: Option<String>,
     #[serde(default)]
@@ -196,6 +205,24 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
                 .with_code("invalid_top_p"),
         );
     }
+    for (name, value) in [
+        ("presence_penalty", req.presence_penalty),
+        ("frequency_penalty", req.frequency_penalty),
+    ] {
+        if value.is_some_and(|v| v.is_nan() || !(-2.0..=2.0).contains(&v)) {
+            return Err(ApiError::invalid_request(
+                format!("{name} must be between -2 and 2"),
+                name,
+            )
+            .with_code(format!("invalid_{name}")));
+        }
+    }
+    check_context(
+        state,
+        state.backend.count_tokens(&messages),
+        max_output_tokens,
+        "input",
+    )?;
 
     let thinking = req
         .reasoning
@@ -221,6 +248,8 @@ fn validate(mut req: ResponsesRequest, state: &AppState) -> Result<ValidatedResp
         sampling: Sampling {
             temperature: req.temperature,
             top_p: req.top_p,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
             ..Sampling::default()
         },
         thinking,
@@ -297,10 +326,11 @@ async fn inner(
             .await
             .map_err(|e| ApiError::from_backend(&e))?;
         let usage = ResponseUsage::from(collected.usage);
+        let text = output_text(&collected.text);
         let output = vec![output_item(
             &item_id,
             "completed",
-            vec![output_content(&collected.text)],
+            vec![output_content(&text)],
         )];
         Ok(Json(response_object(
             id,
@@ -384,6 +414,21 @@ fn output_content(text: &str) -> OutputContent {
         text: text.to_string(),
         annotations: Vec::new(),
     }
+}
+
+/// The model's answer as `output_text`: the output parser splits the
+/// reasoning block off the answer, and this adapter carries no reasoning item,
+/// so tags never leak into the text. Responses offers no tools, so call markup
+/// stays text.
+fn output_text(raw: &str) -> String {
+    let mut parser = OutputParser::new(Vec::new(), 0);
+    let mut text = String::new();
+    for event in parser.push(raw).into_iter().chain(parser.finish()) {
+        if let OutEvent::Content(chunk) = event {
+            text.push_str(&chunk);
+        }
+    }
+    text
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,6 +528,12 @@ struct ResponsesStreamState {
     temperature: f32,
     top_p: f32,
     stream: CancelOnDrop,
+    /// Splits the reasoning block from the answer text.
+    parser: OutputParser,
+    /// Answer deltas parsed but not yet emitted.
+    pending: VecDeque<String>,
+    /// The terminal event, consumed once `pending` is empty.
+    done: Option<(FinishReason, Usage)>,
     phase: u8,
     seq: u32,
     text: String,
@@ -537,6 +588,9 @@ fn response_sse(
         temperature,
         top_p,
         stream,
+        parser: OutputParser::new(Vec::new(), 0),
+        pending: VecDeque::new(),
+        done: None,
         phase: 0,
         seq: 0,
         text: String::new(),
@@ -593,9 +647,8 @@ fn response_sse(
                     };
                     return Some((Ok(sse::event_json_frame(event.kind, &event)), st));
                 }
-                4 => match st.stream.next().await {
-                    Some(Ok(Delta::Logprobs(_))) => {}
-                    Some(Ok(Delta::Text(text))) => {
+                4 => {
+                    if let Some(text) = st.pending.pop_front() {
                         st.text.push_str(&text);
                         let seq = st.next_seq();
                         let event = TextDeltaEvent {
@@ -608,38 +661,57 @@ fn response_sse(
                         };
                         return Some((Ok(sse::event_json_frame(event.kind, &event)), st));
                     }
-                    Some(Ok(Delta::Done {
-                        finish_reason,
-                        usage,
-                    })) => {
+                    if let Some((finish_reason, usage)) = st.done.take() {
                         st.finish_reason = Some(finish_reason);
                         st.usage = Some(usage);
                         st.phase = 5;
+                        continue;
                     }
-                    Some(Err(err)) => {
-                        st.phase = 9;
-                        let api = ApiError::from_backend(&err);
-                        let event = ErrorEvent {
-                            kind: "error",
-                            sequence_number: st.next_seq(),
-                            code: "server_error",
-                            message: api.message,
-                            param: api.param,
-                        };
-                        return Some((Ok(sse::event_json_frame(event.kind, &event)), st));
+                    match st.stream.next().await {
+                        Some(Ok(Delta::Logprobs(_))) => {}
+                        Some(Ok(Delta::Text(text))) => {
+                            for event in st.parser.push(&text) {
+                                if let OutEvent::Content(chunk) = event {
+                                    st.pending.push_back(chunk);
+                                }
+                            }
+                        }
+                        Some(Ok(Delta::Done {
+                            finish_reason,
+                            usage,
+                        })) => {
+                            for event in st.parser.finish() {
+                                if let OutEvent::Content(chunk) = event {
+                                    st.pending.push_back(chunk);
+                                }
+                            }
+                            st.done = Some((finish_reason, usage));
+                        }
+                        Some(Err(err)) => {
+                            st.phase = 9;
+                            let api = ApiError::from_backend(&err);
+                            let event = ErrorEvent {
+                                kind: "error",
+                                sequence_number: st.next_seq(),
+                                code: "server_error",
+                                message: api.message,
+                                param: api.param,
+                            };
+                            return Some((Ok(sse::event_json_frame(event.kind, &event)), st));
+                        }
+                        None => {
+                            st.phase = 9;
+                            let event = ErrorEvent {
+                                kind: "error",
+                                sequence_number: st.next_seq(),
+                                code: "server_error",
+                                message: "engine stream ended without a terminal event".to_string(),
+                                param: None,
+                            };
+                            return Some((Ok(sse::event_json_frame(event.kind, &event)), st));
+                        }
                     }
-                    None => {
-                        st.phase = 9;
-                        let event = ErrorEvent {
-                            kind: "error",
-                            sequence_number: st.next_seq(),
-                            code: "server_error",
-                            message: "engine stream ended without a terminal event".to_string(),
-                            param: None,
-                        };
-                        return Some((Ok(sse::event_json_frame(event.kind, &event)), st));
-                    }
-                },
+                }
                 5 => {
                     st.phase = 6;
                     let seq = st.next_seq();

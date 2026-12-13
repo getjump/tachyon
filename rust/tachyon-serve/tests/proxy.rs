@@ -120,6 +120,7 @@ async fn post_with(app: &Router, path: &str, body: &str, headers: &[(&str, &str)
     let mut builder = Request::builder()
         .method("POST")
         .uri(path)
+        .header("host", "127.0.0.1:9000")
         .header(header::CONTENT_TYPE, "application/json");
     for (name, value) in headers {
         builder = builder.header(*name, *value);

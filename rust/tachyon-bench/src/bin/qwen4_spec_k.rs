@@ -390,6 +390,7 @@ fn generate(graph: &mut ModelGraph, prompt: &[u32], n: usize) -> (Vec<u32>, f64)
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let dir = env_path("TACHYON_QWEN4_DIR", ".cache/qwen4-35b");
     let mtp_dir = env_path("TACHYON_MTP", ".cache/qwen4-35b-mtp/q4");

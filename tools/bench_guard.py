@@ -6,7 +6,8 @@ sampling); this module only runs it and shapes the JSON that harnesses embed,
 so Python and Rust entry points agree on the record.
 
 A run that swapped more than 256 MiB is invalid, matching the rule in
-CONTRIBUTING.md ("Performance claims").
+CONTRIBUTING.md ("Performance claims"). A checked run that read no host sample
+at all is invalid too: nothing was measured, so nothing can be certified.
 """
 
 from __future__ import annotations
@@ -171,7 +172,12 @@ def summarize(samples: Iterable[dict[str, Any]],
         for s in known
     ]
     delta = samples[-1]["swapouts"] - samples[0]["swapouts"] if samples else 0
-    invalid, reason = swap_invalid(delta, page_size)
+    if not samples:
+        # No readable sample means nothing was measured: a swap-free run and a
+        # run whose `vm_stat` parsing failed must not both report valid.
+        invalid, reason = True, "no readable host samples"
+    else:
+        invalid, reason = swap_invalid(delta, page_size)
     gpu = [float(s["gpu_util"]) for s in samples
            if isinstance(s.get("gpu_util"), (int, float))]
     gpu.sort()

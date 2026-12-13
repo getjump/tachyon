@@ -28,8 +28,13 @@ MLX handles are `!Send`, so the model is built, used and dropped on one
 dedicated thread. HTTP handlers exchange plain data with it over channels:
 generations stream deltas back, control operations (the MCP tools) queue
 behind running generations and return JSON. Token ids are the only thing that
-crosses back from the graph. The reasoning and the measured costs behind this
-choice are in `docs/adr/0002-execution-model.md`.
+crosses back from the graph. The delta channel is unbounded so the engine
+never waits for a client, but the receiving stream counts deltas it has not
+polled yet: at 4096 queued deltas the request is cancelled with an error
+instead of buffering a stalled client's whole generation. Control operations
+count against the same `--max-queue` admission as generations, so an MCP call
+cannot jump ahead of waiting requests. The reasoning and the measured costs
+behind this choice are in `docs/adr/0002-execution-model.md`.
 
 ## Decode step
 

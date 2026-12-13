@@ -6,5 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[dependencies]
+# `O_DIRECT`/`F_NOCACHE` and the anonymous-mapping buffer are Unix-only; the
+# Windows build uses `std::os::windows::fs::FileExt` and needs no `libc`.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

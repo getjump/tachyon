@@ -183,6 +183,13 @@ impl ApiError {
         match err {
             BackendError::Unavailable(m) => Self::unavailable(m.clone()),
             BackendError::Overloaded(m) => Self::overloaded(m.clone()),
+            BackendError::InvalidRequest { message, code } => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message.clone(),
+                None::<String>,
+                Some(code.clone()),
+            ),
             BackendError::Internal(m) => Self::server_error(m.clone()),
         }
     }

@@ -27,4 +27,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "dequant"
+path = "fuzz_targets/dequant.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

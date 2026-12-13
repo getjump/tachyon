@@ -103,6 +103,10 @@ fn tokens(n: usize) -> Vec<u32> {
     (0..n as u32).map(|i| i * 7 % 1000 + 1).collect()
 }
 
+/// A snapshot image size for the poll gate: small against the test volume and
+/// the 1 GB stores the tests open.
+const NEED: u64 = 1 << 20;
+
 #[test]
 fn checksum_ignores_write_boundaries_and_sees_a_flipped_bit() {
     let data: Vec<u8> = (0..1000u32).map(|i| (i * 31 % 251) as u8).collect();
@@ -347,14 +351,14 @@ fn the_store_finds_the_longest_aligned_prefix_and_restores_it() {
 
     let snap = tokens(64);
     let cache = synthetic_cache(&cfg, 64, 2, 8);
-    let (key, poll) = disk.poll(ident, &snap, &[], false);
+    let (key, poll) = disk.poll(ident, &snap, &[], NEED, false);
     assert_eq!(poll, Poll::Write, "zero idle delay writes at once");
     disk.submit(key, ident, &snap, &[], cache.to_image().unwrap(), true)
         .unwrap();
     disk.flush();
-    assert_eq!(disk.poll(ident, &snap, &[], false).1, Poll::OnDisk);
+    assert_eq!(disk.poll(ident, &snap, &[], NEED, false).1, Poll::OnDisk);
     assert_eq!(
-        disk.poll(ident, &snap, &[16], false).1,
+        disk.poll(ident, &snap, &[16], NEED, false).1,
         Poll::Write,
         "another plan"
     );
@@ -430,19 +434,19 @@ fn the_idle_delay_restarts_when_the_longest_snapshot_changes() {
     disk.set_reserve(0);
     let a = tokens(32);
     let b = tokens(48);
-    assert_eq!(disk.poll(1, &a, &[], false).1, Poll::Waiting);
+    assert_eq!(disk.poll(1, &a, &[], NEED, false).1, Poll::Waiting);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
-        disk.poll(1, &b, &[], false).1,
+        disk.poll(1, &b, &[], NEED, false).1,
         Poll::Waiting,
         "a new candidate restarts the clock"
     );
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(disk.poll(1, &b, &[], false).1, Poll::Waiting);
+    assert_eq!(disk.poll(1, &b, &[], NEED, false).1, Poll::Waiting);
     std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(disk.poll(1, &b, &[], false).1, Poll::Write);
+    assert_eq!(disk.poll(1, &b, &[], NEED, false).1, Poll::Write);
     assert_eq!(
-        disk.poll(1, &a, &[], true).1,
+        disk.poll(1, &a, &[], NEED, true).1,
         Poll::Write,
         "shutdown does not wait"
     );
@@ -460,25 +464,53 @@ fn a_file_already_on_disk_does_not_restart_another_candidates_wait() {
     let longest = tokens(48);
     let head = tokens(32);
     fs::write(dir.join(file_name(key_of(1, &longest, &[]))), b"x").unwrap();
-    assert_eq!(disk.poll(1, &head, &[], false).1, Poll::Waiting);
+    assert_eq!(disk.poll(1, &head, &[], NEED, false).1, Poll::Waiting);
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(disk.poll(1, &longest, &[], false).1, Poll::OnDisk);
-    assert_eq!(disk.poll(1, &head, &[], false).1, Poll::Waiting);
+    assert_eq!(disk.poll(1, &longest, &[], NEED, false).1, Poll::OnDisk);
+    assert_eq!(disk.poll(1, &head, &[], NEED, false).1, Poll::Waiting);
     std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(disk.poll(1, &longest, &[], false).1, Poll::OnDisk);
-    assert_eq!(disk.poll(1, &head, &[], false).1, Poll::Write);
+    assert_eq!(disk.poll(1, &longest, &[], NEED, false).1, Poll::OnDisk);
+    assert_eq!(disk.poll(1, &head, &[], NEED, false).1, Poll::Write);
+    drop(disk);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn poll_and_submit_agree_on_room() {
+    let cfg = cfg();
+    let dir = temp_dir("agree");
+    let mut disk = PrefixDisk::open(dir.clone(), 1 << 30, 1, Duration::from_secs(0)).unwrap();
+    disk.set_reserve(0);
+    let cache = synthetic_cache(&cfg, 16, 2, 8);
+    let t = tokens(16);
+    let image = cache.to_image().unwrap();
+    let need = image.nbytes() as u64;
+    assert_eq!(disk.poll(1, &t, &[], need, true).1, Poll::Write);
+    assert_eq!(disk.submit(7, 1, &t, &[], image, true), Ok(()));
+    // The gate and the exact test refuse together once the volume would not
+    // keep the reserve.
+    disk.set_reserve(u64::MAX);
+    let image = cache.to_image().unwrap();
+    let need = image.nbytes() as u64;
+    assert_eq!(disk.poll(1, &t, &[], need, true).1, Poll::NoRoom);
+    assert_eq!(disk.submit(7, 1, &t, &[], image, true), Err(Poll::NoRoom));
     drop(disk);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_volume_short_on_space_gets_no_snapshot() {
+    let cfg = cfg();
     let dir = temp_dir("room");
     let mut disk = PrefixDisk::open(dir.clone(), 1 << 30, 1, Duration::from_secs(0)).unwrap();
+    let t = tokens(16);
     disk.set_reserve(u64::MAX);
-    assert_eq!(disk.poll(1, &tokens(16), &[], true).1, Poll::NoRoom);
+    assert_eq!(disk.poll(1, &t, &[], NEED, true).1, Poll::NoRoom);
+    // The submit test is the same one, on the exact image.
+    let image = synthetic_cache(&cfg, 16, 2, 8).to_image().unwrap();
+    assert_eq!(disk.submit(9, 1, &t, &[], image, true), Err(Poll::NoRoom));
     disk.set_reserve(0);
-    assert_eq!(disk.poll(1, &tokens(16), &[], true).1, Poll::Write);
+    assert_eq!(disk.poll(1, &t, &[], NEED, true).1, Poll::Write);
     drop(disk);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -489,10 +521,14 @@ fn a_snapshot_larger_than_the_budget_is_not_written() {
     let dir = temp_dir("budget");
     let mut disk = PrefixDisk::open(dir.clone(), 100, 1, Duration::from_secs(0)).unwrap();
     disk.set_reserve(0);
-    let cache = synthetic_cache(&cfg, 16, 2, 8);
     let t = tokens(16);
-    disk.submit(5, 1, &t, &[], cache.to_image().unwrap(), true)
-        .unwrap();
+    let image = synthetic_cache(&cfg, 16, 2, 8).to_image().unwrap();
+    let need = image.nbytes() as u64;
+    assert!(need > disk.budget());
+    // The gate refuses it before the export, so the idle tick does not copy
+    // the cache out every time.
+    assert_eq!(disk.poll(5, &t, &[], need, true).1, Poll::NoRoom);
+    assert_eq!(disk.submit(5, 1, &t, &[], image, true), Err(Poll::NoRoom));
     disk.flush();
     assert!(!dir.join(file_name(5)).exists());
     drop(disk);

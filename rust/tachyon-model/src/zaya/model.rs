@@ -27,7 +27,7 @@ use tachyon_core::{DType, Error};
 use tachyon_mlx::{Compiled, MlxArray};
 
 use super::config::ZayaConfig;
-use crate::load::{SanitizeOptions, load_dir, sanitize};
+use crate::load::{SanitizeOptions, WeightMap, load_dir, sanitize};
 use crate::qwen4::cache::KvCache;
 use crate::qwen4::weights::{Loader, QuantEmbedding, i32_array};
 
@@ -67,7 +67,9 @@ impl Default for ZayaLoad {
 }
 
 impl ZayaLoad {
-    /// `TACHYON_ZAYA_BITS=16|8|4` (default 8) and `TACHYON_ZAYA_GROUP`.
+    /// `TACHYON_ZAYA_BITS=16|8|4` (default 8) and `TACHYON_ZAYA_GROUP` (the
+    /// quantizer group; it must divide every reduction dimension it is
+    /// applied to, checked in [`Model::load`]).
     pub fn from_env() -> R<Self> {
         let bits = match std::env::var("TACHYON_ZAYA_BITS").ok().as_deref() {
             None | Some("") | Some("8") => Some(8),
@@ -81,9 +83,7 @@ impl ZayaLoad {
         };
         let group_size = match std::env::var("TACHYON_ZAYA_GROUP").ok().as_deref() {
             None | Some("") => 64,
-            Some(v) => v
-                .parse()
-                .map_err(|_| Error::InvalidConfig(format!("TACHYON_ZAYA_GROUP={v}")))?,
+            Some(v) => parse_group(v)?,
         };
         let compile = crate::fused_enabled();
         let part_bits = |name: &str, allowed: &[u8]| -> R<Option<u8>> {
@@ -121,6 +121,39 @@ impl ZayaLoad {
     fn for_experts(&self) -> Self {
         self.with_bits(self.expert_bits.or(self.bits))
     }
+}
+
+/// Parse `TACHYON_ZAYA_GROUP`. `0` has no meaning to the quantizer and would
+/// otherwise be accepted as a plain `u8`.
+fn parse_group(raw: &str) -> R<u8> {
+    let group: u8 = raw.parse().map_err(|_| {
+        Error::InvalidConfig(format!("TACHYON_ZAYA_GROUP={raw}: expected an integer"))
+    })?;
+    if group == 0 {
+        return Err(Error::InvalidConfig(
+            "TACHYON_ZAYA_GROUP=0: the group size must be positive".into(),
+        ));
+    }
+    Ok(group)
+}
+
+/// MLX's affine quantizer packs `group` values per scale, so the group must
+/// divide every reduction dimension it is applied to; a non-divisor would
+/// silently reinterpret the packed layout.
+fn check_group_size(group: usize, dims: &[(&str, usize)]) -> R<()> {
+    if group == 0 {
+        return Err(Error::InvalidConfig(
+            "TACHYON_ZAYA_GROUP=0: the group size must be positive".into(),
+        ));
+    }
+    for &(name, dim) in dims {
+        if dim % group != 0 {
+            return Err(Error::InvalidConfig(format!(
+                "TACHYON_ZAYA_GROUP={group} does not divide {name} ({dim})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1312,9 +1345,270 @@ pub struct Trace {
     pub experts: Vec<MlxArray>,
 }
 
+/// Check one logical tensor's shape and dtype against the config before its
+/// bytes are uploaded. A late `reshape` would fail without naming the tensor,
+/// or worse, reinterpret a mismatched checkpoint as valid.
+fn check_tensor(map: &WeightMap, name: &str, shape: &[usize], dtype: DType) -> R<()> {
+    let view = map
+        .get(name)
+        .ok_or_else(|| Error::InvalidConfig(format!("{name}: missing from checkpoint")))?;
+    if view.shape.as_slice() != shape {
+        return Err(Error::InvalidConfig(format!(
+            "{name}: shape {:?}, config expects {shape:?}",
+            view.shape
+        )));
+    }
+    if view.dtype != dtype {
+        return Err(Error::InvalidConfig(format!(
+            "{name}: dtype {:?}, config expects {dtype:?}",
+            view.dtype
+        )));
+    }
+    Ok(())
+}
+
+/// Check every config-derived tensor before [`Model::load`] materializes it.
+/// `model.embed_tokens.weight` is also the tied lm_head; ZAYA has no
+/// `A_log`/`dt_bias` (those are Qwen4 GDN), its per-head parameters are
+/// `qk_norm.temp` and the CCA conv weights.
+fn validate_layout(map: &WeightMap, cfg: &ZayaConfig, opts: &ZayaLoad) -> R<()> {
+    let mul = |a: usize, b: usize, what: &str| {
+        a.checked_mul(b)
+            .ok_or_else(|| Error::InvalidConfig(format!("zaya config: {what} overflows")))
+    };
+    let hidden = cfg.hidden;
+    let q = mul(cfg.n_heads, cfg.head_dim, "num_attention_heads * head_dim")?;
+    let kv = mul(
+        cfg.n_kv_heads,
+        cfg.head_dim,
+        "num_key_value_heads * head_dim",
+    )?;
+    let groups = cfg
+        .n_heads
+        .checked_add(cfg.n_kv_heads)
+        .ok_or_else(|| Error::InvalidConfig("zaya config: attention heads overflow".into()))?;
+    if groups == 0 {
+        return Err(Error::InvalidConfig(
+            "zaya config: zero attention heads".into(),
+        ));
+    }
+    let channels = mul(groups, cfg.head_dim, "attention channels")?;
+    let experts = cfg.n_experts;
+    let gates = experts
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidConfig("zaya config: num_experts overflows".into()))?;
+    let inter = cfg.moe_intermediate;
+    let gate_up = mul(inter, 2, "moe_intermediate_size * 2")?;
+    let router = cfg.router_hidden;
+
+    // The embedding may be padded above the vocabulary; its columns are the
+    // residual width. The tied head reads the same rows.
+    let embed = map.get("model.embed_tokens.weight").ok_or_else(|| {
+        Error::InvalidConfig("model.embed_tokens.weight: missing from checkpoint".into())
+    })?;
+    if embed.shape.len() != 2 || embed.shape[1] != hidden || embed.shape[0] < cfg.vocab_size {
+        return Err(Error::InvalidConfig(format!(
+            "model.embed_tokens.weight: shape {:?}, config expects [>= {}, {hidden}]",
+            embed.shape, cfg.vocab_size
+        )));
+    }
+    if embed.dtype != DType::BF16 {
+        return Err(Error::InvalidConfig(format!(
+            "model.embed_tokens.weight: dtype {:?}, config expects BF16",
+            embed.dtype
+        )));
+    }
+    if kv % 2 != 0 {
+        return Err(Error::InvalidConfig(format!(
+            "zaya config: num_key_value_heads * head_dim ({kv}) is odd"
+        )));
+    }
+
+    for name in [
+        "model.input_hidden_states_bias",
+        "model.input_hidden_states_scale",
+        "model.norm.weight",
+    ] {
+        check_tensor(map, name, &[hidden], DType::BF16)?;
+    }
+
+    for i in 0..cfg.n_layers {
+        let p = format!("model.layers.{i}");
+        for suffix in [
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "post_attention_residual_scale.hidden_states_bias",
+            "post_attention_residual_scale.hidden_states_scale",
+            "post_attention_residual_scale.residual_bias",
+            "post_attention_residual_scale.residual_scale",
+            "post_mlp_residual_scale.hidden_states_bias",
+            "post_mlp_residual_scale.hidden_states_scale",
+            "post_mlp_residual_scale.residual_bias",
+            "post_mlp_residual_scale.residual_scale",
+        ] {
+            check_tensor(map, &format!("{p}.{suffix}"), &[hidden], DType::BF16)?;
+        }
+
+        let a = format!("{p}.self_attn.qkv_proj");
+        check_tensor(
+            map,
+            &format!("{a}.q_proj.weight"),
+            &[q, hidden],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{a}.k_proj.weight"),
+            &[kv, hidden],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{a}.v_proj_current.weight"),
+            &[kv / 2, hidden],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{a}.v_proj_delayed.weight"),
+            &[kv / 2, hidden],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{p}.self_attn.o_proj.weight"),
+            &[hidden, q],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{a}.conv_qk_depthwise.weight"),
+            &[channels, 1, 2],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{a}.conv_qk_depthwise.bias"),
+            &[channels],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{a}.conv_qk_grouped.weight"),
+            &[channels, channels / groups, 2],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{a}.conv_qk_grouped.bias"),
+            &[channels],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{p}.self_attn.qk_norm.temp"),
+            &[cfg.n_kv_heads],
+            DType::BF16,
+        )?;
+
+        let g = format!("{p}.mlp.gate");
+        check_tensor(
+            map,
+            &format!("{g}.down_proj.weight"),
+            &[router, hidden],
+            DType::BF16,
+        )?;
+        check_tensor(map, &format!("{g}.down_proj.bias"), &[router], DType::BF16)?;
+        check_tensor(
+            map,
+            &format!("{g}.router_mlp.norm.weight"),
+            &[router],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{g}.router_mlp.out_proj.weight"),
+            &[gates, router],
+            DType::BF16,
+        )?;
+        check_tensor(map, &format!("{g}.balancing_biases"), &[gates], DType::F32)?;
+        if i > 0 {
+            check_tensor(
+                map,
+                &format!("{g}.router_states_scale"),
+                &[router],
+                DType::BF16,
+            )?;
+        }
+
+        let m = format!("{p}.mlp.experts");
+        check_tensor(
+            map,
+            &format!("{m}.gate_up_proj"),
+            &[experts, gate_up, hidden],
+            DType::BF16,
+        )?;
+        check_tensor(
+            map,
+            &format!("{m}.down_proj"),
+            &[experts, hidden, inter],
+            DType::BF16,
+        )?;
+    }
+
+    if opts.draft_heads {
+        check_tensor(
+            map,
+            "diffusion_output_layer.weight",
+            &[cfg.vocab_size, hidden],
+            DType::BF16,
+        )?;
+        if let Some(sf) = &cfg.single_forward {
+            check_tensor(
+                map,
+                "diffusion_markov_head.w1",
+                &[cfg.vocab_size, sf.markov_rank],
+                DType::BF16,
+            )?;
+            check_tensor(
+                map,
+                "diffusion_markov_head.w2",
+                &[sf.markov_rank, cfg.vocab_size],
+                DType::BF16,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The group only matters for the weights actually quantized: `hidden` for
+/// the embedding/head and the qkv projections, `num_attention_heads *
+/// head_dim` for `o_proj`, `moe_intermediate` for the expert down projection.
+fn check_group(opts: &ZayaLoad, cfg: &ZayaConfig) -> R<()> {
+    let attention = opts.bits.is_some();
+    let head = opts.head_bits.is_some();
+    let experts = opts.expert_bits.or(opts.bits).is_some();
+    let mut dims = Vec::with_capacity(3);
+    if attention || head {
+        dims.push(("hidden_size", cfg.hidden));
+    }
+    if attention {
+        let q = cfg
+            .n_heads
+            .checked_mul(cfg.head_dim)
+            .ok_or_else(|| Error::InvalidConfig("zaya config: attention dim overflows".into()))?;
+        dims.push(("num_attention_heads * head_dim", q));
+    }
+    if experts {
+        dims.push(("moe_intermediate_size", cfg.moe_intermediate));
+    }
+    check_group_size(opts.group_size as usize, &dims)
+}
+
 impl Model {
     pub fn load(dir: &Path, opts: &ZayaLoad) -> R<Self> {
         let cfg = ZayaConfig::from_dir(dir)?;
+        check_group(opts, &cfg)?;
         let store = load_dir(dir).map_err(|e| Error::Io(format!("checkpoint: {e}")))?;
         let plain = SanitizeOptions {
             strip_vision: false,
@@ -1324,6 +1618,7 @@ impl Model {
             merge_ngram_parts: false,
         };
         let map = sanitize(&store, &plain).map_err(|e| Error::Io(format!("sanitize: {e}")))?;
+        validate_layout(&map, &cfg, opts)?;
         let l = Loader::new(&store, &map);
 
         let embed = Embedding::new(l.array("model.embed_tokens.weight")?, opts)?;
@@ -1940,5 +2235,64 @@ mod fused_parity {
             );
             assert!(same * 10 >= rows * 9, "router experts {same}/{rows}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::{Fold, TensorView};
+
+    #[test]
+    fn group_size_rejects_zero_and_non_divisors() {
+        assert!(parse_group("0").is_err(), "zero is never a group");
+        assert_eq!(parse_group("64").unwrap(), 64);
+        assert!(parse_group("nope").is_err());
+
+        assert!(check_group_size(0, &[("hidden_size", 2048)]).is_err());
+        assert!(
+            check_group_size(
+                64,
+                &[("hidden_size", 2048), ("moe_intermediate_size", 2048)]
+            )
+            .is_ok()
+        );
+        assert!(
+            check_group_size(48, &[("hidden_size", 2048)]).is_err(),
+            "48 does not divide 2048"
+        );
+        assert!(
+            check_group_size(1000, &[("moe_intermediate_size", 2048)]).is_err(),
+            "1000 does not divide 2048"
+        );
+    }
+
+    #[test]
+    fn tensor_mismatch_names_the_tensor() {
+        let mut map = WeightMap {
+            tensors: std::collections::BTreeMap::new(),
+            total_bytes: 0,
+            source_tensors: 0,
+            skipped_vision: 0,
+            skipped_vision_bytes: 0,
+            merged: 0,
+        };
+        map.tensors.insert(
+            "model.norm.weight".into(),
+            TensorView {
+                dtype: DType::BF16,
+                shape: vec![2048],
+                segments: Vec::new(),
+                fold: Fold::None,
+            },
+        );
+        check_tensor(&map, "model.norm.weight", &[2048], DType::BF16).unwrap();
+        for err in [
+            check_tensor(&map, "model.norm.weight", &[4096], DType::BF16).unwrap_err(),
+            check_tensor(&map, "model.norm.weight", &[2048], DType::F32).unwrap_err(),
+        ] {
+            assert!(format!("{err}").contains("model.norm.weight"), "{err}");
+        }
+        assert!(check_tensor(&map, "model.other.weight", &[1], DType::BF16).is_err());
     }
 }

@@ -9,6 +9,16 @@ const bytes = (b) => (b >= 1e9 ? gb(b) : b >= 1e6 ? `${Math.round(b / 1e6)} MB` 
 const dur = (s) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`);
 const errText = (e) => (typeof e === "string" ? e : e?.message || JSON.stringify(e));
 
+/* A one-line error as text: an error may quote a path or a server's own
+   words, and those never need to be HTML. */
+function errorText(text) {
+  const d = document.createElement("div");
+  d.className = "small";
+  d.style.color = "var(--signal-err)";
+  d.textContent = String(text ?? "");
+  return d;
+}
+
 const S = {
   page: "chat",
   snap: null,
@@ -701,7 +711,7 @@ const modelsPage = {
     const exact = /^[\w.-]+\/[\w.-]+$/.test(q);
     box.innerHTML = `<div class="small muted">Searching...</div>`;
     let found = [];
-    try { found = await invoke("hub_search", { query: q }); } catch (e) { box.innerHTML = `<div class="small" style="color:var(--signal-err)">${esc(errText(e))}</div>`; return; }
+    try { found = await invoke("hub_search", { query: q }); } catch (e) { box.replaceChildren(errorText(errText(e))); return; }
     if (exact && !found.some((f) => f.id === q)) found.unshift({ id: q, downloads: null });
     this.results = found.map((f) => ({ ...f, kind }));
     this.renderResults();
@@ -1286,7 +1296,7 @@ async function findWorkers() {
   box.hidden = false;
   box.innerHTML = `<div class="small muted">Looking for mesh workers on the network...</div>`;
   let found;
-  try { found = await invoke("mesh_discover"); } catch (err) { box.innerHTML = `<div class="small" style="color:var(--signal-err)">${esc(errText(err))}</div>`; return; }
+  try { found = await invoke("mesh_discover"); } catch (err) { box.replaceChildren(errorText(errText(err))); return; }
   const have = ($(`[data-key="--mesh"]`, settingsPage.el)?.value || "").split(/[\s,]+/).filter(Boolean);
   box.innerHTML = found.length
     ? `<div class="small muted">Tick the workers this computer should use, in pipeline order.</div>` + found.map((f) => `<label class="row small">
@@ -1414,7 +1424,7 @@ const agentsPage = {
         ? `${con.stale ? `<button class="btn primary" data-act="connect">Update</button>` : `<button class="btn" disabled title="${esc(a.name)} uses tachyon by default">Active</button>`}<button class="btn ghost" data-act="disconnect">Disconnect</button>`
         : `<button class="btn ghost" data-act="connect" ${con.blocked ? "disabled" : ""} title="Write the tachyon settings into ${esc(con.file)}">Make default</button>`;
       return `
-      <div class="card agent" data-key="${a.id}" data-id="${a.id}">
+      <div class="card agent" data-key="${esc(a.id)}" data-id="${esc(a.id)}">
         <div class="stack">
           <div class="row"><h3>${esc(a.name)}</h3><span class="chip">${esc(a.wire)}</span>
             ${a.binary ? (a.installed ? `<span class="chip ok">Installed</span>` : `<span class="chip">Not found on PATH</span>`) : ""}${conChip}</div>
@@ -1423,7 +1433,7 @@ const agentsPage = {
         </div>
         <div class="row">${conBtns}${a.launch ? `<button class="btn ${live ? "primary" : ""}" data-act="launch" ${a.installed ? "" : "disabled"}>${ICON.term} ${live ? "Open in terminal" : "Start server and open"}</button>` : ""}</div>
         <div class="snippets">${a.snippets.map((s, i) => `
-          <details class="snippet" data-key="${a.id}-${i}"><summary>${esc(s.title)}</summary>
+          <details class="snippet" data-key="${esc(a.id)}-${i}"><summary>${esc(s.title)}</summary>
             <div class="code"><pre class="selectable">${esc(s.text)}</pre><button class="btn" data-act="copy" data-i="${i}">${ICON.copy} Copy</button></div>
           </details>`).join("")}</div>
       </div>`;
@@ -1612,7 +1622,7 @@ const agentPage = {
     this.c.setHint(s?.st.ended ? "This session is over. Type to start a new one." : !s && !this.kinds?.agents.length ? "No agent to run: see below." : "");
   },
   renderAll() {
-    morph($("#acp-items"), this.list.map((s) => `<div class="chat-item ${s.id === this.active ? "active" : ""}" data-key="${s.id}"><button class="chat-item-main" data-act="acp-open" data-id="${s.id}"><span class="dot ${s.st.ended ? "" : s.st.busy ? "warn" : "ok"}"></span><span class="chat-item-title">${esc(s.title)}</span></button></div>`).join("") || `<div class="small faint chat-none">No sessions yet.</div>`);
+    morph($("#acp-items"), this.list.map((s) => `<div class="chat-item ${s.id === this.active ? "active" : ""}" data-key="${esc(s.id)}"><button class="chat-item-main" data-act="acp-open" data-id="${esc(s.id)}"><span class="dot ${s.st.ended ? "" : s.st.busy ? "warn" : "ok"}"></span><span class="chat-item-title">${esc(s.title)}</span></button></div>`).join("") || `<div class="small faint chat-none">No sessions yet.</div>`);
     this.renderHead();
     this.renderLog();
     const s = this.current();
@@ -1923,7 +1933,7 @@ const chatPage = {
       : [["", "Server default"], ["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
   },
   renderAll() {
-    morph($("#chat-items"), S.chats.map((c) => `<div class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}"><button class="chat-item-main" data-act="chat-open" data-id="${c.id}"><span class="chat-item-title">${esc(c.title)}</span></button><button class="chat-item-x" data-act="chat-del" data-id="${c.id}" title="Delete this chat" aria-label="Delete this chat">&times;</button></div>`).join("") || `<div class="small faint chat-none">No chats yet.${S.prefs?.chat_save ? "" : " They stay in memory; turn on saving in Settings to keep them."}</div>`);
+    morph($("#chat-items"), S.chats.map((c) => `<div class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${esc(c.id)}"><button class="chat-item-main" data-act="chat-open" data-id="${esc(c.id)}"><span class="chat-item-title">${esc(c.title)}</span></button><button class="chat-item-x" data-act="chat-del" data-id="${esc(c.id)}" title="Delete this chat" aria-label="Delete this chat">&times;</button></div>`).join("") || `<div class="small faint chat-none">No chats yet.${S.prefs?.chat_save ? "" : " They stay in memory; turn on saving in Settings to keep them."}</div>`);
     const c = this.current(false);
     // Before the first message the choice is the next chat's model.
     const model = c ? c.model : S.chatModel;
@@ -2177,6 +2187,7 @@ const prefsPage = {
         ${row("Open at login", "Starts in the menu bar with the window hidden.", `<label class="switch"><input type="checkbox" id="login" ${p.launch_at_login ? "checked" : ""}><span></span></label>`)}
         ${row("Quick prompt shortcut", "Opens a small prompt over any app; Enter on the answer copies it. For example CmdOrCtrl+Shift+Space or Alt+Space. Empty turns it off.", text("quick_shortcut", p.quick_shortcut, "off"))}
         ${row("Keep chats", "Saves chats in the app data folder. Off: they last until Tachyon quits.", sw("chat_save", p.chat_save))}
+        ${row("Screen control", "Lets Tachy see this Mac's screen, click, type and open apps, and lets the mac-mcp helper serve those tools to a coding agent Tachyon started. Off: the screen tools refuse. A tool call that follows text from the screen, the web or a voice request asks before it opens an app or types.", sw("screen_control", p.screen_control))}
       </div>
       <div class="card"><h3>Models</h3>
         ${row("Models folder", "Where downloads go; each model gets its own folder.", text("models_dir", p.models_dir, p.models_dir_resolved))}
@@ -2330,7 +2341,9 @@ const prefsPage = {
             <div class="row"><span class="mono selectable">${esc(sh.token.slice(0, 6))}...${esc(sh.token.slice(-4))}</span><button class="btn icon ghost" data-act="share-copy-token" title="Copy">${ICON.copy}</button><button class="btn ghost" data-act="share-new">New token</button></div>
             <div class="small muted">Phone</div>
             <div class="row"><span class="small">Scan the code with a phone camera, or copy the link.</span><button class="btn icon ghost" data-act="share-copy-phone" title="Copy the phone link (it holds the token)">${ICON.copy}</button></div>
-            <div class="row small"><label class="switch"><input type="checkbox" id="share-agents" ${sh.agents ? "checked" : ""}><span></span></label><span>Coding agents: the share token can also run omp or Claude Code here, in your folders, from the phone app or page. Other client tokens cannot. The share is plain HTTP: use it on a network you trust, or over Tailscale.</span></div>
+            <div class="row small"><label class="switch"><input type="checkbox" id="share-agents" ${sh.agents ? "checked" : ""}><span></span></label><span>Coding agents: a second token, not the share token in the QR code, can run omp or Claude Code here, in the Agents working folder, from the phone app or page. Other client tokens cannot. The share is plain HTTP: use it on a network you trust, or over Tailscale.</span></div>
+            ${sh.agents && sh.agent_token ? `<div class="small muted">Agent token</div>
+            <div class="row"><span class="mono selectable">${esc(sh.agent_token.slice(0, 6))}...${esc(sh.agent_token.slice(-4))}</span><button class="btn icon ghost" data-act="share-copy-agent" title="Copy">${ICON.copy}</button><span class="small muted">To run agents from the phone, connect it with this token instead of the share token; the QR link stays chat-only.</span></div>` : ""}
             <div class="row small muted">Port <input type="number" id="share-port" min="1024" max="65535" value="${sh.port}" style="width:90px"><button class="btn ghost" data-act="share-port">Apply</button></div>
           </div>
           ${sh.qr ? `<div class="qr" title="Opens the phone page with the token">${sh.qr}</div>` : ""}
@@ -2359,6 +2372,7 @@ prefsPage.el.addEventListener("submit", async (e) => {
     stop_on_quit: f.stop_on_quit.checked, start_server_on_launch: f.start_server_on_launch.checked,
     idle_stop_min: Number(f.idle_stop_min.value), memory_guard: f.memory_guard.value, on_demand: f.on_demand.checked,
     quick_shortcut: f.quick_shortcut.value, chat_save: f.chat_save.checked,
+    screen_control: f.screen_control.checked,
   };
   if (f.hf_token.value) prefs.hf_token = f.hf_token.value;
   if (f.remote_token.value) prefs.remote_token = f.remote_token.value;
@@ -2391,7 +2405,7 @@ prefsPage.el.addEventListener("click", async (e) => {
       const box = $("#found");
       box.innerHTML = `<div class="small muted">Looking for tachyon servers on the network...</div>`;
       let found = [];
-      try { found = await invoke("share_discover"); } catch (err) { box.innerHTML = `<div class="small" style="color:var(--signal-err)">${esc(errText(err))}</div>`; return; }
+      try { found = await invoke("share_discover"); } catch (err) { box.replaceChildren(errorText(errText(err))); return; }
       prefsPage.found = found.filter((f) => !f.own);
       box.innerHTML = prefsPage.found.map((f, i) => `<div class="row small"><b>${esc(f.name)}</b><span class="mono">${esc(f.url)}</span><span class="faint">${esc(f.model)}</span><span class="spacer"></span><button type="button" class="btn" data-act="use-found" data-i="${i}">Use</button></div>`).join("")
         || `<div class="small muted">No shared tachyon servers found. On the other computer, turn on Share on the network in Tachyon's preferences.</div>`;
@@ -2405,9 +2419,10 @@ prefsPage.el.addEventListener("click", async (e) => {
     }
     case "share-copy-url": return copy(sh.url || "");
     case "share-copy-token": return copy(sh.token);
+    case "share-copy-agent": return copy(sh.agent_token || "");
     case "share-copy-phone": return copy(sh.phone_url || "");
     case "share-new":
-      if (!(await ask({ title: "Make a new token?", body: "Clients that use the current token stop working until they get the new one.", ok: "New token" }))) return;
+      if (!(await ask({ title: "Make a new token?", body: "Clients that use the current token stop working until they get the new one; the agent token changes too.", ok: "New token" }))) return;
       await run(() => invoke("share_set", { on: true, port: sh.port, newToken: true }), "New token made.");
       return prefsPage.share();
     case "share-port":

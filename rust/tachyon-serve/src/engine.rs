@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use futures_util::StreamExt;
+
 #[cfg(feature = "mlx")]
 use tachyon_engine::decode::ModelGraph;
 use tachyon_engine::prefix_obs::PrefixReport;
@@ -139,6 +141,13 @@ pub trait Engine: 'static {
         )))
     }
 
+    /// Longest context this engine can hold (prompt plus generated tokens),
+    /// or `None` when it does not know. Read once after the engine loads and
+    /// served by [`Backend::context_len`].
+    fn context_len(&self) -> Option<usize> {
+        None
+    }
+
     /// Take `request` into the requests decoding together in [`Self::step`]
     /// (or finish it at once), or hand it back. Engines without batching hand
     /// every request back as [`Admission::Alone`].
@@ -200,30 +209,70 @@ pub enum Admission {
 /// The stream of one request: deltas go to its HTTP response until the client
 /// is gone or the request is cancelled.
 ///
-/// The channel is unbounded, so the engine thread never waits for a client.
-/// With a bound, a client that stops reading without disconnecting would stall
-/// decoding for every request batched with it (and, served alone, the whole
-/// queue). Its deltas wait in memory instead, about one per generated token,
-/// until it reads them or disconnects.
+/// The channel itself is unbounded, so the engine thread never waits for a
+/// client. A sink built by [`EngineBackend`] carries the receiver's count of
+/// deltas emitted but not yet polled; at [`SINK_QUEUE_LIMIT`] the request is
+/// cancelled with an error instead of buffering a stalled client's output.
 pub struct Sink {
     out: StreamSender,
     cancel: CancelToken,
+    /// Deltas in the channel, incremented here and decremented by the
+    /// receiving stream. `None` when nothing counts (tests, sinks with no
+    /// client stream), which leaves the queue unbounded.
+    queued: Option<Arc<AtomicUsize>>,
 }
+
+/// Deltas one stream may hold for a client that stopped reading. A stalled
+/// client with logprobs would otherwise buffer the whole generation.
+const SINK_QUEUE_LIMIT: usize = 4096;
 
 /// The engine's end of one request's stream.
 pub type StreamSender = mpsc::UnboundedSender<Result<Delta, BackendError>>;
 
 impl Sink {
     pub fn new(out: StreamSender, cancel: CancelToken) -> Self {
-        Self { out, cancel }
+        Self {
+            out,
+            cancel,
+            queued: None,
+        }
     }
 
-    /// Send `delta`; `false` once the consumer is gone or cancelled.
+    /// A sink whose queued deltas are counted by the receiving stream.
+    fn metered(out: StreamSender, cancel: CancelToken, queued: Arc<AtomicUsize>) -> Self {
+        Self {
+            out,
+            cancel,
+            queued: Some(queued),
+        }
+    }
+
+    /// Send `delta`; `false` once the consumer is gone, cancelled, or too far
+    /// behind.
     pub fn emit(&mut self, delta: Delta) -> bool {
         if self.cancel.is_cancelled() {
             return false;
         }
-        self.out.send(Ok(delta)).is_ok()
+        if let Some(queued) = &self.queued {
+            if queued.load(Ordering::SeqCst) >= SINK_QUEUE_LIMIT {
+                // Counted before sending, so the receiver cannot outrun the
+                // increment; on overflow the request ends with an error.
+                self.cancel.cancel();
+                let _ = self.out.send(Err(BackendError::Overloaded(format!(
+                    "client is not reading: {SINK_QUEUE_LIMIT} deltas are already queued; request cancelled"
+                ))));
+                return false;
+            }
+            queued.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.out.send(Ok(delta)).is_ok() {
+            true
+        } else {
+            if let Some(queued) = &self.queued {
+                queued.fetch_sub(1, Ordering::SeqCst);
+            }
+            false
+        }
     }
 
     /// End the stream with `err`.
@@ -252,6 +301,9 @@ enum Command {
     Generate {
         request: EngineRequest,
         out: StreamSender,
+        /// The receiver's count of deltas in `out` (see [`Sink`]); carried
+        /// across a requeue so the same stream keeps its bound.
+        queued: Option<Arc<AtomicUsize>>,
     },
     Control {
         request: ControlRequest,
@@ -348,6 +400,7 @@ fn error_text(err: &BackendError) -> String {
         BackendError::Unavailable(m) | BackendError::Overloaded(m) | BackendError::Internal(m) => {
             m.clone()
         }
+        BackendError::InvalidRequest { message, code } => format!("{message} ({code})"),
     }
 }
 
@@ -434,6 +487,8 @@ pub struct EngineBackend {
     next_request: AtomicU64,
     /// Generations sent to the engine thread and not yet started.
     pending: Arc<AtomicUsize>,
+    /// Context length the engine reported at load; 0 until it has.
+    context: Arc<AtomicUsize>,
     queue_limit: usize,
     crash: Arc<CrashInfo>,
 }
@@ -467,6 +522,7 @@ fn refuse(command: Command, pending: &AtomicUsize, err: &BackendError) {
             let _ = out.send(Err(err.clone()));
         }
         Command::Control { out, .. } => {
+            pending.fetch_sub(1, Ordering::SeqCst);
             let _ = out.send(Err(err.clone()));
         }
     }
@@ -512,6 +568,8 @@ impl EngineBackend {
         let thread_status = Arc::clone(&status);
         let pending = Arc::new(AtomicUsize::new(0));
         let thread_pending = Arc::clone(&pending);
+        let context = Arc::new(AtomicUsize::new(0));
+        let thread_context = Arc::clone(&context);
         let crash = Arc::new(CrashInfo::new(backend, &models, DEFAULT_QUEUE_LIMIT));
         let thread_crash = Arc::clone(&crash);
 
@@ -538,6 +596,8 @@ impl EngineBackend {
                     let mut engine = match loaded {
                         Ok(mut engine) => {
                             engine.watch_queue(Arc::clone(&thread_pending));
+                            thread_context
+                                .store(engine.context_len().unwrap_or(0), Ordering::SeqCst);
                             if !failures.is_empty() {
                                 crate::crash::note(
                                     &thread_crash.log,
@@ -603,6 +663,7 @@ impl EngineBackend {
             commands,
             next_request: AtomicU64::new(1),
             pending,
+            context,
             queue_limit: DEFAULT_QUEUE_LIMIT,
             crash,
         }
@@ -796,6 +857,11 @@ impl Backend for EngineBackend {
         (!detail.is_empty()).then(|| detail.clone())
     }
 
+    fn context_len(&self) -> Option<usize> {
+        let len = self.context.load(Ordering::SeqCst);
+        (len > 0).then_some(len)
+    }
+
     fn metrics(&self) -> Metrics {
         Metrics {
             queue_depth: self.pending.load(Ordering::SeqCst) as u64,
@@ -819,9 +885,14 @@ impl Backend for EngineBackend {
             req.request_id = format!("r{}", self.next_request.fetch_add(1, Ordering::Relaxed));
         }
         let (out, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
         if self
             .commands
-            .send(Command::Generate { request: req, out })
+            .send(Command::Generate {
+                request: req,
+                out,
+                queued: Some(Arc::clone(&queued)),
+            })
             .is_err()
         {
             self.pending.fetch_sub(1, Ordering::SeqCst);
@@ -829,16 +900,48 @@ impl Backend for EngineBackend {
                 "engine worker stopped".to_string(),
             ));
         }
-        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+        // The receiver's count of deltas not yet polled bounds the queue (see
+        // `Sink`); a terminal error is not counted, so saturate.
+        let stream = UnboundedReceiverStream::new(rx).inspect(move |_| {
+            let mut n = queued.load(Ordering::SeqCst);
+            while n > 0 {
+                match queued.compare_exchange_weak(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break,
+                    Err(seen) => n = seen,
+                }
+            }
+        });
+        Ok(Box::pin(stream))
     }
 
     /// Control operations queue behind running generations on the engine
-    /// thread, so they never race a forward pass.
+    /// thread, so they never race a forward pass. They count against the
+    /// queue limit like generations and are dropped once their caller is gone.
     fn control(&self, request: ControlRequest) -> ControlFuture {
         let (out, rx) = oneshot::channel();
-        let sent = self.commands.send(Command::Control { request, out });
+        let queued = self.pending.fetch_add(1, Ordering::SeqCst);
+        if queued >= self.queue_limit {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            let limit = self.queue_limit;
+            return Box::pin(async move {
+                Err(BackendError::Overloaded(format!(
+                    "{queued} requests are already waiting (queue limit {limit}); retry later"
+                )))
+            });
+        }
+        if self
+            .commands
+            .send(Command::Control { request, out })
+            .is_err()
+        {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Box::pin(async move {
+                Err(BackendError::Unavailable(
+                    "engine worker stopped".to_string(),
+                ))
+            });
+        }
         Box::pin(async move {
-            sent.map_err(|_| BackendError::Unavailable("engine worker stopped".to_string()))?;
             rx.await
                 .map_err(|_| BackendError::Unavailable("engine worker stopped".to_string()))?
         })
@@ -885,6 +988,12 @@ fn serve_commands<E: Engine>(
         while let Some(command) = queue.pop_front() {
             match command {
                 Command::Control { request, out } => {
+                    if out.is_closed() {
+                        // The caller timed out or dropped the future: do not
+                        // block the queue on an answer nobody waits for.
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
                     let held = engine.held() > 0;
                     let answer = guarded(log, "control operation", || {
                         if held {
@@ -896,6 +1005,7 @@ fn serve_commands<E: Engine>(
                     match answer {
                         Ok(Some(result)) => {
                             let _ = out.send(result);
+                            pending.fetch_sub(1, Ordering::SeqCst);
                         }
                         Ok(None) => {
                             queue.push_front(Command::Control { request, out });
@@ -903,17 +1013,25 @@ fn serve_commands<E: Engine>(
                         }
                         Err(err) => {
                             let _ = out.send(Err(err.clone()));
+                            pending.fetch_sub(1, Ordering::SeqCst);
                             engine.abandon(&err);
                             return Err((err, queue));
                         }
                     }
                 }
-                Command::Generate { request, out } => {
+                Command::Generate {
+                    request,
+                    out,
+                    queued,
+                } => {
                     if request.cancel.is_cancelled() || out.is_closed() {
                         pending.fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
-                    let sink = Sink::new(out, request.cancel.clone());
+                    let sink = match queued {
+                        Some(queued) => Sink::metered(out, request.cancel.clone(), queued),
+                        None => Sink::new(out, request.cancel.clone()),
+                    };
                     // A panic in admit drops the request's sink while
                     // unwinding, which tells its client.
                     let admitted = match guarded(log, "generation", || engine.admit(request, sink))
@@ -933,9 +1051,11 @@ fn serve_commands<E: Engine>(
                         Admission::Wait(request, sink) | Admission::Alone(request, sink)
                             if engine.held() > 0 =>
                         {
+                            let queued = sink.queued.clone();
                             queue.push_front(Command::Generate {
                                 request,
                                 out: sink.out.clone(),
+                                queued,
                             });
                             break;
                         }
@@ -1201,6 +1321,9 @@ pub struct GraphEngine<G> {
     waiting: Option<(String, Prepared)>,
     /// The worker's count of generations not started yet ([`Engine::watch_queue`]).
     queued: Option<Arc<AtomicUsize>>,
+    /// Longest context the model can hold (prompt plus generated tokens), from
+    /// the checkpoint's config; `None` when it was not read.
+    context: Option<usize>,
 }
 
 /// Model-id suffix that selects the abliterated mode of the same weights.
@@ -1221,6 +1344,12 @@ impl GraphEngine<ModelGraph> {
         ablation_default: Option<bool>,
     ) -> Result<Self, BackendError> {
         let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(map_core)?;
+        // The checkpoint's own limit, for rejecting over-long prompts before
+        // the prefill allocates a cache that cannot hold them.
+        let context = tachyon_core::config::ModelConfig::from_dir(model_dir.as_ref())
+            .ok()
+            .map(|c| c.max_position_embeddings)
+            .filter(|n| *n > 0);
         let mut graph = ModelGraph::load_with_ablation(model_dir, ablation).map_err(map_core)?;
         crate::introspect::remember_fused_default(&graph);
         // A loaded sidecar is on unless the caller asked for a clean default.
@@ -1229,6 +1358,7 @@ impl GraphEngine<ModelGraph> {
         graph.set_ablation_enabled(default).map_err(map_core)?;
         Self::new(graph, tokenizer)
             .with_ablation_default(default)
+            .with_context_limit(context)
             .with_env_sampling_defaults()
     }
 }
@@ -1273,7 +1403,11 @@ pub fn load_zaya(
     let opts = tachyon_engine::zaya::load_options().map_err(map_core)?;
     let graph = tachyon_engine::zaya::ZayaGraph::load(model_dir, &opts).map_err(map_core)?;
     let eos = graph.eos_token_ids().to_vec();
-    zaya_engine(graph, tokenizer, eos)
+    let context = tachyon_model::zaya::ZayaConfig::from_dir(model_dir)
+        .ok()
+        .map(|c| c.max_position_embeddings)
+        .filter(|n| *n > 0);
+    zaya_engine(graph, tokenizer, eos).map(|engine| engine.with_context_limit(context))
 }
 
 #[cfg(any(feature = "mlx", feature = "torch"))]
@@ -1348,6 +1482,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             held: Vec::new(),
             waiting: None,
             queued: None,
+            context: None,
         }
     }
 
@@ -1369,6 +1504,14 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
     /// [`BatchConfig::from_env`]).
     pub fn with_batching(mut self, cfg: Option<BatchConfig>) -> Self {
         self.batch = cfg;
+        self
+    }
+
+    /// Longest context the model can hold, from the checkpoint config;
+    /// [`Engine::context_len`] reports it and `prepare` rejects prompts that
+    /// cannot fit with their output.
+    pub fn with_context_limit(mut self, len: Option<usize>) -> Self {
+        self.context = len;
         self
     }
 
@@ -1631,6 +1774,18 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             let _ = std::fs::write(path, &rendered);
         }
         let prompt = self.tokenizer.encode(&rendered);
+        if let Some(limit) = self.context
+            && prompt.len() + req.max_tokens > limit
+        {
+            return Err(BackendError::InvalidRequest {
+                message: format!(
+                    "the prompt is {} tokens and max_tokens is {}, but the model context holds at most {limit} tokens",
+                    prompt.len(),
+                    req.max_tokens
+                ),
+                code: "context_length_exceeded".to_string(),
+            });
+        }
         Ok(Prepared { rendered, prompt })
     }
 
@@ -1965,6 +2120,18 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             {
                 live.cancelled = true;
                 return Ok(Next::Stop);
+            }
+            // The output is truncated at the match, so the adapter cannot name
+            // the stop from the text; leave it where the request can read it.
+            let matched = live
+                .req
+                .stop
+                .iter()
+                .filter(|stop| live.text[pos..].starts_with(stop.as_str()))
+                .max_by_key(|stop| stop.len())
+                .cloned();
+            if let Some(stop) = matched {
+                *live.req.stop_matched.lock().expect("stop slot") = Some(stop);
             }
             live.text.truncate(pos);
             live.emitted = pos;
@@ -2479,6 +2646,10 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
     fn control(&mut self, request: ControlRequest) -> Result<Value, BackendError> {
         self.handle(&request.op, &request.args)
             .map_err(BackendError::Internal)
+    }
+
+    fn context_len(&self) -> Option<usize> {
+        self.context
     }
 
     fn run_alone(
@@ -3296,8 +3467,8 @@ mod tests {
         // Presence and frequency penalties ride the device sampler.
         e.graph.log.clear();
         let penalised = Sampling {
-            presence_penalty: 1.5,
-            frequency_penalty: 0.25,
+            presence_penalty: Some(1.5),
+            frequency_penalty: Some(0.25),
             ..sampled(0.6)
         };
         assert_eq!(run(&mut e, penalised, CancelToken::new()), "sampled-fast");

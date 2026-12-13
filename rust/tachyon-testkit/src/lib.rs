@@ -14,8 +14,11 @@ pub mod fuzz;
 // Re-export the crates this kit tests so every harness and test binary shares
 // one dependency surface (and `cargo` sees the dependencies as used).
 pub use tachyon_engine;
-pub use tachyon_mlx;
 pub use tachyon_model;
+// MLX is the `mlx` feature: the kit's metadata harnesses build and run on a
+// runner with no GPU and no MLX install.
+#[cfg(feature = "mlx")]
+pub use tachyon_mlx;
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 

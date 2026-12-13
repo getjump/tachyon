@@ -897,7 +897,7 @@ fn loop_escalation_on_the_device_path_switches_the_device_sampler() {
     let (graph, penalties, initial) = sampled_graph(true);
     let mut e = GraphEngine::new(graph, tokenizer()).with_loop_guard(escalating_guard());
     let mut req = sampled_thinking_request(min + window + 40);
-    req.sampling.presence_penalty = 0.5;
+    req.sampling.presence_penalty = Some(0.5);
     let out = run(&mut e, req);
     let close = out.text.find("\x3c/think\x3e").expect("closed");
     assert_eq!(close, "\x3cthink\x3e".len() + min + window);

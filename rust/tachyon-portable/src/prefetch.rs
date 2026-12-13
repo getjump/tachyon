@@ -27,18 +27,32 @@ use crate::weights::{Access, Bytes, advise};
 /// threads decode about 20% faster than one; more add nothing.
 const DEFAULT_THREADS: usize = 2;
 
+/// Most reader threads `TACHYON_PORTABLE_PREFETCH` may start: past this the
+/// threads only contend for the disk.
+const MAX_THREADS: usize = 64;
+
 /// Requests are queued in slices of at most this many bytes, so a thread
 /// busy with a large weight picks up an urgent request soon.
 const SLICE: usize = 1 << 20;
 
+/// Most slices one priority queue holds. Requests are hints: when a slow disk
+/// falls behind, the backlog is dropped (the pages then fault in) instead of
+/// growing without bound.
+const MAX_QUEUED: usize = 256;
+
 /// Read-ahead threads from `TACHYON_PORTABLE_PREFETCH`: `0` turns read-ahead
-/// and the access hints off, `N` runs N threads. Always 0 without `madvise`.
+/// and the access hints off, `N` runs N threads (at most [`MAX_THREADS`]).
+/// Always 0 without `madvise`.
 pub(crate) fn threads() -> usize {
     if !cfg!(unix) {
         return 0;
     }
     match std::env::var("TACHYON_PORTABLE_PREFETCH") {
-        Ok(v) => v.trim().parse().unwrap_or(DEFAULT_THREADS),
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(0) => 0,
+            Ok(n) => n.min(MAX_THREADS),
+            Err(_) => DEFAULT_THREADS,
+        },
         Err(_) => DEFAULT_THREADS,
     }
 }
@@ -103,20 +117,30 @@ impl Prefetcher {
         }
         let (lock, wake) = &*self.shared;
         let Ok(mut q) = lock.lock() else { return };
-        let queue = match priority {
-            Priority::Now => &mut q.now,
-            Priority::Ahead => &mut q.ahead,
-        };
-        for r in ranges {
-            let mut at = 0;
-            while at < r.len() {
-                let n = SLICE.min(r.len() - at);
-                queue.push_back(r.slice(at, n));
-                at += n;
+        match priority {
+            Priority::Now => {
+                // The step blocks on these: read-ahead queued before them is
+                // stale, and on a slow disk it would sit in front of the pages
+                // the step waits for while the queue grows.
+                q.ahead.clear();
+                push(&mut q.now, ranges);
             }
+            Priority::Ahead => push(&mut q.ahead, ranges),
         }
         drop(q);
         wake.notify_all();
+    }
+}
+
+/// Queues `ranges` in slices, up to the queue's cap.
+fn push(queue: &mut VecDeque<Bytes>, ranges: Vec<Bytes>) {
+    for r in ranges {
+        let mut at = 0;
+        while at < r.len() && queue.len() < MAX_QUEUED {
+            let n = SLICE.min(r.len() - at);
+            queue.push_back(r.slice(at, n));
+            at += n;
+        }
     }
 }
 

@@ -1158,6 +1158,7 @@ pub struct Prefs {
     launch_at_login: bool,
     quick_shortcut: String,
     chat_save: bool,
+    screen_control: bool,
     update_check: bool,
     remote_token_set: bool,
     on_demand: bool,
@@ -1195,6 +1196,7 @@ pub async fn prefs_get(app: AppHandle, state: State<'_, App>) -> Res<Prefs> {
         launch_at_login: app.autolaunch().is_enabled().unwrap_or(false),
         quick_shortcut: cfg.quick_shortcut.clone(),
         chat_save: cfg.chat_save,
+        screen_control: cfg.screen_control,
         update_check: cfg.update_check,
         remote_token_set: !cfg.remote_token.trim().is_empty(),
         on_demand: cfg.on_demand,
@@ -1221,6 +1223,7 @@ pub struct PrefsIn {
     start_server_on_launch: Option<bool>,
     quick_shortcut: Option<String>,
     chat_save: Option<bool>,
+    screen_control: Option<bool>,
     update_check: Option<bool>,
     on_demand: Option<bool>,
 }
@@ -1292,6 +1295,9 @@ pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) ->
         }
         if let Some(v) = prefs.chat_save {
             c.chat_save = v;
+        }
+        if let Some(v) = prefs.screen_control {
+            c.screen_control = v;
         }
         if let Some(v) = prefs.update_check {
             c.update_check = v;
@@ -2360,8 +2366,45 @@ pub async fn acp_close(app: AppHandle, key: u32) -> Res<()> {
     Ok(())
 }
 
+/// The folder a remote `/agent/open` may run in: the Agents page's working
+/// folder (home when unset), and nothing outside it. A caller's folder is
+/// honored only when it resolves inside that one; a request for a folder
+/// outside is refused rather than silently replaced, so the phone shows the
+/// folder that is allowed.
+fn remote_agent_cwd(state: &App, asked: Option<String>) -> Res<PathBuf> {
+    let cfg = state.store.get();
+    let root = if cfg.agent_cwd.trim().is_empty() {
+        config::home()
+    } else {
+        config::expand_home(cfg.agent_cwd.trim())
+    };
+    let root = root.canonicalize().map_err(|e| {
+        format!(
+            "The Agents working folder {} cannot be opened: {e}",
+            root.display()
+        )
+    })?;
+    let asked = asked.unwrap_or_default();
+    let asked = asked.trim();
+    let dir = match asked {
+        "" => root.clone(),
+        _ if asked.starts_with('~') || Path::new(asked).is_absolute() => config::expand_home(asked),
+        _ => root.join(asked),
+    };
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("{} is not a folder: {e}", dir.display()))?;
+    if !dir.starts_with(&root) {
+        return Err(format!(
+            "A remote agent may only run inside {}.",
+            root.display()
+        ));
+    }
+    Ok(dir)
+}
+
 /// `/agent/...` through the network share: the Agent page's commands, for
-/// the phone app and the phone page. The gate lets in only the share token,
+/// the phone app and the phone page. The gate lets in only the agent token,
 /// and only while coding agents are shared ([`crate::gate::Access::agents`]).
 /// Answers a status and a JSON body; errors are `{"error": {"message"}}` as
 /// the server's own.
@@ -2378,6 +2421,19 @@ pub async fn agent_http(
             json!({ "error": { "type": "agent_error", "message": m } }),
         )
     };
+    let cfg = app.state::<App>().store.get();
+    if !cfg.share_agents {
+        return fail(
+            403,
+            "Coding agents are not shared from this computer. Turn them on under Share on the network.",
+        );
+    }
+    if cfg.agent_token.is_empty() {
+        return fail(
+            403,
+            "No agent token is set. Turn coding agents off and on again in Tachyon to make one.",
+        );
+    }
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let arg = |k: &str| {
         query
@@ -2403,9 +2459,16 @@ pub async fn agent_http(
         }
         ("POST", "/agent/open") => {
             let agent = text("agent").unwrap_or_default();
-            acp_start(&app, &agent, text("cwd"), b["trust"] == true)
-                .await
-                .and_then(|o| serde_json::to_value(o).map_err(|e| e.to_string()))
+            // The phone chooses neither the folder freely nor the trust of a
+            // server this app did not start: a remote launch stays inside
+            // the Agents working folder and asks before using a foreign one.
+            let cwd = remote_agent_cwd(&app.state::<App>(), text("cwd"));
+            match cwd {
+                Ok(dir) => acp_start(&app, &agent, Some(dir.display().to_string()), false)
+                    .await
+                    .and_then(|o| serde_json::to_value(o).map_err(|e| e.to_string())),
+                Err(e) => Err(e),
+            }
         }
         ("POST", "/agent/prompt") => {
             done(agent::prompt(&app, key, &text("text").unwrap_or_default()))
@@ -2687,8 +2750,12 @@ pub struct ShareView {
     qr: String,
     error: Option<String>,
     remote: bool,
-    /// The share token may run coding agents here (`/agent/...`).
+    /// Coding agents are shared for `agent_token`; `token` alone cannot use
+    /// `/agent/...`.
     agents: bool,
+    /// The token that runs coding agents: separate from `token`, and not in
+    /// the phone link or QR code. Empty while coding agents are off.
+    agent_token: String,
 }
 
 #[tauri::command]
@@ -2714,6 +2781,11 @@ pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
         error,
         remote: !remote_base(&cfg.remote_url).is_empty(),
         agents: cfg.share_agents,
+        agent_token: if cfg.share_agents {
+            cfg.agent_token.clone()
+        } else {
+            String::new()
+        },
     })
 }
 
@@ -2738,11 +2810,19 @@ pub async fn share_set(
     state.store.update(|c| {
         c.share = on;
         c.share_port = port;
-        if new_token || c.share_token.is_empty() {
+        if new_token {
+            c.share_token = config::random_token();
+            // Revoking the share access revokes agent access with it, so a
+            // phone that had the old agent token cannot keep starting agents.
+            c.agent_token = config::random_token();
+        } else if c.share_token.is_empty() {
             c.share_token = config::random_token();
         }
         if let Some(a) = agents {
             c.share_agents = a;
+            if a && c.agent_token.is_empty() {
+                c.agent_token = config::random_token();
+            }
         }
     })?;
     reconcile_share(&app);
@@ -3223,6 +3303,42 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_agent_stays_inside_the_working_folder() {
+        let dir = std::env::temp_dir().join(format!("tachyon-agent-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("work");
+        let inside = root.join("sub");
+        let outside = dir.join("else");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let state = App::new(dir.clone(), dir.clone());
+        state
+            .store
+            .update(|c| c.agent_cwd = root.display().to_string())
+            .unwrap();
+        let real = |p: &Path| p.canonicalize().unwrap();
+
+        // No folder asked for: the working folder itself.
+        assert_eq!(remote_agent_cwd(&state, None).unwrap(), real(&root));
+        // A folder inside it, absolute or relative to it.
+        assert_eq!(
+            remote_agent_cwd(&state, Some(inside.display().to_string())).unwrap(),
+            real(&inside)
+        );
+        assert_eq!(
+            remote_agent_cwd(&state, Some("sub".into())).unwrap(),
+            real(&inside)
+        );
+        // A folder outside it is refused, not quietly replaced.
+        let why = remote_agent_cwd(&state, Some(outside.display().to_string())).unwrap_err();
+        assert!(why.contains("only run inside"), "{why}");
+        // `..` cannot walk out of the root.
+        let escape = root.join("..").join("else").display().to_string();
+        assert!(remote_agent_cwd(&state, Some(escape)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn remote_base_normalizes() {

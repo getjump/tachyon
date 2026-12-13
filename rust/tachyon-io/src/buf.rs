@@ -14,10 +14,14 @@ use crate::file::ALIGN;
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
+    /// Read by the Unix `Drop`; on Windows every buffer comes from the
+    /// allocator, so nothing reads it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     mapped: bool,
 }
 
 /// Buffers at least this large come from `mmap` on Unix.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAP_MIN: usize = 64 * 1024;
 
 // The buffer is plain bytes owned by this value.

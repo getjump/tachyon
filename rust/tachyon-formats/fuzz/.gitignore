@@ -1,0 +1,4 @@
+# The repository ignores model files globally; these seed corpora are tiny
+# binaries that must be checked in for the weekly fuzz job.
+!corpus/**/*.gguf
+!corpus/**/*.safetensors

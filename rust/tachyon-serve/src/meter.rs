@@ -213,6 +213,10 @@ impl Backend for Metered {
         self.inner.count_tokens(messages)
     }
 
+    fn context_len(&self) -> Option<usize> {
+        self.inner.context_len()
+    }
+
     fn stream(&self, req: GenerateRequest) -> Result<BoxStream, BackendError> {
         let client = current_client();
         let started = Instant::now();

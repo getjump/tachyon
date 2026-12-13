@@ -36,7 +36,9 @@ bundle and no reload. Run the server under an outer supervisor (the desktop
 app, or launchd with `KeepAlive`) to restart it.
 
 `POST /v1/embeddings` exists for API completeness; the local chat model has no
-embedding head and answers with an error.
+embedding head, so without an upstream embedding model it answers 400
+`invalid_request_error` (`unsupported_endpoint`) instead of returning pooled
+hidden states.
 
 ## Authentication
 
@@ -65,7 +67,14 @@ follows `--ablation-default`.
 - **Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `seed`,
   `presence_penalty`, `frequency_penalty`, `logit_bias`, `logprobs`. A request
   that sets none of them decodes greedily unless `TACHYON_SAMPLING_DEFAULTS`
-  supplies defaults (`docs/CONFIG.md`).
+  supplies defaults (`docs/CONFIG.md`). An omitted `presence_penalty` or
+  `frequency_penalty` takes the engine default (0 without
+  `TACHYON_SAMPLING_DEFAULTS`); an explicit `0.0` overrides a configured
+  default. Filters apply in this order: `logit_bias`, repetition penalty,
+  presence and frequency penalties, temperature, top-k, softmax over the
+  top-k, min-p, top-p, then rejection sampling (16 draws, then a weighted
+  draw among the allowed candidates, else the best allowed token). Ties in
+  ranking break to the lower token id.
 - **Token trajectory search (experimental).** On a local MLX Qwen4 or ZAYA
   model, add `"trajectory_width": 4` to `POST /v1/chat/completions` (2 to 8,
   omitted by default). One request, one answer, streaming or not. The
@@ -98,17 +107,39 @@ follows `--ablation-default`.
   Chat Completions, `tool_result` blocks (with `is_error`) on Messages.
   Messages takes `tool_choice` `auto`, `any`, `tool` (forces that tool; the
   thinking block is then skipped) and `none`, and
-  `disable_parallel_tool_use`; a streamed `tool_use` block carries its whole
-  input in one `input_json_delta`. Server tools (a `type` other than
+  `disable_parallel_tool_use`; a streamed `tool_use` block opens when its name
+  arrives and streams its argument JSON as `input_json_delta` events while
+  the model writes it. A call cut by `max_tokens` before its JSON completes
+  is left out of a non-streaming message; streamed, it closes with the
+  message's `stop_reason: "max_tokens"`. Server tools (a `type` other than
   `custom`) are ignored, and image blocks are refused with 400.
 - **Structured output.** `response_format` with a JSON Schema masks sampling
   so the output stays a valid prefix of a conforming document. Supported
   keywords: `type`, `properties`, `required`, `additionalProperties`,
   `items`, `minItems`, `maxItems`, `enum`, `const`, `anyOf`/`oneOf`, `allOf`
-  with one member. `pattern`, numeric bounds and string lengths are not
-  enforced.
+  with one member, `nullable` and `$ref` into `#/$defs`, `#/definitions` or
+  `#`. `oneOf`
+  accepts a document only when exactly one alternative matches. Without
+  `strict`, `pattern`, numeric bounds, string lengths, `prefixItems`,
+  `uniqueItems`, `not` and `dependentRequired` are ignored; with
+  `"strict": true` a schema that uses one of them is rejected with 400
+  `invalid_response_format` rather than silently accepting an output that
+  may violate it. A schema whose worst case exceeds 16 simultaneous
+  alternatives is rejected at compile time. An object with
+  `additionalProperties` stops after 256 keys (or the schema's property
+  count, if larger) and an array without `maxItems` after 1024 items; a
+  request that would go past the cap fails closed with `no token satisfies
+  response_format` instead of emitting more.
+- **Responses.** `text.format` parses and checks a JSON Schema as Chat does.
+  `presence_penalty` and `frequency_penalty` are honoured and must be between
+  -2 and 2 (otherwise 400 `invalid_presence_penalty` or
+  `invalid_frequency_penalty`). `output_text` and the
+  `response.output_text.delta` events carry the answer with the reasoning
+  block removed, so think tags never reach the text.
 - **Stop and cancel.** Stop sequences end a generation; closing the
-  connection cancels it.
+  connection cancels it. Messages takes any number of `stop_sequences` and,
+  when one ends the message, reports it in `stop_sequence` with
+  `stop_reason: "stop_sequence"`.
 
 The engine runs one generation at a time on its owner thread; concurrent
 requests wait for it, at most `--max-queue` of them (64 by default). With
@@ -120,8 +151,11 @@ waiting for room in the batch count toward `--max-queue`.
 | status | code | when |
 |---|---|---|
 | 400 | `invalid_max_tokens` | `max_tokens` (`max_output_tokens` on Responses) above `--max-tokens-limit` (131072 by default) |
+| 400 | `context_length_exceeded` | prompt plus `max_tokens` cannot fit the model context; Chat, Messages, Responses and Ollama reject it during validation, before streaming headers. Legacy completions returns the engine's 400 when not streaming (an error event mid-stream otherwise), and the engine checks the rendered prompt again at prefill |
 | 400 | `invalid_trajectory_width` | width outside 2 to 8 or incompatible Chat options |
-| 400 | `invalid_response_format` | a JSON Schema the structured-output mask cannot follow |
+| 400 | `invalid_response_format` | a JSON Schema the structured-output mask cannot follow, or a `strict: true` schema using a keyword it does not enforce |
+| 400 | `invalid_presence_penalty`, `invalid_frequency_penalty` | a Responses penalty outside -2 to 2 |
+| 400 | `unsupported_endpoint` | `POST /v1/embeddings` without an upstream embedding model |
 | 403 | `host_not_allowed`, `origin_not_allowed` | the browser guard refused the request (below) |
 | 413 | `request_too_large` | a body larger than `--max-body-mb` (8 MiB by default) |
 | 429 | `engine_overloaded` | the queue is full; `Retry-After: 1` |
@@ -144,21 +178,36 @@ two headers:
 
 - **`Origin`.** A request that carries one is served only when it is a
   loopback page (`http://localhost:*`, `http://127.0.0.1:*`), a local app
-  scheme (`app:`, `tauri:`, `vscode-webview:`, `vscode-file:`, `file:`), the
+  scheme (`app:`, `tauri:`, `vscode-webview:`, `vscode-file:`), the
   server's own origin, or listed with `--allow-origin`. `Origin: null` is
-  refused. SDKs, `curl` and agents send no `Origin` and are not affected.
+  refused; `file:` is not an app scheme, since a page loaded from disk has
+  origin `null`. SDKs, `curl` and agents send no `Origin` and are not
+  affected.
 - **`Host`** (DNS rebinding). Served: IP literals, `localhost` and
   `*.localhost`, and names given with `--allow-host`. Every other name needs
   listing, this computer's own included: others on the network can answer
   lookups of it (DHCP, mDNS, LLMNR). A request that carries the
   `--api-token` is served under any name, since a page cannot know the token
-  and browsers never attach it on their own. A reverse proxy that passes its
-  public name through needs that name in `--allow-host` or the token. The
-  desktop app's network share sends requests with a client token on under
-  the server's own address, and passes every other request's `Host` through
-  for this check.
+  and browsers never attach it on their own. A request without a `Host`
+  header is refused unless it carries the API token, so nothing reaches the
+  API without an authority to check. An authority that contains `@`
+  (`127.0.0.1@evil.example`) is never treated as a host. A reverse proxy
+  that passes its public name through needs that name in `--allow-host` or
+  the token. The desktop app's network share sends requests with a client
+  token on under the server's own address, and passes every other request's
+  `Host` through for this check.
 
 `*` in either list turns that check off.
+
+Browsers also need CORS to read a cross-origin response. The guard answers a
+preflight itself: `OPTIONS` with an allowed `Origin` gets `204` with
+`Access-Control-Allow-Origin` echoing that origin, `Access-Control-Allow-Headers`
+(`authorization, x-api-key, content-type, x-tachyon-client, x-tachyon-session,
+x-tachyon-prefix, mcp-session-id`), `Access-Control-Allow-Methods`
+(`GET, POST, DELETE, OPTIONS`), `Access-Control-Max-Age: 600` and
+`Vary: Origin`. An allowed response carries the same `Access-Control-Allow-Origin`
+and `Vary: Origin`. An `OPTIONS` request without an `Origin` is not a
+preflight and goes to the router.
 
 ## Clients and metrics
 
@@ -225,9 +274,10 @@ removing one or changing what it means raises the version.
 **Share.** With Share on the network on, the app listens on all interfaces
 (default port 9001) and passes requests to the server, which stays on
 loopback. Every API request needs a token, as `Authorization: Bearer <token>` or
-`x-api-key: <token>`: the share token from Settings, or a client token
-from `tachyon-desktop clients add NAME`. The proxy sets `x-tachyon-client` to
-the client's name (see [Clients and metrics](#clients-and-metrics)) and
+`x-api-key: <token>`: the share token from Settings, a client token from
+`tachyon-desktop clients add NAME`, or, while coding agents are on, the
+separate agent token that may also use `/agent/...`. The proxy sets
+`x-tachyon-client` to the client's name (see [Clients and metrics](#clients-and-metrics)) and
 serves one request per connection: no keep-alive, no WebSocket. The address
 is plain `http`, so share only on a network you trust.
 
@@ -247,7 +297,10 @@ and `/favicon.ico` are answered
 without a token, on the share listener only. They are fixed files built into
 the app: no secrets, no per-installation data, nothing read from disk, no
 other path. The page sends the API requests above with the token it keeps in
-`localStorage`. It is answered with a `Content-Security-Policy` that allows
+`localStorage`. The QR link and the phone page carry the share token only;
+the agent token is shown in Settings and never reaches the link, so scanning
+the QR code grants chat, not the right to start agents on the computer. It is
+answered with a `Content-Security-Policy` that allows
 only its own files and this origin, and `Referrer-Policy: no-referrer`.
 Connections that have not shown a token yet are limited (128 at once, 16
 from one address) and must send their request head within 10 seconds.
@@ -318,22 +371,25 @@ gateway that serves a phone. The app must be running.
 **Coding agents over the share.** With Coding agents on under Share on the
 network, the share listener also answers `/agent/...`: the window's Agent
 page, for the phone app and the phone page. These requests run omp or Claude
-Code on this computer, in a folder the client names, and the agent reads,
-writes and runs commands there. The Tachyon agent (`tachyon-builtin`) runs
-inside the app instead, with the server's model or a cloud model picked on
-this computer, whose key stays in the app; it works on files in the folder,
+Code on this computer, inside the Agents page's working folder (a client may
+name a subfolder); a folder outside it is refused rather than replaced. The
+agent reads, writes and runs commands there. The Tachyon agent
+(`tachyon-builtin`) runs inside the app instead, with the server's model or a
+cloud model picked on this computer, whose key stays in the app; it works on files in the folder,
 asks before it changes one, and gets no screen tools through the share. Its
 keys are above 1048576, and it also writes `status` and `note` events, as the
-phone's own agent below does. So only the share token is let in, not client
-tokens and not loopback without a token; anything else gets `403`. The
-requests never reach the server. Bodies are JSON, at most 256 KiB; errors are
-`{"error": {"message", "type"}}` with status `400`, `403`, `404` or `413`.
+phone's own agent below does. So only the agent token is let in: not the
+share token the QR link carries, not a client token, not loopback without a
+token, and nothing while coding agents are off; anything else gets `403`.
+The requests never reach the server. Bodies are JSON, at most 256 KiB; errors
+are `{"error": {"message", "type"}}` with status `400`, `403`, `404` or
+`413`.
 
 | request | body or query | answer |
 |---|---|---|
 | `GET /agent/agents` | | `{agents: [{id, name}], missing: [string], cwd}`: the agents that can run, notes on the others, the default folder |
 | `GET /agent/sessions` | | `[{key, agent, name, cwd, title, started, busy, ended}]`, newest first: every open session, whoever opened it |
-| `POST /agent/open` | `{agent, cwd?, trust?}` | `{key, confirm, info, cwd}`. Starts a stopped server first and waits for the model. `confirm` set, nothing started: the server was not started by the app, send again with `trust: true` |
+| `POST /agent/open` | `{agent, cwd?}` | `{key, confirm, info, cwd}`. Starts a stopped server first and waits for the model. `cwd` is resolved inside the Agents working folder. `confirm` set, nothing started: the server was not started by the app, and a remote launch never passes trust, so it does not proceed |
 | `GET /agent/events` | `?key=K&after=N` | `{events, next, gap, busy, ended}`: events numbered `N` and up, waiting up to 25 s for one. Ask again with `after=next`. `gap`: older events were dropped (50,000 are kept) |
 | `POST /agent/prompt` | `{key, text}` | `{}`; one message at a time |
 | `POST /agent/answer` | `{key, id, option}` | `{}`; `option` is an `optionId` of the question, null declines |

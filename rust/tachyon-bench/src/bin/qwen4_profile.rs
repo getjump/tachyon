@@ -22,6 +22,7 @@ fn print(row: &profile::Row) {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let dir = checkpoint();
     let cache_mb = std::env::var("TACHYON_CACHE_LIMIT_MB")

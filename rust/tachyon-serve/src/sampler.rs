@@ -44,16 +44,12 @@ impl SamplerConfig {
             top_p: request.top_p.unwrap_or(defaults.top_p),
             top_k: request.top_k.map_or(defaults.top_k, |k| k as usize),
             min_p: request.min_p.unwrap_or(defaults.min_p),
-            presence_penalty: if request.presence_penalty != 0.0 {
-                request.presence_penalty
-            } else {
-                defaults.presence_penalty
-            },
-            frequency_penalty: if request.frequency_penalty != 0.0 {
-                request.frequency_penalty
-            } else {
-                defaults.frequency_penalty
-            },
+            presence_penalty: request
+                .presence_penalty
+                .unwrap_or(defaults.presence_penalty),
+            frequency_penalty: request
+                .frequency_penalty
+                .unwrap_or(defaults.frequency_penalty),
             repetition_penalty: request
                 .repetition_penalty
                 .unwrap_or(defaults.repetition_penalty),
@@ -247,7 +243,7 @@ impl Sampler {
             .filter(|(_, v)| v.is_finite() && **v >= floor)
             .map(|(i, v)| (i as u32, (*v - max) * inv_t))
             .collect();
-        cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         if self.cfg.top_k > 0 && cand.len() > self.cfg.top_k {
             cand.truncate(self.cfg.top_k);
         }
@@ -332,7 +328,11 @@ fn greedy(logits: &mut [f32], allow: &mut dyn FnMut(u32) -> bool) -> Option<u32>
     let mut order: Vec<u32> = (0..logits.len() as u32)
         .filter(|&i| logits[i as usize].is_finite())
         .collect();
-    order.sort_unstable_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
+    order.sort_unstable_by(|a, b| {
+        logits[*b as usize]
+            .total_cmp(&logits[*a as usize])
+            .then(a.cmp(b))
+    });
     order.into_iter().find(|&t| allow(t))
 }
 
@@ -376,10 +376,16 @@ impl RawLogprobs {
             let k = k.min(idx.len());
             if k > 0 {
                 idx.select_nth_unstable_by(k - 1, |a, b| {
-                    logits[*b as usize].total_cmp(&logits[*a as usize])
+                    logits[*b as usize]
+                        .total_cmp(&logits[*a as usize])
+                        .then(a.cmp(b))
                 });
                 idx.truncate(k);
-                idx.sort_unstable_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
+                idx.sort_unstable_by(|a, b| {
+                    logits[*b as usize]
+                        .total_cmp(&logits[*a as usize])
+                        .then(a.cmp(b))
+                });
                 top = idx
                     .into_iter()
                     .map(|i| (i, logits[i as usize] - lse))

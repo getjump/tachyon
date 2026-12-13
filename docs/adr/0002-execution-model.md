@@ -148,11 +148,15 @@ The decision has seven parts.
 
 ### 7. Command-buffer caps are configuration
 
-`tachyon-cli` sets `MLX_MAX_MB_PER_BUFFER=2048` and
-`MLX_MAX_OPS_PER_BUFFER=60` before MLX creates its Metal device
-(`MLX_BUFFER_CAPS` in `rust/tachyon-cli/src/main.rs`, listed in
-`docs/CONFIG.md`). A value already in the environment wins; a value set after
-the device exists is never seen. The defaults are the measured configuration,
+`tachyon_core::mlx_env::init_buffer_caps` sets `MLX_MAX_MB_PER_BUFFER=2048`
+and `MLX_MAX_OPS_PER_BUFFER=60` before MLX creates its Metal device, and the
+CLI and every bench binary call it as the first statement of `main`
+(`rust/tachyon-core/src/mlx_env.rs`, listed in `docs/CONFIG.md`). A value
+already in the environment wins; a value set after the device exists is
+never seen. The cache of freed buffers (`TACHYON_CACHE_LIMIT_MB`) and the
+wired limit (`TACHYON_WIRED_MB`) are separate handles set at model load; the
+engine and mesh workers both apply them, so a worker stage and a `serve`
+process cap MLX the same way. The defaults are the measured configuration,
 not preferences: 1024 MB does nothing, 4096 MB is slightly worse than
 2048 MB. One commit per decode step and `async_eval` are how the decode loop
 is written (section 4), not switches.

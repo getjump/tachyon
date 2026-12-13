@@ -157,7 +157,7 @@ fn prefill_and_experts_match_transformers() {
     let Some(mut graph) = load() else { return };
     let g = golden();
     let vocab = g.prefill[0].len();
-    graph.reset();
+    let _ = graph.reset();
     graph.set_trace(true);
     let (flat, token) = graph.extend_rows(&g.prompt, g.prompt.len()).unwrap();
     graph.set_trace(false);
@@ -186,7 +186,7 @@ fn split_prefill_equals_whole() {
     let Some(mut graph) = load() else { return };
     let g = golden();
     let vocab = g.prefill[0].len();
-    graph.reset();
+    let _ = graph.reset();
     let cut = 9;
     let _ = graph.extend_rows(&g.prompt[..cut], 0).unwrap();
     let tail = g.prompt.len() - cut;

@@ -94,6 +94,7 @@ fn prefill(model: &Model, prompt: &[u32]) -> (Cache, u32) {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let steps: usize = std::env::var("TACHYON_TOKENS")
         .ok()

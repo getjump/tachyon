@@ -16,14 +16,15 @@ tachyon-cli serve --backend mock --mcp-control   # no model, echo backend, for c
 | `--mcp` | enable `/mcp` with the read tools (off by default; without it `/mcp` is a 404) |
 | `--mcp-control` | enable `/mcp` and add the control tools |
 | `--mcp-token TOKEN`, `TACHYON_MCP_TOKEN` | bearer token for `/mcp`; the flag wins over the variable; unset, `/mcp` takes the API token (`--api-token`, `TACHYON_API_TOKEN`) when there is one. The `mcp` bridge reads `TACHYON_MCP_TOKEN`, else `TACHYON_API_TOKEN` |
-| `--mcp-host HOST` | extra accepted `Host` value, repeatable |
+| `--mcp-host HOST` | extra accepted `Host` value, repeatable; merged into the same `Host` guard as `--allow-host` |
 | `--addr HOST:PORT` | listen address, default `127.0.0.1:9000` |
 | `--backend mlx\|mock`, `TACHYON_BACKEND` | `mock` needs no model; weight tools then report that no checkpoint is configured |
 | `--model-id ID` | model id the server reports (also for `mock`) |
 | `TACHYON_MCP_DATA_DIR` | directory for intervention vector files, see below |
 
 - Transport: Streamable HTTP (rmcp 3.12), stateful sessions with `Mcp-Session-Id`.
-- Host check: only loopback `Host` headers are accepted by default. `--mcp-host HOST` (repeatable) adds names for a reverse proxy or tunnel; `localhost`, `127.0.0.1` and `::1` stay accepted.
+- Host check: `/mcp` uses the server-wide guard (`docs/API.md`, "Browser guard"): IP literals, `localhost` and `*.localhost` are accepted, any other name needs `--allow-host` or `--mcp-host` (the two lists merge), and a request carrying the API token is served under any name. An authority containing `@` is refused.
+- Body limit: `/mcp` honours `--max-body-mb` (8 MiB by default) like every other route.
 - Auth: with a token, every `/mcp` request needs `Authorization: Bearer TOKEN` or `x-api-key: TOKEN` (constant-time compare; otherwise 401 with `WWW-Authenticate: Bearer`). The other HTTP routes need the API token (`docs/API.md`, "Authentication"). Binding a non-loopback `--addr` without an API token is refused at startup, so `/mcp` off loopback always has a token.
 - stdio: `tachyon-cli mcp [--url http://127.0.0.1:9000/mcp] [--token T]` bridges newline-delimited JSON-RPC on stdin/stdout to a running server, for clients that only launch stdio servers. It speaks plain `http` only and does not load a model.
 

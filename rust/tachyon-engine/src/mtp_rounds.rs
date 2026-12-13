@@ -230,6 +230,22 @@ impl MtpRounds {
         tokens: &[u32],
         chunk: usize,
     ) -> R<u32> {
+        self.prefill_with(model, cache, tokens, chunk, || false)
+    }
+
+    /// [`Self::prefill`], polling `cancelled` between chunks: a cancelled
+    /// prefill stops before the next chunk and leaves the rounds stopped (the
+    /// head's state no longer matches any cache), so the caller drops the
+    /// partial cache and the sequence record as it does for a cancelled plain
+    /// prefill.
+    pub fn prefill_with(
+        &mut self,
+        model: &Model,
+        cache: &mut Cache,
+        tokens: &[u32],
+        chunk: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> R<u32> {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
@@ -240,9 +256,15 @@ impl MtpRounds {
         let mut hidden = Vec::new();
         let mut at = 0;
         while at < head_len {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             let end = (at + chunk.max(1)).min(head_len);
             hidden.push(model.forward_cached_hidden(cache, &tokens[at..end])?.1);
             at = end;
+        }
+        if cancelled() {
+            return Err(Error::Cancelled);
         }
         let (logits, h) = model.forward_cached_hidden(cache, &tokens[head_len..])?;
         hidden.push(h);

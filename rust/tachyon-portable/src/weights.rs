@@ -323,13 +323,26 @@ impl Checkpoint {
             .get(name)
             .ok_or_else(|| Error::InvalidConfig(format!("checkpoint has no tensor {name}")))?;
         let map = &self.maps[idx];
-        let (start, len) = (info.offset as usize, info.len as usize);
-        if start + len > map.len() {
+        let start = usize::try_from(info.offset)
+            .map_err(|_| Error::InvalidConfig(format!("{name}: offset past the address space")))?;
+        let len = usize::try_from(info.len)
+            .map_err(|_| Error::InvalidConfig(format!("{name}: length past the address space")))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error::InvalidConfig(format!("{name}: range overflows usize")))?;
+        if end > map.len() {
             return Err(Error::InvalidConfig(format!(
                 "{name}: data past end of shard"
             )));
         }
-        let expect = info.shape.iter().product::<usize>() * info.dtype.bytes();
+        let expect = info
+            .shape
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .and_then(|n| n.checked_mul(info.dtype.bytes()))
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!("{name}: shape {:?} overflows", info.shape))
+            })?;
         if expect != len {
             return Err(Error::InvalidConfig(format!(
                 "{name}: {len} bytes for shape {:?} {:?}",

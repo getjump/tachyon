@@ -193,10 +193,27 @@ impl<'a, D: Device> Loader<'a, D> {
                 w.shape, s.shape, b.shape
             )));
         }
+        if self.group == 0 {
+            return Err(bad("group size 0".into()));
+        }
         let (rows, words, groups) = (w.shape[0], w.shape[1], s.shape[1]);
-        let cols = groups * self.group;
-        let bits = words * 32 / cols;
-        if bits * cols != words * 32 || !matches!(bits, 2 | 4 | 8) {
+        let cols = groups
+            .checked_mul(self.group)
+            .ok_or_else(|| bad(format!("{groups} groups of {} overflow usize", self.group)))?;
+        if cols == 0 {
+            return Err(bad(format!(
+                "zero input columns: {groups} groups of {}",
+                self.group
+            )));
+        }
+        let packed_bits = words
+            .checked_mul(32)
+            .ok_or_else(|| bad(format!("{words} packed words overflow usize")))?;
+        let bits = packed_bits / cols;
+        let unpacked = bits
+            .checked_mul(cols)
+            .ok_or_else(|| bad(format!("{bits} bits per {cols} inputs overflow usize")))?;
+        if unpacked != packed_bits || !matches!(bits, 2 | 4 | 8) {
             return Err(bad(format!(
                 "{words} packed words per row for {cols} inputs (group {}): unsupported bit width",
                 self.group
@@ -268,7 +285,13 @@ impl<'a, D: Device> Loader<'a, D> {
         self.prepare(l)
     }
 
-    fn experts(&mut self, prefix: &str, n: usize) -> Result<Vec<Linear>, Error> {
+    fn experts(
+        &mut self,
+        prefix: &str,
+        n: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<Linear>, Error> {
         let w = self.ck.get(&format!("{prefix}.weight"))?;
         let s = self.ck.get(&format!("{prefix}.scales"))?;
         let b = self.ck.get(&format!("{prefix}.biases"))?;
@@ -279,13 +302,87 @@ impl<'a, D: Device> Loader<'a, D> {
             )));
         }
         (0..n)
-            .map(|e| self.quantized(&w.select(e)?, &s.select(e)?, &b.select(e)?))
+            .map(|e| {
+                let we = w.select(e)?;
+                let l = self.quantized(&we, &s.select(e)?, &b.select(e)?)?;
+                if l.rows != rows || l.cols != cols {
+                    return Err(Error::InvalidConfig(format!(
+                        "{}: [{}, {}], expected [{rows}, {cols}]",
+                        we.name, l.rows, l.cols
+                    )));
+                }
+                Ok(l)
+            })
             .collect()
     }
 
     pub(crate) fn vector(&mut self, name: &str) -> Result<D::Buf, Error> {
         let v = self.ck.get(name)?.to_f32()?;
         self.dev.upload(&v)
+    }
+
+    /// A norm or bias vector that must hold exactly `len` values.
+    pub(crate) fn vector_len(&mut self, name: &str, len: usize) -> Result<D::Buf, Error> {
+        let t = self.ck.get(name)?;
+        check_values(&t, len)?;
+        self.dev.upload(&t.to_f32()?)
+    }
+
+    /// Checks that `name` holds exactly `want` values without reading them.
+    pub(crate) fn expect_values(&self, name: &str, want: usize) -> Result<(), Error> {
+        check_values(&self.ck.get(name)?, want)
+    }
+
+    /// A host-resident table of at least `min_rows` rows of `cols` inputs.
+    pub(crate) fn table(
+        &mut self,
+        name: &str,
+        min_rows: usize,
+        cols: usize,
+    ) -> Result<Linear, Error> {
+        let l = self.host(name)?;
+        if l.rows < min_rows || l.cols != cols {
+            return Err(Error::InvalidConfig(format!(
+                "{name}.weight: [{}, {}], expected at least {min_rows} rows of {cols}",
+                l.rows, l.cols
+            )));
+        }
+        Ok(l)
+    }
+
+    /// [`Self::linear`] with its shape checked against the model's geometry.
+    fn linear_shaped(
+        &mut self,
+        prefix: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Lin<D::Weight>, Error> {
+        let l = self.linear(prefix)?;
+        if l.rows != rows || l.cols != cols {
+            return Err(Error::InvalidConfig(format!(
+                "{prefix}.weight: [{}, {}], expected [{rows}, {cols}]",
+                l.rows, l.cols
+            )));
+        }
+        Ok(l)
+    }
+
+    /// A prepared linear that must have at least `min_rows` rows of `cols`
+    /// inputs: the output head.
+    fn output_head(
+        &mut self,
+        prefix: &str,
+        min_rows: usize,
+        cols: usize,
+    ) -> Result<Lin<D::Weight>, Error> {
+        let l = self.linear(prefix)?;
+        if l.rows < min_rows || l.cols != cols {
+            return Err(Error::InvalidConfig(format!(
+                "{prefix}.weight: [{}, {}], expected at least {min_rows} rows of {cols}",
+                l.rows, l.cols
+            )));
+        }
+        Ok(l)
     }
 
     pub(crate) fn conv(
@@ -295,7 +392,12 @@ impl<'a, D: Device> Loader<'a, D> {
         taps: usize,
     ) -> Result<D::Buf, Error> {
         let t = self.ck.get(name)?;
-        if t.numel() != channels * taps || t.shape.first() != Some(&channels) {
+        let want = channels.checked_mul(taps).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "{name}: {channels} channels x {taps} taps overflow usize"
+            ))
+        })?;
+        if t.numel() != want || t.shape.first() != Some(&channels) {
             return Err(Error::InvalidConfig(format!(
                 "{name}: shape {:?}, expected [{channels}, {taps}, 1]",
                 t.shape
@@ -310,16 +412,26 @@ impl<'a, D: Device> Loader<'a, D> {
         combine: bool,
         c: &Qwen4Config,
     ) -> Result<GatedRes<D>, Error> {
+        let width = hyper_width(c)?;
         let g = GatedRes {
-            norm: self.vector(&format!("{prefix}.hc_norm.weight"))?,
+            norm: self.vector_len(&format!("{prefix}.hc_norm.weight"), width)?,
             down: self.linear(&format!("{prefix}.input_mix_weight_down"))?,
             up: self.linear(&format!("{prefix}.input_mix_weight_up"))?,
             combine,
         };
-        let want = c.lowrank + if combine { c.hc } else { 0 };
-        if g.down.rows != want || g.up.cols != c.lowrank || g.up.rows != c.hc * c.hidden {
+        let want = c
+            .lowrank
+            .checked_add(if combine { c.hc } else { 0 })
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!("{prefix}: lowrank + hc overflows usize"))
+            })?;
+        if g.down.rows != want
+            || g.down.cols != width
+            || g.up.cols != c.lowrank
+            || g.up.rows != width
+        {
             return Err(Error::InvalidConfig(format!(
-                "{prefix}: mix weights [{}, {}] and [{}, {}] do not match lowrank {} hc {} hidden {}",
+                "{prefix}.input_mix_weight_down [{}, {}] and {prefix}.input_mix_weight_up [{}, {}] do not match lowrank {} hc {} hidden {}",
                 g.down.rows, g.down.cols, g.up.rows, g.up.cols, c.lowrank, c.hc, c.hidden
             )));
         }
@@ -328,7 +440,13 @@ impl<'a, D: Device> Loader<'a, D> {
 
     fn moe(&mut self, m: &str, layer: usize, c: &Qwen4Config) -> Result<Moe<D>, Error> {
         let router = self.ck.get(&format!("{m}.gate.weight"))?.to_f32()?;
-        if router.len() != c.n_experts * c.hidden {
+        let router_len = c.n_experts.checked_mul(c.hidden).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "{m}.gate.weight: {} experts x {} overflows usize",
+                c.n_experts, c.hidden
+            ))
+        })?;
+        if router.len() != router_len {
             return Err(Error::InvalidConfig(format!(
                 "{m}.gate.weight: {} values for {} experts x {}",
                 router.len(),
@@ -339,9 +457,24 @@ impl<'a, D: Device> Loader<'a, D> {
         let mut bank = ExpertBank {
             layer,
             router,
-            gate: self.experts(&format!("{m}.switch_mlp.gate_proj"), c.n_experts)?,
-            up: self.experts(&format!("{m}.switch_mlp.up_proj"), c.n_experts)?,
-            down: self.experts(&format!("{m}.switch_mlp.down_proj"), c.n_experts)?,
+            gate: self.experts(
+                &format!("{m}.switch_mlp.gate_proj"),
+                c.n_experts,
+                c.moe_hidden,
+                c.hidden,
+            )?,
+            up: self.experts(
+                &format!("{m}.switch_mlp.up_proj"),
+                c.n_experts,
+                c.moe_hidden,
+                c.hidden,
+            )?,
+            down: self.experts(
+                &format!("{m}.switch_mlp.down_proj"),
+                c.n_experts,
+                c.hidden,
+                c.moe_hidden,
+            )?,
             top_k: c.top_k,
         };
         for w in bank
@@ -354,12 +487,49 @@ impl<'a, D: Device> Loader<'a, D> {
         }
         Ok(Moe {
             experts: self.dev.experts(bank)?,
-            sh_gate: self.linear(&format!("{m}.shared_expert.gate_proj"))?,
-            sh_up: self.linear(&format!("{m}.shared_expert.up_proj"))?,
-            sh_down: self.linear(&format!("{m}.shared_expert.down_proj"))?,
-            sh_g: self.linear(&format!("{m}.shared_expert_gate"))?,
+            sh_gate: self.linear_shaped(
+                &format!("{m}.shared_expert.gate_proj"),
+                c.shared_hidden,
+                c.hidden,
+            )?,
+            sh_up: self.linear_shaped(
+                &format!("{m}.shared_expert.up_proj"),
+                c.shared_hidden,
+                c.hidden,
+            )?,
+            sh_down: self.linear_shaped(
+                &format!("{m}.shared_expert.down_proj"),
+                c.hidden,
+                c.shared_hidden,
+            )?,
+            sh_g: self.linear_shaped(&format!("{m}.shared_expert_gate"), 1, c.hidden)?,
         })
     }
+}
+
+/// Values in one token's hyper-connection streams: `hc_count * hidden_size`.
+fn hyper_width(c: &Qwen4Config) -> Result<usize, Error> {
+    c.hc.checked_mul(c.hidden).ok_or_else(|| {
+        Error::InvalidConfig(format!(
+            "hc_count {} * hidden_size {} overflows usize",
+            c.hc, c.hidden
+        ))
+    })
+}
+
+/// `t` must hold exactly `want` values, with no product overflow.
+fn check_values(t: &Tensor, want: usize) -> Result<(), Error> {
+    let got = t
+        .shape
+        .iter()
+        .try_fold(1u64, |a, &d| a.checked_mul(d as u64));
+    if got != Some(want as u64) {
+        return Err(Error::InvalidConfig(format!(
+            "{}: shape {:?}, expected {want} values",
+            t.name, t.shape
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn parts<B, const N: usize>(v: Vec<B>) -> Result<[B; N], Error> {
@@ -424,13 +594,13 @@ impl<D: Device> Model<D> {
         let mut ld = Loader::new(ck, dev, c.quant.group_size);
         let own_head = ck.has("lm_head.weight");
         let embed = if first || (last && !own_head) {
-            Some(ld.host("model.embed_tokens")?)
+            Some(ld.table("model.embed_tokens", c.vocab, c.hidden)?)
         } else {
             None
         };
         let lm_head = match (&embed, last) {
             (_, false) => None,
-            _ if own_head => Some(ld.linear("lm_head")?),
+            _ if own_head => Some(ld.output_head("lm_head", c.vocab, c.hidden)?),
             (Some(e), true) if c.tie_word_embeddings => Some(ld.prepare(e.clone())?),
             _ => return Err(Error::InvalidConfig("checkpoint has no lm_head".into())),
         };
@@ -452,7 +622,15 @@ impl<D: Device> Model<D> {
         let mut layers = Vec::with_capacity(span.len());
         for i in span.clone() {
             let p = format!("model.layers.{i}");
-            let mixer = load_mixer(&mut ld, &p, c.layer_types[i], lin)?;
+            let kind = c.layer_types[i];
+            let mixer = load_mixer(&mut ld, &p, kind, lin)?;
+            if kind == LayerType::FullAttention {
+                // `load_mixer` also serves Qwen3.5, which has no head width to
+                // give it: the per-head norm lengths are checked here.
+                let a = format!("{p}.self_attn");
+                ld.expect_values(&format!("{a}.q_norm.weight"), c.head_dim)?;
+                ld.expect_values(&format!("{a}.k_norm.weight"), c.head_dim)?;
+            }
             let moe = ld.moe(&format!("{p}.mlp"), i, c)?;
             let ple = match c.ple.iter().find(|s| s.layer == i) {
                 Some(site) => Some(load_ple(&mut ld, &p, site, c)?),
@@ -485,15 +663,24 @@ impl<D: Device> Model<D> {
 
     pub(crate) fn new_state(&self, dev: &D) -> Result<State<D::Buf>, Error> {
         let c = &self.cfg;
+        let width = hyper_width(c)?;
         let zeros = |n: usize| dev.upload(&vec![0.0; n]);
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             let mixer = l.mixer.new_state(dev, &c.linear)?;
             let ple = match &l.ple {
-                Some(p) => Some(PleState {
-                    conv: zeros(p.cfg.state_len * c.hc * c.hidden)?,
-                    prev: vec![p.cfg.ngram.eos; p.cfg.ngram.size - 1],
-                }),
+                Some(p) => {
+                    let conv = p.cfg.state_len.checked_mul(width).ok_or_else(|| {
+                        Error::InvalidConfig(format!(
+                            "ple state {} * hyper width {width} overflows usize",
+                            p.cfg.state_len
+                        ))
+                    })?;
+                    Some(PleState {
+                        conv: zeros(conv)?,
+                        prev: vec![p.cfg.ngram.eos; p.cfg.ngram.size - 1],
+                    })
+                }
                 None => None,
             };
             layers.push(LayerState { mixer, ple });
@@ -853,19 +1040,39 @@ pub(crate) fn load_mixer<D: Device>(
                 out: ld.linear(&format!("{a}.out_proj"))?,
                 conv: ld.conv(
                     &format!("{a}.conv1d.weight"),
-                    conv_dim(lin),
+                    conv_dim(lin)?,
                     lin.conv_kernel_dim,
                 )?,
-                a_log: ld.vector(&format!("{a}.A_log"))?,
-                dt_bias: ld.vector(&format!("{a}.dt_bias"))?,
-                norm: ld.vector(&format!("{a}.norm.weight"))?,
+                a_log: ld.vector_len(&format!("{a}.A_log"), lin.num_value_heads)?,
+                dt_bias: ld.vector_len(&format!("{a}.dt_bias"), lin.num_value_heads)?,
+                norm: ld.vector_len(&format!("{a}.norm.weight"), lin.value_head_dim)?,
             })
         }
     })
 }
 
-fn conv_dim(lin: &LinearAttnConfig) -> usize {
-    2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim
+fn conv_dim(lin: &LinearAttnConfig) -> Result<usize, Error> {
+    let key = lin
+        .num_key_heads
+        .checked_mul(lin.key_head_dim)
+        .ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "{} key heads x {} key head dim overflows usize",
+                lin.num_key_heads, lin.key_head_dim
+            ))
+        })?;
+    let value = lin
+        .num_value_heads
+        .checked_mul(lin.value_head_dim)
+        .ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "{} value heads x {} value head dim overflows usize",
+                lin.num_value_heads, lin.value_head_dim
+            ))
+        })?;
+    key.checked_mul(2)
+        .and_then(|k| k.checked_add(value))
+        .ok_or_else(|| Error::InvalidConfig("linear attention conv width overflows usize".into()))
 }
 
 impl<D: Device> Mixer<D> {
@@ -881,10 +1088,27 @@ impl<D: Device> Mixer<D> {
                 k: zeros(0)?,
                 v: zeros(0)?,
             },
-            Mixer::DeltaNet(_) => MixerState::DeltaNet {
-                conv: zeros((lin.conv_kernel_dim - 1) * conv_dim(lin))?,
-                rec: zeros(lin.num_value_heads * lin.value_head_dim * lin.key_head_dim)?,
-            },
+            Mixer::DeltaNet(_) => {
+                let taps = lin.conv_kernel_dim.checked_sub(1).ok_or_else(|| {
+                    Error::InvalidConfig("linear attention conv_kernel_dim = 0".into())
+                })?;
+                let conv = taps.checked_mul(conv_dim(lin)?).ok_or_else(|| {
+                    Error::InvalidConfig("linear attention conv state overflows usize".into())
+                })?;
+                let rec = lin
+                    .num_value_heads
+                    .checked_mul(lin.value_head_dim)
+                    .and_then(|n| n.checked_mul(lin.key_head_dim))
+                    .ok_or_else(|| {
+                        Error::InvalidConfig(
+                            "linear attention recurrent state overflows usize".into(),
+                        )
+                    })?;
+                MixerState::DeltaNet {
+                    conv: zeros(conv)?,
+                    rec: zeros(rec)?,
+                }
+            }
         })
     }
 
@@ -1008,11 +1232,22 @@ fn load_ple<D: Device>(
     c: &Qwen4Config,
 ) -> Result<Ple<D>, Error> {
     let ng = &site.ngram;
-    let heads = (ng.size - 1) * ng.heads_per_ngram;
+    let heads = ng
+        .size
+        .saturating_sub(1)
+        .checked_mul(ng.heads_per_ngram)
+        .ok_or_else(|| {
+            Error::InvalidConfig(format!("layer {}: n-gram heads overflow usize", site.layer))
+        })?;
+    let state = site
+        .conv_kernel
+        .checked_sub(1)
+        .and_then(|k| k.checked_mul(ng.size));
     if ng.size < 2
+        || site.conv_kernel == 0
         || ng.multipliers.len() != ng.size
         || ng.vocab_sizes.len() != heads
-        || site.state_len != (site.conv_kernel - 1) * ng.size
+        || state != Some(site.state_len)
     {
         return Err(Error::InvalidConfig(format!(
             "inconsistent n-gram config on layer {}",
@@ -1036,15 +1271,167 @@ fn load_ple<D: Device>(
         let ranges: Vec<_> = tables.iter().flat_map(Linear::ranges).collect();
         advise(&ranges, Access::Random);
     }
-    let width = c.hc * c.hidden;
+    let width = hyper_width(c)?;
+    let embed = heads.checked_mul(ng.head_dim).ok_or_else(|| {
+        Error::InvalidConfig(format!(
+            "{base}: {heads} n-gram heads x {} overflows usize",
+            ng.head_dim
+        ))
+    })?;
     Ok(Ple {
         cfg: site.clone(),
         tables,
-        key: ld.linear(&format!("{base}.key_proj"))?,
-        value: ld.linear(&format!("{base}.value_proj"))?,
-        norm_key: ld.vector(&format!("{base}.norm_key.weight"))?,
-        norm_query: ld.vector(&format!("{base}.norm_query.weight"))?,
-        norm_conv: ld.vector(&format!("{base}.norm_conv.weight"))?,
+        key: ld.linear_shaped(&format!("{base}.key_proj"), width, embed)?,
+        value: ld.linear_shaped(&format!("{base}.value_proj"), c.hidden, embed)?,
+        norm_key: ld.vector_len(&format!("{base}.norm_key.weight"), width)?,
+        norm_query: ld.vector_len(&format!("{base}.norm_query.weight"), width)?,
+        norm_conv: ld.vector_len(&format!("{base}.norm_conv.weight"), width)?,
         conv: ld.conv(&format!("{base}.conv1d.weight"), width, site.conv_kernel)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Host;
+    use crate::kernels;
+    use std::path::Path;
+
+    /// Writes a one-shard synthetic checkpoint: `(name, dtype, shape, byte
+    /// length)` per tensor, laid out back to back.
+    fn checkpoint(name: &str, tensors: &[(&str, &str, &[usize], usize)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tachyon-portable-shapes-{}-{name}",
+            std::process::id()
+        ));
+        let mut data_len = 0;
+        let mut entries = Vec::with_capacity(tensors.len());
+        for (tensor, dtype, shape, bytes) in tensors {
+            let start = data_len;
+            data_len += bytes;
+            let shape: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            entries.push(format!(
+                "\"{tensor}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{start},{data_len}]}}",
+                shape.join(",")
+            ));
+        }
+        let header = format!("{{{}}}", entries.join(","));
+        let mut file = Vec::with_capacity(8 + header.len() + data_len);
+        file.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        file.extend_from_slice(header.as_bytes());
+        file.resize(8 + header.len() + data_len, 0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        dir
+    }
+
+    fn with_loader<T>(dir: &Path, group: usize, f: impl FnOnce(&mut Loader<'_, Host>) -> T) -> T {
+        let ck = Checkpoint::open(dir).unwrap();
+        let mut host = Host::new(kernels::create("cpu").unwrap());
+        let mut ld = Loader::new(&ck, &mut host, group);
+        f(&mut ld)
+    }
+
+    fn error<T>(r: Result<T, Error>) -> Error {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn rejects_zero_input_columns() {
+        let dir = checkpoint(
+            "zero-cols",
+            &[
+                ("w.weight", "U32", &[1, 1], 4),
+                ("w.scales", "F32", &[1, 0], 0),
+                ("w.biases", "F32", &[1, 0], 0),
+            ],
+        );
+        let err = with_loader(&dir, 4, |ld| {
+            let (w, s, b) = (
+                ld.ck.get("w.weight").unwrap(),
+                ld.ck.get("w.scales").unwrap(),
+                ld.ck.get("w.biases").unwrap(),
+            );
+            error(ld.quantized(&w, &s, &b))
+        });
+        assert!(err.to_string().contains("w.weight"), "{err}");
+        assert!(err.to_string().contains("zero input columns"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rejects_zero_group() {
+        let dir = checkpoint(
+            "zero-group",
+            &[
+                ("w.weight", "U32", &[1, 1], 4),
+                ("w.scales", "F32", &[1, 2], 8),
+                ("w.biases", "F32", &[1, 2], 8),
+            ],
+        );
+        let err = with_loader(&dir, 0, |ld| {
+            let (w, s, b) = (
+                ld.ck.get("w.weight").unwrap(),
+                ld.ck.get("w.scales").unwrap(),
+                ld.ck.get("w.biases").unwrap(),
+            );
+            error(ld.quantized(&w, &s, &b))
+        });
+        assert!(err.to_string().contains("group size 0"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn accepts_a_valid_quantized_layout() {
+        let dir = checkpoint(
+            "valid-quant",
+            &[
+                ("w.weight", "U32", &[1, 1], 4),
+                ("w.scales", "F32", &[1, 2], 8),
+                ("w.biases", "F32", &[1, 2], 8),
+            ],
+        );
+        let shape = with_loader(&dir, 4, |ld| {
+            let (w, s, b) = (
+                ld.ck.get("w.weight").unwrap(),
+                ld.ck.get("w.scales").unwrap(),
+                ld.ck.get("w.biases").unwrap(),
+            );
+            let l = ld.quantized(&w, &s, &b).unwrap();
+            (l.rows, l.cols)
+        });
+        assert_eq!(shape, (1, 8));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rejects_a_short_norm() {
+        let dir = checkpoint("short-norm", &[("norm.weight", "F32", &[2], 8)]);
+        let err = with_loader(&dir, 64, |ld| error(ld.vector_len("norm.weight", 3)));
+        assert!(err.to_string().contains("norm.weight"), "{err}");
+        assert!(err.to_string().contains("expected 3 values"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rejects_a_short_embedding() {
+        let dir = checkpoint(
+            "short-embed",
+            &[("model.embed_tokens.weight", "F32", &[2, 8], 64)],
+        );
+        let err = with_loader(&dir, 64, |ld| error(ld.table("model.embed_tokens", 4, 8)));
+        assert!(
+            err.to_string().contains("model.embed_tokens.weight"),
+            "{err}"
+        );
+        let shape = with_loader(&dir, 64, |ld| {
+            let t = ld.table("model.embed_tokens", 2, 8).unwrap();
+            (t.rows, t.cols)
+        });
+        assert_eq!(shape, (2, 8));
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

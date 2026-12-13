@@ -91,6 +91,9 @@ pub struct OutputParser {
     id_seed: u64,
     /// The tag pair of the call being parsed (the first seen opener).
     tags: (&'static str, &'static str),
+    /// `finish` closed a call that had not seen its closing tag: the call is
+    /// cut (max_tokens), and its arguments are incomplete.
+    truncated_call: bool,
 }
 
 impl OutputParser {
@@ -108,12 +111,19 @@ impl OutputParser {
             params: 0,
             id_seed,
             tags: TOOL_TAGS[0],
+            truncated_call: false,
         }
     }
 
     /// Number of tool calls started so far.
     pub fn tool_calls(&self) -> usize {
         self.calls
+    }
+
+    /// Whether [`Self::finish`] closed a call that never reached its closing
+    /// tag (the stream ended inside the call's arguments).
+    pub fn call_truncated(&self) -> bool {
+        self.truncated_call
     }
 
     pub fn push(&mut self, text: &str) -> Vec<OutEvent> {
@@ -140,6 +150,10 @@ impl OutputParser {
                 }
             }
             Mode::Call(st) => {
+                // Body/Key/Value mean the closing tag never arrived: the call
+                // was cut by max_tokens (Open/Name were not a call yet; Close
+                // saw `</function>`).
+                self.truncated_call = matches!(st, CallSt::Body | CallSt::Key | CallSt::Value);
                 let rest = std::mem::take(&mut self.buf);
                 match st {
                     CallSt::Open | CallSt::Name => {

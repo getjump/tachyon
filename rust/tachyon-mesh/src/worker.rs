@@ -219,7 +219,6 @@ fn handshake(stream: TcpStream, shared: &Shared, slot: Slot, tx: &mpsc::Sender<A
         Err(_) => Err(io::Error::other("worker state poisoned")),
     };
     drop(done);
-    drop(slot);
     let (mut link, fingerprint, span) = match accepted {
         Ok(x) => x,
         Err(e) => {
@@ -228,12 +227,17 @@ fn handshake(stream: TcpStream, shared: &Shared, slot: Slot, tx: &mpsc::Sender<A
         }
     };
     if span == PROBE_SPAN {
+        // The slot stays taken for the probe's whole life: a probe link has
+        // no deadline and a peer can open any number of them, so without it
+        // each is a thread and its buffers for as long as the peer keeps it
+        // open.
         if link.send(&Msg::Ready { span, load_ms: 0 }).is_ok() && link.set_timeout(None).is_ok() {
             eprintln!("mesh worker: link probe from {peer}");
             probe(&mut link);
         }
         return;
     }
+    drop(slot);
     let start = Instant::now();
     while shared
         .busy

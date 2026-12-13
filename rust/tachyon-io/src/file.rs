@@ -1,10 +1,14 @@
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::buf::{AlignedBuf, Chunk, round_up};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
+
+use crate::buf::{AlignedBuf, Chunk};
 
 /// Alignment of offsets, lengths and buffers for direct reads. 4096 covers
 /// every NVMe logical block size in practice (512 and 4096).
@@ -18,7 +22,8 @@ pub enum CacheMode {
     /// Bypass the page cache: `O_DIRECT` on Linux, `F_NOCACHE` and no
     /// read-ahead on macOS. Streamed weights are copied into a device buffer
     /// right after the read, so a page-cache copy would only double the
-    /// footprint and evict something useful.
+    /// footprint and evict something useful. Elsewhere (Windows) there is no
+    /// alignment-free way to opt out of the cache, so it reads buffered.
     Direct,
 }
 
@@ -101,8 +106,16 @@ impl ReadFile {
             return Ok(Chunk::new(Arc::new(buf), 0, len));
         }
         let start = offset & !(ALIGN as u64 - 1);
-        let stop = (round_up(end as usize, ALIGN) as u64).max(start + ALIGN as u64);
-        let span = (stop - start) as usize;
+        let stop = round_up_u64(end, ALIGN as u64).max(start + ALIGN as u64);
+        let span = usize::try_from(stop - start).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{}: aligned read of {len} bytes at {offset} exceeds the address space",
+                    self.path.display()
+                ),
+            )
+        })?;
         let mut buf = AlignedBuf::new(span);
         // The aligned superset may run past EOF; only the requested range must
         // be covered.
@@ -139,9 +152,30 @@ impl ReadFile {
     }
 }
 
+/// `v` rounded up to a multiple of `align`, in u64 (the address space of a
+/// file may exceed usize on 32-bit).
+fn round_up_u64(v: u64, align: u64) -> u64 {
+    v.div_ceil(align) * align
+}
+
+/// Positioned read into `buf` at `offset`: `pread` on Unix and `seek_read` on
+/// Windows. Neither moves the file position, so one handle serves every
+/// reader thread without locking.
+#[cfg(unix)]
+fn pread(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn pread(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    // `seek_read` is the CRT's `_read` with an offset; a short read is not an
+    // error and the callers loop, exactly as they do over `pread`.
+    file.seek_read(buf, offset)
+}
+
 fn pread_exact(file: &File, mut out: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !out.is_empty() {
-        match file.read_at(out, offset) {
+        match pread(file, out, offset) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -163,7 +197,7 @@ fn pread_exact(file: &File, mut out: &mut [u8], mut offset: u64) -> io::Result<(
 fn pread_at_least(file: &File, out: &mut [u8], offset: u64, need: usize) -> io::Result<()> {
     let mut done = 0usize;
     while done < out.len() {
-        match file.read_at(&mut out[done..], offset + done as u64) {
+        match pread(file, &mut out[done..], offset + done as u64) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -223,6 +257,8 @@ fn open_with_mode(path: &Path, mode: CacheMode) -> io::Result<(File, bool)> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn open_with_mode(path: &Path, _mode: CacheMode) -> io::Result<(File, bool)> {
+    // Windows (and any other OS): no page-cache bypass, so no alignment
+    // requirement; `read_at` takes the plain branch.
     Ok((File::open(path)?, false))
 }
 

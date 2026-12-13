@@ -7,20 +7,30 @@ license = "Apache-2.0"
 publish = false
 
 # Deliberately explicit path + version deps (not `workspace = true`) so the
-# crate also builds as a standalone package before the parent wires it into
-# `rust/Cargo.toml`. When it becomes a workspace member these resolve to the
-# same crates the workspace uses.
+# kit's own feature split stays visible here; the versions match the
+# workspace's, and the package version is inherited from it.
+#
+# The model and engine deps are default-features = false: this kit's own
+# loaders, tokenizers and worker contracts need no GPU, and the `mlx` feature
+# adds it back for the Metal tests. Without that split, `cargo test -p
+# tachyon-testkit --no-default-features` on a runner with no MLX still built
+# tachyon-mlx (whose build script asserts the MLX headers exist).
 [dependencies]
 tachyon-core = { path = "../tachyon-core", version = "0.0.2" }
-tachyon-engine = { path = "../tachyon-engine", version = "0.0.2" }
-tachyon-model = { path = "../tachyon-model", version = "0.0.2" }
-tachyon-mlx = { path = "../tachyon-mlx", version = "0.0.2" }
+tachyon-engine = { path = "../tachyon-engine", version = "0.0.2", default-features = false }
+tachyon-model = { path = "../tachyon-model", version = "0.0.2", default-features = false }
+tachyon-mlx = { path = "../tachyon-mlx", version = "0.0.2", optional = true }
 serde_json = "1"
 
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
 tokenizers = "0.23"
+
+[features]
+# The MLX runtime tests (`tests/mlx_smoke.rs`) and anything that loads weights.
+default = ["mlx"]
+mlx = ["dep:tachyon-mlx", "tachyon-engine/mlx", "tachyon-model/mlx"]
 
 [lib]
 name = "tachyon_testkit"

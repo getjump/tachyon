@@ -95,7 +95,8 @@ pub struct McpConfig {
     pub allow_control: bool,
     /// Checkpoint directory for weight introspection.
     pub model_dir: Option<std::path::PathBuf>,
-    /// `Host` values accepted besides loopback (DNS-rebinding guard).
+    /// Extra `Host` values for `/mcp`, merged into
+    /// [`AccessConfig::allowed_hosts`] so the API guard enforces one list.
     pub allowed_hosts: Vec<String>,
 }
 
@@ -224,7 +225,13 @@ pub fn now_secs() -> u64 {
 pub fn app(state: AppState) -> Router {
     let mcp = state.config.mcp.enabled.then(|| mcp_router(&state));
     let token: Option<Arc<str>> = state.config.api_token.as_deref().map(Arc::from);
-    let access = (state.config.access.clone(), token.clone());
+    // `--mcp-host` must reach the same guard that protects every other route,
+    // so `/mcp` is not the way around a listed `Host`.
+    let mut access_config = state.config.access.clone();
+    access_config
+        .allowed_hosts
+        .extend(state.config.mcp.allowed_hosts.iter().cloned());
+    let access = (access_config, token.clone());
     let body_limit = state.config.max_body_bytes;
     let api = Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
@@ -342,6 +349,11 @@ fn mcp_router(state: &AppState) -> Router {
         .map(Arc::from);
     Router::new()
         .route_service("/mcp", crate::mcp::service(state))
+        // `route_service` never sees `DefaultBodyLimit` (that layer only
+        // reaches axum extractors), so bound the MCP body on the service.
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            state.config.max_body_bytes,
+        ))
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let token = token.clone();
@@ -505,7 +517,7 @@ async fn embeddings(
         };
     }
     ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::BAD_REQUEST,
         "invalid_request_error",
         "Embeddings are not supported: the local model is a decoder-only chat model without an \
          embedding head. Configure an upstream embedding model instead.",

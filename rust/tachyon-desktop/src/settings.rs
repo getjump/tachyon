@@ -1835,6 +1835,14 @@ mod tests {
                 "the crash bundle allow-list names it; portable serve never reads it",
             ),
             (
+                "MLX_MAX_MB_PER_BUFFER",
+                "set by tachyon_core::mlx_env before MLX initialises; the cpu backend never calls it",
+            ),
+            (
+                "MLX_MAX_OPS_PER_BUFFER",
+                "set by tachyon_core::mlx_env before MLX initialises; the cpu backend never calls it",
+            ),
+            (
                 "--ablation",
                 "parsed, then refused unless the backend is mlx",
             ),

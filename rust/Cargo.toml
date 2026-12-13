@@ -35,3 +35,19 @@ tachyon-io = { path = "tachyon-io" }
 tachyon-mesh = { path = "tachyon-mesh", default-features = false }
 tachyon-portable = { path = "tachyon-portable" }
 tachyon-torch = { path = "tachyon-torch", default-features = false }
+
+# Release is what ships and what every quoted number comes from. One codegen
+# unit removes the cross-unit inlining barriers; thin LTO puts back most of
+# what splitting would otherwise lose. `panic = "unwind"` is explicit because
+# the engine's crash bundles are written from `catch_unwind` in
+# `tachyon-serve` (and the desktop app reads them back).
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+# Benches build with the shipped settings (bench inherits release by default;
+# stating it here keeps a future profile edit from drifting the two apart).
+[profile.bench]
+inherits = "release"

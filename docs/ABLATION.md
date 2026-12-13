@@ -55,12 +55,19 @@ A direction is measured on one checkpoint and means nothing on another, even
 one with the same shape, such as a fine-tune of the same base. The sidecar
 metadata therefore names its checkpoint:
 
-- `checkpoint`: 16 hex digits of a SHA-256 over every tensor in name order:
-  its name, dtype, shape, byte length and content. Tensors of at most 4 KiB
-  are hashed whole, larger ones by 64 bytes at their start, middle and end.
-  File names, the shard layout, the index and `config.json` stay out, so a
-  moved or re-sharded checkpoint keeps its id, and a fine-tune or a different
-  quantization changes it. The weights are sampled, not hashed in full.
+- `checkpoint`: 16 hex digits of a SHA-256 over every tensor in name order
+  (name, dtype, shape, byte length and content: tensors of at most 4 KiB hashed
+  whole, larger ones by 64 bytes at their start, middle and end), preceded by
+  each shard's file name, recorded length and mtime, and by the lengths of
+  `config.json` and `model.safetensors.index.json`. Moving the checkpoint
+  directory keeps the id (the path is not hashed); replacing or renaming a
+  shard, re-sharding, a rewrite that moves the mtime, or an edit that changes
+  the config or index length does change it. A shard whose length differs
+  from the length recorded when its header was read is rejected before any
+  tensor is compared. This is not a full content hash: only samples of the
+  weights are read, and the metadata is length and mtime, so a same-length
+  in-place edit inside the mtime granularity can keep an id that should have
+  changed.
 - `base_model`: a readable name, `--base-model NAME` or the checkpoint
   directory's name.
 - `source`: the prompt sets as `name@sha16` (file name and the first 16 hex

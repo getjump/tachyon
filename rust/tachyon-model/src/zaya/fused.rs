@@ -386,7 +386,8 @@ inline float zg_gelu_bias(float dot, T bias) {
   threadgroup float local_inv[1];
   threadgroup float ha[ZRHID];
   threadgroup float hb[ZRHID];
-  threadgroup float logits[32];
+  // ZE1 = n_experts + 1 and n_experts < 128, so softmax indexes up to 127.
+  threadgroup float logits[128];
   const int row = tg.x;
 
   // RMSNorm.
@@ -620,6 +621,24 @@ fn params(words: &[[u8; 4]]) -> Vec<u8> {
     words.iter().flatten().copied().collect()
 }
 
+/// The MSL source for `cfg` (defines + kernels), without compiling it.
+fn msl_source(cfg: &ZayaConfig) -> String {
+    let (h, kv, d) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+    let rope_half = cfg.rope_dim / 2;
+    let channels = (h + kv) * d;
+    let half = kv * d / 2;
+    let defines = format!(
+        "#define ZH {h}\n#define ZKV {kv}\n#define ZD {d}\n#define ZRH {rope_half}\n\
+         #define ZG (ZH + ZKV)\n#define ZC {channels}\n#define ZHALF {half}\n\
+         #define ZW (ZC + 2 * ZHALF)\n#define ZQPK (ZH / ZKV)\n#define ZHID {hid}\n\
+         #define ZRHID {rh}\n#define ZE1 {e1}\n",
+        hid = cfg.hidden,
+        rh = cfg.router_hidden,
+        e1 = cfg.n_experts + 1,
+    );
+    format!("{METAL_QMM}\n{defines}\n{ERF}\n{KERNELS}")
+}
+
 impl Kernels {
     /// `None` when `TACHYON_FUSED=0` or the shape is not one these
     /// kernels take (they assume the shipped layout: head = conv group,
@@ -630,7 +649,6 @@ impl Kernels {
         }
         let (h, kv, d) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
         let rope_half = cfg.rope_dim / 2;
-        let channels = (h + kv) * d;
         let half = kv * d / 2;
         let supported = d % 32 == 0
             && d <= 1024
@@ -645,16 +663,7 @@ impl Kernels {
         if !supported {
             return Ok(None);
         }
-        let defines = format!(
-            "#define ZH {h}\n#define ZKV {kv}\n#define ZD {d}\n#define ZRH {rope_half}\n\
-             #define ZG (ZH + ZKV)\n#define ZC {channels}\n#define ZHALF {half}\n\
-             #define ZW (ZC + 2 * ZHALF)\n#define ZQPK (ZH / ZKV)\n#define ZHID {hid}\n\
-             #define ZRHID {rh}\n#define ZE1 {e1}\n",
-            hid = cfg.hidden,
-            rh = cfg.router_hidden,
-            e1 = cfg.n_experts + 1,
-        );
-        let source = format!("{METAL_QMM}\n{defines}\n{ERF}\n{KERNELS}");
+        let source = msl_source(cfg);
         let library = format!(
             "tachyon_zaya_fused_h{h}_kv{kv}_d{d}_r{rope_half}_x{}",
             cfg.hidden
@@ -830,5 +839,45 @@ impl Kernels {
     /// Routed experts' count, for callers sizing the softmax.
     pub fn experts_plus_skip(&self) -> usize {
         self.experts1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Released layout with a router wide enough to overflow `logits[32]`.
+    const CONFIG: &str = r#"{
+      "architectures": ["ZayaForCausalLM"], "bos_token_id": 2, "cca_time0": 2,
+      "cca_time1": 2, "eos_token_id": 106, "head_dim": 128, "hidden_size": 2048,
+      "layer_types": ["hybrid", "hybrid"], "max_position_embeddings": 131072,
+      "model_type": "zaya", "moe_intermediate_size": 2048, "num_attention_heads": 8,
+      "num_experts": 32, "num_experts_per_tok": 1, "num_hidden_layers": 2,
+      "num_key_value_heads": 2, "partial_rotary_factor": 0.5, "rms_norm_eps": 1e-05,
+      "rope_parameters": {"hybrid": {"partial_rotary_factor": 0.5, "rope_theta": 5000000,
+        "rope_type": "default"}, "rope_type": "default"},
+      "router_hidden_size": 256, "tie_word_embeddings": true, "vocab_size": 262272
+    }"#;
+
+    /// The router softmax indexes `logits[e]` for `e < ZE1 = n_experts + 1`,
+    /// and `new` accepts `n_experts < 128`: the array must cover all of them.
+    #[test]
+    fn softmax_logits_hold_every_expert() {
+        let cfg = ZayaConfig::from_json_str(CONFIG).unwrap();
+        assert_eq!(cfg.n_experts, 32);
+        let source = msl_source(&cfg);
+        let marker = "threadgroup float logits[";
+        let start = source.find(marker).expect("logits array") + marker.len();
+        let end = start + source[start..].find(']').expect("array close");
+        let len: usize = source[start..end].parse().expect("literal logits length");
+        assert!(
+            len > cfg.n_experts,
+            "logits[{len}] < ZE1 = {}",
+            cfg.n_experts + 1
+        );
+        assert!(
+            len >= 128,
+            "logits[{len}] does not cover ZE1 <= 128 (n_experts < 128)"
+        );
     }
 }

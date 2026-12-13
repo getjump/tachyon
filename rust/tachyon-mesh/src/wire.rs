@@ -9,12 +9,12 @@ use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"TMSH";
 pub const VERSION: u16 = 3;
-/// Largest frame either side accepts (a long prefill chunk of activations
-/// is tens of MB; full-vocabulary logits are ~1 MB).
 /// The span a head asks for to measure the link: no layers, no checkpoint
 /// check, only [`Msg::Ping`] answered.
 pub const PROBE_SPAN: (u32, u32) = (0, 0);
 
+/// Largest frame either side accepts (a long prefill chunk of activations
+/// is tens of MB; full-vocabulary logits are ~1 MB).
 pub const MAX_FRAME: usize = 1 << 30;
 /// Frames of the handshake: hello, welcome, info, auth.
 pub const MAX_HANDSHAKE_FRAME: usize = 64 << 10;
@@ -640,16 +640,48 @@ pub fn read_msg(r: &mut impl Read) -> io::Result<(Msg, usize)> {
 }
 
 /// [`read_msg`] refusing frames longer than `max` before allocating them.
+///
+/// The body grows with the bytes that arrive, never to the declared length:
+/// a peer that sends four bytes and stops costs a few KiB, not [`MAX_FRAME`]
+/// (a len of a gigabyte would otherwise be allocated on the strength of the
+/// prefix alone). A frame that ends early is [`io::ErrorKind::UnexpectedEof`]
+/// as it was when the body was read in one go.
 pub fn read_msg_max(r: &mut impl Read, max: usize) -> io::Result<(Msg, usize)> {
+    const STEP: usize = 8 << 10;
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
     if len == 0 || len > max.min(MAX_FRAME) {
         return Err(invalid(format!("frame length {len} out of range")));
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
+    let mut body = Vec::with_capacity(len.min(STEP));
+    while body.len() < len {
+        let at = body.len();
+        body.resize(at + (len - at).min(STEP), 0);
+        r.read_exact(&mut body[at..])?;
+    }
     Ok((Msg::decode(&body)?, len + 4))
+}
+
+/// Feed `bytes` to the frame reader and the decoder as a peer would send
+/// them: the entry point of `fuzz/fuzz_targets/wire_read.rs`.
+///
+/// Every input must end in an error or in frames, never in a panic, and the
+/// reader never buffers more than the bytes that are actually there.
+pub fn fuzz_read(bytes: &[u8]) {
+    let _ = Msg::decode(bytes);
+    let mut at = 0;
+    while at < bytes.len() {
+        let mut rest = &bytes[at..];
+        match read_msg(&mut rest) {
+            Ok((msg, n)) => {
+                // The decoder's output goes back through the encoder too.
+                let _ = msg.encode();
+                at += n;
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -762,5 +794,66 @@ mod tests {
         let mut many = Msg::SizeOf(vec![]).encode();
         many[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_msg(&mut &many[..]).is_err());
+    }
+
+    /// The bytes are the protocol: a peer reads the same frames before and
+    /// after any change to the reader.
+    #[test]
+    fn valid_frames_keep_their_bytes() {
+        assert_eq!(Msg::Ok.encode(), [1, 0, 0, 0, T_OK]);
+        assert_eq!(
+            Msg::Hello {
+                version: VERSION,
+                noise: vec![1, 2],
+            }
+            .encode(),
+            [9, 0, 0, 0, T_HELLO, b'T', b'M', b'S', b'H', 3, 0, 1, 2]
+        );
+        assert_eq!(
+            Msg::Ping(5, vec![0xaa]).encode(),
+            [
+                18, 0, 0, 0, T_PING, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xaa
+            ]
+        );
+        assert_eq!(
+            Msg::Chunk(vec![7]).encode(),
+            [10, 0, 0, 0, T_CHUNK, 1, 0, 0, 0, 0, 0, 0, 0, 7]
+        );
+    }
+
+    /// A reader over `data` that records the largest buffer it is asked for.
+    struct Recorder<'a> {
+        data: &'a [u8],
+        at: usize,
+        biggest: usize,
+    }
+
+    impl Read for Recorder<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.biggest = self.biggest.max(out.len());
+            let n = (self.data.len() - self.at).min(out.len());
+            out[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    /// A four-byte length must not become [`MAX_FRAME`] of memory before its
+    /// bytes arrive: the reader grows with what the peer sends.
+    #[test]
+    fn a_declared_length_is_not_allocated_up_front() {
+        let declared = (MAX_FRAME as u32).to_le_bytes();
+        let mut r = Recorder {
+            data: &declared,
+            at: 0,
+            biggest: 0,
+        };
+        let err = read_msg_max(&mut r, MAX_FRAME).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+        assert!(
+            r.biggest <= 8 << 10,
+            "asked for {} bytes at once",
+            r.biggest
+        );
     }
 }

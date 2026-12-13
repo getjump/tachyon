@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -83,6 +84,36 @@ Status guarded(Fn&& fn) {
 
 [[noreturn]] void fail(const std::string& message) {
   throw std::invalid_argument(message);
+}
+
+// The entry points that cannot report a Status (accessors) say why they fell
+// back instead of letting the exception cross cxx.
+void warn(const std::string& message) {
+  std::fprintf(stderr, "tachyon-torch: %s\n", message.c_str());
+}
+
+template <typename Fn>
+uint64_t guarded_count(const char* what, Fn&& fn) {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    warn(std::string(what) + ": " + e.what());
+  } catch (...) {
+    warn(std::string(what) + ": unknown C++ exception");
+  }
+  return 0;
+}
+
+template <typename Fn>
+rust::String guarded_string(const char* what, Fn&& fn) {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    warn(std::string(what) + ": " + e.what());
+  } catch (...) {
+    warn(std::string(what) + ": unknown C++ exception");
+  }
+  return rust::String();
 }
 
 // libtorch_cuda (libtorch_hip on ROCm) registers the GPU kernels when it
@@ -320,7 +351,8 @@ struct ZayaState::Impl {
     }
 #endif
     len = 0;
-    poisoned = false;
+    // `poisoned` belongs to the caller: a reset can throw halfway, so it is
+    // cleared only after a completed rebuild (see zaya_state_reset).
     trace.clear();
     auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
     for (auto& s : layers) {
@@ -840,11 +872,15 @@ Status zaya_finalize(ZayaModel& model) {
 }
 
 rust::String zaya_device(const ZayaModel& model) {
-  return rust::String(model.impl().device.str());
+  return guarded_string("zaya_device", [&] {
+    return rust::String(model.impl().device.str());
+  });
 }
 
 uint64_t zaya_device_bytes(const ZayaModel& model) {
-  return model.impl().device_bytes;
+  return guarded_count("zaya_device_bytes", [&] {
+    return model.impl().device_bytes;
+  });
 }
 
 rust::String zaya_summary(const ZayaModel& model) {
@@ -869,14 +905,20 @@ Status zaya_state_new(const ZayaModel& model, std::unique_ptr<ZayaState>& out) {
   });
 }
 
-void zaya_state_reset(ZayaState& state) {
-  auto& s = state.impl();
-  c10::InferenceMode guard;
-  s.reset(*s.model);
+Status zaya_state_reset(ZayaState& state) {
+  return guarded([&] {
+    auto& s = state.impl();
+    // A throw halfway through leaves the caches inconsistent.
+    s.poisoned = true;
+    s.reset(*s.model);
+    s.poisoned = false;
+  });
 }
 
 uint64_t zaya_state_len(const ZayaState& state) {
-  return static_cast<uint64_t>(state.impl().len);
+  return guarded_count("zaya_state_len", [&] {
+    return static_cast<uint64_t>(state.impl().len);
+  });
 }
 
 Status zaya_state_set_graph(ZayaState& state, bool on) {

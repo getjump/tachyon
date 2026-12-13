@@ -153,6 +153,33 @@ pub(crate) fn bad(message: impl Into<String>, param: &str, code: &str) -> ApiErr
     ApiError::invalid_request(message, param).with_code(code)
 }
 
+/// Reject a prompt that cannot fit the model context together with its output.
+/// Runs during validation, so a streaming request fails before its SSE headers
+/// go out; the engine re-checks the exact rendered prompt at prefill. The
+/// prompt count is the backend's estimate ([`crate::backend::Backend::count_tokens`]),
+/// never more than the rendered prompt, so this only refuses clear overflows.
+pub(crate) fn check_context(
+    state: &AppState,
+    prompt_tokens: u32,
+    max_tokens: usize,
+    param: &str,
+) -> Result<(), ApiError> {
+    let Some(limit) = state.backend.context_len() else {
+        return Ok(());
+    };
+    if prompt_tokens as usize + max_tokens > limit {
+        return Err(bad(
+            format!(
+                "the prompt is {prompt_tokens} tokens and max_tokens is {max_tokens}, \
+                 but the model context holds at most {limit} tokens"
+            ),
+            param,
+            "context_length_exceeded",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_chat(
     mut req: ChatCompletionRequest,
     state: &AppState,
@@ -222,6 +249,12 @@ fn validate_chat(
         ));
     }
     let max_tokens = check_max_tokens(state, max_tokens, "max_tokens")?;
+    check_context(
+        state,
+        state.backend.count_tokens(&messages),
+        max_tokens,
+        "messages",
+    )?;
 
     let mut sampling = sampling(&SamplingIn {
         temperature: req.temperature,
@@ -240,8 +273,8 @@ fn validate_chat(
             || req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
             || req.response_format.is_some()
             || sampling.temperature.unwrap_or_default() != 0.0
-            || sampling.presence_penalty != 0.0
-            || sampling.frequency_penalty != 0.0
+            || sampling.presence_penalty.is_some_and(|p| p != 0.0)
+            || sampling.frequency_penalty.is_some_and(|p| p != 0.0)
             || sampling.repetition_penalty.unwrap_or(1.0) != 1.0
             || !sampling.logit_bias.is_empty()
         {
@@ -331,6 +364,7 @@ fn validate_chat(
             cancel: CancelToken::new(),
             request_id: String::new(),
             prefix_use: PrefixUse::Auto,
+            stop_matched: Default::default(),
         },
         n,
         stream,
@@ -646,8 +680,8 @@ pub(crate) fn sampling(req: &SamplingIn<'_>) -> Result<Sampling, ApiError> {
         top_p,
         top_k,
         min_p,
-        presence_penalty: presence.unwrap_or(0.0),
-        frequency_penalty: frequency.unwrap_or(0.0),
+        presence_penalty: presence,
+        frequency_penalty: frequency,
         repetition_penalty: repetition,
         seed: req.seed.map(|s| s as u64),
         logit_bias,
@@ -834,7 +868,8 @@ pub(crate) fn single_choice(
 /// The output stream of one already validated request: [`single_choice`]
 /// without the chat wire format, for adapters that validate their own
 /// ([`crate::anthropic`]). `parse_tools` are the tools whose calls are parsed
-/// out of the text; `seed` numbers the call ids.
+/// out of the text; `seed` numbers the call ids. Tool calls arrive whole at
+/// the end, the shape [`Out`] carries.
 pub(crate) fn run_single(
     state: &AppState,
     request: GenerateRequest,
@@ -842,6 +877,74 @@ pub(crate) fn run_single(
     placement: ReasoningOutput,
     seed: u64,
 ) -> Result<(String, OutStream), ApiError> {
+    let (model, events) = run_events(state, request, parse_tools, placement, seed, false)?;
+    let stream = events.filter_map(|item| async move {
+        match item {
+            Ok(StreamEvent::Content(t)) => Some(Ok(Out::Content(t))),
+            Ok(StreamEvent::Reasoning(t)) => Some(Ok(Out::Reasoning(t))),
+            Ok(StreamEvent::Tool { name, arguments }) => Some(Ok(Out::Tool { name, arguments })),
+            Ok(StreamEvent::Finish { reason, usage, .. }) => Some(Ok(Out::Finish(reason, usage))),
+            // Buffered mode never produces them.
+            Ok(StreamEvent::ToolStart { .. } | StreamEvent::ToolArgs { .. }) => None,
+            Err(e) => Some(Err(e)),
+        }
+    });
+    Ok((model, stream.boxed()))
+}
+
+/// One piece of an adapter stream, richer than [`Out`]: with
+/// `streaming_tools` a call opens ([`StreamEvent::ToolStart`]) and streams
+/// its arguments ([`StreamEvent::ToolArgs`]) while the model writes them,
+/// instead of arriving whole at the finish.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StreamEvent {
+    Content(String),
+    Reasoning(String),
+    /// A complete call; buffered mode only.
+    Tool {
+        name: String,
+        arguments: String,
+    },
+    ToolStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolArgs {
+        index: usize,
+        delta: String,
+    },
+    Finish {
+        reason: FinishReason,
+        usage: Usage,
+        /// The stream ended inside a call (max_tokens); its arguments are cut.
+        truncated_call: bool,
+    },
+}
+
+pub(crate) type EventStream =
+    futures_util::stream::BoxStream<'static, Result<StreamEvent, ApiError>>;
+
+/// [`run_single`] for the Anthropic adapter: tool calls stream as they are
+/// parsed, and the terminal event says whether the last call was cut.
+pub(crate) fn run_single_streaming(
+    state: &AppState,
+    request: GenerateRequest,
+    parse_tools: Vec<ToolSpec>,
+    placement: ReasoningOutput,
+    seed: u64,
+) -> Result<(String, EventStream), ApiError> {
+    run_events(state, request, parse_tools, placement, seed, true)
+}
+
+fn run_events(
+    state: &AppState,
+    request: GenerateRequest,
+    parse_tools: Vec<ToolSpec>,
+    placement: ReasoningOutput,
+    seed: u64,
+    streaming_tools: bool,
+) -> Result<(String, EventStream), ApiError> {
     let mut choice = ChoiceState::new(0, parse_tools, seed, placement);
     if !request.prefill.is_empty() {
         let events = choice.parser.push(&request.prefill);
@@ -852,8 +955,10 @@ pub(crate) fn run_single(
     struct Run {
         choice: ChoiceState,
         merged: Merged,
-        queue: VecDeque<Out>,
+        queue: VecDeque<StreamEvent>,
+        /// Complete calls in buffered mode, by parser index.
         calls: Vec<(String, String)>,
+        streaming_tools: bool,
         ended: bool,
     }
     let run = Run {
@@ -861,6 +966,7 @@ pub(crate) fn run_single(
         merged,
         queue: VecDeque::new(),
         calls: Vec::new(),
+        streaming_tools,
         ended: false,
     };
     let stream = futures_util::stream::unfold(run, |mut run| async move {
@@ -886,20 +992,37 @@ pub(crate) fn run_single(
             };
             for piece in run.choice.on_delta(delta) {
                 match piece {
-                    Piece::Content(t) => run.queue.push_back(Out::Content(t)),
-                    Piece::Reasoning(t) => run.queue.push_back(Out::Reasoning(t)),
-                    Piece::ToolStart { name, .. } => run.calls.push((name, String::new())),
+                    Piece::Content(t) => run.queue.push_back(StreamEvent::Content(t)),
+                    Piece::Reasoning(t) => run.queue.push_back(StreamEvent::Reasoning(t)),
+                    Piece::ToolStart { index, id, name } => {
+                        if run.streaming_tools {
+                            run.queue
+                                .push_back(StreamEvent::ToolStart { index, id, name });
+                        } else {
+                            run.calls.push((name, String::new()));
+                        }
+                    }
                     Piece::ToolArgs { index, delta } => {
-                        if let Some(call) = run.calls.get_mut(index) {
+                        if run.streaming_tools {
+                            run.queue.push_back(StreamEvent::ToolArgs { index, delta });
+                        } else if let Some(call) = run.calls.get_mut(index) {
                             call.1.push_str(&delta);
                         }
                     }
                     Piece::Logprobs(_) => {}
                     Piece::Finish(reason, usage) => {
-                        for (name, arguments) in run.calls.drain(..) {
-                            run.queue.push_back(Out::Tool { name, arguments });
+                        // `on_delta` already called the parser's `finish`.
+                        let truncated_call = run.choice.parser.call_truncated();
+                        if !run.streaming_tools {
+                            for (name, arguments) in run.calls.drain(..) {
+                                run.queue.push_back(StreamEvent::Tool { name, arguments });
+                            }
                         }
-                        run.queue.push_back(Out::Finish(reason, usage));
+                        run.queue.push_back(StreamEvent::Finish {
+                            reason,
+                            usage,
+                            truncated_call,
+                        });
                         run.ended = true;
                     }
                 }

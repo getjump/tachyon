@@ -52,9 +52,23 @@ Cargo features: `mlx` (default in `tachyon-model`, `tachyon-engine`,
 `#[cfg(feature = "mlx")]`. `docs/BACKENDS.md` describes how an accelerator
 backend plugs in and what its PR must show.
 
+## Release builds
+
+The rust workspace builds `--release` with the profiles in `rust/Cargo.toml`:
+`opt-level = 3`, thin LTO, one codegen unit, and unwinding panics. The engine's
+crash bundles come from `catch_unwind` in `tachyon-serve`, so `panic = "abort"`
+would lose them; the desktop app has its own profile in
+`rust/tachyon-desktop/Cargo.toml`. `cargo bench` inherits the release profile,
+so benches measure the code that ships.
+
+Thin LTO with a single codegen unit changes build time and binary size
+relative to Cargo's defaults; it is performance-neutral or better, not a
+speedup to quote. Any "faster" claim still has to pass the protocol in
+`docs/BENCH.md`.
+
 ## Tests
 
-The default gate needs no model:
+The model-free gate is:
 
 ```bash
 cd rust
@@ -64,18 +78,34 @@ cargo test --workspace
 It covers unit, integration, property, differential (tokenizer against
 Python goldens), chaos (failing prefill, cache exhaustion, panicking sampler)
 and fuzz-smoke tests. Tests that read only `tokenizer.json` or shard headers
-also run when the checkpoint directory exists.
+also run when the checkpoint directory exists. On a Mac with MLX the command
+also builds the MLX-linked crates; without MLX use the portable commands
+above instead. CI's MLX job compiles the workspace tests but does not run
+them, because hosted macOS runners have no full Metal GPU.
 
-Tests that load the 32 GB checkpoint are opt-in. Run them alone, one process,
-never beside another process that holds the model:
+Tests that load the 32 GB checkpoint are `#[ignore]`d as well as opt-in: the
+`#[ignore]` keeps a test that did not run from reporting `ok`, so select them
+with `-- --ignored`. Run them alone, one process, never beside another
+process that holds the model:
 
 ```bash
 cd rust
-TACHYON_RUN_QWEN4=1 cargo test -p tachyon-model -- --test-threads=1
+TACHYON_RUN_QWEN4=1 cargo test -p tachyon-model -- --ignored --test-threads=1
 TACHYON_RUN_QWEN4=1 cargo test -p tachyon-engine --lib -- --ignored --test-threads=1
 TACHYON_RUN_QWEN4=1 cargo test --release -p tachyon-mesh --features mlx --test qwen4_split
 cargo test -p tachyon-portable --features mesh
 ```
+
+What CI runs (`.github/workflows/ci.yml`): rustfmt and clippy `-D warnings`;
+the portable server build and parity tests on five OSes (ubuntu-latest,
+ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-15), with the mesh
+transport, the format decoders, `tachyon-io` on every OS but Windows (its file
+layer uses `std::os::unix`), the test kit with `--no-default-features`, and
+the model, engine and server tests without MLX; an Apple Silicon job that
+builds the workspace and compiles every test with MLX, then runs clippy; the
+desktop app and bundle, the Android `cargo check`, the Python harnesses, the
+UI smoke test, cargo-deny and a secret scan. The Metal job that runs the
+`#[ignore]`d checkpoint tests is opt-in and commented out in the workflow.
 
 Fuzz targets live in `rust/tachyon-testkit/fuzz` (seed corpora checked in)
 and `rust/tachyon-formats/fuzz`; run them with `cargo fuzz run <target>`.

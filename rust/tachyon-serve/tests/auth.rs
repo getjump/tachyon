@@ -36,6 +36,7 @@ async fn send(app: &Router, method: &str, path: &str, auth: &[(&str, &str)], bod
     let mut req = Request::builder()
         .method(method)
         .uri(path)
+        .header("host", "127.0.0.1:9000")
         .header(header::CONTENT_TYPE, "application/json");
     for (name, value) in auth {
         req = req.header(*name, *value);

@@ -89,15 +89,16 @@ impl<D: Device> Qwen35<D> {
         for i in 0..c.n_layers {
             let p = format!("{root}.layers.{i}");
             layers.push(Layer {
-                input_norm: ld.vector(&format!("{p}.input_layernorm.weight"))?,
+                input_norm: ld.vector_len(&format!("{p}.input_layernorm.weight"), c.hidden)?,
                 mixer: load_mixer(&mut ld, &p, c.layer_types[i], &c.linear)?,
-                post_norm: ld.vector(&format!("{p}.post_attention_layernorm.weight"))?,
+                post_norm: ld
+                    .vector_len(&format!("{p}.post_attention_layernorm.weight"), c.hidden)?,
                 gate: ld.linear(&format!("{p}.mlp.gate_proj"))?,
                 up: ld.linear(&format!("{p}.mlp.up_proj"))?,
                 down: ld.linear(&format!("{p}.mlp.down_proj"))?,
             });
         }
-        let norm = ld.vector(&format!("{root}.norm.weight"))?;
+        let norm = ld.vector_len(&format!("{root}.norm.weight"), c.hidden)?;
         let resident = ld.resident();
         let linears = ld.linears();
         let inv_freq = ld.device().upload(&inv_freq(c.rope_theta, c.rope_dim))?;

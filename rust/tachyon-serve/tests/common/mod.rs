@@ -3,7 +3,7 @@
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tachyon_serve::{AppState, MockBackend, ServerConfig};
 use tower::ServiceExt;
@@ -42,7 +42,13 @@ impl Sent {
     }
 }
 
-async fn send(app: &Router, request: Request<Body>) -> Sent {
+async fn send(app: &Router, mut request: Request<Body>) -> Sent {
+    // The guard refuses a request without a `Host`; a loopback authority is
+    // what a test client would send.
+    request
+        .headers_mut()
+        .entry(header::HOST)
+        .or_insert_with(|| HeaderValue::from_static("127.0.0.1:9000"));
     let response = app.clone().oneshot(request).await.expect("router serves");
     let status = response.status();
     let headers = response.headers().clone();

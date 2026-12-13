@@ -50,7 +50,9 @@ using namespace metal;
 
 } // namespace
 
-rust::Vec<double> probe_replay(uint32_t n) {
+namespace {
+
+rust::Vec<double> probe_replay_impl(uint32_t n) {
   rust::Vec<double> result;
   mx::Device dev(mx::Device::gpu);
   mx::Stream s = mx::default_stream(dev);
@@ -155,6 +157,20 @@ rust::Vec<double> probe_replay(uint32_t n) {
     result.push_back(ms_since(t0));
   }
   return result;
+}
+
+} // namespace
+
+rust::Vec<double> probe_replay(uint32_t n) {
+  try {
+    return probe_replay_impl(n);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "tachyon: probe_replay failed: %s\n", e.what());
+    return {};
+  } catch (...) {
+    std::fprintf(stderr, "tachyon: probe_replay failed: unknown C++ exception\n");
+    return {};
+  }
 }
 
 } // namespace tachyon

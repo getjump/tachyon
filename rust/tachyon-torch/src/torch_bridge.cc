@@ -43,8 +43,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -86,6 +89,36 @@ Status guarded(Fn&& fn) {
 
 [[noreturn]] void fail(const std::string& message) {
   throw std::invalid_argument(message);
+}
+
+// The entry points that cannot report a Status (accessors) say why they fell
+// back instead of letting the exception cross cxx.
+void warn(const std::string& message) {
+  std::fprintf(stderr, "tachyon-torch: %s\n", message.c_str());
+}
+
+template <typename Fn>
+uint64_t guarded_count(const char* what, Fn&& fn) {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    warn(std::string(what) + ": " + e.what());
+  } catch (...) {
+    warn(std::string(what) + ": unknown C++ exception");
+  }
+  return 0;
+}
+
+template <typename Fn>
+rust::String guarded_string(const char* what, Fn&& fn) {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    warn(std::string(what) + ": " + e.what());
+  } catch (...) {
+    warn(std::string(what) + ": unknown C++ exception");
+  }
+  return rust::String();
 }
 
 // libtorch_cuda (libtorch_hip on ROCm) registers the GPU kernels when it
@@ -219,6 +252,21 @@ struct QLinear {
   }
 };
 
+/// A checkpoint has many linears that fall back for the same shape reason, so
+/// say each reason once rather than once per tensor.
+void warn_dense_fallback(const std::string& reason) {
+  static std::mutex mutex;
+  static std::set<std::string> seen;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (!seen.insert(reason).second) {
+    return;
+  }
+  std::fprintf(
+      stderr,
+      "tachyon-torch: TACHYON_TORCH_INT4=1 but %s; running that linear dense bf16\n",
+      reason.c_str());
+}
+
 /// Builds a QLinear from host tensors q [n, k/8] (int32 bits), scales and biases
 /// [n, k/group] (bf16).
 QLinear make_qlinear(
@@ -235,6 +283,19 @@ QLinear make_qlinear(
   const bool packable = int4 && out.k % 128 == 0 &&
       (group == 32 || group == 64 || group == 128 || group == 256);
   if (!packable) {
+    if (int4) {
+      std::string why;
+      if (out.k % 128 != 0) {
+        why = "the inner dimension is not a multiple of 128";
+      }
+      if (group != 32 && group != 64 && group != 128 && group != 256) {
+        if (!why.empty()) {
+          why += " and ";
+        }
+        why += "the quantization group is not 32, 64, 128 or 256";
+      }
+      warn_dense_fallback(why);
+    }
     out.mode = 0;
     out.npad = out.n;
     out.w = dequant(q, s, b, group).to(at::kBFloat16).to(device);
@@ -894,7 +955,8 @@ struct State::Impl {
     }
 #endif
     len = 0;
-    poisoned = false;
+    // `poisoned` belongs to the caller: a reset can throw halfway, so it is
+    // cleared only after a completed rebuild (see state_reset and spec_prefill).
     auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
     auto f32 = at::TensorOptions().dtype(at::kFloat).device(m.device);
     for (int64_t i = 0; i < m.n_layers; ++i) {
@@ -2443,8 +2505,10 @@ Status model_add_tensor(
   });
 }
 
-void model_set_gdn_chunk(Model& model, uint32_t chunk) {
-  model.impl().gdn_chunk = chunk;
+Status model_set_gdn_chunk(Model& model, uint32_t chunk) {
+  return guarded([&] {
+    model.impl().gdn_chunk = chunk;
+  });
 }
 
 Status model_set_dflash(Model& model, const DflashCfg& cfg) {
@@ -2487,6 +2551,31 @@ Status model_finalize(Model& model) {
     if (m.finalized) {
       fail("model already finalized");
     }
+#if defined(TACHYON_TORCH_PKG_VERSION)
+    // libtorch has no runtime version query: the torch package or libtorch
+    // distribution the build resolved supplies the libraries loaded at run
+    // time (the rpath points at its `lib`), so compare the headers against
+    // that. A mixed install keeps working, but say so once.
+    static std::once_flag version_checked;
+    std::call_once(version_checked, [] {
+      const std::string header = TORCH_VERSION;
+      const std::string pkg = TACHYON_TORCH_PKG_VERSION;
+      const auto upto_minor = [](const std::string& v) {
+        const size_t first = v.find('.');
+        if (first == std::string::npos) {
+          return v;
+        }
+        return v.substr(0, v.find('.', first + 1));
+      };
+      if (upto_minor(header) != upto_minor(pkg)) {
+        std::fprintf(
+            stderr,
+            "tachyon-torch: libtorch headers are %s but the torch package is %s; "
+            "rebuild against the package's headers\n",
+            header.c_str(), pkg.c_str());
+      }
+    });
+#endif
     if (m.draft.want && m.has("mtp.fc_embedding.weight")) {
       fail("an MTP head and a DFlash draft cannot both be loaded");
     }
@@ -2546,11 +2635,15 @@ Status model_finalize(Model& model) {
 }
 
 rust::String model_device(const Model& model) {
-  return rust::String(model.impl().device.str());
+  return guarded_string("model_device", [&] {
+    return rust::String(model.impl().device.str());
+  });
 }
 
 uint64_t model_device_bytes(const Model& model) {
-  return model.impl().device_bytes;
+  return guarded_count("model_device_bytes", [&] {
+    return model.impl().device_bytes;
+  });
 }
 
 rust::String model_summary(const Model& model) {
@@ -2576,14 +2669,20 @@ Status state_new(const Model& model, std::unique_ptr<State>& out) {
   });
 }
 
-void state_reset(State& state) {
-  auto& s = state.impl();
-  c10::InferenceMode guard;
-  s.reset(*s.model);
+Status state_reset(State& state) {
+  return guarded([&] {
+    auto& s = state.impl();
+    // A throw halfway through leaves the caches inconsistent.
+    s.poisoned = true;
+    s.reset(*s.model);
+    s.poisoned = false;
+  });
 }
 
 uint64_t state_len(const State& state) {
-  return static_cast<uint64_t>(state.impl().len);
+  return guarded_count("state_len", [&] {
+    return static_cast<uint64_t>(state.impl().len);
+  });
 }
 
 // One decode token through the captured graph: the first token of a state runs
@@ -2901,8 +3000,8 @@ Status spec_prefill(
       }
       ids.push_back(t);
     }
-    st.reset(m);
     st.poisoned = true;
+    st.reset(m);
     const int64_t S = static_cast<int64_t>(ids.size());
     Tensor sink;
     if (m.draft.ok) {
@@ -3032,6 +3131,7 @@ Status draft_probe(
     if (rows == 0 || static_cast<int64_t>(aux.size()) != static_cast<int64_t>(rows) * width) {
       fail("draft_probe: aux must hold rows x taps x hidden values");
     }
+    st.poisoned = true;
     st.reset(m);
     const int64_t S = rows;
     const int64_t R = std::min(S, m.draft.window);
@@ -3053,6 +3153,7 @@ Status draft_probe(
     for (int64_t j = 0; j < sc.numel(); ++j) {
       out.scores.push_back(sc.data_ptr<float>()[j]);
     }
+    st.poisoned = false;
   });
 }
 

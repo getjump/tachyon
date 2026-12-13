@@ -46,7 +46,8 @@ reports.
 Prebuilt archives are attached to each GitHub release: `aarch64-apple-darwin`
 includes MLX and its Metal library next to the binary (`lib/`), the others
 carry the portable `cpu` backend only. Unpack and run `bin/tachyon-cli` from
-the archive; `SHA256SUMS` lists the checksums.
+the archive; each file has a minisign `.sig`, and `docs/INSTALL.md` shows how
+to verify it by hand.
 
 Without Apple Silicon (Linux, Windows, Intel Macs) build without MLX; no
 Python is needed:

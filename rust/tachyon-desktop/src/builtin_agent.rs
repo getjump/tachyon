@@ -115,9 +115,25 @@ pub fn list(app: &AppHandle) -> Vec<Value> {
 }
 
 pub fn prompt(app: &AppHandle, key: u32, text: &str) -> Res<()> {
+    prompt_with(app, key, text, false)
+}
+
+/// A prompt whose text came from something other than the user typing in
+/// Tachyon: a voice request (`tachy_ask`). In that turn an `open_app` or a
+/// `screen_type` asks again even if the user allowed the tool before.
+pub fn prompt_untrusted(app: &AppHandle, key: u32, text: &str) -> Res<()> {
+    prompt_with(app, key, text, true)
+}
+
+fn prompt_with(app: &AppHandle, key: u32, text: &str, untrusted: bool) -> Res<()> {
     if ours(key) {
-        app.state::<Agents>().prompt(key, text)
+        if untrusted {
+            app.state::<Agents>().prompt_untrusted(key, text)
+        } else {
+            app.state::<Agents>().prompt(key, text)
+        }
     } else {
+        // An ACP agent asks for its own permissions; the flag cannot reach it.
         app.state::<Host>().prompt(key, text)
     }
 }
@@ -205,14 +221,24 @@ fn screen(app: AppHandle) -> Device {
             ("screenAct", "click" | "tap") => {
                 m::click(element.ok_or("Which element? Give its number.")?)
             }
-            ("screenAct", "type") => m::type_text(
-                element,
-                &text("text"),
-                a["enter"].as_bool().unwrap_or(false),
-            ),
+            ("screenAct", "type") => {
+                if !app.state::<crate::app::App>().store.get().screen_control {
+                    return Err(m::SCREEN_CONTROL_OFF.into());
+                }
+                m::type_text(
+                    element,
+                    &text("text"),
+                    a["enter"].as_bool().unwrap_or(false),
+                )
+            }
             ("screenAct", "scroll") => m::scroll(&text("direction"), element),
             ("screenAct", "key") => m::key(&text("key")),
-            ("screenAct", "open_app") => m::open_app(&text("name")),
+            ("screenAct", "open_app") => {
+                if !app.state::<crate::app::App>().store.get().screen_control {
+                    return Err(m::SCREEN_CONTROL_OFF.into());
+                }
+                m::open_app(&text("name"))
+            }
             (c, a) => Err(format!("The computer cannot {c} {a}.")),
         }?;
         // Each action answers with the screen after it already.

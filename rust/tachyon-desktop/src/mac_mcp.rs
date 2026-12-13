@@ -16,7 +16,15 @@ pub trait Screen {
     fn scroll(&self, direction: &str, element: Option<usize>) -> Result<String, String>;
     fn open_app(&self, name: &str) -> Result<String, String>;
     fn look(&self, question: &str, part: &str) -> Result<String, String>;
+    /// Why every tool refuses to run, if screen control is off.
+    fn disabled(&self) -> Option<String> {
+        None
+    }
 }
+
+/// The refusal of a helper no Tachyon app started.
+#[cfg(target_os = "macos")]
+const NOT_FROM_APP: &str = "tachyon-mac-mcp refused to start: only the Tachyon desktop app may start this screen server. Turn on Settings, Screen control and let Tachyon start it.";
 
 /// `config` is the app's config folder, where the model that looks at the
 /// screen is chosen (`cloud.json`); the key comes from the Keychain.
@@ -52,6 +60,13 @@ impl Screen for MacScreen {
         let cloud = crate::cloud::Cloud::new(dir, crate::cloud::system_keys(dir));
         tauri::async_runtime::block_on(mac_screen::look(&cloud, question, part))
     }
+    fn disabled(&self) -> Option<String> {
+        let on = self
+            .config
+            .as_deref()
+            .is_some_and(crate::config::screen_control_enabled);
+        (!on).then(|| mac_screen::SCREEN_CONTROL_OFF.to_string())
+    }
 }
 
 /// The `session/new` entry that makes an ACP agent spawn this server.
@@ -65,8 +80,15 @@ pub fn acp_server(config: &std::path::Path) -> Value {
 }
 
 /// Serves requests from stdin until it closes. Only stderr takes logs: stdout
-/// is the protocol channel.
-pub fn serve(args: &[String]) {
+/// is the protocol channel. A refusal exits with 1.
+pub fn serve(args: &[String]) -> i32 {
+    // The screen tools are the user's Accessibility grant: any local process
+    // running as them could otherwise start this helper and drive the screen.
+    #[cfg(target_os = "macos")]
+    if !mac_screen::launched_by_app() {
+        eprintln!("{NOT_FROM_APP}");
+        return 1;
+    }
     let config = args
         .iter()
         .position(|a| a == "--config")
@@ -95,6 +117,7 @@ pub fn serve(args: &[String]) {
         }
     }
     eprintln!("tachyon-mac: stdin closed");
+    0
 }
 
 fn tools() -> Value {
@@ -218,6 +241,22 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 
 /// `None` for an unknown tool, which is a protocol error, not a tool failure.
 fn call(screen: &dyn Screen, name: &str, args: &Value) -> Option<Result<String, String>> {
+    const NAMES: [&str; 7] = [
+        "screen_read",
+        "screen_click",
+        "screen_type",
+        "screen_key",
+        "screen_scroll",
+        "open_app",
+        "screen_look",
+    ];
+    if !NAMES.contains(&name) {
+        return None;
+    }
+    // Read on every call: the Settings switch takes effect without a restart.
+    if let Some(why) = screen.disabled() {
+        return Some(Err(why));
+    }
     let run = || -> Result<String, String> {
         match name {
             "screen_read" => screen.read(),
@@ -246,16 +285,7 @@ fn call(screen: &dyn Screen, name: &str, args: &Value) -> Option<Result<String, 
             _ => unreachable!(),
         }
     };
-    const NAMES: [&str; 7] = [
-        "screen_read",
-        "screen_click",
-        "screen_type",
-        "screen_key",
-        "screen_scroll",
-        "open_app",
-        "screen_look",
-    ];
-    NAMES.contains(&name).then(run)
+    Some(run())
 }
 
 /// One request line to its reply line; `None` for notifications.
@@ -314,6 +344,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Mutex<Vec<String>>,
+        off: bool,
     }
 
     impl Fake {
@@ -348,6 +379,9 @@ mod tests {
         }
         fn look(&self, q: &str, part: &str) -> Result<String, String> {
             self.log(format!("look {q} {part}"))
+        }
+        fn disabled(&self) -> Option<String> {
+            self.off.then(|| mac_screen::SCREEN_CONTROL_OFF.to_string())
         }
     }
 
@@ -481,6 +515,35 @@ mod tests {
         let r = call_tool(&Fake::default(), "screen_key", json!({"key": "fail"}));
         assert_eq!(r["result"]["isError"], true);
         assert_eq!(r["result"]["content"][0]["text"], "boom");
+    }
+
+    #[test]
+    fn every_tool_refuses_while_screen_control_is_off() {
+        let f = Fake {
+            off: true,
+            ..Default::default()
+        };
+        for (name, args) in [
+            ("screen_read", json!({})),
+            ("screen_click", json!({"element": 1})),
+            ("screen_type", json!({"text": "x"})),
+            ("screen_key", json!({"key": "return"})),
+            ("screen_scroll", json!({"direction": "down"})),
+            ("open_app", json!({"name": "Safari"})),
+            ("screen_look", json!({"question": "what"})),
+        ] {
+            let r = call_tool(&f, name, args);
+            assert_eq!(r["result"]["isError"], true, "{name}");
+            assert_eq!(
+                r["result"]["content"][0]["text"],
+                mac_screen::SCREEN_CONTROL_OFF,
+                "{name}"
+            );
+        }
+        assert!(
+            f.calls.lock().unwrap().is_empty(),
+            "nothing reached the screen"
+        );
     }
 
     #[test]

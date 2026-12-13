@@ -402,11 +402,12 @@ impl Stats {
 fn load_raw(path: &Path, opts: &Options) -> Result<NonNull<Raw>, String> {
     init(false);
     let c = cpath(path)?;
-    let device = opts
-        .device
-        .as_deref()
-        .filter(|d| !d.is_empty())
-        .map(|d| CString::new(d).unwrap());
+    let device = match opts.device.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => {
+            Some(CString::new(d).map_err(|_| "device name contains a NUL byte".to_string())?)
+        }
+        None => None,
+    };
     let mut err = vec![0u8; 512];
     let fa = match opts.flash_attention {
         None => -1,

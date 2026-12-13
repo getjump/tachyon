@@ -31,12 +31,20 @@ pub struct Config {
     /// Global shortcut for the quick prompt; empty turns it off.
     pub quick_shortcut: String,
     pub chat_save: bool,
+    /// Lets the screen tools work: Tachy's own and the `mac-mcp` helper an
+    /// outside agent is given. Off by default.
+    pub screen_control: bool,
     pub share: bool,
-    /// The share token may also run coding agents on this computer through
-    /// `/agent/...` (the Agent page's API, for the phone).
+    /// Coding agents may run on this computer through `/agent/...` (the
+    /// Agent page's API, for the phone), for `agent_token` rather than
+    /// `share_token`.
     pub share_agents: bool,
     pub share_port: u16,
     pub share_token: String,
+    /// The token that may run coding agents through the network share. It is
+    /// separate from `share_token`, so the QR link (chat only) never carries
+    /// permission to start agents on this computer.
+    pub agent_token: String,
     /// Named clients and their tokens, for the network share and the
     /// per-client usage.
     pub clients: Vec<ClientToken>,
@@ -103,10 +111,12 @@ impl Default for Config {
             start_server_on_launch: false,
             quick_shortcut: DEFAULT_SHORTCUT.into(),
             chat_save: false,
+            screen_control: false,
             share: false,
             share_agents: false,
             share_port: 9001,
             share_token: String::new(),
+            agent_token: String::new(),
             clients: Vec::new(),
             on_demand: false,
             remote_token: String::new(),
@@ -216,6 +226,21 @@ pub fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_default()
 }
 
+/// The `screen_control` switch in the config at `dir`, false when the file
+/// or the switch is missing. The `mac-mcp` helper reads it on every call, so
+/// it follows Settings without restarting an agent.
+pub fn screen_control_enabled(dir: &Path) -> bool {
+    #[derive(serde::Deserialize, Default)]
+    struct Gate {
+        #[serde(default)]
+        screen_control: bool,
+    }
+    std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Gate>(&b).ok())
+        .is_some_and(|g| g.screen_control)
+}
+
 pub fn expand_home(p: &str) -> PathBuf {
     if p == "~" {
         return home();
@@ -243,6 +268,15 @@ impl Store {
         }
         if !cfg.profiles.contains_key(&cfg.active_profile) {
             cfg.active_profile = cfg.profiles.keys().next().cloned().unwrap_or_default();
+        }
+        // A config from before the agent token kept only the share token;
+        // give a share that already runs agents its own token, so the QR
+        // link keeps working for chat but no longer grants agent launches.
+        if cfg.share_agents && cfg.agent_token.is_empty() {
+            cfg.agent_token = random_token();
+            if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+                let _ = write_private(&path, &bytes);
+            }
         }
         Self {
             path,
@@ -355,6 +389,53 @@ mod tests {
                 .contains_key(&again.get().active_profile)
         );
         assert_eq!(again.get().hf_endpoint(), "https://mirror.example");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_config_with_agents_on_gets_its_own_token() {
+        let dir = std::env::temp_dir().join(format!("tachyon-agent-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"share":true,"share_agents":true,"share_token":"share"}"#,
+        )
+        .unwrap();
+        let cfg = Store::load(path.clone()).get();
+        assert_eq!(cfg.share_token, "share");
+        assert_eq!(cfg.agent_token.len(), 64);
+        assert!(cfg.agent_token.chars().all(|c| c.is_ascii_hexdigit()));
+        // The new token is saved, so the next start keeps the same one.
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["agent_token"].as_str(),
+            Some(cfg.agent_token.as_str())
+        );
+        assert_eq!(Store::load(path.clone()).get().agent_token, cfg.agent_token);
+
+        // A share that does not run agents gets no agent token.
+        let off = dir.join("off.json");
+        std::fs::write(&off, r#"{"share":true,"share_agents":false}"#).unwrap();
+        assert!(Store::load(off).get().agent_token.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn screen_control_is_read_from_the_config_and_is_off_without_one() {
+        let dir = std::env::temp_dir().join(format!("tachyon-screen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!screen_control_enabled(&dir), "no file, no screen control");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"screen_control":true}"#).unwrap();
+        assert!(screen_control_enabled(&dir));
+        std::fs::write(dir.join("config.json"), r#"{"chat_save":true}"#).unwrap();
+        assert!(
+            !screen_control_enabled(&dir),
+            "a config without the key keeps it off"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -49,6 +49,7 @@ struct Request {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let dir = checkpoint();
     if !dir.join("model.safetensors.index.json").is_file() {

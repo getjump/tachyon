@@ -10,6 +10,7 @@
 //! records it.
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let guard = tachyon_bench::guard::start_with_plan(0);
     guard.note(
         "selftest",

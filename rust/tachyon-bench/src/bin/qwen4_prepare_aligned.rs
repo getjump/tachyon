@@ -14,6 +14,7 @@ use tachyon_model::load::{SanitizeOptions, aligned, load_dir, sanitize};
 use tachyon_model::qwen4::weights::Loader;
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let dir = tachyon_model::default_checkpoint_dir();
     let Some(out) = std::env::var_os("TACHYON_WEIGHTS_ALIGNED").map(PathBuf::from) else {

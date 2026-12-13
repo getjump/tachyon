@@ -13,6 +13,10 @@ use tokenizers::Tokenizer as Inner;
 /// Default reasoning effort baked into the chat template.
 pub const DEFAULT_REASONING_EFFORT: &str = "high";
 
+/// Refuse a `tokenizer.json` larger than this before handing it to
+/// `tokenizers`, which would otherwise parse an arbitrarily large file whole.
+const MAX_TOKENIZER_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Qwen4 tokenizer.
 pub struct Tokenizer {
     inner: Inner,
@@ -25,6 +29,15 @@ impl Tokenizer {
         // malformed JSON (fuzz finding `tokenizer_decoder_panic.json`). A bad
         // file must be an error, never a process abort.
         let path = path.as_ref();
+        let len = std::fs::metadata(path)
+            .map_err(|e| Error::Io(format!("tokenizer {}: {e}", path.display())))?
+            .len();
+        if len > MAX_TOKENIZER_BYTES {
+            return Err(Error::Io(format!(
+                "tokenizer {}: {len} bytes exceeds the {MAX_TOKENIZER_BYTES}-byte cap",
+                path.display()
+            )));
+        }
         let inner =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Inner::from_file(path)))
                 .map_err(|_| Error::Io("tokenizer: constructor panicked on malformed JSON".into()))?
@@ -208,6 +221,23 @@ mod tests {
         let got = Tokenizer::from_file(&path);
         let _ = std::fs::remove_file(&path);
         assert!(got.is_err(), "malformed tokenizer must return Error");
+    }
+
+    #[test]
+    fn oversized_tokenizer_is_rejected_before_parsing() {
+        let path = std::env::temp_dir().join(format!(
+            "tachyon-huge-tokenizer-{}.json",
+            std::process::id()
+        ));
+        // Sparse file: no 256 MiB is written, only the length changes.
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_TOKENIZER_BYTES + 1).unwrap();
+        let got = Tokenizer::from_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            matches!(got, Err(Error::Io(_))),
+            "an oversized tokenizer.json must be refused"
+        );
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn bf16(x: f32) -> f32 {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let path = tachyon_bench::guard::args()
         .next()

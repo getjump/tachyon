@@ -11,7 +11,13 @@ use mac as imp;
 #[cfg(not(target_os = "macos"))]
 use other as imp;
 
+#[cfg(target_os = "macos")]
+pub use imp::launched_by_app;
 pub use imp::{click, key, open_app, read, scroll, shot, type_text};
+
+/// The error the screen tools give while Settings, Screen control is off.
+pub const SCREEN_CONTROL_OFF: &str =
+    "Screen control is off. Turn it on in Tachyon's Settings, Screen control, and try again.";
 
 /// The two privacy permissions screen control needs, as the Preferences page
 /// shows them. macOS grants them to the app that runs the code: Tachyon, or
@@ -935,6 +941,47 @@ mod mac {
                 .ok()
                 .and_then(|p| std::path::Path::new(p).canonicalize().ok())
                 .is_some_and(|p| &p == exe)
+    }
+
+    /// Whether this process was started by the Tachyon app: an ancestor,
+    /// directly or through the coding agent the app started, is this same
+    /// executable. The `mac-mcp` helper refuses to serve otherwise, so no
+    /// other local process can drive the screen through it.
+    pub fn launched_by_app() -> bool {
+        let me = std::process::id() as i32;
+        let mut pid = unsafe { libc::getppid() };
+        // A short chain: app, or app then agent then this helper (a sandbox or
+        // a launcher may add a process or two).
+        for _ in 0..16 {
+            if pid <= 1 {
+                return false;
+            }
+            if pid != me && ours(pid) {
+                return true;
+            }
+            match parent_pid(pid) {
+                Some(p) if p > 0 && p != pid => pid = p,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The parent of `pid`, from `proc_pidinfo`.
+    fn parent_pid(pid: i32) -> Option<i32> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: `info` is writable for `size` bytes and `size` is its size.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        (n == size).then_some(info.pbi_ppid as i32)
     }
 
     /// The app in front, Tachyon itself included.

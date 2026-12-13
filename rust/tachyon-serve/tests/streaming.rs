@@ -29,6 +29,7 @@ fn stream_request() -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
+        .header("host", "127.0.0.1:9000")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"Hello world"}],"stream":true}"#,

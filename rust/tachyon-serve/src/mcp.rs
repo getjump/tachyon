@@ -568,10 +568,13 @@ fn error_result(message: String) -> CallToolResult {
 /// The tower service mounted at `/mcp`.
 pub fn service(state: &AppState) -> StreamableHttpService<TachyonMcp, LocalSessionManager> {
     let handler = TachyonMcp::new(state);
-    let mut config = StreamableHttpServerConfig::default();
-    if !state.config.mcp.allowed_hosts.is_empty() {
-        config = config.with_allowed_hosts(state.config.mcp.allowed_hosts.clone());
-    }
+    // The API guard ([`crate::access::guard`]) already checked `Host` against
+    // the access lists and `--mcp-host`; rmcp's own loopback list would reject
+    // names the guard accepts and answer 403 with a different envelope.
+    let config = StreamableHttpServerConfig::default()
+        .disable_allowed_hosts()
+        // rmcp defaults to 4 MiB; honour --max-body-mb on this route too.
+        .with_max_request_body_bytes(state.config.max_body_bytes);
     StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(LocalSessionManager::default()),

@@ -264,6 +264,7 @@ async fn client_disconnect_stops_the_engine_thread() {
     let request = Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
+        .header("host", "127.0.0.1:9000")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             r#"{"model":"engine-mock","messages":[{"role":"user","content":"Hi"}],"stream":true}"#,
@@ -302,6 +303,9 @@ impl Engine for CountingEngine {
                 return Ok(());
             }
             self.emitted.fetch_add(1, Ordering::SeqCst);
+            // Slower than the new 4096-delta sink cap: the test cancels long
+            // before backpressure would, so it keeps testing cancel, not the cap.
+            std::thread::sleep(std::time::Duration::from_micros(250));
         }
     }
 }

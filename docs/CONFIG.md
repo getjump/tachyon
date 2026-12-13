@@ -30,7 +30,7 @@ disagree.
 | `--mcp` | off | MCP endpoint at `/mcp`, read-only tools |
 | `--mcp-control` | off | MCP tools that change sampling defaults, caches, switches and steering |
 | `--mcp-token TOKEN` | `$TACHYON_MCP_TOKEN`, else the API token | bearer token required by `/mcp` |
-| `--mcp-host HOST` | | extra allowed `Host` for `/mcp` (repeatable) |
+| `--mcp-host HOST` | | extra allowed `Host`, merged into the same guard as `--allow-host` (repeatable); `/mcp` is also bounded by `--max-body-mb` |
 | `--ablation FILE` | `$TACHYON_ABLATION` | directional ablation sidecar applied at runtime (`mlx` only) |
 | `--ablation-default on\|off` | `on` | whether the plain model id uses the sidecar |
 | `--nice` | `$TACHYON_NICE`, else off | back off when the rest of the machine needs memory, GPU or disk (see [Nice mode](#nice-mode)) |
@@ -39,10 +39,10 @@ disagree.
 | `--mesh-mem-gb N` | three quarters of RAM | memory this machine offers to the split by memory |
 | `--mesh-balance B` | off: split in proportion to memory | plan by preference from 0 (speed: keep the most layers here, run alone when the model fits) to 1 (economy: keep the fewest); not with `--mesh-split` |
 | `--allow-host HOST` | | extra `Host` name the server answers (repeatable; `--mcp-host` adds to the same list). IP literals and `localhost` are always served, and so is any name on a request that carries the `--api-token`; every other name needs listing, this computer's own included; `*` serves any. See `docs/API.md`, "Browser guard" |
-| `--allow-origin ORIGIN` | | extra browser `Origin` allowed to call the API (repeatable), e.g. `https://chat.example.com`; `*` allows any |
+| `--allow-origin ORIGIN` | | extra browser `Origin` allowed to call the API (repeatable), e.g. `https://chat.example.com`; `*` allows any. An allowed origin also gets the CORS preflight answer, so a browser page can call the API |
 | `--max-queue N` | `64` | generations that may wait for the engine; past it a request gets 429 with `Retry-After` |
 | `--max-tokens-limit N` | `131072` | ceiling on `max_tokens` (`max_output_tokens` on Responses); a larger request gets 400 |
-| `--max-body-mb N` | `8` | request body limit in MiB; a larger body gets 413 |
+| `--max-body-mb N` | `8` | request body limit in MiB for every route, `/mcp` included; a larger body gets 413 |
 
 MCP steering tools read vector files only from `TACHYON_MCP_DATA_DIR`; without
 it they accept inline vectors only.
@@ -114,7 +114,9 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_CRASH_DIR` | `$XDG_STATE_HOME/tachyon/crashes` (else `~/.local/state/tachyon/crashes`) on Linux, `tachyon-crashes` in the temp directory elsewhere | where an engine crash bundle goes: version, backend, model id, settings, the panic and the last engine log lines (up to 64 lines or 16 KB, each cut at 512 bytes), never prompt or reply text; written by temp file and rename, the newest 20 stay; the desktop app sets `crashes/` in its data folder. A panic or engine error is caught; a C++ abort or a kill ends the process with no bundle (see `docs/API.md`) |
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
 | `TACHYON_TORCH_DEVICE` | `cuda` when present, else `cpu` | device of the `torch` backend: `cpu`, `cuda`, `cuda:N` or `mps` |
-| `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging) |
+| `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging). With `1`, a linear whose shape cannot be packed warns once on stderr and runs dense bf16 instead of failing the load |
+| `TACHYON_TORCH_DISABLE` | `0` | build-time: `1` builds `tachyon-torch` as its stub instead of linking libtorch, so the backend is absent from `probe` |
+| `TACHYON_TORCH_CXX11_ABI` | `1` | build-time: `0` compiles the torch bridge with the old C++ ABI to match a `TORCH_ROOT` build; any other value uses the new ABI |
 | `TACHYON_TORCH_GRAPH` | `0` | `1` replays the `torch` backend's single-token decode as a captured CUDA graph, about 2.5x faster (and flat in the context length) on a CUDA build with the toolkit found at build time; greedy tokens then differ from the eager decode in the last bits (`docs/BACKENDS.md`). The same switch captures the ZAYA decode step |
 | `TACHYON_TORCH_FUSED_NORM` | `0` | `1` runs the `torch` backend's RMS norms as one fused ATen kernel instead of seven small ones; fewer kernel launches per token (most visible with the graph, and on ROCm), greedy tokens can differ from the default in the last bits (`docs/BACKENDS.md`); applies to ZAYA as well |
 | `TACHYON_TORCH_GRAPH_BODY` | `0` | `1` runs the ZAYA decode step as the graph's ops (device-side expert gather, masked attention over the whole KV buffer) on any device without capturing it; for checking that step on a CPU, not for speed |
@@ -169,7 +171,7 @@ speed with it on or off.
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_PORTABLE_CHUNK` | `256` | prefill chunk in tokens; cancellation is checked between chunks |
-| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the experts a step routed to and, after them, the weights of the next two layers (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
+| `TACHYON_PORTABLE_PREFETCH` | `2` | threads that read ahead, on the host backends (`cpu`, `neon-i8`), the experts a step routed to and, after them, the weights of the next two layers (`MADV_WILLNEED`); with it on, the expert banks and host tables are also marked random-access. `0` leaves paging to the OS; at most 64 threads. Matters when the checkpoint does not fit in RAM (see docs/BACKENDS.md); Unix only |
 | `TACHYON_PORTABLE_RESIDENT` | `0` | `1` copies the weights every step reads (all but the routed experts, the token embedding and the n-gram tables: about 1.25 GB on the 35B checkpoint) into process memory at load and drops their file pages, so under memory pressure the OS evicts experts instead of them. The process then holds about 1.5 GB on the 35B: for memory caps from 2 GB (docs/BACKENDS.md); Linux drops the file pages, elsewhere the OS evicts them as usual |
 | `RAYON_NUM_THREADS` | all cores | worker threads |
 
@@ -181,7 +183,7 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 |---|---|---|
 | `TACHYON_ZAYA_DIR` | `~/.cache/zaya1.5-8b-diffusion` | checkpoint directory for tests and benches |
 | `TACHYON_ZAYA_BITS` | `8` | load precision: `16` (bf16), `8` or `4` (affine MLX quantization of linears, experts, embedding and head; 4 bits does not pass parity) |
-| `TACHYON_ZAYA_GROUP` | `64` | quantization group size |
+| `TACHYON_ZAYA_GROUP` | `64` | quantization group size; must be positive and divide `hidden_size`, `num_attention_heads * head_dim` and `moe_intermediate_size` for the weights the load quantizes |
 | `TACHYON_ZAYA_HEAD_BITS` | unset | LM head at `4`, `5`, `6` or `8` bits as its own copy (the embedding lookup keeps `TACHYON_ZAYA_BITS`); `6` and `5` stay within the 8-bit parity bounds (teacher-forced greedy 63/64 and 60/64), `4` at group 64 does not |
 | `TACHYON_ZAYA_EXPERT_BITS` | unset | experts at `4` or `8` bits independently of `TACHYON_ZAYA_BITS`; `4` stays within the 8-bit parity bounds with a larger worst top-64 logit difference (about 8 against 1.6) |
 
@@ -192,13 +194,17 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 |---|---|---|
 | `TACHYON_MEM_BUDGET` | unset | total budget in GB. When set, the loader plans prefill chunk, prefix slots, MLX cache and an expert cache to fit it, and streams the remaining routed experts from disk |
 | `TACHYON_MAX_CONTEXT` | from the plan | longest context the budget plan must hold |
-| `TACHYON_CACHE_LIMIT_MB` | `1024` | MLX buffer cache limit |
-| `TACHYON_WIRED_MB` | unset | MLX wired limit in MB, or `max` for the recommended working set |
+| `TACHYON_CACHE_LIMIT_MB` | `1024` | MLX buffer cache limit; the engine, the mesh worker and the desktop's spawned servers apply it at load |
+| `TACHYON_WIRED_MB` | unset | MLX wired limit in MB, or `max` for the recommended working set; applied at load next to the cache limit, by the engine and by mesh workers |
 | `TACHYON_WEIGHTS_MMAP` | `0` | `1` maps weights as no-copy views instead of reading them (macOS) |
 | `TACHYON_MLOCK_WEIGHTS` | `0` | `1` locks weight buffers in RAM |
 | `TACHYON_IDLE_CLEAR_CACHE` | `0` | `1` returns MLX's cache of freed buffers to the system between requests |
-| `MLX_MAX_MB_PER_BUFFER` | `2048` | MLX command-buffer size cap, set by `tachyon-cli` unless already in the environment |
+| `MLX_MAX_MB_PER_BUFFER` | `2048` | MLX command-buffer size cap, set by `tachyon_core::mlx_env::init_buffer_caps` unless already in the environment |
 | `MLX_MAX_OPS_PER_BUFFER` | `60` | MLX command-buffer op cap, same rule |
+
+`tachyon_core::mlx_env::init_buffer_caps` sets both caps before MLX reads its
+environment; the CLI and every bench binary call it as the first statement of
+`main`, so a probe or a bench measures the same configuration as `serve`.
 
 ### Memory plan before load
 
@@ -259,7 +265,7 @@ recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
 
 | variable | default | meaning |
 |---|---|---|
-| `TACHYON_IO_THREADS` | `8` | reader threads for expert reads from disk |
+| `TACHYON_IO_THREADS` | `8` | reader threads for expert reads from disk; at most 64 |
 | `TACHYON_MOE_SIDE` | `expert` | `expert` loads an expert's scales and biases with its weights; `layer` keeps every layer's scales and biases resident |
 | `TACHYON_MOE_POLICY` | `lru` | eviction inside a layer: `lru` or `lfu` (decayed use count, ties by recency) |
 | `TACHYON_MOE_HALF_LIFE` | `512` | LFU half-life, in positions of that layer |

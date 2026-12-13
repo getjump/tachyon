@@ -100,8 +100,9 @@ fn keep(last: &mut Vec<Kept>, k: Kept) {
     }
 }
 
-/// The access list both proxies use: the named clients, and the share token
-/// of older versions as `shared`.
+/// The access list both proxies use: the named clients, the share token as
+/// `shared`, and (while coding agents are shared) the agent token as
+/// `agents`, which is also the only token allowed on `/agent/...`.
 pub fn access(cfg: &Config, open: bool) -> gate::Access {
     let mut clients: Vec<(String, String)> = cfg
         .clients
@@ -111,11 +112,18 @@ pub fn access(cfg: &Config, open: bool) -> gate::Access {
     if !cfg.share_token.is_empty() {
         clients.push(("shared".into(), cfg.share_token.clone()));
     }
+    // The agent token is a client token too, so a phone can connect with it
+    // and use chat and agents together; the QR link stays chat-only.
+    if cfg.share_agents && !cfg.agent_token.is_empty() {
+        clients.push(("agents".into(), cfg.agent_token.clone()));
+    }
     gate::Access {
         clients,
         open,
         page: false,
-        agents: (cfg.share_agents && !cfg.share_token.is_empty()).then(|| cfg.share_token.clone()),
+        // The chat token and the agent token are separate: a QR link that
+        // carries the share token must not be able to start agents.
+        agents: (cfg.share_agents && !cfg.agent_token.is_empty()).then(|| cfg.agent_token.clone()),
     }
 }
 
@@ -587,6 +595,47 @@ pub fn pin(state: &App, name: &str, on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_token_is_not_the_share_token() {
+        let cfg = Config {
+            share_agents: true,
+            share_token: "share".into(),
+            agent_token: "agent".into(),
+            ..Config::default()
+        };
+        let a = access(&cfg, true);
+        assert_eq!(a.agents.as_deref(), Some("agent"));
+        assert!(
+            a.clients.iter().any(|(n, t)| n == "shared" && t == "share"),
+            "{:?}",
+            a.clients
+        );
+        // The agent token works as a client token, so a phone joined with it
+        // can chat as well; the share token never carries agent rights.
+        assert!(
+            a.clients.iter().any(|(n, t)| n == "agents" && t == "agent"),
+            "{:?}",
+            a.clients
+        );
+
+        let off = access(
+            &Config {
+                share_agents: false,
+                ..cfg.clone()
+            },
+            true,
+        );
+        assert_eq!(off.agents, None);
+        let empty = access(
+            &Config {
+                agent_token: String::new(),
+                ..cfg
+            },
+            true,
+        );
+        assert_eq!(empty.agents, None);
+    }
 
     #[test]
     fn client_lists_stay_bounded() {

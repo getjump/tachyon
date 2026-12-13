@@ -622,6 +622,7 @@ fn the_scheduler_keeps_controls_and_lone_requests_in_order() {
                 ..Default::default()
             },
             out,
+            queued: None,
         }
     };
     let control = |op: &str| {
@@ -644,7 +645,7 @@ fn the_scheduler_keeps_controls_and_lone_requests_in_order() {
     tx.send(generate("d", false)).unwrap();
     drop(tx);
     let mut engine = Order::default();
-    let pending = AtomicUsize::new(5);
+    let pending = AtomicUsize::new(7);
     assert!(
         serve_commands(
             &mut engine,
@@ -683,7 +684,14 @@ fn generate(id: &str, logprobs: bool, cancel: CancelToken) -> (Command, Stream) 
         cancel,
         ..Default::default()
     };
-    (Command::Generate { request, out }, rx)
+    (
+        Command::Generate {
+            request,
+            out,
+            queued: None,
+        },
+        rx,
+    )
 }
 
 fn last_error(rx: &mut Stream) -> Option<BackendError> {

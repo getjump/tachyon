@@ -118,6 +118,27 @@ impl ModelConfig {
         if raw.num_attention_heads == 0 || raw.num_key_value_heads == 0 {
             return Err(Error::InvalidConfig("zero attention heads".into()));
         }
+        if raw.linear_num_key_heads == 0
+            || raw.linear_num_value_heads == 0
+            || raw.linear_key_head_dim == 0
+            || raw.linear_value_head_dim == 0
+            || raw.linear_conv_kernel_dim == 0
+        {
+            return Err(Error::InvalidConfig(format!(
+                "linear attention geometry: {} key heads x {}, {} value heads x {}, conv kernel {}",
+                raw.linear_num_key_heads,
+                raw.linear_key_head_dim,
+                raw.linear_num_value_heads,
+                raw.linear_value_head_dim,
+                raw.linear_conv_kernel_dim
+            )));
+        }
+        if raw.hc_count == 0 {
+            return Err(Error::InvalidConfig("hc_count = 0".into()));
+        }
+        if raw.ple_conv_kernel_size == Some(0) {
+            return Err(Error::InvalidConfig("ple_conv_kernel_size = 0".into()));
+        }
 
         let head_dim = if raw.head_dim > 0 {
             raw.head_dim
@@ -279,10 +300,84 @@ struct RawText {
     linear_key_head_dim: usize,
     linear_value_head_dim: usize,
     linear_conv_kernel_dim: usize,
+    /// Qwen4 PLE sites. Checked here so a zero kernel fails at parse instead
+    /// of underflowing the state length the family parser derives from it.
+    #[serde(default)]
+    ple_conv_kernel_size: Option<usize>,
     #[serde(default)]
     output_gate_type: Option<String>,
     #[serde(default)]
     tie_word_embeddings: bool,
     #[serde(default)]
     mtp_num_hidden_layers: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn text() -> Value {
+        json!({
+            "hidden_size": 128,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 128,
+            "rms_norm_eps": 1e-6,
+            "num_experts": 0,
+            "num_experts_per_tok": 0,
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_count": 2,
+            "hc_lowrank": 8,
+            "ple_embed_dim": 16,
+            "ple_layer_ids": [1],
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention"
+            ],
+            "max_position_embeddings": 4096,
+            "rope_parameters": {"rope_theta": 10_000_000.0, "partial_rotary_factor": 0.25},
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 4,
+            "ple_conv_kernel_size": 4,
+            "tie_word_embeddings": true
+        })
+    }
+
+    fn parse(value: &Value) -> Result<ModelConfig, Error> {
+        ModelConfig::from_json_str(&value.to_string())
+    }
+
+    #[test]
+    fn accepts_valid_geometry() {
+        let cfg = parse(&text()).expect("valid config");
+        assert_eq!(cfg.hc_count, 2);
+        assert_eq!(cfg.linear_attn.conv_kernel_dim, 4);
+    }
+
+    #[test]
+    fn rejects_degenerate_geometry_at_parse() {
+        for (key, value) in [
+            ("hc_count", 0),
+            ("ple_conv_kernel_size", 0),
+            ("linear_num_key_heads", 0),
+            ("linear_num_value_heads", 0),
+            ("linear_key_head_dim", 0),
+            ("linear_value_head_dim", 0),
+            ("linear_conv_kernel_dim", 0),
+        ] {
+            let mut cfg = text();
+            cfg[key] = json!(value);
+            let err = parse(&cfg).expect_err(key);
+            assert!(matches!(err, Error::InvalidConfig(_)), "{key}: {err:?}");
+        }
+    }
 }

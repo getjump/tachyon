@@ -448,3 +448,71 @@ async fn weight_tools_answer_over_mcp() {
     .await;
     assert_eq!(too_big["isError"], false);
 }
+
+#[tokio::test]
+async fn an_oversized_body_is_refused_before_the_mcp_service() {
+    let app = AppState::new(MockBackend::new())
+        .with_config(ServerConfig {
+            max_body_bytes: 1024,
+            mcp: McpConfig {
+                enabled: true,
+                ..McpConfig::default()
+            },
+            ..ServerConfig::default()
+        })
+        .router();
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"},
+            "pad": "x".repeat(4096),
+        },
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:9000")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("content-length", body.len())
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(envelope["error"]["code"], "request_too_large");
+}
+
+#[tokio::test]
+async fn mcp_hosts_are_accepted_through_the_api_guard() {
+    let app = app(McpConfig {
+        enabled: true,
+        allowed_hosts: vec!["studio.example.net".into()],
+        ..McpConfig::default()
+    });
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "studio.example.net:9000")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(Body::from(init.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "other.example.net:9000")
+        .header("content-type", "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

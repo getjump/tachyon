@@ -143,6 +143,7 @@ fn decode_run(model: &Model, cache: &mut Cache, first: u32, n: usize) -> (Vec<u3
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let guard = tachyon_bench::guard::start();
     let dir = tachyon_model::default_checkpoint_dir();
     let ids_path = std::env::var("TACHYON_IDS").expect("TACHYON_IDS");

@@ -1334,6 +1334,7 @@ fn file_prompts(path: &Path, tokenizer: &Tokenizer) -> Vec<Prompt> {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start_with_plan(PLAN_MB);
     let mut run_cost = false;
     let mut run_spec = false;

@@ -72,6 +72,41 @@ Status guarded(Fn&& fn) {
   }
 }
 
+/// The plain-return calls below have no `Status` to carry an error: a throw
+/// that crossed the bridge would call `std::terminate` on the Rust side, so
+/// catch it here, warn on stderr, and return a safe zero/empty value.
+template <typename T, typename Fn>
+T plain_guarded(const char* what, Fn&& fn) {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "tachyon: %s failed: %s\n", what, e.what());
+    return T();
+  } catch (...) {
+    std::fprintf(stderr, "tachyon: %s failed: unknown C++ exception\n", what);
+    return T();
+  }
+}
+
+template <typename Fn>
+void plain_guarded_void(const char* what, Fn&& fn) {
+  try {
+    fn();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "tachyon: %s failed: %s\n", what, e.what());
+  } catch (...) {
+    std::fprintf(stderr, "tachyon: %s failed: unknown C++ exception\n", what);
+  }
+}
+
+bool mul_overflows(uint64_t a, uint64_t b) {
+  return a != 0 && b > std::numeric_limits<uint64_t>::max() / a;
+}
+
+bool add_overflows(uint64_t a, uint64_t b) {
+  return b > std::numeric_limits<uint64_t>::max() - a;
+}
+
 /// GPU when the backend is present, CPU otherwise.
 /// `TACHYON_DEVICE=cpu` forces the CPU even when a GPU backend is present.
 const mx::Device& compute_device() {
@@ -160,9 +195,25 @@ mx::Shape to_shape(const rust::Vec<std::size_t>& shape) {
 std::size_t numel(const mx::Shape& shape) {
   std::size_t total = 1;
   for (mx::ShapeElem dim : shape) {
-    total *= static_cast<std::size_t>(dim);
+    if (dim < 0) {
+      throw std::invalid_argument("shape has a negative dimension");
+    }
+    const auto d = static_cast<std::size_t>(dim);
+    if (d != 0 && total > std::numeric_limits<std::size_t>::max() / d) {
+      throw std::overflow_error("shape element count overflows size_t");
+    }
+    total *= d;
   }
   return total;
+}
+
+/// `numel(shape) * itemsize` with the product caught instead of wrapped.
+uint64_t checked_nbytes(const mx::Shape& shape, uint64_t itemsize) {
+  const uint64_t items = static_cast<uint64_t>(numel(shape));
+  if (mul_overflows(items, itemsize)) {
+    throw std::overflow_error("tensor byte size overflows uint64");
+  }
+  return items * itemsize;
 }
 
 const mx::array& get(const MlxArray& a) {
@@ -200,12 +251,16 @@ rust::String mlx_version() {
 }
 
 MemoryStats memory_stats() {
-  return MemoryStats{
-      mx::get_active_memory(), mx::get_cache_memory(), mx::get_peak_memory()};
+  return plain_guarded<MemoryStats>("memory_stats", [] {
+    return MemoryStats{
+        mx::get_active_memory(), mx::get_cache_memory(), mx::get_peak_memory()};
+  });
 }
 
 size_t memory_set_cache_limit(size_t bytes) {
-  return mx::set_cache_limit(bytes);
+  return plain_guarded<size_t>("memory_set_cache_limit", [bytes] {
+    return mx::set_cache_limit(bytes);
+  });
 }
 
 size_t recommended_working_set() try {
@@ -219,10 +274,12 @@ size_t recommended_working_set() try {
 }
 
 size_t memory_set_wired_limit(size_t bytes) {
-  if (bytes == SIZE_MAX) {
-    bytes = recommended_working_set();
-  }
-  return mx::set_wired_limit(bytes);
+  return plain_guarded<size_t>("memory_set_wired_limit", [bytes]() mutable {
+    if (bytes == SIZE_MAX) {
+      bytes = recommended_working_set();
+    }
+    return mx::set_wired_limit(bytes);
+  });
 }
 
 // Weight bytes `array_from_bytes` locked with mlock (TACHYON_MLOCK_WEIGHTS=1).
@@ -257,11 +314,11 @@ static void maybe_lock(void* ptr, size_t size) {
 }
 
 void memory_clear_cache() {
-  mx::clear_cache();
+  plain_guarded_void("memory_clear_cache", [] { mx::clear_cache(); });
 }
 
 void memory_reset_peak() {
-  mx::reset_peak_memory();
+  plain_guarded_void("memory_reset_peak", [] { mx::reset_peak_memory(); });
 }
 
 DeviceInfo device_info() {
@@ -272,22 +329,26 @@ DeviceInfo device_info() {
 }
 
 bool metal_available() {
+  return plain_guarded<bool>("metal_available", [] {
 #ifdef TACHYON_METAL
-  return compute_device().type == mx::Device::gpu;
+    return compute_device().type == mx::Device::gpu;
 #else
-  return false;
+    return false;
 #endif
+  });
 }
 
 rust::String compute_backend() {
-  if (compute_device().type != mx::Device::gpu) {
-    return rust::String("cpu");
-  }
+  return plain_guarded<rust::String>("compute_backend", [] {
+    if (compute_device().type != mx::Device::gpu) {
+      return rust::String("cpu");
+    }
 #ifdef TACHYON_METAL
-  return rust::String("metal");
+    return rust::String("metal");
 #else
-  return rust::String("cuda");
+    return rust::String("cuda");
 #endif
+  });
 }
 
 /// Best ms per 4096x4096 4-bit qmm on the compute device; -1 when it throws.
@@ -357,7 +418,7 @@ Status array_from_bytes(
   return guarded([&] {
     mx::Shape dims = to_shape(shape);
     const mx::Dtype dt = parse_dtype(dtype);
-    const std::size_t expected = numel(dims) * mx::size_of(dt);
+    const std::size_t expected = static_cast<std::size_t>(checked_nbytes(dims, mx::size_of(dt)));
     if (expected != bytes.size()) {
       throw std::invalid_argument(
           "array_from_bytes: got " + std::to_string(bytes.size()) +
@@ -430,7 +491,7 @@ Status array_from_mapped_file(
     mx::Shape dims = to_shape(shape);
     const mx::Dtype dt = parse_dtype(dtype);
     const uint64_t itemsize = mx::size_of(dt);
-    const uint64_t nbytes = numel(dims) * itemsize;
+    const uint64_t nbytes = checked_nbytes(dims, itemsize);
     if (nbytes == 0) {
       throw std::invalid_argument("array_from_mapped_file: empty tensor");
     }
@@ -441,6 +502,9 @@ Status array_from_mapped_file(
       throw std::invalid_argument("array_from_mapped_file: offset is not a multiple of the item size");
     }
     const uint64_t page = static_cast<uint64_t>(::getpagesize());
+    if (add_overflows(offset, nbytes) || add_overflows(offset + nbytes, page - 1)) {
+      throw std::invalid_argument("array_from_mapped_file: tensor extent overflows");
+    }
     const uint64_t start = offset & ~(page - 1);
     const uint64_t stop = (offset + nbytes + page - 1) & ~(page - 1);
     if (stop - start > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
@@ -470,7 +534,7 @@ Status array_from_mapped_file(
         }
         it = weight_maps().emplace(path, fm).first;
       }
-      if (offset + nbytes > it->second.len) {
+      if (offset > it->second.len || nbytes > it->second.len - offset) {
         throw std::invalid_argument("array_from_mapped_file: tensor past end of file");
       }
       file_base = static_cast<char*>(it->second.base);
@@ -573,7 +637,7 @@ Status array_from_snapshot_map(
     mx::Shape dims = to_shape(shape);
     const mx::Dtype dt = parse_dtype(dtype);
     const uint64_t itemsize = mx::size_of(dt);
-    const uint64_t nbytes = numel(dims) * itemsize;
+    const uint64_t nbytes = checked_nbytes(dims, itemsize);
     const std::shared_ptr<SnapshotMap::Impl>& map = m.impl();
     if (nbytes == 0) {
       throw std::invalid_argument("array_from_snapshot_map: empty tensor");
@@ -587,6 +651,9 @@ Status array_from_snapshot_map(
       throw std::invalid_argument("array_from_snapshot_map: tensor past the end of the file");
     }
     const uint64_t page = static_cast<uint64_t>(::getpagesize());
+    if (add_overflows(offset + nbytes, page - 1)) {
+      throw std::invalid_argument("array_from_snapshot_map: tensor extent overflows");
+    }
     const uint64_t start = offset & ~(page - 1);
     const uint64_t stop = (offset + nbytes + page - 1) & ~(page - 1);
     if (stop - start > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
@@ -652,17 +719,21 @@ Status array_clone(const MlxArray& a, std::unique_ptr<MlxArray>& out) {
 }
 
 rust::Vec<std::size_t> array_shape(const MlxArray& a) {
-  rust::Vec<std::size_t> out;
-  const mx::Shape& shape = get(a).shape();
-  out.reserve(shape.size());
-  for (mx::ShapeElem dim : shape) {
-    out.push_back(static_cast<std::size_t>(dim));
-  }
-  return out;
+  return plain_guarded<rust::Vec<std::size_t>>("array_shape", [&a] {
+    rust::Vec<std::size_t> out;
+    const mx::Shape& shape = get(a).shape();
+    out.reserve(shape.size());
+    for (mx::ShapeElem dim : shape) {
+      out.push_back(static_cast<std::size_t>(dim));
+    }
+    return out;
+  });
 }
 
 rust::String array_dtype(const MlxArray& a) {
-  return rust::String(dtype_name(get(a).dtype()));
+  return plain_guarded<rust::String>("array_dtype", [&a] {
+    return rust::String(dtype_name(get(a).dtype()));
+  });
 }
 
 Status array_to_vec_f32(const MlxArray& a, rust::Vec<float>& out) {
@@ -688,7 +759,9 @@ Status array_to_vec_f32(const MlxArray& a, rust::Vec<float>& out) {
 }
 
 std::size_t array_nbytes(const MlxArray& a) {
-  return get(a).nbytes();
+  return plain_guarded<std::size_t>("array_nbytes", [&a] {
+    return get(a).nbytes();
+  });
 }
 
 Status array_copy_bytes(const MlxArray& a, rust::Slice<uint8_t> dst) {
@@ -1051,11 +1124,13 @@ Status compiled_call(
 }
 
 void compile_set_enabled(bool enabled) {
-  if (enabled) {
-    mx::enable_compile();
-  } else {
-    mx::disable_compile();
-  }
+  plain_guarded_void("compile_set_enabled", [enabled] {
+    if (enabled) {
+      mx::enable_compile();
+    } else {
+      mx::disable_compile();
+    }
+  });
 }
 
 namespace {
@@ -1643,38 +1718,40 @@ Status array_broadcast_to(
 }
 
 rust::String graph_census(rust::Slice<const MlxArray* const> outputs) {
-  // Counts the unevaluated nodes the outputs depend on by primitive name,
-  // once per primitive (siblings share one): roughly the kernels an eval of
-  // the outputs encodes. A diagnostic; it does not evaluate anything.
-  std::unordered_set<std::uintptr_t> seen;
-  std::map<std::string, size_t> counts;
-  std::vector<mx::array> stack;
-  for (const MlxArray* array : outputs) {
-    if (array != nullptr) {
-      stack.push_back(*array->array());
+  return plain_guarded<rust::String>("graph_census", [outputs] {
+    // Counts the unevaluated nodes the outputs depend on by primitive name,
+    // once per primitive (siblings share one): roughly the kernels an eval of
+    // the outputs encodes. A diagnostic; it does not evaluate anything.
+    std::unordered_set<std::uintptr_t> seen;
+    std::map<std::string, size_t> counts;
+    std::vector<mx::array> stack;
+    for (const MlxArray* array : outputs) {
+      if (array != nullptr) {
+        stack.push_back(*array->array());
+      }
     }
-  }
-  while (!stack.empty()) {
-    mx::array a = stack.back();
-    stack.pop_back();
-    if (a.is_available() || !a.has_primitive()) {
-      continue;
+    while (!stack.empty()) {
+      mx::array a = stack.back();
+      stack.pop_back();
+      if (a.is_available() || !a.has_primitive()) {
+        continue;
+      }
+      if (!seen.insert(a.primitive_id()).second) {
+        continue;
+      }
+      counts[a.primitive().name()]++;
+      for (const auto& input : a.inputs()) {
+        stack.push_back(input);
+      }
     }
-    if (!seen.insert(a.primitive_id()).second) {
-      continue;
+    std::string text;
+    size_t total = 0;
+    for (const auto& [name, n] : counts) {
+      total += n;
+      text += name + "=" + std::to_string(n) + " ";
     }
-    counts[a.primitive().name()]++;
-    for (const auto& input : a.inputs()) {
-      stack.push_back(input);
-    }
-  }
-  std::string text;
-  size_t total = 0;
-  for (const auto& [name, n] : counts) {
-    total += n;
-    text += name + "=" + std::to_string(n) + " ";
-  }
-  return rust::String("total=" + std::to_string(total) + " " + text);
+    return rust::String("total=" + std::to_string(total) + " " + text);
+  });
 }
 
 Status array_depends(
@@ -2565,14 +2642,18 @@ Status host_rows_new(
           throw std::invalid_argument("host_rows_new: part names a missing file");
         }
         const uint64_t len = impl->cached ? file_len[files[k]] : impl->maps[files[k]]->len;
-        if (offsets[k] + part_rows[p] * col.row_bytes > len) {
+        const bool part_overflow = mul_overflows(part_rows[p], col.row_bytes);
+        const uint64_t part_bytes = part_overflow ? 0 : part_rows[p] * col.row_bytes;
+        if (part_overflow ||
+            add_overflows(offsets[k], part_bytes) ||
+            offsets[k] > len || part_bytes > len - offsets[k]) {
           throw std::invalid_argument("host_rows_new: part runs past the end of its file");
         }
         col.files.push_back(files[k]);
         col.offsets.push_back(offsets[k]);
         if (!impl->cached) {
           col.parts.push_back(static_cast<const uint8_t*>(impl->maps[files[k]]->base) + offsets[k]);
-          warm.push_back({std::string(paths[files[k]]), offsets[k], part_rows[p] * col.row_bytes});
+          warm.push_back({std::string(paths[files[k]]), offsets[k], part_bytes});
         }
       }
       impl->columns.push_back(std::move(col));

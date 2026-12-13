@@ -73,6 +73,7 @@ fn row_hash(logits: &tachyon_mlx::MlxArray, r: usize) -> u64 {
 }
 
 fn main() {
+    tachyon_core::mlx_env::init_buffer_caps();
     let _guard = tachyon_bench::guard::start();
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
     let dir = std::env::var_os("TACHYON_QWEN4_DIR")

@@ -741,6 +741,16 @@ impl Tachy {
 
     /// Sends `text` to the agent, opening a session first if there is none.
     pub async fn say(&self, text: &str) -> Res<()> {
+        self.say_in(text, false).await
+    }
+
+    /// Sends a request from a voice conversation: its turn asks before it
+    /// opens an app or types on the word of content nobody typed.
+    pub async fn say_untrusted(&self, text: &str) -> Res<()> {
+        self.say_in(text, true).await
+    }
+
+    async fn say_in(&self, text: &str, untrusted: bool) -> Res<()> {
         let text = text.trim();
         if text.is_empty() {
             return Ok(());
@@ -822,7 +832,11 @@ impl Tachy {
         } else {
             text.to_string()
         };
-        agent::prompt(&self.app, key, &message)
+        if untrusted {
+            agent::prompt_untrusted(&self.app, key, &message)
+        } else {
+            agent::prompt(&self.app, key, &message)
+        }
     }
 
     fn stop(&self) -> Res<()> {
@@ -1142,7 +1156,7 @@ pub async fn tachy_ask(t: State<'_, Tachy>, text: String) -> Res<String> {
         }
         l.next_id
     };
-    t.say(&text).await?;
+    t.say_untrusted(&text).await?;
     // Asked from the main window too: its cards and questions must be seen.
     reveal(&t.app);
     t.show();

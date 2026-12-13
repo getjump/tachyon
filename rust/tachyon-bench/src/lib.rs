@@ -642,7 +642,8 @@ pub mod guard {
         let peak = samples.iter().map(|one| one.swapouts).max().unwrap_or(0);
         let delta = peak.saturating_sub(start);
         let bytes = delta * page_size;
-        let invalid = bytes > SWAP_LIMIT_BYTES;
+        let empty = samples.is_empty();
+        let invalid = empty || bytes > SWAP_LIMIT_BYTES;
         let mut gpu: Vec<f64> = samples.iter().filter_map(|one| one.gpu_util).collect();
         gpu.sort_by(f64::total_cmp);
         GuardBlock {
@@ -658,8 +659,13 @@ pub mod guard {
             swapouts_delta: delta,
             swapout_bytes: bytes,
             invalid,
-            invalid_reason: invalid
-                .then(|| format!("swapped {} MiB during the run", bytes / (1024 * 1024))),
+            invalid_reason: invalid.then(|| {
+                if empty {
+                    "no readable host samples".to_string()
+                } else {
+                    format!("swapped {} MiB during the run", bytes / (1024 * 1024))
+                }
+            }),
         }
     }
 

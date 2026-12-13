@@ -50,7 +50,7 @@ uint64_t zaya_device_bytes(const ZayaModel& model);
 rust::String zaya_summary(const ZayaModel& model);
 
 Status zaya_state_new(const ZayaModel& model, std::unique_ptr<ZayaState>& out);
-void zaya_state_reset(ZayaState& state);
+Status zaya_state_reset(ZayaState& state);
 uint64_t zaya_state_len(const ZayaState& state);
 Status zaya_state_set_graph(ZayaState& state, bool on);
 void zaya_set_fused_norm(ZayaModel& model, bool on);

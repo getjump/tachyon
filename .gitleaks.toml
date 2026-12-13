@@ -1,0 +1,12 @@
+# Secret scanning for the public tree, used by oss/check.sh and CI.
+#
+# The release key is public: it is the minisign key every downloaded
+# signature is checked against, and `docs/install.sh` embeds it (base64, as
+# `cargo tauri signer generate` prints it) so the download base cannot supply
+# a key of its own. "untrusted comment: minisign public key: " in base64 is
+# the prefix both copies start with.
+title = "tachyon"
+
+[allowlist]
+description = "The minisign public key commits are checked against."
+regexes = ['''(?i)dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6''']

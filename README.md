@@ -140,11 +140,21 @@ curl -fsSL https://tachyon.getjump.me/install.sh | sh
 brew install getjump/tap/tachyon
 ```
 
+The install script verifies each download with minisign against a key
+embedded in the script (`minisign` must be installed), installs atomically and
+keeps the two newest engine versions.
+
 Desktop app, Apple Silicon Mac or x86_64 Linux:
 
 ```bash
 curl -fsSL https://tachyon.getjump.me/install.sh | sh -s -- --desktop
 ```
+
+Share on the network gives the desktop app two tokens: the share token in the
+QR link (chat only) and a separate agent token, made when coding agents are
+turned on, that permits `/agent/...` on that computer. Turning agents off
+disables the agent token, and New token replaces both; a remote agent launch
+stays inside the Agents working folder (`docs/API.md`, "Desktop app").
 
 Windows, and every file by hand: the
 [latest release](https://github.com/getjump/tachyon/releases/latest) carries
@@ -192,11 +202,13 @@ cd rust
 cargo test --workspace
 ```
 
-Tests that load the 32 GB checkpoint skip unless `TACHYON_RUN_QWEN4=1` is
-set; tests that only read `tokenizer.json` or shard headers run whenever the
-checkpoint directory exists. Never run the model tests beside another process that holds the model: two 32 GB
-loads at once can push macOS into a watchdog panic. `CONTRIBUTING.md` has
-the details.
+Tests that load the 32 GB checkpoint are marked `#[ignore]` and also need
+`TACHYON_RUN_QWEN4=1`; run them with `-- --ignored` (and one test thread) so a
+test that did not run is not mistaken for one that passed. Tests that only
+read `tokenizer.json` or shard headers run whenever the checkpoint directory
+exists. Never run the model tests beside another process that holds the
+model: two 32 GB loads at once can push macOS into a watchdog panic.
+`CONTRIBUTING.md` has the details, including what CI runs.
 
 ## Layout
 

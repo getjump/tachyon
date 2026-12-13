@@ -4,7 +4,9 @@
 //! Opt-in: `TACHYON_RUN_QWEN4=1`, checkpoint at `TACHYON_QWEN4_DIR` (default
 //! `~/.cache/qwen4-35b`), device from `TACHYON_TORCH_DEVICE`. Takes the
 //! machine-wide model lock (`ModelLock`) and skips, reporting PENDING, when
-//! another process holds it.
+//! another process holds it. The test is `#[ignore]`d, so run it with:
+//! `TACHYON_RUN_QWEN4=1 cargo test -p tachyon-torch --test qwen4_golden --
+//! --ignored`.
 //!
 //! Bound: the golden is bf16 MLX on Metal; this backend rounds in another
 //! order (int4 tinygemm, unfused GDN, SDPA). The reference's own non-fused ops
@@ -54,6 +56,7 @@ fn top(v: &[f32], k: usize) -> Vec<usize> {
 }
 
 #[test]
+#[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and run alone"]
 fn qwen4_last_logits_match_golden() {
     if std::env::var_os("TACHYON_RUN_QWEN4").is_none() {
         eprintln!("qwen4 torch golden: set TACHYON_RUN_QWEN4=1 to load the 32 GB checkpoint");
