@@ -1316,6 +1316,14 @@ const AC = window.agentCore;
 /* A voice conversation with OpenAI (`ui/realtime.js`), one at a time, from
    the chat or the Agent page. Its wave button lights while it runs and the
    bars move with the voices; the input's placeholder says what it does. */
+/* The Model choice that opens Preferences, where cloud models are added
+   with the user's own key. */
+const CLOUD_PICK = "+cloud";
+const CLOUD_OPTION = `<option value="${CLOUD_PICK}">Cloud models...</option>`;
+/* The Tachyon agent (`src/builtin_agent.rs`): its id, and its sessions' keys. */
+const BUILTIN = "tachyon-builtin";
+const isBuiltin = (key) => key > 1048576;
+
 const WAVE = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8.5v3"/><path d="M6.5 6v8"/><path d="M10 3.5v13"/><path d="M13.5 6v8"/><path d="M17 8.5v3"/></svg>`;
 // How far each bar may grow: the short outer ones most.
 const BAR_MAX = [2.6, 1.6, 1.25, 1.6, 2.6];
@@ -1394,6 +1402,8 @@ const agentPage = {
   list: [],
   active: null,
   kinds: null,
+  /* The Tachyon agent's Model and Thinking for its next session. */
+  choices: null,
   frame: 0,
   opening: 0,
   synced: 0,
@@ -1477,6 +1487,7 @@ const agentPage = {
     if (!this.kinds) {
       try { this.kinds = await invoke("acp_agents"); } catch (e) { this.kinds = { agents: [], missing: [errText(e)], cwd: "" }; }
     }
+    this.choices = await invoke("builtin_choices").catch(() => null);
     await this.sync();
     this.renderAll();
     voice.paint();
@@ -1533,7 +1544,8 @@ const agentPage = {
     const s = this.current();
     const head = $("#acp-head");
     if (!s) { head.innerHTML = `<span class="muted small">An agent works in a folder of yours, with the model this server runs or a cloud model.</span>`; return; }
-    const selects = (s.st.options || []).filter((o) => o.type === "select" && (o.options || []).length > 1).map((o) => `<label class="small muted row">${esc(o.name)} <select data-opt="${esc(o.id)}" ${s.key && !s.st.ended ? "" : "disabled"}>${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>`).join("");
+    const cloud = (o) => isBuiltin(s.key) && o.id === "model";
+    const selects = (s.st.options || []).filter((o) => o.type === "select" && ((o.options || []).length > 1 || cloud(o))).map((o) => `<label class="small muted row">${esc(o.name)} <select data-opt="${esc(o.id)}" ${s.key && !s.st.ended ? "" : "disabled"}>${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}${cloud(o) ? CLOUD_OPTION : ""}</select></label>`).join("");
     morph(head, `<b class="chat-title" title="${esc(s.cwd)}">${esc(s.name)} <span class="faint mono small">${esc(s.cwd.replace(/^\/Users\/[^/]+/, "~"))}</span></b>${selects}<span class="small faint" data-key="usage">${esc(AC.usageText(s.st.usage))}</span><button class="btn ghost" data-act="acp-close">${s.st.ended ? "Remove" : "End"}</button>`);
   },
   renderLog() {
@@ -1550,6 +1562,7 @@ const agentPage = {
           <label class="small muted row">Agent <select id="acp-agent" ${k.agents.length ? "" : "disabled"}>${k.agents.map((a) => `<option value="${esc(a.id)}" ${a.id === pick ? "selected" : ""}>${esc(a.name)}</option>`).join("") || `<option>None found</option>`}</select></label>
           <label class="small muted row" style="flex:1">Folder <input type="text" id="acp-cwd" style="flex:1" placeholder="home folder" spellcheck="false" value="${esc(S.acpCwd ?? k.cwd ?? "")}"></label>
         </div>
+        ${pick === BUILTIN ? `<div class="row wrap">${(this.choices || []).map((o) => `<label class="small muted row">${esc(o.name)} <select data-pre="${esc(o.id)}">${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}${o.id === "model" ? CLOUD_OPTION : ""}</select></label>`).join("")}</div>` : ""}
         ${(k.missing || []).map((m) => `<div class="small faint">${esc(m)}</div>`).join("")}
         <div class="small faint">Type below to start.</div>
       </div>`);
@@ -1677,6 +1690,14 @@ agentPage.el.addEventListener("click", async (e) => {
   }
 });
 agentPage.el.addEventListener("change", async (e) => {
+  if (e.target.value === CLOUD_PICK) { agentPage.renderAll(); go("prefs"); return; }
+  if (e.target.id === "acp-agent") { S.acpAgent = e.target.value; agentPage.renderAll(); return; }
+  const pre = e.target.dataset?.pre;
+  if (pre) {
+    try { agentPage.choices = await invoke("builtin_choose", { option: pre, value: e.target.value }); } catch (err) { toast("error", errText(err)); }
+    agentPage.renderAll();
+    return;
+  }
   const s = agentPage.current();
   const opt = e.target.dataset?.opt;
   if (!s || !opt || !s.key) return;
@@ -1800,7 +1821,7 @@ const chatPage = {
     const models = [["", S.snap?.remote ? "Remote server" : "Tachyon server"], ...(S.cloudModels || []).map((m) => [m.id, m.name])];
     if (c?.model && !models.some(([v]) => v === c.model)) models.push([c.model, `${c.model} (no longer picked)`]);
     $("#chat-head").innerHTML = c ? `<b class="chat-title">${esc(c.title)}</b>
-      ${models.length > 1 || c.model ? `<label class="small muted row">Model <select data-opt="model">${models.map(([v, l]) => `<option value="${esc(v)}" ${(c.model || "") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label>` : ""}
+      <label class="small muted row">Model <select data-opt="model">${models.map(([v, l]) => `<option value="${esc(v)}" ${(c.model || "") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}${CLOUD_OPTION}</select></label>
       ${this.reasoning(c)}
       <label class="small muted row">Temp <input type="number" step="0.1" min="0" max="2" data-opt="temperature" value="${esc(c.temperature)}" placeholder="auto"></label>
       <label class="small muted row">Max <input type="number" step="64" min="0" data-opt="maxTokens" value="${esc(c.maxTokens)}" placeholder="none"></label>
@@ -1914,6 +1935,7 @@ chatPage.el.addEventListener("change", (e) => {
   const k = e.target.dataset.opt;
   const c = chatPage.current(false);
   if (!k || !c) return;
+  if (e.target.value === CLOUD_PICK) { chatPage.renderAll(); go("prefs"); return; }
   c[k] = e.target.value;
   // A new chat starts with the model picked last.
   if (k === "model") { S.chatModel = c.model; chatPage.hint(); }

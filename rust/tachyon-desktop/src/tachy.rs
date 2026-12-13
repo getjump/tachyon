@@ -20,6 +20,8 @@ use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State};
 type Res<T> = Result<T, String>;
 
 pub const LABEL: &str = "tachy";
+/// The Model choice that opens Preferences, where cloud models are added.
+const CLOUD: &str = "+cloud";
 const SMALL: (f64, f64) = (112.0, 112.0);
 const LARGE: (f64, f64) = (380.0, 600.0);
 const SLEEP_AFTER: Duration = Duration::from_secs(180);
@@ -444,8 +446,55 @@ fn create(app: &AppHandle) -> tauri::Result<()> {
         let size = m.size().to_logical::<f64>(s);
         b = b.position(size.width - w - 24.0, size.height - h - 96.0);
     }
-    b.build()?;
+    let _w = b.build()?;
+    #[cfg(target_os = "macos")]
+    float_apart(app, &_w);
     Ok(())
+}
+
+/// Keeps the panel out of the Window menu, the Dock's list of windows,
+/// Mission Control and Cmd-`, so it floats over the desktop like a part of
+/// it: `skip_taskbar` does nothing on macOS. AppKit wants the main thread.
+#[cfg(target_os = "macos")]
+fn float_apart(app: &AppHandle, w: &tauri::WebviewWindow) {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+    // NSWindowCollectionBehavior bits.
+    const MANAGED: u64 = 1 << 2;
+    const TRANSIENT: u64 = 1 << 3;
+    const STATIONARY: u64 = 1 << 4;
+    const IN_CYCLE: u64 = 1 << 5;
+    const IGNORES_CYCLE: u64 = 1 << 6;
+    type Get = unsafe extern "C" fn(*mut c_void, *const c_void) -> u64;
+    type Set = unsafe extern "C" fn(*mut c_void, *const c_void, u64);
+    type SetFlag = unsafe extern "C" fn(*mut c_void, *const c_void, bool);
+    let Ok(ns) = w.ns_window() else {
+        return;
+    };
+    let ns = ns as usize;
+    let _ = app.run_on_main_thread(move || unsafe {
+        let ns = ns as *mut c_void;
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let get = std::mem::transmute::<unsafe extern "C" fn(), Get>(send);
+        let set = std::mem::transmute::<unsafe extern "C" fn(), Set>(send);
+        let set_flag = std::mem::transmute::<unsafe extern "C" fn(), SetFlag>(send);
+        let now = get(ns, sel_registerName(c"collectionBehavior".as_ptr()));
+        let behavior = now & !(MANAGED | TRANSIENT | IN_CYCLE) | STATIONARY | IGNORES_CYCLE;
+        set(
+            ns,
+            sel_registerName(c"setCollectionBehavior:".as_ptr()),
+            behavior,
+        );
+        set_flag(
+            ns,
+            sel_registerName(c"setExcludedFromWindowsMenu:".as_ptr()),
+            true,
+        );
+    });
 }
 
 /// Shows Tachy's window, or hides it; the choice is kept.
@@ -534,17 +583,36 @@ impl Tachy {
                 _ => String::new(),
             }
         };
-        let mut options = vec![self.agent_choice(&l)];
+        let agent = self.agent_choice(&l);
+        let builtin = agent["value"] == agent::ID;
+        // The Tachyon agent's model and thinking can be picked before the
+        // first message opens its session.
+        let session = if l.options.is_empty() && builtin {
+            agent::choices(&self.app)
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            l.options.clone()
+        };
+        let mut options = vec![agent];
         options.extend(
-            l.options
+            session
                 .iter()
                 .filter(|o| o["type"] == "select" || o["options"].is_array())
                 .map(|o| {
+                    let mut values: Vec<Value> = o["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|v| json!({ "value": v["value"], "name": v["name"] }))
+                        .collect();
+                    if builtin && o["id"] == "model" {
+                        values.push(json!({ "value": CLOUD, "name": "Cloud models..." }));
+                    }
                     json!({
                         "id": o["id"], "name": o["name"], "value": o["currentValue"],
-                        "values": o["options"].as_array().into_iter().flatten()
-                            .map(|v| json!({ "value": v["value"], "name": v["name"] }))
-                            .collect::<Vec<_>>(),
+                        "values": values,
                     })
                 }),
         );
@@ -1005,10 +1073,13 @@ pub async fn tachy_ask(t: State<'_, Tachy>, text: String) -> Res<String> {
     }
 }
 
-/// The main window, from the panel.
+/// The main window, from the panel, on `page` when given.
 #[tauri::command]
-pub async fn tachy_open_app(app: AppHandle) -> Res<()> {
+pub async fn tachy_open_app(app: AppHandle, page: Option<String>) -> Res<()> {
     crate::show_main(&app);
+    if let Some(p) = page {
+        app.emit_to("main", "go", p).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1087,16 +1158,31 @@ pub async fn tachy_option(t: State<'_, Tachy>, option: String, value: String) ->
                 }
             }
         }
+        "model" if value == CLOUD => {
+            crate::show_main(&t.app);
+            let _ = t.app.emit_to("main", "go", "prefs");
+        }
         _ => {
-            let key = t
-                .live
-                .lock()
-                .unwrap()
-                .key
-                .ok_or("Say something first: the agent starts with the first message.")?;
-            let options = agent::set_option(&t.app, key, &option, &value)?;
-            if let Some(o) = options.as_array() {
-                t.live.lock().unwrap().options = o.clone();
+            let (key, builtin) = {
+                let l = t.live.lock().unwrap();
+                (l.key, t.agent_choice(&l)["value"] == agent::ID)
+            };
+            match key {
+                Some(key) => {
+                    let options = agent::set_option(&t.app, key, &option, &value)?;
+                    if let Some(o) = options.as_array() {
+                        t.live.lock().unwrap().options = o.clone();
+                    }
+                }
+                // The session the first message opens starts with it.
+                None if builtin => {
+                    agent::choose(&t.app, &option, &value)?;
+                }
+                None => {
+                    return Err(
+                        "Say something first: the agent starts with the first message.".into(),
+                    );
+                }
             }
         }
     }

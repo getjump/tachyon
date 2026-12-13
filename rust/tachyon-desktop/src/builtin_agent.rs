@@ -32,7 +32,40 @@ const SERVER: &str = "server";
 /// The agent, as the app keeps it.
 pub fn agents(app: &AppHandle, config: &Path, data: &Path) -> Agents {
     let model = Arc::new(DeskModel::new(app.clone(), config.join("agent-model.json")));
+    app.manage(Next(model.clone()));
     Agents::new_on(Place::Computer, model, screen(), data.join("agent"))
+}
+
+/// What the next session starts with, kept beside the model choice.
+struct Next(Arc<DeskModel>);
+
+/// The choices of a session not open yet, as the Agent page and Tachy show
+/// them before the first message: the model, which every session of this
+/// agent shares, and the level the next one starts thinking at (the one
+/// picked last).
+pub fn choices(app: &AppHandle) -> Value {
+    let level = app.state::<Next>().0.thinking.lock().unwrap().clone();
+    app.state::<Agents>().choices(&level)
+}
+
+/// Sets one of [`choices`]; the choices after it.
+pub fn choose(app: &AppHandle, option: &str, value: &str) -> Res<Value> {
+    match option {
+        "model" => app.state::<Agents>().choose(value)?,
+        "thinking" => app.state::<Next>().0.think(value)?,
+        o => return Err(format!("The Tachyon agent has no option {o}.")),
+    }
+    Ok(choices(app))
+}
+
+#[tauri::command]
+pub async fn builtin_choices(app: AppHandle) -> Res<Value> {
+    Ok(choices(&app))
+}
+
+#[tauri::command]
+pub async fn builtin_choose(app: AppHandle, option: String, value: String) -> Res<Value> {
+    choose(&app, &option, &value)
 }
 
 /// Its entry on the Agent page and in Tachy's choice of agent; the model is
@@ -47,8 +80,9 @@ fn ours(key: u32) -> bool {
 
 /// Opens a session of this agent: `pet` for Tachy, with the screen.
 pub async fn open(app: &AppHandle, cwd: Option<&str>, pet: bool) -> Res<Value> {
+    let thinking = app.state::<Next>().0.thinking.lock().unwrap().clone();
     app.state::<Agents>()
-        .open(&json!({ "cwd": cwd, "pet": pet, "now": now() }))
+        .open(&json!({ "cwd": cwd, "pet": pet, "now": now(), "thinking": thinking }))
         .await
 }
 
@@ -104,7 +138,11 @@ pub fn cancel(app: &AppHandle, key: u32) -> Res<()> {
 /// The session's config options after the change. Blocks on an ACP agent.
 pub fn set_option(app: &AppHandle, key: u32, option: &str, value: &str) -> Res<Value> {
     if ours(key) {
-        app.state::<Agents>().option(key, option, value)
+        let out = app.state::<Agents>().option(key, option, value)?;
+        if option == "thinking" {
+            app.state::<Next>().0.think(value)?;
+        }
+        Ok(out)
     } else {
         app.state::<Host>().set_option(key, option, value)
     }
@@ -168,27 +206,47 @@ fn screen() -> Device {
 }
 
 /// The models the agent answers with: the picked cloud models and the
-/// Tachyon server's. The choice is kept in `path`.
+/// Tachyon server's. The choice is kept in `path`, with the thinking level
+/// the next session starts at.
 struct DeskModel {
     app: AppHandle,
     path: PathBuf,
     chosen: Mutex<String>,
+    thinking: Mutex<String>,
     running: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 }
 
 impl DeskModel {
     fn new(app: AppHandle, path: PathBuf) -> Self {
-        let chosen = std::fs::read(&path)
+        let kept = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["model"].as_str().map(String::from))
             .unwrap_or_default();
+        let text = |k: &str| kept[k].as_str().unwrap_or_default().to_string();
         Self {
             app,
             path,
-            chosen: Mutex::new(chosen),
+            chosen: Mutex::new(text("model")),
+            thinking: Mutex::new(text("thinking")),
             running: Arc::default(),
         }
+    }
+
+    fn keep(&self) -> Res<()> {
+        let model = self.chosen.lock().unwrap().clone();
+        let thinking = self.thinking.lock().unwrap().clone();
+        std::fs::write(
+            &self.path,
+            json!({ "model": model, "thinking": thinking }).to_string(),
+        )
+        .map_err(|e| format!("cannot keep the agent's choices: {e}"))
+    }
+
+    fn think(&self, level: &str) -> Res<()> {
+        let level = crate::phone_agent::level(Some(level))
+            .ok_or_else(|| format!("Thinking has no level {level}."))?;
+        *self.thinking.lock().unwrap() = level.to_string();
+        self.keep()
     }
 
     fn cloud(&self) -> crate::cloud::Cloud {
@@ -311,8 +369,7 @@ impl Model for DeskModel {
             return Err(format!("There is no model {id}."));
         }
         *self.chosen.lock().unwrap() = id.to_string();
-        std::fs::write(&self.path, json!({ "model": id }).to_string())
-            .map_err(|e| format!("cannot keep the choice of model: {e}"))
+        self.keep()
     }
 
     fn levels(&self) -> Vec<String> {

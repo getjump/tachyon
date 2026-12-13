@@ -311,6 +311,8 @@ pub fn run() {
             tachy::tachy_talk,
             tachy::tachy_ask,
             tachy::tachy_open_app,
+            builtin_agent::builtin_choices,
+            builtin_agent::builtin_choose,
         ])
         .setup(move |app| {
             let config_dir = app.path().app_config_dir()?;
