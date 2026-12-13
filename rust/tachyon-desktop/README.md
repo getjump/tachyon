@@ -151,6 +151,16 @@ Preferences are in `config.json` (see below); a key that is missing takes its de
 
 Open at login is kept by the OS (a LaunchAgent on macOS), not in the config.
 
+### Cloud models
+
+Preferences, Cloud models (on the phone: the Models tab) adds models of a cloud provider with the user's own API key: OpenRouter, OpenAI, Anthropic (its OpenAI-compatible endpoint), Groq, DeepSeek, or any server with OpenAI's chat API given by its address (LM Studio, a llama.cpp server; a key is optional there). Models lists what the provider offers (`GET /models`; OpenRouter's key is checked at `/key`); the picked ones appear as `cloud:<provider>/<model>` in the Chat page's Model list on the computer, and on the phone beside its own models, for chats, the agent and Tachy. A chat on a cloud model sends its messages to that provider; nothing goes there before a cloud model is chosen.
+
+Keys are kept in the macOS Keychain (item "Tachyon cloud key", one per provider), in the Android Keystore (encrypted by `Secrets.kt` with a key that stays in the Keystore; the page itself cannot call the plugin), elsewhere in `cloud-keys.json` (mode 0600). `cloud.json` holds the providers and picked models, never a key, and no key goes to a phone through the share token.
+
+The thinking level maps to each API: `reasoning.effort` on OpenRouter, `reasoning_effort` on OpenAI and Groq (Off sends nothing, since some models refuse `none`), `thinking.type` plus `reasoning_effort` on DeepSeek; Anthropic's compatible endpoint ignores it. OpenAI gets `max_completion_tokens`; OpenAI and Anthropic get no temperature, which their newer models refuse.
+
+Commands: `cloud_state`, `cloud_key`, `cloud_server`, `cloud_remove`, `cloud_list`, `cloud_pick`; `chat_send` takes `model`.
+
 `TACHYON_RELEASES_REPO=owner/name`, set at build time or at run time, names the GitHub repository the update check reads; without it the build has no release channel and makes no update requests. `TACHYON_UPDATE_PUBKEY`, set at build time only, is the release key (the public key of `cargo tauri signer generate`, as printed); with it the app installs updates in place and can download the engine, and both refuse anything the key did not sign. Release builds set both.
 
 ## Phones
@@ -343,6 +353,7 @@ cargo test
 | `src/repl.rs` | the phone agent's JavaScript sandbox (QuickJS): values kept between runs, workspace files, `llm()` and `finish()`, time, memory and stack limits |
 | `src/device.rs` | the phone's location, battery and speech for the phone agent, through `DevicePlugin.kt` |
 | `src/chat.rs` | chat streaming, chat storage |
+| `src/cloud.rs` | cloud models with the user's key: providers, the key store (Keychain, Android Keystore, a private file), model lists, answers |
 | `src/quick.rs` | quick prompt window and global shortcut |
 | `src/watch.rs` | memory guard, idle detection, memory history |
 | `src/bench.rs` | benchmark and its history |

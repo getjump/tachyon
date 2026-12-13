@@ -383,6 +383,9 @@ pub fn run() {
             tachyon_ggml::set_kernel_cache(&app.path().app_cache_dir()?.join("opencl"));
             let models = app.path().app_data_dir()?.join("models");
             let local = crate::local::Local::new(models, app.path().download_dir().ok(), &config);
+            let cloud = crate::cloud::Cloud::new(&config, crate::cloud::system_keys(&config));
+            local.set_cloud(cloud.clone());
+            app.manage(cloud);
             let agents = crate::phone_agent::Agents::new(
                 std::sync::Arc::new(crate::phone_agent::PhoneModel(local.clone())),
                 std::sync::Arc::new(crate::device::call),
@@ -438,7 +441,13 @@ pub fn run() {
             crate::voice::voice_download,
             crate::voice::voice_cancel,
             crate::voice::voice_delete,
-            crate::voice::voice_use
+            crate::voice::voice_use,
+            crate::cloud::cloud_state,
+            crate::cloud::cloud_key,
+            crate::cloud::cloud_server,
+            crate::cloud::cloud_remove,
+            crate::cloud::cloud_list,
+            crate::cloud::cloud_pick
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");

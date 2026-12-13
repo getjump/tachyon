@@ -172,22 +172,18 @@ impl Model for PhoneModel {
         self.0.stop(id);
     }
     fn missing(&self) -> Option<String> {
-        let m = self.0.active();
-        self.0.present(&m).is_none().then(|| {
-            format!(
-                "Download {} on the Models page first: the agent answers with it.",
-                m.name
-            )
-        })
+        self.0
+            .missing()
+            .map(|m| format!("{m} The agent answers with it (Models page)."))
     }
     fn name(&self) -> String {
-        self.0.active().name
+        self.0.chosen().1
     }
     fn models(&self) -> Vec<(String, String)> {
         self.0.downloaded()
     }
     fn current(&self) -> String {
-        self.0.active().id
+        self.0.chosen().0
     }
     fn choose(&self, id: &str) -> Res<()> {
         self.0.choose(id)

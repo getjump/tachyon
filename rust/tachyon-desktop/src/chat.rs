@@ -47,6 +47,9 @@ pub struct Request {
     pub max_tokens: Option<u32>,
     /// `none`, `low`, `medium` or `high`; empty keeps the server default.
     pub reasoning: Option<String>,
+    /// A cloud model (`crate::cloud`) instead of the server's.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// What one streamed request saw.
@@ -112,11 +115,18 @@ pub fn parse_line(line: &str) -> Sse {
     }
     let d = &v["choices"][0]["delta"];
     let content = d["content"].as_str().unwrap_or("").to_string();
-    let reasoning = d["reasoning_content"]
+    let mut reasoning = d["reasoning_content"]
         .as_str()
         .or(d["reasoning"].as_str())
         .unwrap_or("")
         .to_string();
+    // OpenRouter documents its reasoning as these blocks; the plain field
+    // above, when it comes too, carries the same text.
+    if reasoning.is_empty()
+        && let Some(blocks) = d["reasoning_details"].as_array()
+    {
+        reasoning = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+    }
     if content.is_empty() && reasoning.is_empty() {
         if v["usage"].is_object() {
             let u = &v["usage"];
@@ -138,6 +148,22 @@ pub async fn stream(
     base: &str,
     key: &str,
     client: &str,
+    body: serde_json::Value,
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(&str, &str),
+) -> Result<Stats, String> {
+    let req = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(key)
+        // The server's per-client metrics keep this app's own traffic apart.
+        .header("x-tachyon-client", client);
+    stream_request(req, body, cancel, on_delta).await
+}
+
+/// [`stream`] for a request already addressed and authorized: a cloud
+/// provider's (`crate::cloud`).
+pub async fn stream_request(
+    req: reqwest::RequestBuilder,
     mut body: serde_json::Value,
     cancel: &AtomicBool,
     mut on_delta: impl FnMut(&str, &str),
@@ -146,11 +172,7 @@ pub async fn stream(
     body["stream"] = true.into();
     body["stream_options"] = serde_json::json!({ "include_usage": true });
     let t0 = Instant::now();
-    let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth(key)
-        // The server's per-client metrics keep this app's own traffic apart.
-        .header("x-tachyon-client", client)
+    let resp = req
         .json(&body)
         .timeout(Duration::from_secs(3600))
         .send()
@@ -267,6 +289,38 @@ pub async fn chat_send(
         let _ = on_event.send(e);
     };
     let out = async {
+        if let Some(id) = req.model.as_deref().filter(|m| crate::cloud::is_cloud(m)) {
+            let cloud = app.state::<crate::cloud::Cloud>();
+            let t0 = Instant::now();
+            send(Event::Status {
+                text: "Asking the cloud model...".into(),
+            });
+            let stats = cloud
+                .answer(
+                    id,
+                    crate::cloud::Ask {
+                        messages: req.messages.clone(),
+                        thinking: req.reasoning.clone().unwrap_or_default(),
+                        max_tokens: req.max_tokens,
+                        temperature: req.temperature,
+                    },
+                    &cancel,
+                    |c, r| {
+                        send(Event::Delta {
+                            content: c.into(),
+                            reasoning: r.into(),
+                        })
+                    },
+                )
+                .await?;
+            send(Event::Done {
+                tokens: Some(stats.tokens()),
+                ms: t0.elapsed().as_millis() as u64,
+                ttft_ms: stats.ttft.map(|d| d.as_millis() as u64),
+                tps: stats.decode_tps(),
+            });
+            return Ok(());
+        }
         let (base, key, model) =
             ensure_server(&app, &cancel, |t| send(Event::Status { text: t.into() })).await?;
         let mut body = serde_json::json!({ "model": model, "messages": req.messages });

@@ -21,6 +21,7 @@ mod caches;
 mod catalog;
 #[cfg_attr(mobile, allow(dead_code))]
 mod chat;
+mod cloud;
 #[cfg_attr(mobile, allow(dead_code))]
 mod config;
 #[cfg(desktop)]
@@ -279,6 +280,12 @@ pub fn run() {
             app::reveal,
             app::open_url,
             app::quit,
+            cloud::cloud_state,
+            cloud::cloud_key,
+            cloud::cloud_server,
+            cloud::cloud_remove,
+            cloud::cloud_list,
+            cloud::cloud_pick,
             voice::voice_state,
             voice::voice_download,
             voice::voice_cancel,
@@ -304,6 +311,10 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let voices = voice::Voices::new(data_dir.join("voice"), &config_dir);
             app.manage(voices.clone());
+            app.manage(cloud::Cloud::new(
+                &config_dir,
+                cloud::system_keys(&config_dir),
+            ));
             let state = App::new(config_dir, data_dir);
             app.manage(state);
             app.manage(tray::TrayState::new());

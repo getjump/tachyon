@@ -694,7 +694,7 @@
     const st = L.state;
     if (S.mode !== "local" || !st) return [];
     return [
-      { id: "model", name: "Model", category: "model", type: "select", currentValue: st.active, options: st.models.filter((m) => m.ready).map((m) => ({ value: m.id, name: m.name })) },
+      { id: "model", name: "Model", category: "model", type: "select", currentValue: st.active, options: [...st.models.filter((m) => m.ready), ...(st.cloud || [])].map((m) => ({ value: m.id, name: m.name })) },
       { id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: S.prefs.agentThinking || "off", options: THINKING },
     ].filter((o) => o.options.length > 1);
   }
@@ -1033,6 +1033,7 @@
   }
 
   function runsOn(st) {
+    if (st.runtime === "cloud") return "the cloud";
     if (st.runtime === "tachyon") return "CPU, tachyon runtime";
     if (!st.loaded) return deviceLabel(st.backend);
     if (st.prefill) return "CPU, GPU for long prompts";
@@ -1066,12 +1067,14 @@
     const where = st.runtime === "tachyon" ? "CPU with tachyon's own runtime"
       : `${st.devices.some((d) => d.kind === "npu") ? "NPU, GPU" : "GPU"} or CPU`;
     $("#local-hint").textContent = st.problem
-      || `${st.model} answers on the phone's ${where}, without a computer and, once downloaded, without a network. It takes ${gb(st.bytes)} GB; Models has others.`;
+      || (st.runtime === "cloud"
+        ? `${st.model} answers in the cloud with your key: the chat's messages go to its provider. Models has the phone's own.`
+        : `${st.model} answers on the phone's ${where}, without a computer and, once downloaded, without a network. It takes ${gb(st.bytes)} GB; Models has others.`);
     const downloading = st.download === st.active;
-    const partial = st.have > 0 && !st.ready;
+    const partial = st.runtime !== "cloud" && st.have > 0 && !st.ready;
     $("#local-progress").hidden = !(downloading || partial);
     $("#local-bar").style.width = `${Math.min(100, (st.have / st.bytes) * 100).toFixed(1)}%`;
-    $("#local-note").textContent = st.ready ? "Downloaded"
+    $("#local-note").textContent = st.runtime === "cloud" ? "In the cloud" : st.ready ? "Downloaded"
       : downloading ? share(st.have, st.bytes)
       : partial ? `Paused at ${share(st.have, st.bytes)}`
       : st.download ? "Another model is downloading" : "";
@@ -1274,7 +1277,24 @@
     $("#local-context-row").hidden = $("#local-context-hint").hidden = !!st.problem || !sizes.length;
     $("#models-hint").textContent = st.problem
       || "Chats on this phone run on the active model. The fit is an estimate against the phone's memory; a model that does not fit makes Android close other apps, or this one.";
-    $("#models-list").innerHTML = st.models.map(modelRow).join("");
+    $("#models-list").innerHTML = st.models.map(modelRow).join("") + (st.cloud || []).map(cloudRow).join("");
+    if (!M.cloud && native && window.CloudUI) {
+      M.cloud = window.CloudUI.mount($("#cloud-panel"), {
+        invoke: (cmd, args) => core.invoke(cmd, args),
+        say: (text, bad) => (bad ? modelsError(text) : toast(text)),
+        changed: () => localRefresh(),
+      });
+    }
+  }
+
+  // A cloud model picked under Cloud models (`src/cloud.rs`): chats use it like the phone's.
+  function cloudRow(m) {
+    const active = m.id === L.state.active;
+    return `<div class="model${active ? " on" : ""}" data-id="${esc(m.id)}">
+      <div class="row"><b>${esc(m.name)}</b><span class="spacer"></span><span class="tags">${tag("cloud")}${active ? tag("Active", "accent") : ""}</span></div>
+      <div class="row"><span class="faint small">With your key; the chat goes to the provider</span><span class="spacer"></span>
+        <button type="button" class="btn small${active ? "" : " primary"}" data-act="use"${active ? " disabled" : ""}>${active ? "Active" : "Use"}</button></div>
+    </div>`;
   }
 
   $("#models-list").addEventListener("click", async (e) => {

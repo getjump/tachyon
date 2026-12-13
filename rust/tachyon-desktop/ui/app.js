@@ -1586,6 +1586,7 @@ const chatPage = {
   saveTimer: 0,
   frame: 0,
   async show() {
+    cloudModels(true).then(() => { if (S.page === "chat") this.renderAll(); });
     if (!this.ready) {
       this.ready = true;
       this.el.innerHTML = `<div class="chat">
@@ -1625,7 +1626,7 @@ const chatPage = {
   current(create) {
     let c = S.chats.find((x) => x.id === S.chatActive);
     if (!c && create) {
-      c = { id: Date.now(), title: "New chat", messages: [], reasoning: "", temperature: "", maxTokens: "" };
+      c = { id: Date.now(), title: "New chat", messages: [], reasoning: "", temperature: "", maxTokens: "", model: S.chatModel || "" };
       S.chats.unshift(c);
       S.chats.length = Math.min(S.chats.length, 50);
       S.chatActive = c.id;
@@ -1638,7 +1639,9 @@ const chatPage = {
     const s = S.snap;
     const phase = s?.server.phase;
     let t = "";
-    if (s && !["ready", "external"].includes(phase)) t = s.remote ? "The remote server does not answer." : phase === "starting" ? "The model is loading." : "The server starts when you send a message.";
+    const cloud = this.current(false)?.model;
+    if (cloud) t = `The messages of this chat go to ${cloudName(cloud)}.`;
+    else if (s && !["ready", "external"].includes(phase)) t = s.remote ? "The remote server does not answer." : phase === "starting" ? "The model is loading." : "The server starts when you send a message.";
     if (el.textContent !== t) el.textContent = t;
     const go = $("#chat-go");
     const label = S.chatBusy ? "Stop" : "Send";
@@ -1647,7 +1650,10 @@ const chatPage = {
   renderAll() {
     morph($("#chat-items"), S.chats.map((c) => `<button class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}" data-act="chat-open" data-id="${c.id}">${esc(c.title)}</button>`).join("") || `<div class="small faint">No chats yet.</div>`);
     const c = this.current(false);
+    const models = [["", S.snap?.remote ? "Remote server" : "Tachyon server"], ...(S.cloudModels || []).map((m) => [m.id, m.name])];
+    if (c?.model && !models.some(([v]) => v === c.model)) models.push([c.model, `${c.model} (no longer picked)`]);
     $("#chat-head").innerHTML = c ? `<b class="chat-title">${esc(c.title)}</b>
+      ${models.length > 1 || c.model ? `<label class="small muted row">Model <select data-opt="model">${models.map(([v, l]) => `<option value="${esc(v)}" ${(c.model || "") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label>` : ""}
       <label class="small muted row">Reasoning <select data-opt="reasoning">${[["", "Server default"], ["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]].map(([v, l]) => `<option value="${v}" ${c.reasoning === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       <label class="small muted row">Temp <input type="number" step="0.1" min="0" max="2" data-opt="temperature" value="${esc(c.temperature)}" placeholder="auto"></label>
       <label class="small muted row">Max <input type="number" step="64" min="0" data-opt="maxTokens" value="${esc(c.maxTokens)}" placeholder="none"></label>
@@ -1660,7 +1666,7 @@ const chatPage = {
     const log = $("#chat-log");
     const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
     if (!c || !c.messages.length) {
-      morph(log, `<div class="chat-empty"><svg class="mark big" viewBox="0 0 48 48" aria-hidden="true">${$(".brand .mark").innerHTML}</svg><div class="muted">Ask the model running in tachyon. Nothing leaves this computer${S.snap?.remote ? " except to your remote server" : ""}.</div></div>`);
+      morph(log, `<div class="chat-empty"><svg class="mark big" viewBox="0 0 48 48" aria-hidden="true">${$(".brand .mark").innerHTML}</svg><div class="muted">${c?.model ? `Ask ${esc(cloudName(c.model))}. The chat's messages go to that provider.` : `Ask the model running in tachyon. Nothing leaves this computer${S.snap?.remote ? " except to your remote server" : ""}.`}</div></div>`);
       return;
     }
     morph(log, c.messages.map((m, i) => this.message(m, i, i === c.messages.length - 1)).join(""));
@@ -1706,6 +1712,7 @@ const chatPage = {
         temperature: c.temperature === "" ? null : Number(c.temperature),
         max_tokens: c.maxTokens === "" ? null : Number(c.maxTokens),
         reasoning: c.reasoning || null,
+        model: c.model || null,
       }, (ev) => {
         if (ev.kind === "status") msg.status = ev.text;
         else if (ev.kind === "delta") { msg.content += ev.content; msg.reasoning += ev.reasoning; }
@@ -1749,8 +1756,24 @@ chatPage.el.addEventListener("change", (e) => {
   const c = chatPage.current(false);
   if (!k || !c) return;
   c[k] = e.target.value;
+  // A new chat starts with the model picked last.
+  if (k === "model") { S.chatModel = c.model; chatPage.hint(); }
   chatPage.save();
 });
+
+// The cloud models picked in Preferences (`src/cloud.rs`), for the chat's model list.
+async function cloudModels(fresh) {
+  if (S.cloudModels && !fresh) return S.cloudModels;
+  try {
+    const v = await invoke("cloud_state");
+    S.cloudModels = v.providers.flatMap((p) => p.models.map((m) => ({ id: `cloud:${p.id}/${m.id}`, name: `${m.name} (${p.name})` })));
+  } catch { S.cloudModels = []; }
+  return S.cloudModels;
+}
+
+function cloudName(id) {
+  return (S.cloudModels || []).find((m) => m.id === id)?.name || id;
+}
 
 /* ---------- logs page ---------- */
 const logsPage = {
@@ -1832,10 +1855,17 @@ const prefsPage = {
         <button type="button" class="btn ghost danger" data-act="quit">Quit Tachyon</button>
         <button class="btn primary">Save</button></div>
     </form>
+    <div class="card stack"><h3>Cloud models</h3><div id="cloud-card" class="stack"></div></div>
     <div class="card stack" id="voice-card"></div>
     <div class="card stack" id="share-card"></div>
     <div class="card stack" id="engine-card"></div>
     <div class="card stack" id="update-card"></div>`;
+    window.CloudUI.mount($("#cloud-card"), {
+      invoke,
+      say: (text, bad) => toast(bad ? "error" : "info", text),
+      open: (url) => run(() => invoke("open_url", { url })),
+      changed: () => cloudModels(true),
+    });
     this.voices();
     this.share();
     this.engine();

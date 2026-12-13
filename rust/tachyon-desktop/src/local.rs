@@ -423,6 +423,12 @@ pub struct Run {
     cached: usize,
 }
 
+#[derive(Serialize)]
+pub struct CloudView {
+    id: String,
+    name: String,
+}
+
 #[derive(Clone, Serialize)]
 pub struct DeviceView {
     name: String,
@@ -467,6 +473,9 @@ pub struct View {
     /// The model that is downloading, if one is.
     download: Option<String>,
     models: Vec<ModelView>,
+    /// The picked cloud models (`crate::cloud`); `runtime` is `cloud` when
+    /// one of them is chosen.
+    cloud: Vec<CloudView>,
     memory: Option<u64>,
     storage_free: Option<u64>,
     backend: String,
@@ -544,6 +553,9 @@ pub struct Inner {
     epoch: AtomicU64,
     prefill_problem: Mutex<Option<String>>,
     http: reqwest::Client,
+    /// Models in the cloud with the user's key (`crate::cloud`), offered
+    /// beside the phone's.
+    cloud: std::sync::OnceLock<crate::cloud::Cloud>,
     #[cfg(feature = "ondevice")]
     engine: Mutex<Option<Loaded>>,
     #[cfg(feature = "tachyon")]
@@ -576,11 +588,16 @@ impl Local {
             epoch: AtomicU64::new(0),
             prefill_problem: Mutex::new(None),
             http: gguf_hub::client(),
+            cloud: std::sync::OnceLock::new(),
             #[cfg(feature = "ondevice")]
             engine: Mutex::new(None),
             #[cfg(feature = "tachyon")]
             portable: Mutex::new(None),
         }))
+    }
+
+    pub fn set_cloud(&self, cloud: crate::cloud::Cloud) {
+        let _ = self.0.cloud.set(cloud);
     }
 }
 
@@ -611,7 +628,8 @@ impl Inner {
             .ok_or_else(|| "That model is not in the list.".to_string())
     }
 
-    /// The model chats run on: the chosen one while it is in the list.
+    /// The phone's model chats run on: the chosen one while it is in the
+    /// list, the default while a cloud model is chosen.
     pub fn active(&self) -> Model {
         let id = self.prefs.lock().unwrap().model.clone();
         let all = self.models();
@@ -622,17 +640,55 @@ impl Inner {
             .expect("the default model is known")
     }
 
+    /// The cloud model chats run on, when one is chosen and still picked, as
+    /// `(id, name)`.
+    pub fn cloud_choice(&self) -> Option<(String, String)> {
+        let id = self.prefs.lock().unwrap().model.clone();
+        if !crate::cloud::is_cloud(&id) {
+            return None;
+        }
+        let name = self.cloud.get()?.name(&id)?;
+        Some((id, name))
+    }
+
+    /// The model chats run on, on the phone or in the cloud, as `(id, name)`.
+    pub fn chosen(&self) -> (String, String) {
+        self.cloud_choice().unwrap_or_else(|| {
+            let m = self.active();
+            (m.id, m.name)
+        })
+    }
+
+    /// What to do before the chosen model can answer, if anything.
+    pub fn missing(&self) -> Option<String> {
+        if self.cloud_choice().is_some() {
+            return None;
+        }
+        let m = self.active();
+        self.present(&m)
+            .is_none()
+            .then(|| format!("Download {} first.", m.name))
+    }
+
     /// Chats and the agent answer with model `id` from the next message on.
     pub fn choose(&self, id: &str) -> Res<()> {
-        let m = self.find(id)?;
-        if m.id == self.prefs.lock().unwrap().model {
+        let id = if crate::cloud::is_cloud(id) {
+            self.cloud
+                .get()
+                .and_then(|c| c.name(id))
+                .ok_or("That cloud model is not picked; add it under Cloud models.")?;
+            id.to_string()
+        } else {
+            self.find(id)?.id
+        };
+        if id == self.prefs.lock().unwrap().model {
             return Ok(());
         }
         if self.running.lock().unwrap().is_some() {
             return Err("Stop the answer first.".into());
         }
         let prefs = Prefs {
-            model: m.id,
+            model: id,
             ..self.prefs.lock().unwrap().clone()
         };
         self.save_prefs(prefs)?;
@@ -642,13 +698,17 @@ impl Inner {
         Ok(())
     }
 
-    /// The models on the phone, as `(id, name)`, in the list's order.
+    /// The models that can answer, as `(id, name)`: the phone's downloaded
+    /// ones in the list's order, then the picked cloud ones.
     pub fn downloaded(&self) -> Vec<(String, String)> {
-        self.models()
+        let mut out: Vec<(String, String)> = self
+            .models()
             .into_iter()
             .filter(|m| self.present(m).is_some())
             .map(|m| (m.id, m.name))
-            .collect()
+            .collect();
+        out.extend(self.cloud.get().map(|c| c.models()).unwrap_or_default());
+        out
     }
 
     fn save_prefs(&self, prefs: Prefs) -> Res<()> {
@@ -1027,16 +1087,30 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
         _ => (loaded, load_ms),
     };
     let have = local.have(&active);
+    let cloud = local.cloud_choice();
+    let cloud_models = local
+        .cloud
+        .get()
+        .map(|c| c.models())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name)| CloudView { id, name })
+        .collect();
     Ok(View {
         built: cfg!(feature = "ondevice"),
         tachyon: cfg!(feature = "tachyon"),
-        runtime: active.runtime.clone(),
-        problem: problem(),
-        ready: have == active.size(),
+        runtime: if cloud.is_some() {
+            "cloud".into()
+        } else {
+            active.runtime.clone()
+        },
+        problem: if cloud.is_some() { None } else { problem() },
+        ready: cloud.is_some() || have == active.size(),
         have,
         bytes: active.size(),
-        model: active.name,
-        active: active.id,
+        model: cloud.as_ref().map_or(active.name, |c| c.1.clone()),
+        active: cloud.map_or(active.id, |c| c.0),
+        cloud: cloud_models,
         download: local
             .download
             .lock()
@@ -1939,6 +2013,9 @@ pub async fn generate<F>(local: &Local, req: LocalChat, send: F) -> Res<Run>
 where
     F: Fn(Event) + Clone + Send + Sync + 'static,
 {
+    if let Some((id, _)) = local.cloud_choice() {
+        return answer_cloud(local, &id, req, send).await;
+    }
     if let Some(p) = problem() {
         return Err(p);
     }
@@ -2007,6 +2084,67 @@ impl Run {
     }
 }
 
+/// An answer of cloud model `id`, in the phone's answer slot, so Stop and
+/// "still answering" work the same.
+async fn answer_cloud<F>(local: &Local, id: &str, req: LocalChat, send: F) -> Res<Run>
+where
+    F: Fn(Event) + Clone + Send + Sync + 'static,
+{
+    let cloud = local
+        .cloud
+        .get()
+        .cloned()
+        .ok_or("The cloud models are not set up.")?;
+    let stop = Arc::new(AtomicI32::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut r = local.running.lock().unwrap();
+        if r.is_some() {
+            return Err("The phone is still answering.".into());
+        }
+        *r = Some((req.id, stop, cancel.clone()));
+    }
+    // The notification keeps the answer going while the app is in the background.
+    let progress = crate::work::Progress::begin("Answering in the cloud", true);
+    let out = cloud
+        .answer(
+            id,
+            crate::cloud::Ask {
+                messages: req.messages,
+                thinking: req.reasoning.unwrap_or_default(),
+                max_tokens: req.max_tokens,
+                temperature: req.temperature,
+            },
+            &cancel,
+            |content, reasoning| {
+                send(Event::Delta {
+                    content: content.into(),
+                    reasoning: reasoning.into(),
+                })
+            },
+        )
+        .await;
+    drop(progress);
+    *local.running.lock().unwrap() = None;
+    let stats = out?;
+    let prompt = stats.prompt_tokens.unwrap_or(0) as usize;
+    let generated = stats.tokens() as usize;
+    let run = Run {
+        device: "cloud".into(),
+        prompt_device: "cloud".into(),
+        prompt_tokens: prompt,
+        reused: stats.cached_tokens.unwrap_or(0) as usize,
+        generated,
+        prefill_tps: None,
+        decode_tps: stats.decode_tps(),
+        ttft_ms: stats.ttft.map(|d| d.as_millis() as u64),
+        context: prompt + generated,
+        cached: 0,
+    };
+    *local.last.lock().unwrap() = Some(run.clone());
+    Ok(run)
+}
+
 #[tauri::command]
 pub async fn phone_local_chat(
     local: State<'_, Local>,
@@ -2017,7 +2155,7 @@ pub async fn phone_local_chat(
         let _ = on_event.send(e);
     };
     let t0 = Instant::now();
-    let model = local.active().id.clone();
+    let model = local.chosen().0;
     match generate(&local, req, send.clone()).await {
         Ok(run) => {
             // The speed, for `adb logcat -s tachyon` too: measured in the app,

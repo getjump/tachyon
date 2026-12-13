@@ -140,6 +140,32 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  // The keys of cloud models (`src/cloud.rs`), in the Keystore: only the Rust side asks for them.
+
+  @Command
+  fun secretGet(invoke: Invoke) {
+    val name = invoke.getArgs().optString("name")
+    val o = JSObject()
+    Secrets.get(activity, name)?.let { o.put("value", it) }
+    invoke.resolve(o)
+  }
+
+  @Command
+  fun secretSet(invoke: Invoke) {
+    val args = invoke.getArgs()
+    val name = args.optString("name")
+    if (name.isBlank()) {
+      invoke.reject("A secret needs a name.")
+      return
+    }
+    try {
+      Secrets.set(activity, name, if (args.isNull("value")) null else args.optString("value"))
+      invoke.resolve()
+    } catch (e: Exception) {
+      invoke.reject("The Keystore did not save the key: ${e.message}")
+    }
+  }
+
   // Tachy (TachyService, src/pet.rs): the bubble's messages, its view, and the screen.
 
   @Command
