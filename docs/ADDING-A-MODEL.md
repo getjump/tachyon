@@ -95,7 +95,8 @@ entry checks the template, the config and the golden shape, and
 `TACHYON_RUN_QWEN35=1` fails for want of a loader). The goldens come from
 the tiny fixture of `tachyon-torch` (its mlx_lm capture is the oracle; only
 the prefill row fits the golden shape), the cases from any Qwen3.5
-checkpoint's `chat_template.jinja`, text chats only:
+checkpoint's chat template (a `chat_template.jinja` file, or the
+`chat_template` key of `tokenizer_config.json`), text chats and tools:
 
 ```sh
 cp rust/tachyon-torch/fixtures/tiny-qwen3_5/config.json rust/tachyon-model/src/qwen3_5/golden/
@@ -104,6 +105,15 @@ cp rust/tachyon-torch/fixtures/tiny-qwen3_5/config.json rust/tachyon-model/src/q
 .venv/bin/python rust/tachyon-model/src/qwen3_5/golden/template_cases.py \
   <Qwen3.5 checkpoint dir> rust/tachyon-model/src/qwen3_5/golden/template_cases.json
 ```
+
+`serve` takes the chat shape from the checkpoint's architecture: the
+`template` field of the family's entry, read through
+`tachyon_model::family::of(architecture)`. A family whose generation prompt
+does not open the reasoning block by default also says so in
+`TemplateFamily::thinks_by_default`, so the engine does not treat the first
+answer tokens as reasoning. The tool-call parser (`tachyon-serve/src/output.rs`)
+reads the `<tool_call><function=...><parameter=...>` XML that Qwen4 and Qwen3.5
+both print; a family with another call syntax adds its tags there.
 
 `config.json` is the reference checkpoint's own file, copied into
 `golden/` (Qwen4 keeps it as `qwen4_35b_config.json`). The template cases are generated with the checkpoint's

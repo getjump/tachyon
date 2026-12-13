@@ -697,7 +697,8 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                         model_id,
                     )
                 }
-                Architecture::Qwen4 => EngineBackend::spawn_graph(
+                Architecture::Qwen4 => EngineBackend::spawn_graph_for(
+                    tachyon_model::family::of(family).template,
                     move || tachyon_torch::TorchGraph::load(&dir, device),
                     tokenizer,
                     vec![model_id],
@@ -778,7 +779,8 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let name = name.to_string();
             let dir = model_dir;
             let backend = match family {
-                Architecture::Qwen4 | Architecture::Qwen35 => EngineBackend::spawn_graph(
+                Architecture::Qwen4 | Architecture::Qwen35 => EngineBackend::spawn_graph_for(
+                    tachyon_model::family::of(family).template,
                     move || tachyon_portable::PortableGraph::load(&dir, &name),
                     tokenizer,
                     vec![model_id],

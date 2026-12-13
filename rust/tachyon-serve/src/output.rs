@@ -446,7 +446,15 @@ fn typed_value(tools: &[ToolSpec], name: &str, key: &str, raw: &str) -> Value {
         }
         return Value::String(raw.to_string());
     }
-    serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string()))
+    // Qwen3.5's template prints non-string scalars through Python's `str`,
+    // so its calls can carry `True`, `False` and `None`.
+    let json = match raw.trim() {
+        "True" => "true",
+        "False" => "false",
+        "None" => "null",
+        other => other,
+    };
+    serde_json::from_str(json).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
 #[cfg(test)]
@@ -551,6 +559,71 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let args: Value = serde_json::from_str(&calls[0].1).unwrap();
         assert_eq!(args, json!({"city": "Ro"}));
+    }
+
+    /// Qwen3.5's own rendering of a call reads back as the same call.
+    #[test]
+    fn qwen35_rendered_calls_round_trip() {
+        use tachyon_model::chat_template::{ChatTemplate, Message, Role, TemplateFamily, ToolCall};
+        let tools = vec![ToolSpec {
+            name: "book".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {
+                "city": {"type": "string"}, "nights": {"type": "integer"},
+                "pets": {"type": "boolean"}, "tags": {"type": "array"},
+                "note": {"type": "string"}, "extra": {"type": "object"},
+            }}),
+            strict: false,
+        }];
+        let args = json!({
+            "city": "Oslo", "nights": 3, "pets": true, "tags": ["a", "b"],
+            "note": "line 1\nline 2", "extra": {"k": null},
+        });
+        let mut assistant = Message::new(Role::Assistant, "Booking.");
+        assistant.tool_calls =
+            vec![ToolCall::from_json(&json!({"name": "book", "arguments": args})).unwrap()];
+        let template = ChatTemplate {
+            family: TemplateFamily::Qwen35,
+            ..ChatTemplate::default()
+        };
+        let prompt = template
+            .render(&[Message::new(Role::User, "Go."), assistant], &[])
+            .unwrap();
+        let rendered = prompt
+            .rsplit_once("<think>\n\n</think>\n\n")
+            .map(|(_, tail)| tail)
+            .unwrap()
+            .strip_suffix("<|im_end|>\n")
+            .unwrap();
+        for step in [1usize, 4, rendered.len()] {
+            let chunks: Vec<&str> = rendered
+                .as_bytes()
+                .chunks(step)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect();
+            let (_, content, calls) = merge(&run(tools.clone(), &chunks));
+            assert_eq!(content.trim(), "Booking.");
+            assert_eq!(calls.len(), 1);
+            let back: Value = serde_json::from_str(&calls[0].1).unwrap();
+            assert_eq!(back, args);
+        }
+    }
+
+    #[test]
+    fn python_scalars_type_by_schema() {
+        let tools = vec![ToolSpec {
+            name: "f".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {
+                "a": {"type": "boolean"}, "b": {"type": ["integer", "null"]},
+                "c": {"type": "string"},
+            }}),
+            strict: false,
+        }];
+        let text = "<tool_call>\n<function=f>\n<parameter=a>\nFalse\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\nNone\n</parameter>\n</function>\n</tool_call>";
+        let (_, _, calls) = merge(&run(tools, &[text]));
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args, json!({"a": false, "b": null, "c": "None"}));
     }
 
     #[test]
