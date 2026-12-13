@@ -167,6 +167,42 @@ impl Hub {
             .await
             .map_err(|e| format!("{repo}: config.json: {e}"))
     }
+
+    /// `GET {endpoint}/api/{path}` as JSON with `query` (a key may repeat,
+    /// as `expand[]` does), through the same mirror and token as downloads.
+    pub async fn api(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<serde_json::Value, ApiError> {
+        let resp = self
+            .get(&format!("{}/api/{path}", self.endpoint))
+            .query(query)
+            .send()
+            .await
+            .map_err(|e| ApiError {
+                status: None,
+                message: format!("cannot reach {}: {e}", self.endpoint),
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ApiError {
+                status: Some(status.as_u16()),
+                message: status_error(status.as_u16(), path),
+            });
+        }
+        resp.json().await.map_err(|e| ApiError {
+            status: None,
+            message: format!("{path}: unexpected reply: {e}"),
+        })
+    }
+}
+
+/// A failed [`Hub::api`] call: the HTTP status when the server answered.
+#[derive(Clone, Debug)]
+pub struct ApiError {
+    pub status: Option<u16>,
+    pub message: String,
 }
 
 fn encode_segment(s: &str) -> String {
@@ -202,6 +238,276 @@ pub fn status_error(status: u16, repo: &str) -> String {
         404 => format!("{repo}: not found"),
         429 => "Hugging Face rate limit; try again in a minute".into(),
         s => format!("{repo}: HTTP {s}"),
+    }
+}
+
+/// The 4-bit MLX conversion of a repo that tachyon loads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mlx4 {
+    pub repo: String,
+    /// Bytes of its `.safetensors` files.
+    pub bytes: u64,
+}
+
+/// A single-file 4-bit GGUF of a repo: what the phone's ggml runtime loads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gguf4 {
+    pub repo: String,
+    pub file: String,
+    pub quant: String,
+    pub bytes: u64,
+}
+
+/// The quantized builds of one repo found on Hugging Face.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quants {
+    pub mlx4: Option<Mlx4>,
+    pub gguf4: Option<Gguf4>,
+}
+
+/// Candidates whose files are listed before giving up on one kind.
+const QUANT_TRIES: usize = 3;
+/// How long a lookup stays in memory.
+const QUANTS_TTL: Duration = Duration::from_secs(3600);
+/// What a conversion's name may add to the base model's name (compared as
+/// lowercase letters and digits): a fine-tune or a text-only cut adds more,
+/// and is not the same model.
+const MLX_NAME_PARTS: &[&str] = &["mlx", "4bit", "dwq"];
+const GGUF_NAME_PARTS: &[&str] = &["gguf"];
+/// Quantizations of a GGUF the phone is offered, best first.
+const GGUF_QUANTS: &[&str] = &["Q4_0", "Q4_K_M", "Q4_K_S", "Q4_K_XL", "Q4_1"];
+
+static QUANTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, (Instant, Quants)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// What the candidate's repo name adds to the base repo's, when it is the
+/// base's name (alone or after its owner, as `bartowski/Qwen_Qwen3-8B-GGUF`
+/// does) followed by more.
+fn name_rest(base: &str, candidate: &str) -> Option<String> {
+    let (owner, name) = base.split_once('/')?;
+    let c = crate::board::norm(candidate.split_once('/')?.1);
+    let b = crate::board::norm(name);
+    c.strip_prefix(&b)
+        .or_else(|| c.strip_prefix(&crate::board::norm(owner))?.strip_prefix(&b))
+        .map(String::from)
+}
+
+/// Whether `rest` is made of `parts` only.
+fn only_parts(mut rest: &str, parts: &[&str]) -> bool {
+    'next: while !rest.is_empty() {
+        for p in parts {
+            if let Some(r) = rest.strip_prefix(p) {
+                rest = r;
+                continue 'next;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn tags(m: &serde_json::Value) -> Vec<&str> {
+    m["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str())
+        .collect()
+}
+
+/// The 4-bit MLX conversions of `base` among its quantizations (the reply of
+/// `models?filter=base_model:quantized:<base>` with tags, downloads and
+/// config), best first: `mlx-community`, then LM Studio's, then the plain
+/// conversion over a distilled one, then the most downloaded. Only a repo
+/// named after the base model with nothing but conversion words added
+/// counts (a fine-tune, a text-only cut or an `oQ4e` mix is not the same
+/// model), and its config must say 4 bits, else its name and tags must.
+pub fn rank_mlx4(base: &str, list: &serde_json::Value) -> Vec<String> {
+    // mlx-community, LM Studio, plain over distilled, downloads.
+    type Rank = (bool, bool, bool, u64);
+    let mut found: Vec<(Rank, &str)> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["id"].as_str()?;
+            let rest = name_rest(base, id).filter(|r| only_parts(r, MLX_NAME_PARTS))?;
+            let owner = id.split('/').next()?;
+            let tags = tags(m);
+            let mlx = tags.contains(&"mlx") || rest.contains("mlx") || owner == "mlx-community";
+            let bits = m["config"]["quantization_config"]["bits"]
+                .as_u64()
+                .or_else(|| m["config"]["quantization"]["bits"].as_u64())
+                .or_else(|| (rest.contains("4bit") || tags.contains(&"4-bit")).then_some(4));
+            (mlx && bits == Some(4)).then(|| {
+                (
+                    (
+                        owner == "mlx-community",
+                        owner == "lmstudio-community",
+                        !rest.contains("dwq"),
+                        m["downloads"].as_u64().unwrap_or(0),
+                    ),
+                    id,
+                )
+            })
+        })
+        .collect();
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found.into_iter().map(|(_, id)| id.to_string()).collect()
+}
+
+/// The GGUF conversions of `base` among its quantizations, most downloaded
+/// first.
+pub fn rank_gguf(base: &str, list: &serde_json::Value) -> Vec<String> {
+    let mut found: Vec<(u64, &str)> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["id"].as_str()?;
+            name_rest(base, id).filter(|r| only_parts(r, GGUF_NAME_PARTS))?;
+            tags(m)
+                .contains(&"gguf")
+                .then(|| (m["downloads"].as_u64().unwrap_or(0), id))
+        })
+        .collect();
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found.into_iter().map(|(_, id)| id.to_string()).collect()
+}
+
+/// The 4-bit file of a GGUF repo the phone can load on its own, by
+/// [`GGUF_QUANTS`] order, the one at the top of the repo before one in a
+/// folder, the smaller of two of one kind. Draft and speculation heads that
+/// repos keep beside the model (`MTP/`, `dflash-`) are not the model.
+pub fn pick_gguf4(repo: &str, files: &[RemoteFile]) -> Option<Gguf4> {
+    let rank = |q: &str| GGUF_QUANTS.iter().position(|x| *x == q);
+    let helper = |path: &str| {
+        let p = path.to_ascii_lowercase();
+        ["mtp", "dflash", "draft", "eagle"]
+            .iter()
+            .any(|h| p.contains(h))
+    };
+    files
+        .iter()
+        .filter(|f| crate::gguf_hub::runnable(&f.path) && !helper(&f.path))
+        .filter_map(|f| {
+            let quant = crate::gguf_hub::quant_of(&f.path);
+            Some((rank(&quant)?, f, quant))
+        })
+        .min_by_key(|(rank, f, _)| (*rank, f.path.contains('/'), f.size))
+        .map(|(_, f, quant)| Gguf4 {
+            repo: repo.to_string(),
+            file: f.path.clone(),
+            quant,
+            bytes: f.size,
+        })
+}
+
+/// A lookup made within the last hour.
+pub fn cached_quants(repo: &str) -> Option<Quants> {
+    let cache = QUANTS.lock().unwrap();
+    let (at, q) = cache.get(&repo.to_ascii_lowercase())?;
+    (at.elapsed() < QUANTS_TTL).then(|| q.clone())
+}
+
+impl Hub {
+    /// The quantizations of `base` that Hugging Face lists (those whose card
+    /// names it as their base), most downloaded first.
+    async fn derivatives(&self, base: &str) -> Result<serde_json::Value, String> {
+        let filter = format!("base_model:quantized:{base}");
+        self.api(
+            "models",
+            &[
+                ("filter", filter.as_str()),
+                ("sort", "downloads"),
+                ("direction", "-1"),
+                ("limit", "100"),
+                ("expand[]", "tags"),
+                ("expand[]", "downloads"),
+                ("expand[]", "config"),
+            ],
+        )
+        .await
+        .map_err(|e| e.message)
+    }
+
+    /// `mlx-community` repos named like `base`: its conversions often do not
+    /// name the model they came from, and a model with many derivatives
+    /// pushes the rest off the first page.
+    async fn community(&self, base: &str) -> Result<serde_json::Value, String> {
+        let name = base.split_once('/').map_or(base, |(_, n)| n);
+        self.api(
+            "models",
+            &[
+                ("search", name),
+                ("author", "mlx-community"),
+                ("sort", "downloads"),
+                ("direction", "-1"),
+                ("limit", "100"),
+                ("expand[]", "tags"),
+                ("expand[]", "downloads"),
+                ("expand[]", "config"),
+            ],
+        )
+        .await
+        .map_err(|e| e.message)
+    }
+
+    /// The quantized builds of `base`: one request lists its derivatives,
+    /// then the files of the chosen repos give the exact sizes. A second
+    /// request looks among the `mlx-community` repos when the first found no
+    /// 4-bit conversion. Kept in memory for an hour.
+    pub async fn quants(&self, base: &str) -> Result<Quants, String> {
+        if let Some(q) = cached_quants(base) {
+            return Ok(q);
+        }
+        let list = self.derivatives(base).await?;
+        let mut mlx = rank_mlx4(base, &list);
+        if mlx.is_empty() {
+            mlx = rank_mlx4(base, &self.community(base).await?);
+        }
+        let mut q = Quants::default();
+        let mut failed = None;
+        for repo in mlx.iter().take(QUANT_TRIES) {
+            match self.list(repo, "main").await {
+                Ok(files) => {
+                    let bytes = files
+                        .iter()
+                        .filter(|f| f.path.ends_with(".safetensors"))
+                        .map(|f| f.size)
+                        .sum();
+                    if bytes > 0 {
+                        q.mlx4 = Some(Mlx4 {
+                            repo: repo.clone(),
+                            bytes,
+                        });
+                        break;
+                    }
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        // A listing that failed is not an answer: none found would be cached
+        // and shown as "no 4-bit weights exist".
+        if q.mlx4.is_none()
+            && let Some(e) = failed
+        {
+            return Err(e);
+        }
+        for repo in rank_gguf(base, &list).iter().take(QUANT_TRIES) {
+            // A gated or unlistable repo is skipped: the phone cannot take it.
+            if let Ok(files) = self.list(repo, "main").await
+                && let Some(g) = pick_gguf4(repo, &files)
+            {
+                q.gguf4 = Some(g);
+                break;
+            }
+        }
+        QUANTS
+            .lock()
+            .unwrap()
+            .insert(base.to_ascii_lowercase(), (Instant::now(), q.clone()));
+        Ok(q)
     }
 }
 
@@ -523,15 +829,15 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
         r.bytes = done;
         r.at = Instant::now();
     }
-    if let Some(free) = free_space(&job.dest) {
-        if need + FREE_SPACE_MARGIN > free {
-            return Err(format!(
-                "needs {} free on the disk of {}, {} available",
-                gb(need + FREE_SPACE_MARGIN),
-                job.dest.display(),
-                gb(free)
-            ));
-        }
+    if let Some(free) = free_space(&job.dest)
+        && need + FREE_SPACE_MARGIN > free
+    {
+        return Err(format!(
+            "needs {} free on the disk of {}, {} available",
+            gb(need + FREE_SPACE_MARGIN),
+            job.dest.display(),
+            gb(free)
+        ));
     }
     manifest.complete = false;
     manifest.revision = job.revision.clone();
@@ -738,10 +1044,10 @@ pub fn delete_downloaded(dest: &Path) -> Result<u64, String> {
     let mut names: Vec<String> = m.files.keys().cloned().collect();
     if let Ok(rd) = std::fs::read_dir(dest) {
         for e in rd.flatten() {
-            if let Some(n) = e.file_name().to_str() {
-                if n.ends_with(".part") {
-                    names.push(n.trim_end_matches(".part").to_string());
-                }
+            if let Some(n) = e.file_name().to_str()
+                && n.ends_with(".part")
+            {
+                names.push(n.trim_end_matches(".part").to_string());
             }
         }
     }
@@ -838,5 +1144,181 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_file(p);
+    }
+
+    /// One entry of `models?filter=base_model:quantized:<repo>` with tags,
+    /// downloads and config, as the API answered for Qwen/Qwen4-35B-A3B
+    /// (trimmed to the fields read).
+    fn derivative(id: &str, downloads: u64, tags: &[&str], bits: Option<u64>) -> serde_json::Value {
+        let config = match bits {
+            Some(b) => serde_json::json!({"quantization_config": {"bits": b}}),
+            None => serde_json::json!({}),
+        };
+        serde_json::json!({"id": id, "downloads": downloads, "tags": tags, "config": config})
+    }
+
+    fn qwen4_derivatives() -> serde_json::Value {
+        serde_json::json!([
+            derivative("unsloth/Qwen4-35B-A3B-GGUF", 28_462_711, &["gguf"], None),
+            derivative("Qwen/Qwen4-35B-A3B-FP8", 196_379, &[], None),
+            derivative(
+                "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+                1_009_876,
+                &["mlx", "4-bit"],
+                Some(4)
+            ),
+            derivative(
+                "lmstudio-community/Qwen4-35B-A3B-MLX-6bit",
+                959_398,
+                &["mlx"],
+                Some(6)
+            ),
+            derivative(
+                "lmstudio-community/Qwen4-35B-A3B-MLX-8bit",
+                945_151,
+                &["mlx", "8-bit"],
+                Some(8)
+            ),
+            derivative(
+                "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+                112_580,
+                &["mlx", "4-bit"],
+                Some(4)
+            ),
+            derivative(
+                "unsloth/Qwen4-35B-A3B-MLX-4bit",
+                112_378,
+                &["4-bit"],
+                Some(4)
+            ),
+            derivative(
+                "mlx-community/Qwen4-35B-A3B-4bit",
+                46_952,
+                &["mlx", "4-bit"],
+                Some(4)
+            ),
+            derivative(
+                "mlx-community/Qwen4-35B-A3B-4bit-text",
+                17_383,
+                &["mlx", "4-bit"],
+                Some(4)
+            ),
+            derivative(
+                "mlx-community/Qwen4-35B-A3B-8bit",
+                8_664,
+                &["mlx", "8-bit"],
+                Some(8)
+            ),
+            derivative(
+                "lukey03/Qwen4-35B-A3B-abliterated-MLX-4bit",
+                8_919,
+                &["mlx", "4-bit"],
+                Some(4)
+            ),
+        ])
+    }
+
+    #[test]
+    fn the_4bit_mlx_pick_is_the_plain_community_conversion() {
+        let ranked = rank_mlx4("Qwen/Qwen4-35B-A3B", &qwen4_derivatives());
+        // mlx-community first although a LM Studio build has 20x the
+        // downloads; no 8-bit or 6-bit build, no text-only cut, no oQ mix,
+        // no fine-tune; a repo without the `mlx` tag still counts when its
+        // name says MLX.
+        assert_eq!(
+            ranked,
+            [
+                "mlx-community/Qwen4-35B-A3B-4bit",
+                "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+                "unsloth/Qwen4-35B-A3B-MLX-4bit"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_config_decides_the_bits_over_the_name() {
+        let list = serde_json::json!([
+            derivative("mlx-community/Qwen3-8B-4bit", 5, &["mlx", "4-bit"], Some(8)),
+            derivative("x/Qwen3-8B-MLX-4bit", 4, &["mlx"], None),
+            derivative("y/Qwen3-8B-MLX", 3, &["mlx"], None),
+        ]);
+        // The first says 8 bits in its config; the second states 4 only in
+        // its name; the third nothing.
+        assert_eq!(rank_mlx4("Qwen/Qwen3-8B", &list), ["x/Qwen3-8B-MLX-4bit"]);
+        // Distilled (DWQ) conversions rank after the plain one.
+        let dwq = serde_json::json!([
+            derivative("mlx-community/Qwen3-8B-4bit-DWQ", 900, &["mlx"], Some(4)),
+            derivative("mlx-community/Qwen3-8B-4bit", 9, &["mlx"], Some(4)),
+        ]);
+        assert_eq!(
+            rank_mlx4("Qwen/Qwen3-8B", &dwq),
+            [
+                "mlx-community/Qwen3-8B-4bit",
+                "mlx-community/Qwen3-8B-4bit-DWQ"
+            ]
+        );
+        assert!(rank_mlx4("Qwen/Qwen3-8B", &serde_json::json!([])).is_empty());
+    }
+
+    #[test]
+    fn gguf_repos_are_conversions_of_the_model_itself() {
+        let list = serde_json::json!([
+            derivative("Qwen/Qwen3-8B-GGUF", 946_405, &["gguf"], None),
+            derivative("unsloth/Qwen3-8B-GGUF", 234_117, &["gguf"], None),
+            derivative("unsloth/Qwen3-8B-128K-GGUF", 8_359, &["gguf"], None),
+            derivative("bartowski/Qwen_Qwen3-8B-GGUF", 86_593, &["gguf"], None),
+            derivative("Aldaris/Qwen3-8B-Q4_K_M-GGUF", 10_817, &["gguf"], None),
+            derivative("w3joe/Qwen3-8B-abliterated", 4_005, &["gguf"], None),
+            derivative(
+                "mlx-community/Qwen3-8B-4bit",
+                31_681,
+                &["mlx", "4-bit"],
+                Some(4)
+            ),
+        ]);
+        assert_eq!(
+            rank_gguf("Qwen/Qwen3-8B", &list),
+            [
+                "Qwen/Qwen3-8B-GGUF",
+                "unsloth/Qwen3-8B-GGUF",
+                "bartowski/Qwen_Qwen3-8B-GGUF"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_gguf_file_is_a_whole_4bit_one() {
+        let file = |path: &str, size| RemoteFile {
+            path: path.into(),
+            size,
+            sha256: None,
+        };
+        let files = [
+            file("Qwen3-8B-Q8_0.gguf", 8_700_000_000),
+            file("Qwen3-8B-Q4_K_M.gguf", 5_030_000_000),
+            file("Qwen3-8B-Q4_0.gguf", 4_800_000_000),
+            file("mmproj-F16.gguf", 900_000_000),
+            file("README.md", 4_000),
+            // Speculation heads kept beside the model, smaller and of the
+            // same quantization (unsloth/Qwen4-35B-A3B-GGUF has them).
+            file("MTP/mtp-Qwen3-8B-Q4_0.gguf", 240_000_000),
+            file("dflash-Qwen3-8B-Q4_0.gguf", 300_000_000),
+            // A copy in a folder loses to the one at the top.
+            file("UD/Qwen3-8B-Q4_0.gguf", 4_700_000_000),
+        ];
+        let g = pick_gguf4("Qwen/Qwen3-8B-GGUF", &files).unwrap();
+        assert_eq!(
+            (g.file.as_str(), g.quant.as_str(), g.bytes),
+            ("Qwen3-8B-Q4_0.gguf", "Q4_0", 4_800_000_000)
+        );
+        // Shards are not runnable on their own, and 8-bit is not 4-bit.
+        let big = [
+            file("Q4_K_M/Big-Q4_K_M-00001-of-00003.gguf", 40_000_000_000),
+            file("Big-Q8_0.gguf", 70_000_000_000),
+        ];
+        assert_eq!(pick_gguf4("o/Big-GGUF", &big), None);
+        // Of two of one kind the smaller wins.
+        let two = [file("a-Q4_K_M.gguf", 6), file("a-Q4_K_M-v2.gguf", 5)];
+        assert_eq!(pick_gguf4("o/a", &two).unwrap().bytes, 5);
     }
 }

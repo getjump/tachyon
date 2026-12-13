@@ -33,7 +33,7 @@ pub trait Ear: Send + Sync + 'static {
 
 const RATE: i32 = 16_000;
 pub const NO_EARS: &str =
-    "Tachy has no ears on this computer yet: download a listening voice in Preferences, Voice.";
+    "Tachy has no ears on this computer yet: download a listening voice in Settings, Voice.";
 
 pub struct Ears {
     id: String,
@@ -349,6 +349,34 @@ impl Shared {
     }
 }
 
+/// A microphone stream that delivers exact zeros is not a quiet room (a real
+/// microphone always has a noise floor): macOS hands silence to an app it has
+/// not allowed, or the device is off. Reopening the stream picks up a
+/// permission granted after it was opened.
+struct Silence {
+    zeros: usize,
+}
+
+impl Silence {
+    fn new() -> Self {
+        Self { zeros: 0 }
+    }
+
+    /// Feeds one chunk; true once `chunk` has been zeros for `seconds`.
+    fn add(&mut self, chunk: &[f32], rate: u32, seconds: f32) -> bool {
+        if chunk.iter().all(|&x| x == 0.0) {
+            self.zeros += chunk.len();
+        } else {
+            self.zeros = 0;
+        }
+        self.zeros >= (rate as f32 * seconds) as usize
+    }
+
+    fn reset(&mut self) {
+        self.zeros = 0;
+    }
+}
+
 /// The microphone, while Tachy listens: phrases to text.
 fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
     // A microphone that fails (unplugged, taken by another app) comes back:
@@ -377,13 +405,26 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
         Some(d) => d,
         None => return fail(&s, "This computer has no microphone.".into()),
     };
+    let name = dev
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "the microphone".to_string());
     let cfg = match dev.default_input_config() {
         Ok(c) => c,
-        Err(e) => return fail(&s, format!("The microphone cannot open: {e}")),
+        Err(e) => return fail(&s, format!("The microphone {name} cannot open: {e}")),
     };
     let (rate, ch) = (cfg.sample_rate(), cfg.channels().max(1) as usize);
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
-    let err = |e| eprintln!("tachy microphone: {e}");
+    // The stream's error callback runs on the audio thread and cannot reach
+    // `fail`; it marks the stream instead, and the loop below reports it.
+    let broken = Arc::new(AtomicBool::new(false));
+    let stream_error = || {
+        let (broken, name) = (broken.clone(), name.clone());
+        move |e: cpal::Error| {
+            eprintln!("tachy microphone {name}: {e}");
+            broken.store(true, Ordering::SeqCst);
+        }
+    };
     let stream = match cfg.sample_format() {
         cpal::SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(
             cfg.config(),
@@ -394,7 +435,7 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
                         .collect(),
                 );
             },
-            err,
+            stream_error(),
             None,
         ),
         cpal::SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(
@@ -405,7 +446,7 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
                     .map(|f| f.iter().map(|&x| x as f32 / 32768.0).sum::<f32>() / ch as f32);
                 let _ = tx.send(mono.collect());
             },
-            err,
+            stream_error(),
             None,
         ),
         other => {
@@ -417,17 +458,25 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
     };
     let stream = match stream {
         Ok(st) => st,
-        Err(e) => return fail(&s, format!("The microphone cannot open: {e}")),
+        Err(e) => return fail(&s, format!("The microphone {name} cannot open: {e}")),
     };
     if let Err(e) = stream.play() {
-        return fail(&s, format!("The microphone cannot start: {e}"));
+        return fail(&s, format!("The microphone {name} cannot start: {e}"));
     }
     let to16 = so::LinearResampler::create(rate as i32, RATE);
     ears.vad.clear();
     ears.vad.reset();
     let (mut hearing, mut was_held) = (false, false);
+    let mut silence = Silence::new();
+    let mut dead: Option<String> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if broken.load(Ordering::SeqCst) {
+            dead = Some(format!(
+                "The microphone {name} stopped: it was unplugged, went to sleep, or another app took it."
+            ));
             break;
         }
         let chunk = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -438,9 +487,21 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
         let held = s.held.load(Ordering::SeqCst);
         // Tachy's own voice in the speakers is not the user talking.
         if s.talking.load(Ordering::SeqCst) && !held {
+            silence.reset();
             ears.vad.clear();
             s.ear.level(0.0);
             continue;
+        }
+        if silence.add(&chunk, rate, 2.0) {
+            dead = Some(format!(
+                "The microphone {name} gives silence: allow Tachyon in the system's privacy settings (on a Mac, Privacy & Security, Microphone), or check that the input is on and is not another app's device.{}",
+                if cfg!(target_os = "macos") {
+                    " If Tachyon is already switched on there, macOS holds a grant for an older build of it: run `tccutil reset Microphone me.getjump.tachyon` in Terminal once, then allow the microphone again."
+                } else {
+                    ""
+                }
+            ));
+            break;
         }
         let pcm = match &to16 {
             Some(r) if rate as i32 != RATE => r.resample(&chunk, false),
@@ -473,6 +534,10 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
     let mut mic = s.mic.lock().unwrap();
     if mic.as_ref().is_some_and(|m| Arc::ptr_eq(m, &stop)) {
         mic.take();
+    }
+    drop(mic);
+    if let Some(drop_message) = dead {
+        fail(&s, drop_message)
     }
 }
 
@@ -601,7 +666,7 @@ fn play(s: &Shared, pcm: &[f32], rate: u32, round: u64) -> Res<()> {
 fn say(s: &Shared, line: &str, round: u64) -> Res<()> {
     if !cfg!(target_os = "macos") {
         return Err(
-            "Download a speaking voice in Preferences, Voice, for Tachy to read aloud.".into(),
+            "Download a speaking voice in Settings, Voice, for Tachy to read aloud.".into(),
         );
     }
     let mut cyrillic = line.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
@@ -651,6 +716,35 @@ mod tests {
         assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 8);
         let s = |i: usize| i16::from_le_bytes([w[44 + 2 * i], w[45 + 2 * i]]);
         assert_eq!((s(0), s(1), s(2), s(3)), (0, 32767, -32767, 32767));
+    }
+
+    #[test]
+    fn two_seconds_of_zeros_are_a_dead_microphone() {
+        let mut silence = Silence::new();
+        assert!(silence.add(&[0.0; 32_000], 16_000, 2.0));
+    }
+
+    #[test]
+    fn under_two_seconds_of_zeros_is_a_quiet_room() {
+        let mut silence = Silence::new();
+        assert!(!silence.add(&[0.0; 30_400], 16_000, 2.0));
+    }
+
+    #[test]
+    fn a_non_zero_sample_starts_the_count_again() {
+        let mut silence = Silence::new();
+        assert!(!silence.add(&[0.0; 31_000], 16_000, 2.0));
+        assert!(!silence.add(&[0.5], 16_000, 2.0));
+        assert!(!silence.add(&[0.0; 31_000], 16_000, 2.0));
+        assert!(silence.add(&[0.0; 1_000], 16_000, 2.0));
+    }
+
+    #[test]
+    fn empty_chunks_add_no_silence() {
+        let mut silence = Silence::new();
+        for _ in 0..1_000 {
+            assert!(!silence.add(&[], 16_000, 2.0));
+        }
     }
 
     /// Reads a phrase with the speaking voice and hears it back with the

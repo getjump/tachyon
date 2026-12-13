@@ -236,15 +236,13 @@ fn refresh(app: &AppHandle) {
             false
         }
     };
-    if rebuilt {
-        if let (Ok((menu, handles)), Some(t)) = (build_menu(app), tray(app)) {
-            let _ = t.set_menu(Some(menu));
-            *ts.handles.lock().unwrap() = Some(handles);
-            *ts.texts.lock().unwrap() = Default::default();
-            // Some platforms drop the icon with the old menu; the previous
-            // code re-applied it here too, so forget what was applied.
-            *ts.icon.lock().unwrap() = None;
-        }
+    if rebuilt && let (Ok((menu, handles)), Some(t)) = (build_menu(app), tray(app)) {
+        let _ = t.set_menu(Some(menu));
+        *ts.handles.lock().unwrap() = Some(handles);
+        *ts.texts.lock().unwrap() = Default::default();
+        // Some platforms drop the icon with the old menu; the previous
+        // code re-applied it here too, so forget what was applied.
+        *ts.icon.lock().unwrap() = None;
     }
     let state = app.state::<App>();
     let v = state.server.view();
@@ -384,7 +382,7 @@ fn on_menu(app: &AppHandle, id: &str) {
                         Some(_) => {
                             state.notify(
                                 "warn",
-                                "The running server was not started by Tachyon. Open the agent from the Agents page to confirm.",
+                                "The running server was not started by Tachyon. Open the agent from the Integrations page to confirm.",
                                 None,
                             );
                             crate::show_main(app);

@@ -42,20 +42,47 @@ pub fn toggle(app: &AppHandle) {
     }
 }
 
-/// Hides the window; with the main window hidden too, the app steps back so
-/// the previous app gets the keyboard again.
+/// Hides the quick window only and gives the keyboard back to the app that
+/// had it. `App::hide` would take every window of Tachyon with it, the
+/// floating Tachy included.
 pub fn hide(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(LABEL) {
         let _ = w.hide();
     }
-    let main_visible = app
-        .get_webview_window("main")
-        .is_some_and(|w| w.is_visible().unwrap_or(false));
     #[cfg(target_os = "macos")]
-    if !main_visible {
-        let _ = app.hide();
+    if !app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false))
+    {
+        deactivate(app);
     }
-    let _ = main_visible;
+}
+
+/// `[NSApp deactivate]`: the previous app becomes active again while the
+/// windows that remain (Tachy) stay on screen.
+#[cfg(target_os = "macos")]
+fn deactivate(app: &AppHandle) {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    let _ = app.run_on_main_thread(|| unsafe {
+        type Get = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+        type Call = unsafe extern "C" fn(*mut c_void, *const c_void);
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let get = std::mem::transmute::<unsafe extern "C" fn(), Get>(send);
+        let call = std::mem::transmute::<unsafe extern "C" fn(), Call>(send);
+        let ns_app = get(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        );
+        if !ns_app.is_null() {
+            call(ns_app, sel_registerName(c"deactivate".as_ptr()));
+        }
+    });
 }
 
 #[tauri::command]

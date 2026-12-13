@@ -1093,11 +1093,11 @@ pub fn compose(p: &Profile, checkpoint: Option<&str>) -> Launch {
     let model = value(p, "--model")
         .map(str::to_string)
         .or_else(|| checkpoint.map(str::to_string));
-    if backend(p) != "mock" {
-        if let Some(m) = model {
-            args.push("--model".into());
-            args.push(crate::config::expand_home(&m).display().to_string());
-        }
+    if backend(p) != "mock"
+        && let Some(m) = model
+    {
+        args.push("--model".into());
+        args.push(crate::config::expand_home(&m).display().to_string());
     }
     let b = backend(p);
     let mesh = !mesh_workers(p).is_empty() && find("--mesh").is_some_and(|s| s.applies(&b));

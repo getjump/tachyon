@@ -4,5 +4,12 @@
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Tachy listens for what you say to it. The speech is recognized on this Mac; only a voice conversation you start with a cloud model sends it to that provider.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Tachyon finds the servers and mesh workers of other computers on your network, and lets a phone or another Mac use this one when you turn on sharing.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_tachyon._tcp</string>
+		<string>_tachyon-mesh._tcp</string>
+	</array>
 </dict>
 </plist>

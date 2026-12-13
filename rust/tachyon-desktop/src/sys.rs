@@ -6,9 +6,25 @@ use std::time::Duration;
 /// a minimal PATH. Ask the login shell for the user's real one, then add
 /// the usual per-user install folders.
 pub fn user_path() -> String {
-    let mut dirs: Vec<String> = Vec::new();
     #[cfg(unix)]
-    if let Some(p) = login_shell_path() {
+    let shell = login_shell_path();
+    #[cfg(not(unix))]
+    let shell = None;
+    compose_path(shell.as_deref())
+}
+
+/// The PATH to use until [`user_path`] has asked the login shell, which can
+/// take seconds: the process's own, then the folders tools usually install
+/// to (Homebrew's among them), so a lookup made in that window finds what a
+/// terminal would.
+pub fn static_path() -> String {
+    static FALLBACK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(|| compose_path(None)).clone()
+}
+
+fn compose_path(shell_path: Option<&str>) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(p) = shell_path {
         dirs.extend(p.split(':').map(String::from));
     }
     if let Ok(p) = std::env::var("PATH") {
@@ -103,10 +119,10 @@ pub fn find_cli(configured: &str, path: &str) -> Option<PathBuf> {
         let p = crate::config::expand_home(configured);
         return Some(p);
     }
-    if let Some(p) = std::env::var_os("TACHYON_CLI").map(PathBuf::from) {
-        if crate::server::executable(&p) {
-            return Some(p);
-        }
+    if let Some(p) = std::env::var_os("TACHYON_CLI").map(PathBuf::from)
+        && crate::server::executable(&p)
+    {
+        return Some(p);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -295,5 +311,29 @@ mod tests {
     fn which_finds_sh() {
         assert!(which("sh", "/usr/bin:/bin").is_some());
         assert!(which("definitely-not-a-binary-xyz", "/usr/bin:/bin").is_none());
+    }
+
+    /// The path used before the login shell answers still reaches the usual
+    /// install folders, ahead of nothing the shell would add: a Homebrew-only
+    /// engine is found at start.
+    #[cfg(unix)]
+    #[test]
+    fn the_path_before_the_login_shell_has_the_install_folders() {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&static_path()).collect();
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            assert!(
+                dirs.contains(&PathBuf::from(dir)),
+                "{dir} missing: {dirs:?}"
+            );
+        }
+        assert!(dirs.contains(&crate::config::home().join(".local/bin")));
+        // The shell's own folders come first when it did answer.
+        let with_shell = compose_path(Some("/nix/bin:/usr/bin"));
+        assert!(with_shell.starts_with("/nix/bin:/usr/bin"), "{with_shell}");
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            std::env::split_paths(&with_shell).all(|d| seen.insert(d)),
+            "{with_shell}"
+        );
     }
 }

@@ -530,7 +530,7 @@ async fn agent(
             &error(
                 "403 Forbidden",
                 "permission_error",
-                "Coding agents are not shared here. In Tachyon on the computer, turn on Coding agents under Preferences, Share on the network, and connect with its share token.",
+                "Coding agents are not shared here. In Tachyon on the computer, turn on Coding agents under Settings, Share on the network, and connect with its share token.",
             ),
         )
         .await;

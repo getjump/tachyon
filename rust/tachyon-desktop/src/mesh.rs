@@ -6,6 +6,7 @@
 
 use crate::share;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -162,10 +163,10 @@ impl WorkerStatus {
             self.loading = None;
             self.receiving = None;
             self.error = Some(rest.to_string());
-        } else if let Some((peer, _)) = rest.split_once(" left after ") {
-            if self.head.as_deref() == Some(peer) {
-                self.head = None;
-            }
+        } else if let Some((peer, _)) = rest.split_once(" left after ")
+            && self.head.as_deref() == Some(peer)
+        {
+            self.head = None;
         }
     }
 }
@@ -214,11 +215,22 @@ pub fn instance_name() -> String {
 
 /// Announces the worker listening on `port`. The host name differs from the
 /// shared server's, so the two announcements never compete for one name.
-pub fn advertise(port: u16, model: &str, backend: &str) -> Result<Advert, String> {
+/// `offer` is the memory it gives a head's layers, so a head can tell what
+/// the mesh holds before it connects.
+pub fn advertise(
+    port: u16,
+    model: &str,
+    backend: &str,
+    offer: Option<u64>,
+) -> Result<Advert, String> {
     let daemon =
         mdns_sd::ServiceDaemon::new().map_err(|e| format!("mDNS is not available: {e}"))?;
     let host = share::mdns_host(&format!("worker-{}", share::host_name()));
-    let props = [("v", "1"), ("model", model), ("backend", backend)];
+    let mem = offer.map(|b| b.to_string());
+    let mut props = vec![("v", "1"), ("model", model), ("backend", backend)];
+    if let Some(m) = &mem {
+        props.push(("mem", m));
+    }
     let info = mdns_sd::ServiceInfo::new(SERVICE, &instance_name(), &host, "", port, &props[..])
         .map_err(|e| e.to_string())?
         .enable_addr_auto();
@@ -234,6 +246,18 @@ pub struct Found {
     pub addr: String,
     pub model: String,
     pub backend: String,
+    /// Memory it offers for layers, in bytes, when its announcement says.
+    pub mem_bytes: Option<u64>,
+}
+
+/// What the workers found so far offer, by address: the model board reads it
+/// to tell whether the profile's mesh holds a model, without a search of its
+/// own.
+static OFFERS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The memory the worker at `addr` offered when last found.
+pub fn offer(addr: &str) -> Option<u64> {
+    OFFERS.lock().ok()?.get(addr).copied()
 }
 
 /// The address to reach an announcement at, and whether it is this computer:
@@ -279,11 +303,20 @@ pub fn discover(wait: Duration, own: Option<&str>) -> Result<Vec<Found>, String>
             addr: format!("{ip}:{}", s.port),
             model: s.get_property_val_str("model").unwrap_or("").to_string(),
             backend: s.get_property_val_str("backend").unwrap_or("").to_string(),
+            mem_bytes: s.get_property_val_str("mem").and_then(|m| m.parse().ok()),
             name,
         });
     }
     let _ = d.shutdown();
     out.retain(|f| !mine.contains(&f.name));
+    if let Ok(mut offers) = OFFERS.lock() {
+        for f in &out {
+            match f.mem_bytes {
+                Some(b) => offers.insert(f.addr.clone(), b),
+                None => offers.remove(&f.addr),
+            };
+        }
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
@@ -481,7 +514,7 @@ mod tests {
     #[test]
     #[ignore]
     fn the_announcement_is_seen_on_the_network_but_not_found_as_another_worker() {
-        let ad = advertise(45_678, "qwen4-35b", "mlx").expect("announce");
+        let ad = advertise(45_678, "qwen4-35b", "mlx", None).expect("announce");
         let d = mdns_sd::ServiceDaemon::new().unwrap();
         let rx = d.browse(SERVICE).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

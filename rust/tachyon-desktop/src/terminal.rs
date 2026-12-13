@@ -320,7 +320,7 @@ pub fn open(script: &Path, cwd: &Path, choice: &str, path: &str) -> Result<Strin
         if let Some(k) = KNOWN.iter().find(|k| k.id == choice) {
             if !installed(k, path) {
                 return Err(format!(
-                    "{} is not installed. Pick another terminal on the Agents page.",
+                    "{} is not installed. Pick another terminal on the Integrations page.",
                     k.name
                 ));
             }
@@ -355,7 +355,7 @@ pub fn open(script: &Path, cwd: &Path, choice: &str, path: &str) -> Result<Strin
     }
     #[cfg(not(target_os = "macos"))]
     Err(last.unwrap_or_else(|| {
-        "no terminal found; pick one or enter a command on the Agents page".into()
+        "no terminal found; pick one or enter a command on the Integrations page".into()
     }))
 }
 

@@ -457,10 +457,10 @@ impl Server {
                 }
             }
             let mut i = me.inner.lock().unwrap();
-            if i.generation == generation {
-                if let Some(c) = i.child.as_mut() {
-                    let _ = c.kill();
-                }
+            if i.generation == generation
+                && let Some(c) = i.child.as_mut()
+            {
+                let _ = c.kill();
             }
             drop(i);
             me.log(format!("{} did not stop in time; killed", me.noun), true);

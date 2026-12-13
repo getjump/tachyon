@@ -123,10 +123,11 @@ pub fn path(cfg: &Config, e: &Entry) -> PathBuf {
     if let Some(p) = cfg.model_paths.get(&e.id) {
         return expand_home(p);
     }
-    if e.id == MAIN_ID && cfg.models_dir.trim().is_empty() {
-        if let Some(dir) = std::env::var_os("TACHYON_QWEN4_DIR") {
-            return PathBuf::from(dir);
-        }
+    if e.id == MAIN_ID
+        && cfg.models_dir.trim().is_empty()
+        && let Some(dir) = std::env::var_os("TACHYON_QWEN4_DIR")
+    {
+        return PathBuf::from(dir);
     }
     cfg.models_dir().join(&e.dir_name)
 }
@@ -480,8 +481,10 @@ mod tests {
 
     #[test]
     fn custom_models_get_flat_dirs() {
-        let mut cfg = Config::default();
-        cfg.models_dir = "/models".into();
+        let mut cfg = Config {
+            models_dir: "/models".into(),
+            ..Config::default()
+        };
         cfg.custom_models.push(crate::config::CustomModel {
             repo: "org/Some-Model".into(),
             kind: "checkpoint".into(),

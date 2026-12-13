@@ -16,7 +16,7 @@ pub struct Shot {
 }
 
 #[cfg(not(mobile))]
-const NO_EYES: &str = "No model looks at the screen yet: the user picks one that takes pictures under Tachy's Eyes, or in Preferences, Cloud models, Seeing the screen.";
+const NO_EYES: &str = "No model looks at the screen yet: the user picks one that takes pictures under Tachy's Eyes, or in Settings, Cloud models, Seeing the screen.";
 #[cfg(mobile)]
 const NO_EYES: &str = "No model looks at the screen yet: the user picks one that takes pictures on the Models tab, Seeing the screen.";
 

@@ -185,10 +185,10 @@ impl Config {
         if !t.is_empty() {
             return Some(t.to_string());
         }
-        if let Ok(t) = std::env::var("HF_TOKEN") {
-            if !t.trim().is_empty() {
-                return Some(t.trim().to_string());
-            }
+        if let Ok(t) = std::env::var("HF_TOKEN")
+            && !t.trim().is_empty()
+        {
+            return Some(t.trim().to_string());
         }
         let hf_home = std::env::var_os("HF_HOME")
             .map(PathBuf::from)

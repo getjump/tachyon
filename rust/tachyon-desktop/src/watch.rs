@@ -65,9 +65,8 @@ impl Guard {
             Level::Critical
         } else if g >= WARN_GROWTH {
             Level::Warn
-        } else if g < CLEAR_GROWTH {
-            Level::Ok
-        } else if self.level == Level::Ok {
+        } else if g < CLEAR_GROWTH || self.level == Level::Ok {
+            // Between the clear and warn marks the level holds: no flapping.
             Level::Ok
         } else {
             Level::Warn

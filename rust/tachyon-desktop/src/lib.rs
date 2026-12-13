@@ -113,13 +113,86 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
+/// Hides the main window. The app stays in the Dock and the app switcher, as
+/// a chat app does when its window is closed; only a quit (`dock_icon` off)
+/// or a start at login, which has no window to show yet, drops it to the
+/// menu bar until [`show_main`].
 #[cfg(desktop)]
-fn hide_main(app: &AppHandle) {
+fn hide_main(app: &AppHandle, dock_icon: bool) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
     #[cfg(target_os = "macos")]
-    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    if !dock_icon {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = dock_icon;
+}
+
+/// The window's own color follows the system theme, as the page does
+/// (`tokens.css`): the configured dark color would show as a flash while the
+/// page loads in Light mode and behind it while the window is resized.
+#[cfg(desktop)]
+fn window_background(w: &tauri::WebviewWindow, theme: tauri::Theme) {
+    let color = match theme {
+        tauri::Theme::Light => tauri::window::Color(0xf5, 0xf6, 0xf8, 0xff),
+        _ => tauri::window::Color(0x0b, 0x0e, 0x13, 0xff),
+    };
+    let _ = w.set_background_color(Some(color));
+}
+
+/// The LaunchAgent that "Open at login" wrote names the executable of the
+/// build that enabled it. When that build was moved or deleted (an app
+/// dragged out of a disk image or out of a build folder) the login start
+/// silently does nothing; this runs from the copy that is open now and
+/// points the entry at it. A recorded build that still exists is left
+/// alone, so a development build never takes over the installed one.
+#[cfg(target_os = "macos")]
+fn autostart_repair(app: &AppHandle) {
+    use tauri_plugin_autostart::ManagerExt;
+    let launcher = app.autolaunch();
+    if !launcher.is_enabled().unwrap_or(false) {
+        return;
+    }
+    let (Some(home), Ok(exe)) = (std::env::var_os("HOME"), std::env::current_exe()) else {
+        return;
+    };
+    let plist = std::path::Path::new(&home)
+        .join("Library/LaunchAgents")
+        .join(format!("{}.plist", app.package_info().name));
+    let recorded = std::fs::read_to_string(plist)
+        .ok()
+        .and_then(|text| launch_agent_program(&text));
+    let here = exe.canonicalize().unwrap_or(exe);
+    if autostart_is_stale(recorded.as_deref(), &here) {
+        let _ = launcher.disable();
+        let _ = launcher.enable();
+    }
+}
+
+/// `ProgramArguments[0]` of a LaunchAgent property list the autostart plugin
+/// wrote (XML, one `<string>` per argument).
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_program(plist: &str) -> Option<String> {
+    let after = plist.split_once("<key>ProgramArguments</key>")?.1;
+    let first = after.split_once("<string>")?.1.split_once("</string>")?.0;
+    Some(
+        first
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// Whether the recorded program is gone while `here` is a place a login
+/// start can use: not a mounted disk image, which is gone after eject.
+#[cfg(any(target_os = "macos", test))]
+fn autostart_is_stale(recorded: Option<&str>, here: &std::path::Path) -> bool {
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    !std::path::Path::new(recorded).exists() && !here.starts_with("/Volumes")
 }
 
 /// Quits after stopping a server this app started (SIGTERM lets it write
@@ -131,7 +204,7 @@ pub fn request_quit(app: &AppHandle) {
     if state.quitting.swap(true, Ordering::SeqCst) {
         return;
     }
-    hide_main(app);
+    hide_main(app, false);
     control::forget(app);
     state.downloads.cancel_all();
     if let Some(r) = state.share.lock().unwrap().take() {
@@ -213,6 +286,8 @@ pub fn run() {
             app::server_restart,
             app::smoke_test,
             app::prefs_get,
+            mac_screen::screen_access,
+            mac_screen::screen_access_request,
             app::prefs_set,
             app::schema,
             app::profile_get,
@@ -254,6 +329,7 @@ pub fn run() {
             app::hub_search,
             app::hub_probe,
             app::board_get,
+            app::board_quants,
             app::share_get,
             app::share_set,
             app::clients_get,
@@ -317,6 +393,20 @@ pub fn run() {
             cloud::cloud_screen_set,
         ])
         .setup(move |app| {
+            // A start at login has no window yet: no Dock icon either, until
+            // the first `show_main`. Before the rest of setup, so the icon does
+            // not bounce while it runs.
+            #[cfg(target_os = "macos")]
+            if start_hidden {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+            for label in ["main", quick::LABEL] {
+                if let Some(w) = app.get_webview_window(label) {
+                    window_background(&w, w.theme().unwrap_or(tauri::Theme::Dark));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            autostart_repair(app.handle());
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -352,9 +442,7 @@ pub fn run() {
             front::reconcile(app.handle());
             control::serve(app.handle().clone());
             tauri::async_runtime::spawn(app::poll(app.handle().clone()));
-            if start_hidden {
-                hide_main(app.handle());
-            } else {
+            if !start_hidden {
                 show_main(app.handle());
             }
             Ok(())
@@ -369,7 +457,7 @@ pub fn run() {
                 {
                     api.prevent_close();
                     if window.label() == "main" {
-                        hide_main(window.app_handle());
+                        hide_main(window.app_handle(), true);
                     } else if window.label() == tachy::LABEL {
                         tachy::toggle(window.app_handle());
                     } else {
@@ -379,6 +467,13 @@ pub fn run() {
             }
             WindowEvent::Focused(false) if window.label() == quick::LABEL => {
                 let _ = window.hide();
+            }
+            WindowEvent::ThemeChanged(theme)
+                if window.label() == "main" || window.label() == quick::LABEL =>
+            {
+                if let Some(w) = window.app_handle().get_webview_window(window.label()) {
+                    window_background(&w, *theme);
+                }
             }
             _ => {}
         })
@@ -410,4 +505,71 @@ pub fn run() {
         RunEvent::Reopen { .. } => show_main(app),
         _ => {}
     });
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use serde_json::Value;
+
+    /// The windows of `tauri.macos.conf.json` replace those of
+    /// `tauri.conf.json` (Tauri merges objects but replaces arrays), so a
+    /// window edited only in the base file would silently keep its old
+    /// shape on macOS. The two files may differ only by the macOS-only keys.
+    #[test]
+    fn the_macos_windows_are_the_base_windows_plus_the_title_bar_keys() {
+        const MACOS_ONLY: [&str; 2] = ["titleBarStyle", "hiddenTitle"];
+        let windows = |text: &str| -> Vec<Value> {
+            let v: Value = serde_json::from_str(text).expect("config is JSON");
+            v["app"]["windows"].as_array().cloned().unwrap_or_default()
+        };
+        let base = windows(include_str!("../tauri.conf.json"));
+        let mac = windows(include_str!("../tauri.macos.conf.json"));
+        assert!(!base.is_empty(), "the base config has no windows");
+        let stripped: Vec<Value> = mac
+            .into_iter()
+            .map(|mut w| {
+                for key in MACOS_ONLY {
+                    w.as_object_mut().expect("window is an object").remove(key);
+                }
+                w
+            })
+            .collect();
+        assert_eq!(
+            stripped, base,
+            "tauri.macos.conf.json windows drifted from tauri.conf.json: change both"
+        );
+    }
+
+    #[test]
+    fn the_login_entry_names_its_program() {
+        let plist = "<?xml version=\"1.0\"?>\n<plist><dict><key>Label</key><string>Tachyon</string>\
+            <key>AssociatedBundleIdentifiers</key><array></array>\
+            <key>ProgramArguments</key><array><string>/Volumes/Tachyon &amp; Co/Tachyon.app/Contents/MacOS/tachyon</string>\
+            <string>--hidden</string></array><key>RunAtLoad</key><true/></dict></plist>";
+        assert_eq!(
+            super::launch_agent_program(plist).as_deref(),
+            Some("/Volumes/Tachyon & Co/Tachyon.app/Contents/MacOS/tachyon")
+        );
+        assert_eq!(super::launch_agent_program("<plist></plist>"), None);
+    }
+
+    #[test]
+    fn a_login_entry_is_repaired_only_when_its_program_is_gone() {
+        use std::path::Path;
+        let live = std::env::current_exe().unwrap();
+        let live = live.to_str().unwrap();
+        let here = Path::new("/Applications/Tachyon.app/Contents/MacOS/tachyon");
+        // Another existing build is left alone: a development run must not take over.
+        assert!(!super::autostart_is_stale(Some(live), here));
+        assert!(super::autostart_is_stale(
+            Some("/no/such/Tachyon.app/x"),
+            here
+        ));
+        // Nothing readable to repair, or a disk image that will be ejected.
+        assert!(!super::autostart_is_stale(None, here));
+        assert!(!super::autostart_is_stale(
+            Some("/no/such/Tachyon.app/x"),
+            Path::new("/Volumes/Tachyon/Tachyon.app/Contents/MacOS/tachyon")
+        ));
+    }
 }

@@ -39,11 +39,63 @@ pub struct App {
     pub front: front::Front,
     pub update: Mutex<Option<update::Update>>,
     /// The last `tachyon-cli probe` answer.
-    backends: Mutex<Option<ProbedBackends>>,
+    backends: Arc<Mutex<Option<ProbedBackends>>>,
+    /// A background probe for the snapshot is running.
+    probing: Arc<AtomicBool>,
 }
 
-/// A `tachyon-cli` binary, its mtime and the backends it reported.
-type ProbedBackends = (PathBuf, std::time::SystemTime, Option<Vec<String>>);
+/// A `tachyon-cli` binary, its mtime and what its `probe` said.
+type ProbedBackends = (PathBuf, std::time::SystemTime, Option<CliProbe>);
+
+/// The first `tachyon-cli probe` API level this app works with. A CLI is
+/// raised past it (and the constant with it) when the app starts to need a
+/// command or an output field that older builds lack.
+pub const MIN_CLI_API: u32 = 1;
+
+/// What `tachyon-cli probe` printed that the app reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CliProbe {
+    /// Absent from a build that predates the field.
+    pub backends: Option<Vec<String>>,
+    /// The commit the binary was built from, `unknown` outside a checkout.
+    pub build: Option<String>,
+    /// Absent from a build older than `MIN_CLI_API`'s introduction.
+    pub api: Option<u32>,
+}
+
+impl CliProbe {
+    pub fn parse(line: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        v.is_object().then(|| Self {
+            backends: v["backends"].as_array().map(|list| {
+                list.iter()
+                    .filter_map(|b| b.as_str().map(String::from))
+                    .collect()
+            }),
+            build: v["build"].as_str().map(String::from),
+            api: v["api"].as_u64().and_then(|n| u32::try_from(n).ok()),
+        })
+    }
+
+    /// Why the app cannot work with this binary, with the way out; `None`
+    /// when it is new enough.
+    pub fn skew(&self, cli: &Path) -> Option<String> {
+        let have = match self.api {
+            Some(n) if n >= MIN_CLI_API => return None,
+            Some(n) => format!("API {n}"),
+            None => "no API level".to_string(),
+        };
+        let build = self
+            .build
+            .as_deref()
+            .map(|b| format!(" (build {b})"))
+            .unwrap_or_default();
+        Some(format!(
+            "{} is older than this app: it reports {have}{build} and the app needs {MIN_CLI_API}. Rebuild it (`cargo build --release -p tachyon-cli`), install the engine in Settings, Engine, or pick another path there.",
+            cli.display()
+        ))
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Notice {
@@ -81,7 +133,8 @@ impl App {
             worker_advert: Mutex::new(None),
             front: front::Front::default(),
             update: Mutex::new(None),
-            backends: Mutex::new(None),
+            backends: Arc::new(Mutex::new(None)),
+            probing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -108,11 +161,14 @@ impl App {
         let _ = self.path_env.set(sys::user_path());
     }
 
+    /// The login shell's PATH once it is known; until then the static one,
+    /// so a Homebrew-only engine is found at start rather than reported
+    /// missing for the seconds the shell takes.
     pub fn path_env(&self) -> String {
         self.path_env
             .get()
             .cloned()
-            .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())
+            .unwrap_or_else(sys::static_path)
     }
 
     pub fn notify(
@@ -143,36 +199,34 @@ impl App {
     /// output; remembered per binary until it changes. `None` when it
     /// cannot tell (an older build prints no list).
     pub fn cli_backends(&self, cli: &std::path::Path) -> Option<Vec<String>> {
+        self.cli_probe(cli)?.backends
+    }
+
+    /// What `probe` of the `tachyon-cli` at `cli` reported, remembered until
+    /// the binary changes. `None` when it printed no JSON object.
+    pub fn cli_probe(&self, cli: &std::path::Path) -> Option<CliProbe> {
+        run_cli_probe(&self.backends, cli, &self.path_env())
+    }
+
+    /// The remembered probe of `cli`. Never waits: the snapshot polls this,
+    /// and a first probe takes a moment (up to [`CLI_PROBE_TIMEOUT`] when the
+    /// binary hangs), so it runs on a thread of its own and a later poll sees
+    /// the answer.
+    pub fn cli_probe_cached(&self, cli: &Path) -> Option<CliProbe> {
         let stamp = std::fs::metadata(cli).and_then(|m| m.modified()).ok()?;
-        let mut cache = self.backends.lock().unwrap();
-        if let Some((path, at, list)) = cache.as_ref()
-            && path == cli
-            && *at == stamp
-        {
-            return list.clone();
+        if let Some(hit) = cached_probe(&self.backends, cli, stamp) {
+            return hit;
         }
-        let list = std::process::Command::new(cli)
-            .arg("probe")
-            .env("PATH", self.path_env())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                let line = String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .last()?
-                    .to_string();
-                let v: serde_json::Value = serde_json::from_str(&line).ok()?;
-                Some(
-                    v["backends"]
-                        .as_array()?
-                        .iter()
-                        .filter_map(|b| b.as_str().map(String::from))
-                        .collect(),
-                )
+        if !self.probing.swap(true, Ordering::AcqRel) {
+            let cache = Arc::clone(&self.backends);
+            let probing = Arc::clone(&self.probing);
+            let (cli, path_env) = (cli.to_path_buf(), self.path_env());
+            std::thread::spawn(move || {
+                run_cli_probe(&cache, &cli, &path_env);
+                probing.store(false, Ordering::Release);
             });
-        *cache = Some((cli.to_path_buf(), stamp, list.clone()));
-        list
+        }
+        None
     }
 
     pub fn checkpoint(&self, cfg: &Config, p: &Profile) -> PathBuf {
@@ -253,6 +307,12 @@ pub struct Snapshot {
     system: sys::SystemView,
     cli: Option<String>,
     cli_found: bool,
+    /// What the CLI's `probe` reports; `None` until the first probe ends or
+    /// when an older build says nothing.
+    cli_build: Option<String>,
+    cli_api: Option<u32>,
+    /// Why the CLI is too old for this app, with the way out.
+    cli_stale: Option<String>,
     engine_installable: bool,
     profile: String,
     profiles: Vec<String>,
@@ -293,11 +353,20 @@ pub async fn snapshot(state: State<'_, App>) -> Res<Snapshot> {
         .and_then(|r| share_url(r.port));
     let update = state.update.lock().unwrap().clone().filter(|u| u.newer);
     let notices = state.notices.lock().unwrap().clone();
+    let probed = cli
+        .as_deref()
+        .filter(|c| server::executable(c))
+        .and_then(|c| state.cli_probe_cached(c).map(|p| (c, p)));
+    let cli_stale = probed.as_ref().and_then(|(c, p)| p.skew(c));
+    let (cli_build, cli_api) = probed.map_or((None, None), |(_, p)| (p.build, p.api));
     Ok(Snapshot {
         server,
         downloads: state.downloads.views(),
         system,
         cli_found: cli.as_deref().is_some_and(server::executable),
+        cli_build,
+        cli_api,
+        cli_stale,
         cli: cli.map(|p| p.display().to_string()),
         engine_installable: crate::engine::available(),
         profile: cfg.active_profile.clone(),
@@ -464,6 +533,36 @@ fn diagnostic_text(
     out
 }
 
+type ProbeCache = Mutex<Option<ProbedBackends>>;
+
+fn cached_probe(
+    cache: &ProbeCache,
+    cli: &Path,
+    stamp: std::time::SystemTime,
+) -> Option<Option<CliProbe>> {
+    let cache = cache.lock().unwrap();
+    let (path, at, probe) = cache.as_ref()?;
+    (path == cli && *at == stamp).then(|| probe.clone())
+}
+
+fn run_cli_probe(cache: &ProbeCache, cli: &Path, path_env: &str) -> Option<CliProbe> {
+    let stamp = std::fs::metadata(cli).and_then(|m| m.modified()).ok()?;
+    if let Some(hit) = cached_probe(cache, cli, stamp) {
+        return hit;
+    }
+    // Bounded, and not under the lock: a probe that hangs (a wrapper script,
+    // a contended GPU) must not freeze every start and profile read.
+    let probe = last_line_within(
+        &Some(cli.to_path_buf()),
+        path_env,
+        "probe",
+        CLI_PROBE_TIMEOUT,
+    )
+    .and_then(|line| CliProbe::parse(&line));
+    *cache.lock().unwrap() = Some((cli.to_path_buf(), stamp, probe.clone()));
+    probe
+}
+
 /// How long a diagnostic run of `tachyon-cli` may take before it is killed.
 const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -574,8 +673,7 @@ fn start_server_with(state: &App, force: bool, announce: bool) -> Res<StartOutco
     let p = cfg.profile();
     if !remote_base(&cfg.remote_url).is_empty() {
         return Err(
-            "A remote server is set in Preferences. Clear it to run a server on this computer."
-                .into(),
+            "A remote server is set in Settings. Clear it to run a server on this computer.".into(),
         );
     }
     if state.worker.owns_process() {
@@ -594,9 +692,15 @@ fn start_server_with(state: &App, force: bool, announce: bool) -> Res<StartOutco
     }
     let backend = settings::backend(&p);
     let cli = state.cli(&cfg).filter(|p| server::executable(p)).ok_or(
-        "tachyon-cli not found. Install the engine in Preferences, Engine, or set its path there.",
+        "tachyon-cli not found. Install the engine in Settings, Engine, or set its path there.",
     )?;
-    if let Some(have) = state.cli_backends(&cli)
+    let probe = state.cli_probe(&cli);
+    // A configured path stays authoritative, so a stale one is refused
+    // here instead of being swapped for another binary.
+    if let Some(why) = probe.as_ref().and_then(|p| p.skew(&cli)) {
+        return Err(why);
+    }
+    if let Some(have) = probe.and_then(|p| p.backends)
         && !have.contains(&backend)
     {
         return Err(format!(
@@ -650,16 +754,15 @@ fn start_server_with(state: &App, force: bool, announce: bool) -> Res<StartOutco
                 }
                 // The free-memory advice is for a resident load; a budget
                 // streams cold experts from disk and does not need the room.
+                // Advice, not a refusal: the load goes on with it on screen.
                 Ok(plan) => {
                     if settings::value(&p, "TACHYON_MEM_BUDGET").is_none()
                         && let Some(advice) = plan.advice
                     {
-                        warnings.push(advice);
+                        state.notify("warn", advice, None);
                     }
                 }
-                Err(why) => warnings.push(format!(
-                    "The memory check could not run ({why}). Start anyway to load without it."
-                )),
+                Err(why) => state.notify("warn", plan_note(&cli, &why), None),
             }
         }
     }
@@ -730,7 +833,7 @@ fn worker_binary(state: &App, cfg: &Config) -> Res<(PathBuf, bool)> {
     let cli = state.cli(cfg).filter(|p| server::executable(p));
     if sys::ENGINE_SUPPORTED {
         return cli.map(|c| (c, false)).ok_or_else(|| {
-            "tachyon-cli not found. Build it with `cargo build --release -p tachyon-cli` or set its path in Preferences.".to_string()
+            "tachyon-cli not found. Build it with `cargo build --release -p tachyon-cli` or set its path in Settings.".to_string()
         });
     }
     mesh::portable_worker(cli.as_deref(), &state.path_env()).map(|w| (w, true)).ok_or_else(|| {
@@ -822,7 +925,10 @@ pub fn start_worker(state: &App) -> Res<()> {
         .map(|i| format!("{}: {}", i.key, i.message))
         .collect();
     if !errors.is_empty() {
-        return Err(format!("Fix Settings, Mesh first: {}", errors.join("; ")));
+        return Err(format!(
+            "Fix Server settings, Mesh first: {}",
+            errors.join("; ")
+        ));
     }
     let (binary, portable) = worker_binary(state, &cfg)?;
     if !portable
@@ -837,7 +943,7 @@ pub fn start_worker(state: &App) -> Res<()> {
     let listen = settings::worker_listen(&p);
     if !server::port_free(&listen) {
         return Err(format!(
-            "{listen} is in use. Stop what listens there or change Address as a worker in Settings, Mesh."
+            "{listen} is in use. Stop what listens there or change Address as a worker in Server settings, Mesh."
         ));
     }
     let model = worker_checkpoint(state, &cfg, &p)
@@ -866,12 +972,16 @@ pub fn start_worker(state: &App) -> Res<()> {
 /// it, and withdraws the announcement when it stops.
 fn reconcile_worker_advert(state: &App) {
     let st = state.worker_status.lock().unwrap().clone();
+    let offer = st.offer_gb.map(|g| (g * 1e9) as u64);
     let want = st
         .listening
         .as_deref()
         .filter(|l| state.worker.phase() == Phase::Ready && !settings::is_loopback(l))
         .and_then(|l| l.rsplit_once(':')?.1.parse::<u16>().ok())
-        .map(|port| (format!("{port}|{}|{}", st.model, st.backend), port));
+        .map(|port| {
+            let key = format!("{port}|{}|{}|{offer:?}", st.model, st.backend);
+            (key, port)
+        });
     let mut cur = state.worker_advert.lock().unwrap();
     if cur.as_ref().map(|(k, _)| k) == want.as_ref().map(|(k, _)| k) {
         return;
@@ -880,7 +990,7 @@ fn reconcile_worker_advert(state: &App) {
         a.stop();
     }
     if let Some((key, port)) = want {
-        let advert = mesh::advertise(port, &st.model, &st.backend)
+        let advert = mesh::advertise(port, &st.model, &st.backend, offer)
             .map_err(|e| {
                 state
                     .worker
@@ -957,10 +1067,13 @@ pub async fn server_stop(state: State<'_, App>) -> Res<()> {
 pub async fn server_restart(app: AppHandle) -> Res<()> {
     let state = app.state::<App>();
     let server = state.server.clone();
-    tauri::async_runtime::spawn_blocking(move || server.stop_and_wait(Duration::from_secs(20)))
-        .await
-        .map_err(|e| e.to_string())?;
-    start_server(&state, true).map(|_| ())
+    // The stop and the plan both block: keep them off the async runtime.
+    tauri::async_runtime::spawn_blocking(move || {
+        server.stop_and_wait(Duration::from_secs(20));
+        start_server(&app.state::<App>(), true).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -1115,20 +1228,21 @@ pub struct PrefsIn {
 #[tauri::command]
 pub async fn prefs_set(app: AppHandle, state: State<'_, App>, prefs: PrefsIn) -> Res<()> {
     let before = state.store.get();
-    if let Some(r) = &prefs.remote_url {
-        if !remote_base(r).is_empty() && state.server.owns_process() {
-            return Err("Stop the local server before switching to a remote one.".into());
-        }
+    if let Some(r) = &prefs.remote_url
+        && !remote_base(r).is_empty()
+        && state.server.owns_process()
+    {
+        return Err("Stop the local server before switching to a remote one.".into());
     }
-    if let Some(g) = &prefs.memory_guard {
-        if !["warn", "stop", "off"].contains(&g.as_str()) {
-            return Err("The memory guard is warn, stop or off.".into());
-        }
+    if let Some(g) = &prefs.memory_guard
+        && !["warn", "stop", "off"].contains(&g.as_str())
+    {
+        return Err("The memory guard is warn, stop or off.".into());
     }
-    if let Some(s) = &prefs.quick_shortcut {
-        if s.trim() != before.quick_shortcut {
-            crate::quick::register(&app, s.trim())?;
-        }
+    if let Some(s) = &prefs.quick_shortcut
+        && s.trim() != before.quick_shortcut
+    {
+        crate::quick::register(&app, s.trim())?;
     }
     let trim = |s: Option<String>| s.map(|v| v.trim().to_string());
     state.store.update(|c| {
@@ -1231,14 +1345,44 @@ pub struct PlanView {
 /// reads the shard headers, so call it from a blocking task, not an async
 /// command body.
 fn memory_plan(cli: &Path, env: &[(String, String)], ckpt: &Path) -> Result<PlanView, String> {
-    let out = Command::new(cli)
+    memory_plan_within(cli, env, ckpt, PLAN_TIMEOUT)
+}
+
+/// How long `plan` may take: it initializes Metal and reads the shard headers.
+const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn memory_plan_within(
+    cli: &Path,
+    env: &[(String, String)],
+    ckpt: &Path,
+    timeout: Duration,
+) -> Result<PlanView, String> {
+    let mut child = Command::new(cli)
         .arg("plan")
         .arg("--model")
         .arg(ckpt)
         .arg("--json")
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run {}: {e}", cli.display()))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("tachyon-cli plan did not finish in {timeout:?}"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("could not run {}: {e}", cli.display())),
+        }
+    }
+    let out = child
+        .wait_with_output()
         .map_err(|e| format!("could not run {}: {e}", cli.display()))?;
     plan_from_output(&out.stdout, &String::from_utf8_lossy(&out.stderr))
 }
@@ -1253,6 +1397,20 @@ fn plan_from_output(stdout: &[u8], stderr: &str) -> Result<PlanView, String> {
             tail.map(|l| format!(": {l}")).unwrap_or_default()
         )
     })
+}
+
+/// Why a start goes ahead without a plan: `plan::Decision::Unplanned` — a
+/// check that could not run must not stop a server the loader can run. A CLI
+/// older than the app does not even know `plan`; it is named, with the way out.
+fn plan_note(cli: &Path, why: &str) -> String {
+    if why.contains("usage: tachyon-cli") {
+        format!(
+            "{} is older than this app and has no `plan` command. Rebuild it (`cargo build --release -p tachyon-cli`) or pick the right one in Settings, Engine. Starting without the memory check.",
+            cli.display()
+        )
+    } else {
+        format!("The memory check could not run ({why}). Starting without it.")
+    }
 }
 
 #[derive(Serialize)]
@@ -1598,9 +1756,11 @@ pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
         let name = c.active_profile.clone();
         let prof = c.profiles.entry(name).or_default();
         let current = prof.values.get(key).cloned();
-        if key == "TACHYON_DFLASH" && current.as_deref() == Some(path.as_str()) {
-            prof.values.remove(key);
-        } else if key == "--model" && e.id == catalog::MAIN_ID {
+        // Choosing the active draft again clears it; the built-in main model
+        // is the default, so it is not written as an override.
+        if (key == "TACHYON_DFLASH" && current.as_deref() == Some(path.as_str()))
+            || (key == "--model" && e.id == catalog::MAIN_ID)
+        {
             prof.values.remove(key);
         } else {
             prof.values.insert(key.into(), path.clone());
@@ -1871,6 +2031,9 @@ pub fn launch_agent(
             if phase != Phase::Starting {
                 let out = start_server_quiet(&state, false)?;
                 if !out.started {
+                    // A page with no way to answer "Start anyway?": the
+                    // notice carries that choice instead.
+                    state.notify("warn", out.warnings.join(" "), Some("start-force"));
                     return Err(format!(
                         "{} Start the server from the window first.",
                         out.warnings.join(" ")
@@ -2127,8 +2290,9 @@ async fn wait_for_server(state: &App, cfg: &Config) -> Res<()> {
         _ if remote => return Err("The remote server does not answer.".into()),
         Phase::Starting => {}
         _ => {
-            let out = start_server(state, false)?;
+            let out = start_server_quiet(state, false)?;
             if !out.started {
+                state.notify("warn", out.warnings.join(" "), Some("start-force"));
                 return Err(format!(
                     "{} Start the server from the window first.",
                     out.warnings.join(" ")
@@ -2427,13 +2591,39 @@ pub async fn hub_search(state: State<'_, App>, query: String) -> Res<Vec<hf::Fou
         .await
 }
 
-/// Open-weight models ranked by public benchmarks, cached for a day.
-#[tauri::command]
-pub async fn board_get(state: State<'_, App>, refresh: bool) -> Res<crate::board::Board> {
-    let mut b = crate::board::load(&state.data_dir.join("board.json"), refresh).await;
+fn board_machine(state: &App, cfg: &Config) -> crate::board::verdict::Machine {
     let mem_total = state.probe.lock().unwrap().view(None).mem_total;
-    crate::board::mark_fit(&mut b, settings::DEFAULT_BACKEND, mem_total);
-    Ok(b)
+    crate::board::verdict::Machine::of(&cfg.profile(), mem_total, hf::free_space(&cfg.models_dir()))
+}
+
+/// Open-weight models ranked by public benchmarks, cached for a day, each
+/// with what it does on this computer (see `verdict`), and the models no
+/// engine of this build serves grouped by architecture.
+#[tauri::command]
+pub async fn board_get(state: State<'_, App>, refresh: bool) -> Res<crate::board::verdict::View> {
+    let cfg = state.store.get();
+    let hub = hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token());
+    let mut board = crate::board::load(&state.data_dir.join("board.json"), refresh, &hub).await;
+    crate::board::apply_quants(&mut board.models);
+    Ok(crate::board::verdict::view(
+        board,
+        board_machine(&state, &cfg),
+    ))
+}
+
+/// One row of the board with the quantized builds of its repo looked up on
+/// Hugging Face: the 4-bit MLX repo tachyon would download, with its size,
+/// and a 4-bit GGUF for the phone. The verdict counts the real size. The
+/// page asks for a row when it first shows a model tachyon serves.
+#[tauri::command]
+pub async fn board_quants(state: State<'_, App>, repo: String) -> Res<crate::board::verdict::Row> {
+    let cfg = state.store.get();
+    let hub = hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token());
+    let model = crate::board::quants_row(&state.data_dir.join("board.json"), &hub, &repo).await?;
+    Ok(crate::board::verdict::row(
+        model,
+        &board_machine(&state, &cfg),
+    ))
 }
 
 #[derive(Serialize)]
@@ -2864,7 +3054,7 @@ pub async fn poll(app: AppHandle) {
         }
         last_phase = phase;
         reconcile_worker_advert(&state);
-        if tick % 2 == 0 {
+        if tick.is_multiple_of(2) {
             watch_memory(&app, &state, &cfg, phase);
         }
         if tick % 2 == 1 && phase == Phase::Ready && state.server.owns_process() {
@@ -2896,7 +3086,7 @@ pub async fn poll(app: AppHandle) {
                 );
             }
         }
-        if tick % 10 == 0 {
+        if tick.is_multiple_of(10) {
             let v = state.server.view();
             let sys = state.probe.lock().unwrap().view(v.pid);
             let live = matches!(v.phase, Phase::Ready | Phase::External);
@@ -2914,11 +3104,14 @@ pub async fn poll(app: AppHandle) {
                 used: sys.mem_total.saturating_sub(sys.mem_available),
             });
         }
-        if tick % 5 == 0 {
+        if tick.is_multiple_of(5) {
             reconcile_share(&app);
             front::reconcile(&app);
         }
-        if cfg.update_check && update::repo().is_some() && (tick == 20 || tick % 86_400 == 0) {
+        if cfg.update_check
+            && update::repo().is_some()
+            && (tick == 20 || tick.is_multiple_of(86_400))
+        {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let u = update::check(&app).await;
@@ -2934,13 +3127,13 @@ pub async fn poll(app: AppHandle) {
         match phase {
             Phase::Starting => {
                 let generation = state.server.generation();
-                if let Ok(r) = get("/ready").await {
-                    if r.status().is_success() {
-                        state.server.mark_ready(generation);
-                    }
+                if let Ok(r) = get("/ready").await
+                    && r.status().is_success()
+                {
+                    state.server.mark_ready(generation);
                 }
             }
-            Phase::Ready | Phase::External if tick % 2 == 0 => {
+            Phase::Ready | Phase::External if tick.is_multiple_of(2) => {
                 read_metrics(&state, &http, &base, &key).await;
                 if phase == Phase::External {
                     let alive = get("/health").await.is_ok_and(|r| r.status().is_success());
@@ -2951,10 +3144,10 @@ pub async fn poll(app: AppHandle) {
             Phase::Stopped | Phase::Failed
                 if !owned && tick.is_multiple_of(3) && !front::door_open(&state) =>
             {
-                if let Ok(r) = get("/health").await {
-                    if r.status().is_success() {
-                        state.server.set_external(Some(base.clone()));
-                    }
+                if let Ok(r) = get("/health").await
+                    && r.status().is_success()
+                {
+                    state.server.set_external(Some(base.clone()));
                 }
             }
             _ => {}
@@ -2994,7 +3187,7 @@ fn watch_memory(app: &AppHandle, state: &App, cfg: &Config, phase: Phase) {
                 format!(
                     "Stopped the server: swap grew {grew} in a minute and the computer was about to stall.{}",
                     if budget {
-                        " Set a memory budget in Settings before starting it again."
+                        " Set a memory budget in Server settings before starting it again."
                     } else {
                         " Close other apps before starting it again."
                     }
@@ -3057,6 +3250,53 @@ mod tests {
         let why = plan_from_output(b"", "warming up\ntachyon: panicked\n\n").unwrap_err();
         assert!(why.contains("printed no plan: tachyon: panicked"), "{why}");
         assert!(plan_from_output(b"", "").unwrap_err().ends_with("no plan"));
+    }
+
+    #[test]
+    fn a_plan_too_old_to_run_is_named_with_the_way_out() {
+        let cli = Path::new("/opt/engines/tachyon-cli");
+        let why = plan_from_output(
+            b"",
+            "usage: tachyon-cli [probe|serve|report|worker|mesh-ping|ablate|mcp|knobs] (got plan)\n",
+        )
+        .unwrap_err();
+        let note = plan_note(cli, &why);
+        assert!(note.contains("/opt/engines/tachyon-cli"), "{note}");
+        assert!(note.contains("older"), "{note}");
+        assert!(
+            note.contains("cargo build --release -p tachyon-cli"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_plan_that_crashed_keeps_the_reason_and_starts_without_it() {
+        let why = plan_from_output(b"", "warming up\ntachyon: panicked\n\n").unwrap_err();
+        let note = plan_note(Path::new("/opt/engines/tachyon-cli"), &why);
+        assert!(note.contains("tachyon: panicked"), "{note}");
+        assert!(note.contains("Starting without it"), "{note}");
+        assert!(!note.contains("older"), "{note}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_plan_that_hangs_is_killed_with_a_reason() {
+        // A stand-in CLI: `plan` is the first argument; the child ignores it.
+        let dir = std::env::temp_dir().join(format!("tachyon-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("tachyon-cli");
+        std::fs::write(&cli, "#!/bin/sh\nsleep 5\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = memory_plan_within(
+            &cli,
+            &[],
+            Path::new("/nonexistent"),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(why.contains("did not finish in 200ms"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn job(phase: hf::Phase, error: Option<&str>) -> hf::JobView {
@@ -3129,10 +3369,12 @@ mod tests {
         // The secret settings are the ones the diagnostics read; the tokens
         // kept elsewhere in the config are never read, which the last loop
         // checks against the whole text.
-        let mut cfg = Config::default();
-        cfg.hf_token = "hf-secret".into();
-        cfg.remote_token = "remote-secret".into();
-        cfg.share_token = "share-secret".into();
+        let mut cfg = Config {
+            hf_token: "hf-secret".into(),
+            remote_token: "remote-secret".into(),
+            share_token: "share-secret".into(),
+            ..Config::default()
+        };
         cfg.clients.push(crate::config::ClientToken {
             name: "phone".into(),
             token: "client-secret".into(),
@@ -3226,6 +3468,69 @@ mod tests {
         );
         assert!(t0.elapsed() < Duration::from_secs(5));
         assert_eq!(last_line(&None, "", "probe"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_probe_without_an_api_level_is_stale_and_a_current_one_is_not() {
+        let path = Path::new("/opt/tachyon/tachyon-cli");
+        let old = CliProbe::parse(r#"{"backends":["mlx"],"mlx":"0.32.5"}"#).unwrap();
+        assert_eq!(old.backends.as_deref(), Some(&["mlx".to_string()][..]));
+        assert_eq!(old.api, None);
+        let why = old.skew(path).expect("an older build is stale");
+        assert!(why.contains("/opt/tachyon/tachyon-cli"), "{why}");
+        assert!(why.contains("no API level"), "{why}");
+        assert!(
+            why.contains("cargo build --release -p tachyon-cli"),
+            "{why}"
+        );
+        assert!(why.contains("Settings, Engine"), "{why}");
+
+        let below = CliProbe::parse(&format!(
+            r#"{{"api":{},"build":"abc123"}}"#,
+            MIN_CLI_API.saturating_sub(1)
+        ))
+        .unwrap();
+        if MIN_CLI_API > 0 {
+            let why = below.skew(path).expect("a lower level is stale");
+            assert!(why.contains("build abc123"), "{why}");
+        }
+
+        let now = CliProbe::parse(&format!(
+            r#"{{"api":{MIN_CLI_API},"build":"unknown","backends":["mlx","mock"]}}"#
+        ))
+        .unwrap();
+        assert_eq!(now.skew(path), None);
+        assert_eq!(now.build.as_deref(), Some("unknown"));
+        // A newer CLI than the app needs still works.
+        let newer = CliProbe::parse(&format!(r#"{{"api":{}}}"#, MIN_CLI_API + 5)).unwrap();
+        assert_eq!(newer.skew(path), None);
+        // Output that is not a JSON object says nothing about the binary.
+        assert_eq!(CliProbe::parse("tachyon-cli 0.0.1"), None);
+        assert_eq!(CliProbe::parse("[1]"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_cache_follows_the_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tachyon-skew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("tachyon-cli");
+        std::fs::write(&cli, "#!/bin/sh\necho '{\"backends\":[\"mock\"]}'\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cache: ProbeCache = Mutex::new(None);
+        let probe = run_cli_probe(&cache, &cli, "/usr/bin:/bin").expect("probe answers");
+        assert!(probe.skew(&cli).is_some(), "an old build has no api");
+        assert_eq!(
+            cached_probe(
+                &cache,
+                &cli,
+                std::fs::metadata(&cli).unwrap().modified().unwrap()
+            ),
+            Some(Some(probe))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

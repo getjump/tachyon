@@ -6,14 +6,48 @@
 //! to ApplicationServices, CoreGraphics and CoreFoundation, so no crate is
 //! needed.
 
-// `trusted` is for the app that wires the permission prompt.
 #[cfg(target_os = "macos")]
-#[allow(unused_imports)]
-pub use mac::{click, key, open_app, read, scroll, shot, trusted, type_text};
-
+use mac as imp;
 #[cfg(not(target_os = "macos"))]
-#[allow(unused_imports)]
-pub use other::{click, key, open_app, read, scroll, shot, trusted, type_text};
+use other as imp;
+
+pub use imp::{click, key, open_app, read, scroll, shot, type_text};
+
+/// The two privacy permissions screen control needs, as the Preferences page
+/// shows them. macOS grants them to the app that runs the code: Tachyon, or
+/// for `mac-mcp` started from a terminal or by another agent, that parent.
+#[derive(serde::Serialize)]
+pub struct Access {
+    /// Screen control exists on this OS.
+    supported: bool,
+    /// Accessibility: reading and operating other apps' windows.
+    accessibility: bool,
+    /// Screen Recording: the screenshot a cloud model looks at.
+    screen_recording: bool,
+}
+
+fn access() -> Access {
+    let (accessibility, screen_recording) = imp::access();
+    Access {
+        supported: cfg!(target_os = "macos"),
+        accessibility,
+        screen_recording,
+    }
+}
+
+#[tauri::command]
+pub async fn screen_access() -> Access {
+    access()
+}
+
+/// Asks macOS for `which` (`accessibility` or `screen_recording`): its
+/// permission dialog the first time, and always the matching System Settings
+/// pane, since a refused request shows no dialog again.
+#[tauri::command]
+pub async fn screen_access_request(which: String) -> Result<Access, String> {
+    imp::request(&which)?;
+    Ok(access())
+}
 
 /// The screen, or its front window (`part` "window"), as the chosen cloud
 /// model sees it ([`crate::look`]).
@@ -34,8 +68,11 @@ pub async fn look(
 mod other {
     const NOT_MAC: &str = "Screen control works only on macOS.";
 
-    pub fn trusted(_prompt: bool) -> bool {
-        false
+    pub fn access() -> (bool, bool) {
+        (false, false)
+    }
+    pub fn request(_which: &str) -> Result<(), String> {
+        Err(NOT_MAC.into())
     }
     pub fn read() -> Result<String, String> {
         Err(NOT_MAC.into())
@@ -64,10 +101,13 @@ mod other {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::ffi::{CString, c_char, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    const NO_ACCESS: &str = "Tachyon needs Accessibility access: System Settings, Privacy & Security, Accessibility, then turn on Tachyon.";
+    // macOS gives the permission to the app that runs this code, so `mac-mcp`
+    // started from a terminal or by another agent needs it for that parent.
+    const NO_ACCESS: &str = "Screen control needs Accessibility access: System Settings, Privacy & Security, Accessibility, then turn on the app that runs it (Tachyon; for mac-mcp started from a terminal or another agent, that terminal or agent) and try again. Tachyon's Preferences, Screen control has a button for it.";
     const NO_RECORDING: &str = "Tachyon needs Screen Recording to see the screen as a picture: System Settings, Privacy & Security, Screen & System Audio Recording, then turn on Tachyon and open it again.";
     /// The longest side of a picture the model gets: more costs more and
     /// shows it little more.
@@ -792,7 +832,7 @@ mod mac {
 
     /// Whether this process may use the Accessibility API; with `prompt`, asks
     /// macOS to show its permission dialog when it may not.
-    pub fn trusted(prompt: bool) -> bool {
+    fn trusted(prompt: bool) -> bool {
         if !prompt {
             // SAFETY: a null options dictionary is allowed.
             return unsafe { AXIsProcessTrustedWithOptions(std::ptr::null()) } != 0;
@@ -820,10 +860,45 @@ mod mac {
 
     fn guard() -> Result<(), String> {
         if trusted(false) {
-            Ok(())
-        } else {
-            Err(NO_ACCESS.into())
+            return Ok(());
         }
+        // Without a request macOS never lists the app under Accessibility,
+        // so the refusal could not be acted on. Once per run: the dialog does
+        // not come back after a refusal and would only interrupt the agent.
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        if !ASKED.swap(true, Ordering::Relaxed) {
+            trusted(true);
+        }
+        Err(NO_ACCESS.into())
+    }
+
+    /// (Accessibility, Screen Recording) as granted now; asks for nothing.
+    pub fn access() -> (bool, bool) {
+        // SAFETY: no arguments; it only asks the system.
+        (trusted(false), unsafe { CGPreflightScreenCaptureAccess() })
+    }
+
+    /// Shows the permission dialog of `which` and opens its settings pane.
+    pub fn request(which: &str) -> Result<(), String> {
+        let pane = match which {
+            "accessibility" => {
+                trusted(true);
+                "Privacy_Accessibility"
+            }
+            "screen_recording" => {
+                // SAFETY: no arguments; it shows the dialog and returns.
+                unsafe { CGRequestScreenCaptureAccess() };
+                "Privacy_ScreenCapture"
+            }
+            other => return Err(format!("unknown permission {other}")),
+        };
+        std::process::Command::new("open")
+            .arg(format!(
+                "x-apple.systempreferences:com.apple.preference.security?{pane}"
+            ))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("cannot open System Settings: {e}"))
     }
 
     fn system_wide() -> Cf {

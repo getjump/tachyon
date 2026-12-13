@@ -225,7 +225,7 @@ mod tests {
             "mlx-community/Qwen4-35B-A3B-4bit",
             Kind::Checkpoint,
             &hub,
-            &[studio.clone()],
+            std::slice::from_ref(&studio),
         );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].path, snap);

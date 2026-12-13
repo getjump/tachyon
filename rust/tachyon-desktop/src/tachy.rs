@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 type Res<T> = Result<T, String>;
 
@@ -776,7 +776,7 @@ impl Tachy {
                 let kind = self.agent_choice(&self.live.lock().unwrap())["value"]
                     .as_str()
                     .map(String::from)
-                    .ok_or("No agent can run here: install omp or Claude Code's ACP adapter (Agents page).")?;
+                    .ok_or("No agent can run here: install omp or Claude Code's ACP adapter (Integrations page).")?;
                 std::fs::create_dir_all(&self.cwd).map_err(|e| e.to_string())?;
                 let cwd = self.cwd.display().to_string();
                 let key = if kind == agent::ID {
@@ -999,18 +999,99 @@ fn layout(app: &AppHandle, open: bool) -> Res<()> {
     // The creature stays where it is: the window grows up and to the left.
     let x = (pos.x + size.width - nw).max(0.0);
     let y = (pos.y + size.height - nh).max(0.0);
-    w.set_size(LogicalSize::new(nw, nh))
-        .map_err(|e| e.to_string())?;
-    w.set_position(LogicalPosition::new(x, y))
-        .map_err(|e| e.to_string())?;
+    set_frame(app, &w, x, y, nw, nh)?;
     if open {
         let _ = w.set_focus();
     }
     Ok(())
 }
 
+/// Moves and resizes in one step: two native calls let the creature jump a
+/// frame between them. macOS sets the whole frame at once; elsewhere there
+/// is no single call.
+/// AppKit counts y up from the bottom of the primary screen, the window
+/// position down from its top.
+#[cfg(any(target_os = "macos", test))]
+fn appkit_y(screen_h: f64, top: f64, height: f64) -> f64 {
+    screen_h - (top + height)
+}
+
+#[cfg(target_os = "macos")]
+fn set_frame(
+    app: &AppHandle,
+    w: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    nw: f64,
+    nh: f64,
+) -> Res<()> {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+    #[repr(C)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+    type SetFrame = unsafe extern "C" fn(*mut c_void, *const c_void, Rect, bool, bool);
+    // AppKit's origin is the bottom left of the primary screen.
+    let screen_h = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.size().to_logical::<f64>(m.scale_factor()).height)
+        .ok_or("no screen")?;
+    let ns = w.ns_window().map_err(|e| e.to_string())? as usize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || unsafe {
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let set = std::mem::transmute::<unsafe extern "C" fn(), SetFrame>(send);
+        let frame = Rect {
+            x,
+            y: appkit_y(screen_h, y, nh),
+            w: nw,
+            h: nh,
+        };
+        set(
+            ns as *mut c_void,
+            sel_registerName(c"setFrame:display:animate:".as_ptr()),
+            frame,
+            true,
+            false,
+        );
+        let _ = tx.send(());
+    })
+    .map_err(|e| e.to_string())?;
+    // The page waits for this to put the panel up, so the frame is final first.
+    let _ = rx.recv_timeout(Duration::from_millis(500));
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_frame(
+    _app: &AppHandle,
+    w: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    nw: f64,
+    nh: f64,
+) -> Res<()> {
+    w.set_size(tauri::LogicalSize::new(nw, nh))
+        .map_err(|e| e.to_string())?;
+    w.set_position(tauri::LogicalPosition::new(x, y))
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn tachy_ready(t: State<'_, Tachy>) -> Res<Value> {
+    // A page that has just loaded holds no voice session: a flag left by a
+    // session that died with the page would keep Tachy deaf.
+    t.talk.store(false, Ordering::SeqCst);
     Ok(t.view())
 }
 
@@ -1275,9 +1356,7 @@ pub async fn tachy_listen(t: State<'_, Tachy>, on: bool) -> Res<()> {
 #[tauri::command]
 pub async fn voice_dictate(t: State<'_, Tachy>, on_event: Channel<Value>) -> Res<()> {
     if !t.engine().can_listen() {
-        return Err(
-            "Dictation needs a listening voice: download one in Preferences, Voice.".into(),
-        );
+        return Err("Dictation needs a listening voice: download one in Settings, Voice.".into());
     }
     if let Some(old) = t.dictation.lock().unwrap().replace(on_event) {
         let _ = old.send(json!({ "done": true }));
@@ -1315,6 +1394,13 @@ pub async fn tachy_layout(app: AppHandle, t: State<'_, Tachy>, open: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_is_flipped_to_appkit_s_bottom_left_origin() {
+        // A 600 high window at the top of a 900 high screen sits 300 above its bottom.
+        assert_eq!(appkit_y(900.0, 0.0, 600.0), 300.0);
+        assert_eq!(appkit_y(900.0, 788.0, 112.0), 0.0);
+    }
 
     #[test]
     fn whole_sentences_are_read_as_they_come_and_code_never() {
