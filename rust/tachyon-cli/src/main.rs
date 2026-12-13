@@ -142,8 +142,23 @@ fn knobs() {
     }
 }
 
+/// The level of what `probe` and the commands the desktop app runs print.
+/// Raise it when the app starts to need a command or an output field older
+/// builds lack, together with `MIN_CLI_API` in `tachyon-desktop/src/app.rs`.
+const API_LEVEL: u32 = 1;
+
+/// The commit this binary was built from; `unknown` outside a git checkout.
+fn build_rev() -> &'static str {
+    option_env!("BUILD_GIT_REV").unwrap_or("unknown")
+}
+
 fn probe() {
     let mut fields = vec![format!("\"backends\":{}", serde_json::json!(backends()))];
+    // What a program tells a stale binary from a current one by.
+    fields.push(format!(
+        "\"build\":{},\"api\":{API_LEVEL}",
+        serde_json::json!(build_rev())
+    ));
     #[cfg(feature = "mlx")]
     {
         let p = tachyon_mlx::probe();
