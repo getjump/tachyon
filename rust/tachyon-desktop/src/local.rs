@@ -2106,13 +2106,17 @@ where
     }
     // The notification keeps the answer going while the app is in the background.
     let progress = crate::work::Progress::begin("Answering in the cloud", true);
+    let window = cloud.context(id).unwrap_or(0) as usize;
     let out = cloud
         .answer(
             id,
             crate::cloud::Ask {
                 messages: req.messages,
                 thinking: req.reasoning.unwrap_or_default(),
-                max_tokens: req.max_tokens,
+                // The phone's limits are for its own model: a cloud model that
+                // thinks anyway would spend them on thinking and say nothing.
+                // Its provider's default length applies instead.
+                max_tokens: None,
                 temperature: req.temperature,
             },
             &cancel,
@@ -2126,7 +2130,13 @@ where
         .await;
     drop(progress);
     *local.running.lock().unwrap() = None;
-    let stats = out?;
+    let stats = match out {
+        Ok(s) => s,
+        Err(e) => {
+            crate::device::log(&format!("answer {id}: {e}"));
+            return Err(e);
+        }
+    };
     let prompt = stats.prompt_tokens.unwrap_or(0) as usize;
     let generated = stats.tokens() as usize;
     let run = Run {
@@ -2138,9 +2148,14 @@ where
         prefill_tps: None,
         decode_tps: stats.decode_tps(),
         ttft_ms: stats.ttft.map(|d| d.as_millis() as u64),
-        context: prompt + generated,
+        // The model's window when its provider listed one; 0 hides the meter.
+        context: window,
         cached: 0,
     };
+    crate::device::log(&format!(
+        "answer {id}: prompt {prompt} tokens, {generated} generated, ttft {:?}",
+        run.ttft_ms
+    ));
     *local.last.lock().unwrap() = Some(run.clone());
     Ok(run)
 }

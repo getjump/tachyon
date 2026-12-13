@@ -1322,6 +1322,12 @@ impl Inner {
                 s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": rest } }));
             }
             s.emit(json!({ "kind": "status", "text": "" }));
+            // A model that only thought, or stopped at once, would otherwise end
+            // the turn in silence.
+            if r.is_ok() && answer.trim().is_empty() && !s.cancel.load(Ordering::SeqCst) {
+                s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text",
+                    "text": "(The model gave no answer. Ask again, or try another model or thinking level.)" } }));
+            }
             let u = match r {
                 Ok(u) => u,
                 Err(e) => {
@@ -1331,9 +1337,9 @@ impl Inner {
             };
             read += u.read;
             generated += u.generated;
-            if u.context > 0 {
-                s.update(json!({ "sessionUpdate": "usage_update", "used": u.prompt + u.generated, "size": u.context }));
-            }
+            // Size 0 (a cloud model whose window is not known) hides the meter
+            // rather than leaving the last model's numbers on it.
+            s.update(json!({ "sessionUpdate": "usage_update", "used": u.prompt + u.generated, "size": u.context }));
             s.history
                 .lock()
                 .unwrap()
@@ -2239,9 +2245,12 @@ mod tests {
                     "prompt",
                     "agent_message_chunk",
                     "agent_message_chunk",
+                    // after each answer, even with no known window (size 0)
+                    "usage_update",
                     "tool_call",
                     "tool_call_update",
                     "tool_call_update",
+                    "usage_update",
                     "tool_call",
                     "permission",
                     "answered",
@@ -2254,6 +2263,7 @@ mod tests {
                     "agent_message_chunk",
                     "agent_message_chunk",
                     "agent_message_chunk",
+                    "usage_update",
                     "turn",
                 ]
             );

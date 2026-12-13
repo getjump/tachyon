@@ -98,6 +98,9 @@ fn preset(id: &str) -> Option<&'static Preset> {
 pub struct Pick {
     pub id: String,
     pub name: String,
+    /// The model's context window in tokens, as its provider lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
 }
 
 /// A provider set up by the user: a preset, or a server of their own.
@@ -605,6 +608,7 @@ impl Cloud {
                     m.name
                 },
                 id: m.id,
+                context: m.context,
             })
             .collect();
         match saved.providers.iter_mut().find(|e| e.id == provider) {
@@ -627,11 +631,23 @@ impl Cloud {
             for m in &e.models {
                 out.push((
                     format!("{PREFIX}{}/{}", e.id, m.id),
-                    format!("{} ({provider})", m.name),
+                    format!("{} ({provider})", plain(&m.name)),
                 ));
             }
         }
         out
+    }
+
+    /// The context window of the picked model `id`, when its provider said.
+    pub fn context(&self, id: &str) -> Option<u64> {
+        let (provider, model) = id.strip_prefix(PREFIX)?.split_once('/')?;
+        let saved = self.0.saved.lock().unwrap();
+        let e = saved.providers.iter().find(|e| e.id == provider)?;
+        e.models
+            .iter()
+            .find(|m| m.id == model)?
+            .context
+            .filter(|c| *c > 0)
     }
 
     /// The name of cloud model `id`, if it is one of the picked ones.
@@ -763,6 +779,15 @@ pub struct Ask {
     pub temperature: Option<f64>,
 }
 
+/// A model's name without a maker it repeats: OpenRouter's "DeepSeek:
+/// DeepSeek V4" reads "DeepSeek V4", while "OpenAI: GPT-6" stays.
+fn plain(name: &str) -> &str {
+    match name.split_once(": ") {
+        Some((maker, rest)) if rest.to_lowercase().starts_with(&maker.to_lowercase()) => rest,
+        _ => name,
+    }
+}
+
 /// The request body for `t`, in the dialect of its provider.
 fn body(t: &Target, ask: Ask) -> Value {
     let Ask {
@@ -781,6 +806,9 @@ fn body(t: &Target, ask: Ask) -> Value {
             "max_tokens"
         };
         b[field] = m.into();
+    } else if t.provider == "anthropic" {
+        // Anthropic needs a length; current Claude models all allow this much.
+        b["max_tokens"] = 8192.into();
     }
     // OpenAI's reasoning models take only their default temperature, and
     // Anthropic's newer ones answer 400 to any sampling value.
@@ -1045,6 +1073,16 @@ mod tests {
         let an = body(&target("anthropic"), ask("high", Some(10), Some(0.5)));
         assert!(an.get("temperature").is_none() && an.get("reasoning_effort").is_none());
         assert_eq!(an["max_tokens"], 10);
+        // Anthropic needs a length even when the caller leaves it to the provider.
+        assert_eq!(
+            body(&target("anthropic"), ask("", None, None))["max_tokens"],
+            8192
+        );
+        assert!(
+            body(&target("openrouter"), ask("", None, None))
+                .get("max_tokens")
+                .is_none()
+        );
         // The provider's default when nothing is chosen.
         assert!(
             body(&target("openrouter"), ask("", None, None))
@@ -1066,12 +1104,21 @@ mod tests {
             vec![Pick {
                 id: "anthropic/claude-sonnet-5-5".into(),
                 name: "Claude Sonnet 5.5".into(),
+                context: Some(1_000_000),
             }],
         )
         .unwrap();
         let file = std::fs::read_to_string(&c.0.path).unwrap();
         assert!(!file.contains("sk-or-secret"), "{file}");
         let id = "cloud:openrouter/anthropic/claude-sonnet-5-5";
+        assert_eq!(
+            plain("DeepSeek: DeepSeek V4.1 Flash"),
+            "DeepSeek V4.1 Flash"
+        );
+        assert_eq!(plain("OpenAI: GPT-6"), "OpenAI: GPT-6");
+        // The window the provider listed fills the agent's context meter.
+        assert_eq!(c.context(id), Some(1_000_000));
+        assert_eq!(c.context("cloud:openrouter/other"), None);
         assert_eq!(
             c.models(),
             vec![(id.to_string(), "Claude Sonnet 5.5 (OpenRouter)".to_string())]
@@ -1102,6 +1149,7 @@ mod tests {
             vec![Pick {
                 id: "gpt-6.2-sol".into(),
                 name: String::new(),
+                context: None,
             }],
         )
         .unwrap();
@@ -1116,6 +1164,7 @@ mod tests {
             vec![Pick {
                 id: "qwen".into(),
                 name: String::new(),
+                context: None,
             }],
         )
         .unwrap();

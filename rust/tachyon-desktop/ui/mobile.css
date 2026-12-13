@@ -166,10 +166,11 @@ body:not(.no-tabs) .agent-composer { padding-bottom: var(--space-2); }
 .quick-choice { min-height: 40px; padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface); color: var(--ink); font: 500 14px/20px var(--font-sans); text-align: left; }
 .quick-group.list .quick-choice { border-radius: var(--radius-md); }
 .quick-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-wash); color: var(--accent-text); font-weight: 600; }
-.agent-box { display: grid; gap: 4px; padding: 8px 8px 8px 16px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface); }
+/* One column no wider than the box: a long model name ellipsizes in the pill instead of widening it. */
+.agent-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 8px 8px 8px 16px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface); }
 .agent-box:focus-within { border-color: var(--focus); }
 .agent-box textarea { border: 0; background: none; padding: 6px 8px 2px 0; border-radius: 0; resize: none; max-height: 40dvh; outline: none; }
-.agent-tools { display: flex; align-items: center; gap: var(--space-2); }
+.agent-tools { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
 .icon.mic.on { background: var(--accent-wash); }
 .icon.mic.on svg { stroke: var(--accent); animation: mic-pulse 1.2s ease-in-out infinite; }
 @keyframes mic-pulse { 50% { opacity: 0.45; } }
