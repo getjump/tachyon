@@ -78,6 +78,20 @@ pub trait DecodeGraph {
     /// Consume one token and return the next-token logits.
     fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error>;
 
+    fn preview_supported(&self) -> bool {
+        false
+    }
+
+    fn preview(
+        &mut self,
+        _first: u32,
+        _next: &mut dyn FnMut(&[f32]) -> Option<u32>,
+    ) -> Result<(), Error> {
+        Err(Error::InvalidConfig(
+            "token preview is not supported".into(),
+        ))
+    }
+
     /// Consume one token and return its greedy token without copying logits.
     fn decode_token(&mut self, token: u32) -> Result<u32, Error> {
         Ok(argmax(&self.decode(token)?))
@@ -146,6 +160,18 @@ pub trait DecodeGraph {
 
     /// Drop parked request `id` and its cache.
     fn release(&mut self, _id: u64) {}
+}
+
+#[cfg(feature = "mlx")]
+pub(crate) fn preview_steps(
+    graph: &mut impl DecodeGraph,
+    mut token: u32,
+    next: &mut dyn FnMut(&[f32]) -> Option<u32>,
+) -> Result<(), Error> {
+    while let Some(t) = next(&graph.decode(token)?) {
+        token = t;
+    }
+    Ok(())
 }
 
 /// The token a parked request consumes in [`DecodeGraph::decode_parked`].

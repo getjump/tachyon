@@ -1752,6 +1752,24 @@ impl DecodeGraph for ModelGraph {
         last_row(&logits, 1)
     }
 
+    fn preview_supported(&self) -> bool {
+        true
+    }
+
+    fn preview(
+        &mut self,
+        first: u32,
+        next: &mut dyn FnMut(&[f32]) -> Option<u32>,
+    ) -> Result<(), Error> {
+        self.settle();
+        let before = self.cache.mark()?;
+        let len = self.tokens.len();
+        let result = crate::worker::preview_steps(self, first, next);
+        self.cache.rollback(before);
+        self.tokens.truncate(len);
+        result
+    }
+
     fn decode_token(&mut self, token: u32) -> Result<u32, Error> {
         self.step_token(token, true)
     }

@@ -84,6 +84,7 @@ pub struct ToolSpec {
 /// are greedy unless changed at runtime (MCP `set_sampling_defaults`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sampling {
+    pub trajectory_width: Option<u8>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<u32>,
@@ -712,6 +713,11 @@ impl Backend for MockBackend {
     }
 
     fn stream(&self, req: GenerateRequest) -> Result<BoxStream, BackendError> {
+        if req.sampling.trajectory_width.is_some() {
+            return Err(BackendError::Unavailable(
+                "mock backend has no token search".into(),
+            ));
+        }
         self.inner
             .requests
             .lock()

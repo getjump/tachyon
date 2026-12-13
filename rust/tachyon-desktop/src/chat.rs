@@ -17,6 +17,9 @@ use tauri::ipc::Channel;
 #[cfg(desktop)]
 use tauri::{AppHandle, Manager};
 
+#[cfg(desktop)]
+pub(crate) mod search;
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Event {
@@ -26,6 +29,10 @@ pub enum Event {
     Delta {
         content: String,
         reasoning: String,
+    },
+    #[cfg(desktop)]
+    Search {
+        report: search::Report,
     },
     Done {
         tokens: Option<u64>,
@@ -50,6 +57,7 @@ pub struct Request {
     /// A cloud model (`crate::cloud`) instead of the server's.
     #[serde(default)]
     pub model: Option<String>,
+    pub search: Option<search::Mode>,
 }
 
 /// What one streamed request saw.
@@ -198,6 +206,16 @@ pub async fn stream_request(
             .map(String::from)
             .unwrap_or_else(|| format!("the server answered {status}")));
     }
+    if let Some(width) = body["trajectory_width"].as_u64()
+        && resp
+            .headers()
+            .get("x-tachyon-trajectory-width")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            != Some(width)
+    {
+        return Err("The server did not confirm trajectory_width. Update the Tachyon server or choose Answers search.".into());
+    }
     let mut stats = Stats::default();
     let mut buf: Vec<u8> = Vec::new();
     let mut body = resp.bytes_stream();
@@ -303,7 +321,9 @@ pub async fn chat_send(
     let cancel = Arc::new(AtomicBool::new(false));
     state.chats.lock().unwrap().insert(req.id, cancel.clone());
     let send = |e: Event| {
-        let _ = on_event.send(e);
+        if on_event.send(e).is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     };
     let out = async {
         if let Some(id) = req.model.as_deref().filter(|m| crate::cloud::is_cloud(m)) {
@@ -312,23 +332,29 @@ pub async fn chat_send(
             send(Event::Status {
                 text: "Asking the cloud model...".into(),
             });
+            let ask = crate::cloud::Ask {
+                messages: req.messages.clone(),
+                thinking: req.reasoning.clone().unwrap_or_default(),
+                max_tokens: req.max_tokens,
+                temperature: req.temperature,
+            };
+            match req.search {
+                Some(search::Mode::Answers(width)) => {
+                    let plan = cloud.search_plan(id, ask).await?;
+                    return plan.run(width, &cancel, send).await;
+                }
+                Some(search::Mode::Tokens(_)) => {
+                    return Err("Token search needs a Tachyon MLX server.".into());
+                }
+                None => {}
+            }
             let stats = cloud
-                .answer(
-                    id,
-                    crate::cloud::Ask {
-                        messages: req.messages.clone(),
-                        thinking: req.reasoning.clone().unwrap_or_default(),
-                        max_tokens: req.max_tokens,
-                        temperature: req.temperature,
-                    },
-                    &cancel,
-                    |c, r| {
-                        send(Event::Delta {
-                            content: c.into(),
-                            reasoning: r.into(),
-                        })
-                    },
-                )
+                .answer(id, ask, &cancel, |c, r| {
+                    send(Event::Delta {
+                        content: c.into(),
+                        reasoning: r.into(),
+                    })
+                })
                 .await?;
             send(Event::Done {
                 tokens: Some(stats.tokens()),
@@ -351,6 +377,26 @@ pub async fn chat_send(
             body["reasoning_effort"] = r.into();
         }
         state.touch();
+        match req.search {
+            Some(search::Mode::Answers(width)) => {
+                let post = reqwest::Client::new()
+                    .post(format!("{base}/v1/chat/completions"))
+                    .bearer_auth(&key)
+                    .header("x-tachyon-client", "chat");
+                let plan = search::Plan::new(post, body, "tachyon")?;
+                let result = plan.run(width, &cancel, send).await;
+                state.touch();
+                return result;
+            }
+            Some(search::Mode::Tokens(width)) => {
+                body["trajectory_width"] = width.into();
+                body["temperature"] = 0.into();
+                send(Event::Status {
+                    text: format!("Searching up to {width} token paths..."),
+                });
+            }
+            None => {}
+        }
         let t0 = Instant::now();
         let stats = stream(&base, &key, "chat", body, &cancel, |c, r| {
             send(Event::Delta {
@@ -424,6 +470,18 @@ pub async fn clipboard_set(text: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn invalid_search_budgets_do_not_become_single_answers() {
+        for search in ["answers:0", "answers:9", "tokens:16", "other"] {
+            let request = serde_json::json!({"id":1, "messages":[], "search":search});
+            assert!(
+                serde_json::from_value::<Request>(request).is_err(),
+                "{search}"
+            );
+        }
+    }
 
     #[test]
     fn sse_lines_parse() {

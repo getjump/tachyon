@@ -43,6 +43,9 @@ use crate::loop_guard::{LoopAction, LoopGuard, LoopGuardConfig};
 use crate::output::THINK_OPEN;
 use crate::sampler::{Sampled, Sampler, SamplerConfig};
 
+mod trajectory;
+use trajectory::Search;
+
 /// Local wall-clock time, ISO 8601 with milliseconds and the UTC offset
 /// (`2026-01-15T14:03:22.123+00:00`), to line backend logs up with client
 /// session logs.
@@ -1050,6 +1053,7 @@ struct Live {
     thinking_on: bool,
     budget: Option<u32>,
     top_logprobs: Option<usize>,
+    search: Option<Search>,
     greedy_fast: bool,
     sampled_fast: bool,
     request_penalties: (f32, f32),
@@ -1459,11 +1463,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
 
     /// Sample from `logits`, honouring the JSON automaton when it is active.
     fn pick(
-        &self,
+        &mut self,
         logits: &mut [f32],
         sampler: &mut Sampler,
         constraint: Option<&mut JsonConstraint>,
         top_logprobs: Option<usize>,
+        search: Option<&mut Search>,
+        step: usize,
     ) -> Result<Sampled, BackendError> {
         let vocab = &self.vocab;
         let eos = &self.eos;
@@ -1503,9 +1509,20 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             }
             None => {
                 let mut allow = |t: u32| (t as usize) < vocab.len();
-                sampler
-                    .sample(logits, &mut allow, top_logprobs)
-                    .ok_or_else(|| BackendError::Internal("logits are all NaN".into()))?
+                let branch = search.filter(|s| s.uncertain(step, logits, vocab.len()));
+                let top = if branch.is_some() {
+                    Some(crate::chat::MAX_TOP_LOGPROBS as usize)
+                } else {
+                    top_logprobs
+                };
+                let mut sampled = sampler
+                    .sample(logits, &mut allow, top)
+                    .ok_or_else(|| BackendError::Internal("logits are all NaN".into()))?;
+                if let Some(search) = branch {
+                    search.rerank(&mut self.graph, step, vocab.len(), eos, &mut sampled)?;
+                    sampled.top.truncate(top_logprobs.unwrap_or(0));
+                }
+                sampled
             }
         };
         sampler.observe(sampled.token);
@@ -1570,6 +1587,8 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                         &mut live.sampler,
                         active,
                         live.top_logprobs,
+                        live.search.as_mut(),
+                        live.step,
                     )?;
                     let t = s.token;
                     live.pending = Some(s);
@@ -1647,7 +1666,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             return Err(BackendError::Internal("empty prompt".to_string()));
         }
 
-        let cfg = SamplerConfig::resolve(&req.sampling, self.defaults_for(req.thinking));
+        let mut search = Search::new(&req, &self.graph)?;
+        let cfg = if search.is_some() {
+            SamplerConfig::default()
+        } else {
+            SamplerConfig::resolve(&req.sampling, self.defaults_for(req.thinking))
+        };
         let mut constraint = match &req.response_format {
             Some(value) => ResponseFormat::from_wire(value)
                 .and_then(|f| f.constraint())
@@ -1663,8 +1687,10 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 .map_or(self.family.thinks_by_default(), |t| t.enabled);
         let budget = req.thinking.and_then(|t| t.budget_tokens);
         let top_logprobs = req.logprobs.map(|k| k as usize);
-        let plain =
-            top_logprobs.is_none() && constraint.is_none() && !self.graph.interventions_active();
+        let plain = search.is_none()
+            && top_logprobs.is_none()
+            && constraint.is_none()
+            && !self.graph.interventions_active();
         let greedy_fast = plain && cfg.is_plain_greedy();
         let sampled_fast = plain
             && self.device_sampling
@@ -1741,7 +1767,14 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             Ok(t) if fast => t,
             Ok(_) => {
                 let active = constraint.as_mut().filter(|_| !in_reasoning);
-                let s = self.pick(&mut logits, &mut sampler, active, top_logprobs)?;
+                let s = self.pick(
+                    &mut logits,
+                    &mut sampler,
+                    active,
+                    top_logprobs,
+                    search.as_mut(),
+                    0,
+                )?;
                 let t = s.token;
                 pending = Some(s);
                 t
@@ -1799,6 +1832,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             thinking_on,
             budget,
             top_logprobs,
+            search,
             greedy_fast,
             sampled_fast,
             request_penalties,
@@ -2011,9 +2045,15 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
     /// held back and [`Delta::Done`].
     fn finish(
         &mut self,
-        live: Live,
+        mut live: Live,
         emit: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(), BackendError> {
+        if let Some(s) = &live.search {
+            live.sampling_desc.push_str(&format!(
+                " trajectory_width={} forks={} previews={}",
+                s.width, s.forks, s.previews
+            ));
+        }
         let Live {
             req,
             started,
@@ -2637,7 +2677,10 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
     /// logprobs, follows no response format and runs without the
     /// abliteration sidecar (the rows kernels have no ablation projection).
     fn batchable(&self, req: &GenerateRequest) -> bool {
-        if req.logprobs.is_some() || req.response_format.is_some() {
+        if req.logprobs.is_some()
+            || req.response_format.is_some()
+            || req.sampling.trajectory_width.is_some()
+        {
             return false;
         }
         if self.graph.interventions_active() || !self.graph.batch_supported() {

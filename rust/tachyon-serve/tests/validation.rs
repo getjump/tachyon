@@ -83,6 +83,23 @@ async fn sampling_parameters_are_range_checked() {
 }
 
 #[tokio::test]
+async fn trajectory_search_rejects_invalid_or_incompatible_requests() {
+    for extra in [
+        r#""trajectory_width":1"#,
+        r#""trajectory_width":9"#,
+        r#""trajectory_width":4,"temperature":0.8"#,
+        r#""trajectory_width":2,"n":2"#,
+        r#""trajectory_width":2,"response_format":{"type":"json_object"}"#,
+    ] {
+        let body = format!(
+            r#"{{"model":"tachyon-mock","messages":[{{"role":"user","content":"Hi"}}],{extra}}}"#
+        );
+        let error = chat_error(&body).await;
+        assert_eq!(error["error"]["param"], "trajectory_width", "{extra}");
+    }
+}
+
+#[tokio::test]
 async fn stop_lists_are_limited_and_non_empty() {
     let error = chat_error(
         r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"Hi"}],"stop":["a","b","c","d","e"]}"#,

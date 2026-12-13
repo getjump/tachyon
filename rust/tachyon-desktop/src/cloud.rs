@@ -869,15 +869,7 @@ impl Cloud {
         }
     }
 
-    /// One answer of cloud model `id`, streamed to `on_delta` like the local
-    /// server's.
-    pub async fn answer(
-        &self,
-        id: &str,
-        mut ask: Ask,
-        cancel: &AtomicBool,
-        on_delta: impl FnMut(&str, &str),
-    ) -> Res<Stats> {
+    async fn prepare(&self, id: &str, mut ask: Ask) -> Res<(Target, Value)> {
         // A level the model does not take becomes the nearest it does: off
         // for a model that must think is a 400 from OpenRouter.
         if !ask.thinking.is_empty()
@@ -891,11 +883,43 @@ impl Cloud {
             .await
             .map_err(|e| e.to_string())??;
         let body = body(&t, ask);
+        Ok((t, body))
+    }
+
+    #[cfg(desktop)]
+    pub(crate) async fn search_plan(&self, id: &str, ask: Ask) -> Res<chat::search::Plan> {
+        let (t, body) = self.prepare(id, ask).await?;
+        let req = if t.provider == "anthropic" {
+            self.0
+                .http
+                .post(format!("{}/messages", t.api))
+                .header("anthropic-version", "2023-06-01")
+                .header("x-api-key", t.key.ok_or("Missing Anthropic key.")?)
+        } else {
+            self.chat_post(&t)
+        };
+        chat::search::Plan::new(req, body, &t.provider)
+    }
+
+    fn chat_post(&self, t: &Target) -> reqwest::RequestBuilder {
         let mut req = self.0.http.post(format!("{}/chat/completions", t.api));
         if let Some(k) = &t.key {
             req = req.bearer_auth(k);
         }
-        chat::stream_request(req, body, cancel, on_delta)
+        req
+    }
+
+    /// One answer of cloud model `id`, streamed to `on_delta` like the local
+    /// server's.
+    pub async fn answer(
+        &self,
+        id: &str,
+        ask: Ask,
+        cancel: &AtomicBool,
+        on_delta: impl FnMut(&str, &str),
+    ) -> Res<Stats> {
+        let (t, body) = self.prepare(id, ask).await?;
+        chat::stream_request(self.chat_post(&t), body, cancel, on_delta)
             .await
             .map_err(|e| format!("{}: {e}", t.provider_name))
     }

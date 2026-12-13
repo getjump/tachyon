@@ -34,6 +34,7 @@ use crate::types::{ContentIn, RoleIn, StopSpec, stop_sequences, thinking_from_ef
 
 /// Upper bound on `n`; every choice is a full generation on one engine.
 pub const MAX_N: u32 = 8;
+pub(crate) const MAX_TOP_LOGPROBS: u32 = 20;
 
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
@@ -51,6 +52,8 @@ pub struct ChatCompletionRequest {
     pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
+    #[serde(default)]
+    pub trajectory_width: Option<u32>,
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
@@ -220,7 +223,7 @@ fn validate_chat(
     }
     let max_tokens = check_max_tokens(state, max_tokens, "max_tokens")?;
 
-    let sampling = sampling(&SamplingIn {
+    let mut sampling = sampling(&SamplingIn {
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k,
@@ -231,8 +234,27 @@ fn validate_chat(
         logit_bias: req.logit_bias.as_ref(),
         seed: req.seed,
     })?;
+    if let Some(width) = req.trajectory_width {
+        if !(2..=8).contains(&width)
+            || n != 1
+            || req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+            || req.response_format.is_some()
+            || sampling.temperature.unwrap_or_default() != 0.0
+            || sampling.presence_penalty != 0.0
+            || sampling.frequency_penalty != 0.0
+            || sampling.repetition_penalty.unwrap_or(1.0) != 1.0
+            || !sampling.logit_bias.is_empty()
+        {
+            return Err(bad(
+                "trajectory_width requires 2..=8, n=1, greedy text without tools, response_format, bias or penalties",
+                "trajectory_width",
+                "invalid_trajectory_width",
+            ));
+        }
+        sampling.trajectory_width = Some(width as u8);
+    }
     let logprobs = match (req.logprobs, req.top_logprobs) {
-        (_, Some(k)) if k > 20 => {
+        (_, Some(k)) if k > MAX_TOP_LOGPROBS => {
             return Err(bad(
                 "top_logprobs must be between 0 and 20",
                 "top_logprobs",
@@ -619,6 +641,7 @@ pub(crate) fn sampling(req: &SamplingIn<'_>) -> Result<Sampling, ApiError> {
         logit_bias.sort_by_key(|(id, _)| *id);
     }
     Ok(Sampling {
+        trajectory_width: None,
         temperature,
         top_p,
         top_k,
@@ -743,25 +766,32 @@ async fn inner(
         .collect();
 
     let merged = futures_util::stream::select_all(streams).boxed();
-    if validated.stream {
-        return Ok(chat_sse(
+    let mut response = if validated.stream {
+        chat_sse(
             StreamMeta { id, created, model },
             choices,
             merged,
             validated.include_usage,
-        ));
+        )
+    } else {
+        let choices = drain_choices(choices, merged).await?;
+        let usage = total_usage(&choices);
+        Json(ChatCompletion {
+            id,
+            object: "chat.completion",
+            created,
+            model,
+            choices: choices.into_iter().map(ChoiceState::into_choice).collect(),
+            usage: ChatUsage::from(usage),
+        })
+        .into_response()
+    };
+    if let Some(width) = validated.request.sampling.trajectory_width {
+        response
+            .headers_mut()
+            .insert("x-tachyon-trajectory-width", u16::from(width).into());
     }
-    let choices = drain_choices(choices, merged).await?;
-    let usage = total_usage(&choices);
-    Ok(Json(ChatCompletion {
-        id,
-        object: "chat.completion",
-        created,
-        model,
-        choices: choices.into_iter().map(ChoiceState::into_choice).collect(),
-        usage: ChatUsage::from(usage),
-    })
-    .into_response())
+    Ok(response)
 }
 
 /// Output of one chat generation, for adapters that speak another wire

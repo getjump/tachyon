@@ -2,6 +2,8 @@
 //! tokenizer: sampling, structured output, logprobs, stops, thinking and the
 //! control surface without a checkpoint.
 
+mod common;
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -189,6 +191,147 @@ fn run<G: DecodeGraph + Introspect + 'static>(
 
 fn engine(graph: FakeGraph) -> GraphEngine<FakeGraph> {
     GraphEngine::new(graph, tokenizer())
+}
+
+#[derive(Default)]
+struct ForkGraph {
+    seen: Vec<u32>,
+    previews: Rc<RefCell<Vec<u32>>>,
+    near_end: bool,
+}
+
+impl Introspect for ForkGraph {}
+
+#[tokio::test]
+async fn trajectory_search_is_acknowledged_and_changes_the_http_answer() {
+    use tachyon_serve::{AppState, Backend, EngineBackend, Health};
+    let backend = EngineBackend::spawn(
+        || Ok(GraphEngine::new(ForkGraph::default(), tokenizer())),
+        vec!["test".into()],
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while backend.health() != Health::Ready {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let app = AppState::new(backend).router();
+    let mut body = json!({
+        "model":"test", "messages":[{"role":"user","content":"hi"}],
+        "max_tokens":2, "reasoning_effort":"none"
+    });
+    let send = async |data: String| common::post(&app, "/v1/chat/completions", &data).await;
+    let plain = send(body.to_string()).await;
+    assert!(!plain.headers.contains_key("x-tachyon-trajectory-width"));
+    assert_eq!(plain.json()["choices"][0]["message"]["content"], "AC");
+    body["trajectory_width"] = 2.into();
+    let searched = send(body.to_string()).await;
+    assert_eq!(searched.status, 200);
+    assert_eq!(searched.json()["choices"][0]["message"]["content"], "BZ");
+    assert_eq!(searched.headers["x-tachyon-trajectory-width"], "2");
+    body["stream"] = true.into();
+    let streamed = send(body.to_string()).await;
+    assert_eq!(streamed.headers["x-tachyon-trajectory-width"], "2");
+    let text: String = common::sse_events(&streamed.body)
+        .iter()
+        .filter_map(|(_, data)| serde_json::from_str::<Value>(data).ok())
+        .filter_map(|v| {
+            v["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(String::from)
+        })
+        .collect();
+    assert_eq!(text, "BZ");
+}
+
+impl DecodeGraph for ForkGraph {
+    fn prefill(&mut self, _: &[u32]) -> Result<Vec<f32>, Error> {
+        self.seen.clear();
+        let mut logits = vec![-100.0; VOCAB];
+        logits[65] = 0.1;
+        logits[66] = 0.0;
+        if self.near_end {
+            logits[IM_END as usize] = 0.05;
+        }
+        Ok(logits)
+    }
+
+    fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
+        self.seen.push(token);
+        let mut logits = vec![-100.0; VOCAB];
+        match self.seen.as_slice() {
+            [65] => logits[67..=74].fill(0.0),
+            [66] => logits[90] = 0.0,
+            _ => logits[IM_END as usize] = 0.0,
+        }
+        Ok(logits)
+    }
+
+    fn preview_supported(&self) -> bool {
+        true
+    }
+
+    fn preview(
+        &mut self,
+        first: u32,
+        next: &mut dyn FnMut(&[f32]) -> Option<u32>,
+    ) -> Result<(), Error> {
+        let len = self.seen.len();
+        let mut token = first;
+        loop {
+            self.previews.borrow_mut().push(token);
+            let Some(t) = next(&self.decode(token)?) else {
+                break;
+            };
+            token = t;
+        }
+        self.seen.truncate(len);
+        Ok(())
+    }
+}
+
+#[test]
+fn requesting_more_logprobs_does_not_expand_the_search_past_the_width() {
+    let graph = ForkGraph {
+        near_end: true,
+        ..ForkGraph::default()
+    };
+    let mut engine = GraphEngine::new(graph, tokenizer());
+    let mut req = request(2);
+    req.sampling.trajectory_width = Some(2);
+    assert_eq!(run(&mut engine, req.clone()).text, "AC");
+    req.logprobs = Some(4);
+    assert_eq!(run(&mut engine, req).text, "AC");
+}
+
+#[test]
+fn trajectory_search_commits_only_the_winning_branch_with_its_own_logprob() {
+    let graph = ForkGraph::default();
+    let previews = graph.previews.clone();
+    let mut engine = GraphEngine::new(graph, tokenizer());
+    assert_eq!(run(&mut engine, request(2)).text, "AC");
+    let mut req = request(2);
+    req.sampling.trajectory_width = Some(2);
+    req.logprobs = Some(1);
+    let answer = run(&mut engine, req.clone());
+    assert_eq!(answer.text, "BZ");
+    assert_eq!(answer.usage.output_tokens, 2);
+    assert_eq!(answer.finish, FinishReason::Length);
+    assert_eq!(answer.logprobs.len(), 2);
+    assert_eq!(answer.logprobs[0].token, "B");
+    assert!((answer.logprobs[0].logprob + 0.744397).abs() < 0.0001);
+    assert_eq!(answer.logprobs[0].top.len(), 1);
+    assert_eq!(answer.logprobs[0].top[0].token, "A");
+    assert_eq!(*previews.borrow(), [65, 66]);
+    req.max_tokens = 1;
+    assert_eq!(run(&mut engine, req.clone()).text, "A");
+    assert_eq!(*previews.borrow(), [65, 66]);
+    req.max_tokens = 10;
+    req.stop = vec!["Z".into()];
+    let stopped = run(&mut engine, req);
+    assert_eq!(stopped.text, "B");
+    assert_eq!(*previews.borrow(), [65, 66, 65, 67, 66, 90]);
 }
 
 #[test]

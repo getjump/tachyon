@@ -156,6 +156,40 @@ Preferences are in `config.json` (see below); a key that is missing takes its de
 
 Open at login is kept by the OS (a LaunchAgent on macOS), not in the config.
 
+### Search for the next reply
+
+It resets to Off after sending, changing chats or switching models. It
+does not run on agent actions, voice sessions or the quick prompt.
+
+- **Tokens x2, x4, x8**: one streaming request to a Tachyon MLX server
+  with [token trajectory search](../../docs/API.md#requests). Requires a
+  server build that acknowledges `trajectory_width`; Chat rejects unconfirmed replies.
+  This overrides Temp and can change the greedy answer.
+- **Answers x2, x4, x8**: local, remote or cloud. The same model tries
+  different approaches to the question. Two answers first; if they disagree,
+  the pool doubles until a strict majority agrees (matching text after
+  trimming) or the chosen limit is reached. With no majority the same model
+  gets the distinct answers and picks a number. If a branch fails, further
+  expansion stops. If selection fails, the most frequent complete answer
+  wins, earliest first on ties. No valid answer is an error. Only the winner
+  enters the chat, after selection, not a stream of intermediate drafts.
+
+Answers uses up to **3, 5 or 9 separately billable requests** including
+selection. Max applies to each request. Stop drops the in-flight requests;
+the provider may still charge for work it has started. The report shows
+valid candidates, selection method, request count, and reported input,
+output and cached tokens across all calls including selection. The normal
+token count below it is for the winner. Missing usage is not a cache miss.
+
+On cloud targets the first answer warms the shared prefix before the
+other calls. History and question stay first; only the suffix varies.
+OpenAI gets a stable `prompt_cache_key` for the model and first message.
+Claude gets an ephemeral cache breakpoint on the question before the suffix,
+through OpenRouter or, for Anthropic directly, the native Messages API.
+Other compatible targets get plain Chat Completions and can reuse the
+prefix automatically. Cache eligibility, retention, pricing and hits depend
+on the provider. This caches prompt computation, not answers.
+
 ### Cloud models
 
 Preferences, Cloud models (on the phone: the Models tab) adds models of a cloud provider with the user's own API key: OpenRouter, OpenAI, Anthropic (its OpenAI-compatible endpoint), Groq, DeepSeek, or any server with OpenAI's chat API given by its address (LM Studio, a llama.cpp server; a key is optional there). Models lists what the provider offers (`GET /models`; OpenRouter's key is checked at `/key`), and it opens by itself once a key is saved; the picked ones appear as `cloud:<provider>/<model>` in the Chat page's Model list on the computer, in the Tachyon agent's Model choice on the Agent page and in Tachy, and on the phone beside its own models, for chats, the agent and Tachy. On the computer each of those Model lists ends with **Cloud models...**, which opens Preferences there, and the Chat page shows its list before the first chat too, for the next one. A chat on a cloud model sends its messages to that provider; nothing goes there before a cloud model is chosen.

@@ -272,6 +272,24 @@ impl DecodeGraph for ZayaGraph {
         Self::host(&logits)
     }
 
+    fn preview_supported(&self) -> bool {
+        true
+    }
+
+    fn preview(
+        &mut self,
+        first: u32,
+        next: &mut dyn FnMut(&[f32]) -> Option<u32>,
+    ) -> Result<(), Error> {
+        self.settle();
+        let before = self.cache.mark()?;
+        let len = self.tokens.len();
+        let result = crate::worker::preview_steps(self, first, next);
+        self.cache.rollback(before);
+        self.tokens.truncate(len);
+        result
+    }
+
     fn decode_token(&mut self, token: u32) -> Result<u32, Error> {
         self.step_token(token, true)
     }
@@ -319,6 +337,18 @@ mod tests {
         alt.extend_from_slice(&[818, 5279, 529, 106, 107, 105, 2364, 107]);
 
         // A: prompt, then the tail (extend path, no detour).
+        g.reset();
+        g.prefill(&prompt).unwrap();
+        let mut preview = Vec::new();
+        g.preview(818, &mut |row| {
+            preview.push(row.to_vec());
+            (preview.len() < 3).then_some(5279)
+        })
+        .unwrap();
+        assert_eq!(g.cached_len(), prompt.len());
+        assert_eq!(preview.len(), 3);
+        g.preview(529, &mut |_| None).unwrap();
+        assert_eq!(g.decode(818).unwrap(), preview[0]);
         g.reset();
         g.prefill(&prompt).unwrap();
         let a = g.prefill(&alt).unwrap();

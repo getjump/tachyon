@@ -66,6 +66,24 @@ follows `--ablation-default`.
   `presence_penalty`, `frequency_penalty`, `logit_bias`, `logprobs`. A request
   that sets none of them decodes greedily unless `TACHYON_SAMPLING_DEFAULTS`
   supplies defaults (`docs/CONFIG.md`).
+- **Token trajectory search (experimental).** On a local MLX Qwen4 or ZAYA
+  model, add `"trajectory_width": 4` to `POST /v1/chat/completions` (2 to 8,
+  omitted by default). One request, one answer, streaming or not. The
+  response header `x-tachyon-trajectory-width` acknowledges the option. Requires
+  `n=1`, no tools, structured output, logit bias or penalties, and temperature
+  zero or omitted. Search uses greedy scoring instead of sampling defaults.
+  If the two leading tokens are within a factor of two in probability, the
+  engine tries up to that many distinct next tokens, each with up to three
+  greedy continuations. It ranks paths by mean log probability and takes the
+  winning first token. The window is at most four tokens, never past the
+  output budget, with at most four non-overlapping searches per generation.
+  Preview steps use cache marks and rollback, one branch at a time; they do
+  not stream, count toward output usage or enter the conversation. The
+  `traces` sampling description records width, forks and preview steps.
+  This uses host logits, not batching or speculative decoding. It can change
+  greedy output and increase latency; likelihood does not verify correctness.
+  See [Desktop search](../rust/tachyon-desktop/README.md#search-for-the-next-reply)
+  for a client-side alternative that works with cloud providers.
 - **Reasoning.** `reasoning_effort` (Chat), `reasoning` (Responses) and
   `thinking` (Messages) switch the template's thinking mode. Where the reasoning
   appears in a Chat Completions response is set by `--reasoning`.
@@ -102,6 +120,7 @@ waiting for room in the batch count toward `--max-queue`.
 | status | code | when |
 |---|---|---|
 | 400 | `invalid_max_tokens` | `max_tokens` (`max_output_tokens` on Responses) above `--max-tokens-limit` (131072 by default) |
+| 400 | `invalid_trajectory_width` | width outside 2 to 8 or incompatible Chat options |
 | 400 | `invalid_response_format` | a JSON Schema the structured-output mask cannot follow |
 | 403 | `host_not_allowed`, `origin_not_allowed` | the browser guard refused the request (below) |
 | 413 | `request_too_large` | a body larger than `--max-body-mb` (8 MiB by default) |
