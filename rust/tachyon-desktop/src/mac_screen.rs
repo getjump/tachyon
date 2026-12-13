@@ -9,53 +9,25 @@
 // `trusted` is for the app that wires the permission prompt.
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
-pub use mac::{Shot, click, key, open_app, read, scroll, shot, trusted, type_text};
+pub use mac::{click, key, open_app, read, scroll, shot, trusted, type_text};
 
 #[cfg(not(target_os = "macos"))]
 #[allow(unused_imports)]
-pub use other::{Shot, click, key, open_app, read, scroll, shot, trusted, type_text};
-
-const NO_EYES: &str = "No model looks at the screen yet: the user picks one that takes pictures under Tachy's Eyes, or in Preferences, Cloud models, Seeing the screen.";
+pub use other::{click, key, open_app, read, scroll, shot, trusted, type_text};
 
 /// The screen, or its front window (`part` "window"), as the chosen cloud
-/// model sees it, asked `question`, or described when there is none. The
-/// screenshot goes to that model's provider.
+/// model sees it ([`crate::look`]).
 pub async fn look(
     cloud: &crate::cloud::Cloud,
     question: &str,
     part: &str,
 ) -> Result<String, String> {
-    let model = cloud.screen_model();
-    if model.is_empty() {
-        return Err(NO_EYES.into());
-    }
+    let model = crate::look::eyes(cloud)?;
     let part = part.to_string();
     let shot = tokio::task::spawn_blocking(move || shot(&part))
         .await
         .map_err(|e| e.to_string())??;
-    let ask = match question.trim() {
-        "" => {
-            "Describe what is on it: the apps and windows, the text you can read, and what the pictures, videos, games or drawings show. Be specific and complete, but brief."
-        }
-        q => q,
-    };
-    let prompt = format!(
-        "This is a screenshot of {}, {}x{} pixels. A small round creature, with a chat panel above it, may float over it: that is Tachy, the assistant asking; leave it out. When you mention where something is, give its position as percents of the picture from the left and from the top, like (40%, 12%).\n\n{ask}",
-        shot.what, shot.width, shot.height
-    );
-    let seen = cloud.see(&model, &prompt, &shot.jpeg).await?;
-    let name = cloud.name(&model).unwrap_or(model);
-    Ok(format!(
-        "{} as {name} sees it:\n{seen}",
-        capital(&shot.what)
-    ))
-}
-
-fn capital(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
+    crate::look::ask(cloud, &model, shot, question).await
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -84,14 +56,7 @@ mod other {
         Err(NOT_MAC.into())
     }
 
-    pub struct Shot {
-        pub jpeg: Vec<u8>,
-        pub width: u32,
-        pub height: u32,
-        pub what: String,
-    }
-
-    pub fn shot(_part: &str) -> Result<Shot, String> {
+    pub fn shot(_part: &str) -> Result<crate::look::Shot, String> {
         Err(NOT_MAC.into())
     }
 }
@@ -1108,14 +1073,6 @@ mod mac {
         Ok(text.trim_end().to_string())
     }
 
-    pub struct Shot {
-        pub jpeg: Vec<u8>,
-        pub width: u32,
-        pub height: u32,
-        /// "the screen" or "the window of Safari", for the model and the agent.
-        pub what: String,
-    }
-
     /// The displays, by where they are.
     fn displays() -> Vec<Rect> {
         let mut ids = [0u32; 16];
@@ -1142,7 +1099,7 @@ mod mac {
     /// A JPEG of the display the front window is on (the main one without a
     /// window), or with `part` "window" of that window alone; Tachyon's own
     /// windows show in it where they float over the others.
-    pub fn shot(part: &str) -> Result<Shot, String> {
+    pub fn shot(part: &str) -> Result<crate::look::Shot, String> {
         // SAFETY: no arguments; it only asks the system.
         if !unsafe { CGPreflightScreenCaptureAccess() } {
             // The system's dialog shows the first time; later only the settings help.
@@ -1266,7 +1223,7 @@ mod mac {
         if jpeg.is_empty() {
             return Err("The screenshot came out empty.".into());
         }
-        Ok(Shot {
+        Ok(crate::look::Shot {
             jpeg,
             width,
             height,

@@ -389,17 +389,15 @@ pub fn run() {
                 let cloud = cloud.clone();
                 async move { cloud.heal().await }
             });
+            let device = phone_device(cloud.clone());
             app.manage(cloud);
             let agents = crate::phone_agent::Agents::new(
                 std::sync::Arc::new(crate::phone_agent::PhoneModel(local.clone())),
-                std::sync::Arc::new(crate::device::call),
+                device.clone(),
                 app.path().app_data_dir()?.join("workspace"),
             );
             #[cfg(target_os = "android")]
-            tauri::async_runtime::spawn(crate::pet::run(
-                agents.clone(),
-                std::sync::Arc::new(crate::device::call),
-            ));
+            tauri::async_runtime::spawn(crate::pet::run(agents.clone(), device));
             app.manage(agents);
             app.manage(local);
             let voices =
@@ -453,10 +451,41 @@ pub fn run() {
             crate::cloud::cloud_list,
             crate::cloud::cloud_pick,
             crate::cloud::cloud_talk_set,
-            crate::cloud::cloud_talk_key
+            crate::cloud::cloud_talk_key,
+            crate::cloud::cloud_screen_set
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");
+}
+
+/// The plugin's commands, and `screenLook`: the screenshot the accessibility
+/// service takes, as the model chosen to look sees it ([`crate::look`]).
+fn phone_device(cloud: crate::cloud::Cloud) -> crate::phone_agent::Device {
+    std::sync::Arc::new(move |cmd: &str, a: serde_json::Value| {
+        if cmd != "screenLook" {
+            return crate::device::call(cmd, a);
+        }
+        use base64::Engine as _;
+        let model = crate::look::eyes(&cloud)?;
+        let v = crate::device::call("screenShot", serde_json::Value::Null)?;
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(v["jpeg"].as_str().unwrap_or_default())
+            .map_err(|e| format!("The screenshot came back broken: {e}"))?;
+        let shot = crate::look::Shot {
+            jpeg,
+            width: v["width"].as_u64().unwrap_or(0) as u32,
+            height: v["height"].as_u64().unwrap_or(0) as u32,
+            what: v["what"]
+                .as_str()
+                .unwrap_or("the phone's screen")
+                .to_string(),
+        };
+        let question = a["question"].as_str().unwrap_or_default();
+        // The agent calls its device on a blocking thread of the runtime: it may wait here.
+        let seen =
+            tauri::async_runtime::block_on(crate::look::ask(&cloud, &model, shot, question))?;
+        Ok(serde_json::json!({ "screen": seen }))
+    })
 }
 
 #[cfg(test)]

@@ -577,8 +577,8 @@ impl Cloud {
             "ready": self.0.keys.has("openai"),
         });
         let mut v = json!({ "providers": out, "place": self.0.keys.place(), "talk": talk });
-        // Only the Mac's screen can be looked at so far (`mac_screen::look`).
-        if cfg!(target_os = "macos") {
+        // The screens that can be looked at (`crate::look`): the Mac's and the phone's.
+        if cfg!(any(target_os = "macos", target_os = "android")) {
             v["screen"] = json!({
                 "model": saved.screen,
                 "models": self.screen_models().into_iter()
@@ -1249,12 +1249,13 @@ pub async fn cloud_talk_set(cloud: St<'_>, model: String, voice: String) -> Res<
     cloud.set_talk(&model, &voice)
 }
 
-/// A short-lived key for one voice conversation (`ui/realtime.js`).
+/// The model that looks at the screen (`crate::look`); "" for none.
 #[tauri::command]
 pub async fn cloud_screen_set(cloud: St<'_>, model: String) -> Res<()> {
     cloud.set_screen(&model)
 }
 
+/// A short-lived key for one voice conversation (`ui/realtime.js`).
 #[tauri::command]
 pub async fn cloud_talk_key(cloud: St<'_>, instructions: Option<String>) -> Res<Value> {
     cloud

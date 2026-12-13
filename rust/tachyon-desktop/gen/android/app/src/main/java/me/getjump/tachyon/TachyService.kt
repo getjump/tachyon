@@ -2,8 +2,11 @@ package me.getjump.tachyon
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -15,6 +18,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Base64
+import android.view.Display
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -39,6 +44,7 @@ import android.widget.Toast
 import app.tauri.plugin.JSObject
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1135,9 +1141,11 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   /** Does what the agent asked and answers with what happened and the screen after it. */
   fun act(a: JSONObject): JSObject {
     val done = when (val what = a.text("action")) {
-      "tap" -> tap(element(a) ?: throw IllegalStateException("Which element? Give its number."), a.optInt("element"))
-      "type" -> type(element(a), a.text("text"), a.optBoolean("enter"))
+      "tap" -> tapAny(a, long = a.optBoolean("long"))
+      "type" -> type(element(a), a.text("text"), a.optBoolean("enter"), a.text("mode"))
       "scroll" -> scroll(element(a), a.text("direction").ifEmpty { "down" })
+      "swipe" -> swipe(a)
+      "pinch" -> pinch(a)
       "key" -> key(a.text("key"))
       "open_app" -> openApp(a.text("name"))
       else -> throw IllegalStateException("Tachy cannot $what.")
@@ -1150,37 +1158,128 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     return o
   }
 
-  private fun tap(n: AccessibilityNodeInfo, i: Int): String {
+  /** A place on the screen given as percents of its width and height, from the top left. */
+  private fun point(a: JSONObject, x: String, y: String): Pair<Float, Float> {
+    if (!a.has(x) || !a.has(y) || a.isNull(x) || a.isNull(y)) {
+      throw IllegalStateException("Give $x and $y as percents of the screen, from the top left.")
+    }
+    val (w, h) = screenSize()
+    val px = a.optDouble(x).coerceIn(0.0, 100.0)
+    val py = a.optDouble(y).coerceIn(0.0, 100.0)
+    return (w * px / 100).toFloat().coerceAtMost(w - 1f) to (h * py / 100).toFloat().coerceAtMost(h - 1f)
+  }
+
+  /** An element by its number, or a place by percents for what has none (a map, a game, a picture). */
+  private fun tapAny(a: JSONObject, long: Boolean): String {
+    val n = element(a)
+    val what = if (long) "Long-pressed" else "Tapped"
+    if (n == null) {
+      val (x, y) = point(a, "x", "y")
+      val p = Path().apply { moveTo(x, y) }
+      if (!gesture(p, if (long) 800 else 60)) throw IllegalStateException("The tap did not go through.")
+      return "$what at (${a.optDouble("x").roundToInt()}%, ${a.optDouble("y").roundToInt()}%)."
+    }
+    return tap(n, a.optInt("element"), long)
+  }
+
+  private fun tap(n: AccessibilityNodeInfo, i: Int, long: Boolean = false): String {
     val name = own(n).ifEmpty { kind(n) }
+    val what = if (long) "Long-pressed" else "Tapped"
     var t: AccessibilityNodeInfo? = n
-    while (t != null && !t.isClickable) t = t.parent
-    if (t != null && t.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "Tapped [$i] $name."
+    while (t != null && !(if (long) t.isLongClickable else t.isClickable)) t = t.parent
+    val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+    if (t != null && t.performAction(action)) return "$what [$i] $name."
     val r = Rect()
     n.getBoundsInScreen(r)
     val p = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
-    if (!gesture(p, 60)) throw IllegalStateException("The tap on [$i] did not go through.")
-    return "Tapped [$i] $name."
+    if (!gesture(p, if (long) 800 else 60)) throw IllegalStateException("The tap on [$i] did not go through.")
+    return "$what [$i] $name."
   }
 
-  private fun type(target: AccessibilityNodeInfo?, text: String, enter: Boolean): String {
+  /** A finger from one place to another; held first, it drags (an icon, a slider, a map). */
+  private fun swipe(a: JSONObject): String {
+    val (x1, y1) = point(a, "from_x", "from_y")
+    val (x2, y2) = point(a, "to_x", "to_y")
+    val ms = a.optLong("ms", 0).takeIf { it > 0 }?.coerceIn(50, 5000) ?: 300
+    val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+    if (a.optBoolean("hold") && Build.VERSION.SDK_INT >= 26) {
+      // Press and wait, as a long press, then move without letting go.
+      val hold = GestureDescription.StrokeDescription(Path().apply { moveTo(x1, y1) }, 0, 700, true)
+      if (!strokes(listOf(hold), 700)) throw IllegalStateException("The drag did not start.")
+      if (!strokes(listOf(hold.continueStroke(path, 0, ms, false)), ms)) {
+        throw IllegalStateException("The drag did not go through.")
+      }
+      return "Dragged."
+    }
+    if (!gesture(path, ms)) throw IllegalStateException("The swipe did not go through.")
+    return "Swiped."
+  }
+
+  /** Two fingers apart (zoom in) or together (zoom out) around a place, the middle by default. */
+  private fun pinch(a: JSONObject): String {
+    val (w, h) = screenSize()
+    val (cx, cy) = if (a.has("x") && a.has("y") && !a.isNull("x") && !a.isNull("y")) point(a, "x", "y") else w / 2f to h / 2f
+    val zoomIn = a.text("zoom").ifEmpty { "in" } != "out"
+    val near = minOf(w, h) * 0.06f
+    val far = minOf(w, h) * 0.3f
+    val (from, to) = if (zoomIn) near to far else far to near
+    fun finger(sign: Float) = GestureDescription.StrokeDescription(
+      Path().apply {
+        moveTo((cx + sign * from).coerceIn(0f, w - 1f), (cy + sign * from).coerceIn(0f, h - 1f))
+        lineTo((cx + sign * to).coerceIn(0f, w - 1f), (cy + sign * to).coerceIn(0f, h - 1f))
+      },
+      0, 450,
+    )
+    if (!strokes(listOf(finger(-1f), finger(1f)), 450)) throw IllegalStateException("The pinch did not go through.")
+    return if (zoomIn) "Zoomed in." else "Zoomed out."
+  }
+
+  /** `mode` "add" puts the text after what the field holds; otherwise it replaces it. */
+  private fun type(target: AccessibilityNodeInfo?, text: String, enter: Boolean, mode: String = ""): String {
     var f = target ?: appRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
     if (f != null && !f.isEditable) f = firstEditable(f)
     f ?: throw IllegalStateException("There is no text field in focus: tap one first, or give its number.")
     if (f.isPassword) throw IllegalStateException("Tachy does not type passwords: ask the user to type it.")
     f.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    // An empty field may report its hint as its text.
+    val had = if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText) "" else f.text?.toString().orEmpty()
+    val whole = if (mode == "add") had + text else text
     val args = Bundle()
-    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, whole)
+    var done = if (mode == "add") "Added the text." else "Typed the text."
     if (!f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-      throw IllegalStateException("The field did not take the text.")
+      // Some fields (web pages, games) take no text this way, but take a paste.
+      paste(f, text, replace = mode != "add")
+      done = (if (mode == "add") "Pasted the text at the end" else "Pasted the text") + " (it is on the clipboard now)."
     }
     if (enter) {
-      val ok = Build.VERSION.SDK_INT >= 30 &&
-        f.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-      if (!ok) return "Typed the text; the keyboard's action key could not be pressed: tap the send or search button."
-      return "Typed the text and pressed the action key."
+      val ok = imeEnter(f)
+      if (!ok) return "${done.dropLast(1)}; the keyboard's action key could not be pressed: tap the send or search button."
+      return "${done.dropLast(1)} and pressed the action key."
     }
-    return "Typed the text."
+    return done
   }
+
+  private fun paste(f: AccessibilityNodeInfo, text: String, replace: Boolean) {
+    val set = CountDownLatch(1)
+    main.post {
+      (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Tachy", text))
+      set.countDown()
+    }
+    set.await(1, TimeUnit.SECONDS)
+    val len = f.text?.length ?: 0
+    val sel = Bundle()
+    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, if (replace) 0 else len)
+    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+    f.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
+    if (!f.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+      throw IllegalStateException("The field took neither the text nor a paste.")
+    }
+  }
+
+  private fun imeEnter(f: AccessibilityNodeInfo?): Boolean =
+    f != null && Build.VERSION.SDK_INT >= 30 &&
+      f.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
 
   private fun firstEditable(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
     if (n.isEditable) return n
@@ -1223,12 +1322,21 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   }
 
   private fun key(k: String): String {
+    if (k == "enter") {
+      val f = appRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+      if (!imeEnter(f)) throw IllegalStateException("No field in focus took the keyboard's action key: tap the send or search button.")
+      return "Pressed the keyboard's action key."
+    }
+    val old = Build.VERSION.SDK_INT < 28
     val action = when (k) {
       "back" -> GLOBAL_ACTION_BACK
       "home" -> GLOBAL_ACTION_HOME
       "recents" -> GLOBAL_ACTION_RECENTS
       "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
-      else -> throw IllegalStateException("There is no key \"$k\": back, home, recents or notifications.")
+      "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+      "screenshot" -> if (old) throw IllegalStateException("This Android takes no screenshots this way.") else GLOBAL_ACTION_TAKE_SCREENSHOT
+      "lock" -> if (old) throw IllegalStateException("This Android cannot be locked this way.") else GLOBAL_ACTION_LOCK_SCREEN
+      else -> throw IllegalStateException("There is no key \"$k\": back, home, recents, notifications, quick_settings, enter, screenshot or lock.")
     }
     if (!performGlobalAction(action)) throw IllegalStateException("The phone did not take the $k key.")
     return "Pressed $k."
@@ -1255,11 +1363,15 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   }
 
   /** A tap or swipe where an element takes no action; Tachy's own windows let it through meanwhile. */
-  private fun gesture(path: Path, ms: Long): Boolean {
+  private fun gesture(path: Path, ms: Long): Boolean =
+    strokes(listOf(GestureDescription.StrokeDescription(path, 0, ms)), ms)
+
+  /** Fingers at once, `ms` long in all. */
+  private fun strokes(list: List<GestureDescription.StrokeDescription>, ms: Long): Boolean {
     through(true)
     val done = CountDownLatch(1)
     var ok = false
-    val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build()
+    val g = GestureDescription.Builder().apply { list.forEach { addStroke(it) } }.build()
     val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
       override fun onCompleted(gestureDescription: GestureDescription?) {
         ok = true
@@ -1273,6 +1385,48 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     if (sent) done.await(ms + 2000, TimeUnit.MILLISECONDS)
     through(false)
     return sent && ok
+  }
+
+  /**
+   * The screen as a JPEG for the model that looks at it ([DevicePlugin.screenShot]), at most
+   * 1600 pixels on its longer side, Base64. Android 11 and later.
+   */
+  fun shot(): JSObject {
+    if (Build.VERSION.SDK_INT < 30) throw IllegalStateException("Seeing the screen as a picture needs Android 11 or later.")
+    val done = CountDownLatch(1)
+    var bitmap: Bitmap? = null
+    var why = ""
+    // Not `worker`: this runs on it and waits for the answer.
+    takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+      override fun onSuccess(r: ScreenshotResult) {
+        val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+        bitmap = hw?.copy(Bitmap.Config.ARGB_8888, false)
+        hw?.recycle()
+        r.hardwareBuffer.close()
+        done.countDown()
+      }
+
+      override fun onFailure(code: Int) {
+        why = if (code == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) "Too soon after the last look: try again in a second." else "The screenshot failed ($code)."
+        done.countDown()
+      }
+    })
+    done.await(5, TimeUnit.SECONDS)
+    var b = bitmap ?: throw IllegalStateException(why.ifEmpty { "The screenshot took too long." })
+    val side = maxOf(b.width, b.height)
+    if (side > 1600) {
+      val k = 1600f / side
+      b = Bitmap.createScaledBitmap(b, (b.width * k).roundToInt(), (b.height * k).roundToInt(), true)
+    }
+    val out = ByteArrayOutputStream()
+    b.compress(Bitmap.CompressFormat.JPEG, 75, out)
+    val o = JSObject()
+    o.put("jpeg", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+    o.put("width", b.width)
+    o.put("height", b.height)
+    o.put("what", "the phone's screen")
+    b.recycle()
+    return o
   }
 
   private fun through(on: Boolean) {

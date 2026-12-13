@@ -45,6 +45,7 @@ mod gguf_hub;
 mod hf;
 mod journal;
 mod local;
+mod look;
 #[cfg(desktop)]
 mod mac_mcp;
 #[cfg(desktop)]

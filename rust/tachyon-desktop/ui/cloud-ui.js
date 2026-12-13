@@ -43,7 +43,7 @@
         <div class="row">${sel("talk-model", t.models.map((m) => [m.id, m.name]), t.model)}${sel("talk-voice", t.voices.map((v) => [v, v[0].toUpperCase() + v.slice(1)]), t.voice)}</div></div>`;
     }
 
-    // The model that sees the Mac's screen as a picture (`screen_look`).
+    // The model that sees the screen, the Mac's or the phone's, as a picture (`screen_look`).
     function screenHtml() {
       const s = P.view.screen;
       const items = [["", "None"], ...s.models.map((m) => [m.id, m.name])];

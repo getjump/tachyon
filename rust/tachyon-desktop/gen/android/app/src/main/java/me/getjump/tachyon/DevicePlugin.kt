@@ -266,6 +266,19 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** The screen as a JPEG for the model that looks at it (`src/look.rs`). */
+  @Command
+  fun screenShot(invoke: Invoke) {
+    val s = TachyService.instance ?: return invoke.reject(TachyService.OFF)
+    s.work {
+      try {
+        invoke.resolve(s.shot())
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "The screen could not be seen.")
+      }
+    }
+  }
+
   @Command
   fun screenAct(invoke: Invoke) {
     val s = TachyService.instance ?: return invoke.reject(TachyService.OFF)

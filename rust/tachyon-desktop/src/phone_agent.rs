@@ -397,6 +397,8 @@ fn builtins() -> Vec<ToolDef> {
 fn screen_tools() -> Vec<ToolDef> {
     let n = |d: &str| json!({ "type": "integer", "description": d });
     let s = |d: &str| json!({ "type": "string", "description": d });
+    // A place by percents: for what has no element (a map, a game, a picture).
+    let pc = |d: &str| json!({ "type": "number", "minimum": 0, "maximum": 100, "description": d });
     vec![
         builtin(
             "screen_read",
@@ -407,22 +409,57 @@ fn screen_tools() -> Vec<ToolDef> {
             &[],
         ),
         builtin(
+            "screen_look",
+            "See the phone's screen as a picture, for what screen_read cannot show: pictures, videos, games, maps, or how something looks. A model that sees images looks at a screenshot and answers the question, or describes the screen; it gives positions as percents from the left and the top, for screen_tap and screen_swipe. The screenshot goes to that model's provider.",
+            "read",
+            false,
+            json!({ "question": s("What to find out from the picture; leave out for a description") }),
+            &[],
+        ),
+        builtin(
             "screen_tap",
-            "Tap an element of the screen by its number from the last screen.",
+            "Tap an element of the screen by its number from the last screen, or, where there is no element (a map, a game, a picture), a place given as percents of the screen from the top left. With long true, press and hold, as for a menu.",
             "other",
             true,
-            json!({ "element": n("The element's number, as in [12]") }),
-            &["element"],
+            json!({ "element": n("The element's number, as in [12]"),
+                    "x": pc("Instead of an element: percents of the screen's width from the left"),
+                    "y": pc("Instead of an element: percents of the screen's height from the top"),
+                    "long": { "type": "boolean", "description": "Press and hold" } }),
+            &[],
         ),
         builtin(
             "screen_type",
-            "Type text into a text field of the screen, replacing what is in it. With enter true, then press the keyboard's action key (send, search, go).",
+            "Type text into a text field of the screen, replacing what is in it, or after it with mode add. With enter true, then press the keyboard's action key (send, search, go). A field that takes no typing gets the text pasted.",
             "other",
             true,
             json!({ "element": n("The field's number; leave out for the field in focus"),
                     "text": s("The text to type"),
+                    "mode": { "type": "string", "enum": ["replace", "add"], "description": "replace (the default) or add after the text there" },
                     "enter": { "type": "boolean", "description": "Press the action key after typing" } }),
             &["text"],
+        ),
+        builtin(
+            "screen_swipe",
+            "Move a finger across the screen from one place to another, given as percents of the screen from the top left: to turn pages, pull to refresh, or swipe in a game. With hold true, press and hold first, then move: to drag an icon, a slider or a map.",
+            "other",
+            true,
+            json!({ "from_x": pc("Where it starts: percents of the width from the left"),
+                    "from_y": pc("Where it starts: percents of the height from the top"),
+                    "to_x": pc("Where it ends: percents of the width from the left"),
+                    "to_y": pc("Where it ends: percents of the height from the top"),
+                    "hold": { "type": "boolean", "description": "Press and hold before moving, to drag" },
+                    "ms": n("How long the move takes, in milliseconds; 300 by default") }),
+            &["from_x", "from_y", "to_x", "to_y"],
+        ),
+        builtin(
+            "screen_pinch",
+            "Zoom in or out with two fingers, as on a map or a photo, around a place given as percents of the screen (the middle by default).",
+            "other",
+            false,
+            json!({ "zoom": { "type": "string", "enum": ["in", "out"] },
+                    "x": pc("Percents of the width from the left"),
+                    "y": pc("Percents of the height from the top") }),
+            &["zoom"],
         ),
         builtin(
             "screen_scroll",
@@ -435,10 +472,10 @@ fn screen_tools() -> Vec<ToolDef> {
         ),
         builtin(
             "screen_key",
-            "Press a key of the phone: back, home, recents (the open apps), notifications.",
+            "Press a key of the phone: back, home, recents (the open apps), notifications, quick_settings, enter (the keyboard's action key: send, search, go), screenshot (saved to the gallery) or lock (turns the screen off).",
             "other",
             false,
-            json!({ "key": { "type": "string", "enum": ["back", "home", "recents", "notifications"] } }),
+            json!({ "key": { "type": "string", "enum": ["back", "home", "recents", "notifications", "quick_settings", "enter", "screenshot", "lock"] } }),
             &["key"],
         ),
         builtin(
@@ -641,7 +678,7 @@ fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> String 
     let mut s = tools_prompt(tools);
     if pet {
         s.push_str(&format!(
-            "\n\nYou are Tachy, a small helper that floats over the apps on the user's phone, on a model that runs on the phone itself. You can see the screen and use it like the user: screen_read shows the open app's elements with numbers; tap, type, scroll, press keys and open apps with the other screen functions, one step at a time. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the phone, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{}",
+            "\n\nYou are Tachy, a small helper that floats over the apps on the user's phone, on a model that runs on the phone itself. You can see the screen and use it like the user: screen_read shows the open app's elements with numbers; tap, type, scroll, press keys and open apps with the other screen functions, one step at a time. Where there is no element (a map, a game, a picture), screen_look sees the screen as a picture and gives places as percents, and screen_tap, screen_swipe and screen_pinch take such places. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the phone, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{}",
             if now.is_empty() { String::new() } else { format!(" The time on the phone: {now}.") }
         ));
         return s;
@@ -763,6 +800,11 @@ impl Shown {
 }
 
 /// The start of `s` for a title, on one line.
+/// A value as the model sent it, without the quotes of a string.
+fn bare(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+
 fn short(s: &str, n: usize) -> String {
     let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
     match one.char_indices().nth(n) {
@@ -1122,7 +1164,30 @@ fn title_of(def: &ToolDef, args: &Value) -> String {
             Some(q) if !q.is_empty() => format!("See on the screen: {}", short(q, 50)),
             _ => "See the screen as a picture".into(),
         },
-        "screen_tap" => format!("Tap [{}]", args["element"].to_string().trim_matches('"')),
+        "screen_tap" => {
+            let how = if args["long"] == true {
+                "Long-press"
+            } else {
+                "Tap"
+            };
+            match args.get("element").filter(|e| !e.is_null()) {
+                Some(e) => format!("{how} [{}]", e.to_string().trim_matches('"')),
+                None => format!("{how} at ({}%, {}%)", bare(&args["x"]), bare(&args["y"])),
+            }
+        }
+        "screen_swipe" => format!(
+            "{} from ({}%, {}%) to ({}%, {}%)",
+            if args["hold"] == true {
+                "Drag"
+            } else {
+                "Swipe"
+            },
+            bare(&args["from_x"]),
+            bare(&args["from_y"]),
+            bare(&args["to_x"]),
+            bare(&args["to_y"])
+        ),
+        "screen_pinch" => format!("Zoom {}", args["zoom"].as_str().unwrap_or("in")),
         "screen_type" => format!(
             "Type \"{}\"",
             short(args["text"].as_str().unwrap_or(""), 50)
@@ -1253,7 +1318,7 @@ impl Inner {
                     let v = tokio::task::spawn_blocking(move || device(cmd, a)).await.map_err(|e| e.to_string())??;
                     Ok(Outcome::ok(if v.is_null() || v == json!({}) { "Done.".into() } else { v.to_string() }))
                 }
-                (None, "screen_read" | "screen_look" | "screen_tap" | "screen_click" | "screen_type" | "screen_scroll" | "screen_key" | "open_app") => {
+                (None, "screen_read" | "screen_look" | "screen_tap" | "screen_click" | "screen_type" | "screen_scroll" | "screen_swipe" | "screen_pinch" | "screen_key" | "open_app") => {
                     let device = self.device.clone();
                     let element = args["element"].as_u64().or_else(|| {
                         args["element"].as_str().and_then(|v| v.trim().trim_matches(|c| c == '[' || c == ']').parse().ok())
@@ -1264,8 +1329,22 @@ impl Inner {
                         "screen_look" => ("screenLook", json!({ "question": arg("question"), "part": arg("part") })),
                         n => (
                             "screenAct",
-                            json!({ "action": n.trim_start_matches("screen_"), "element": element, "text": arg("text"),
-                                    "enter": enter, "direction": arg("direction"), "key": arg("key"), "name": arg("name") }),
+                            {
+                                // The gestures' places, `long`, `hold` and `mode` go as the model sent them.
+                                let mut a = if args.is_object() { args.clone() } else { json!({}) };
+                                for (k, v) in [
+                                    ("action", json!(n.trim_start_matches("screen_"))),
+                                    ("element", json!(element)),
+                                    ("text", json!(arg("text"))),
+                                    ("enter", json!(enter)),
+                                    ("direction", json!(arg("direction"))),
+                                    ("key", json!(arg("key"))),
+                                    ("name", json!(arg("name"))),
+                                ] {
+                                    a[k] = v;
+                                }
+                                a
+                            },
                         ),
                     };
                     let v = tokio::task::spawn_blocking(move || device(cmd, a)).await.map_err(|e| e.to_string())??;
@@ -2280,6 +2359,70 @@ mod tests {
             }
         });
         assert_eq!(*model.1.lock().unwrap(), vec!["medium", "high"]);
+    }
+
+    /// Gestures reach the phone with their places as the model sent them,
+    /// and screen_look goes to the device as `screenLook`.
+    #[test]
+    fn tachy_on_the_phone_pinches_where_it_is_told_and_looks() {
+        let home = scratch("phone-gestures");
+        let model = Arc::new(Scripted(
+            Mutex::new(vec![
+                "<tool_call>\n<function=screen_pinch>\n<parameter=zoom>\nout\n</parameter>\n<parameter=x>\n30\n</parameter>\n<parameter=y>\n40.5\n</parameter>\n</function>\n</tool_call>",
+                "<tool_call>\n<function=screen_look>\n<parameter=question>\nwhat game\n</parameter>\n</function>\n</tool_call>",
+                "Zoomed out on chess.",
+            ]),
+            Mutex::new(Vec::new()),
+        ));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let device: Device = {
+            let asked = asked.clone();
+            Arc::new(move |cmd, a| {
+                asked.lock().unwrap().push((cmd.to_string(), a));
+                Ok(json!({ "done": "Zoomed out.", "screen": "App: Chess" }))
+            })
+        };
+        let agents = Agents::new(model.clone(), device, home);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let key = agents.open(&json!({ "pet": true })).await.unwrap()["key"]
+                .as_u64()
+                .unwrap() as u32;
+            agents.prompt(key, "zoom out and tell me the game").unwrap();
+            let (mut after, mut seen) = (0, Vec::new());
+            while seen.last().is_none_or(|k| k != "turn") {
+                let r = agents
+                    .events(key, after, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                after = r["next"].as_u64().unwrap();
+                seen.extend(kinds(&r));
+            }
+        });
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        let (cmd, a) = &asked[0];
+        assert_eq!(cmd, "screenAct");
+        assert_eq!(a["action"], "pinch");
+        assert_eq!(a["zoom"], "out");
+        assert_eq!(a["x"].as_f64(), Some(30.0));
+        assert_eq!(a["y"].as_f64(), Some(40.5));
+        assert_eq!(asked[1].0, "screenLook");
+        assert_eq!(asked[1].1["question"], "what game");
+        let calls = model.1.lock().unwrap();
+        let system = calls[0][0]["content"].as_str().unwrap();
+        for tool in [
+            "screen_swipe",
+            "screen_pinch",
+            "screen_look",
+            "quick_settings",
+        ] {
+            assert!(system.contains(tool), "{tool}");
+        }
     }
 
     fn kinds(ev: &Value) -> Vec<String> {
