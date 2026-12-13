@@ -46,6 +46,10 @@ android {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "me.getjump.tachyon"
         minSdk = 24
+        // At 37 (Android 17) the app needs ACCESS_LOCAL_NETWORK before it may reach the computer's LAN
+        // address or find it over mDNS (src/mobile.rs, MainActivity's multicast lock). The manifest
+        // declares it, DevicePlugin asks for it ("local_network", the setup page) and mobile.rs names it
+        // when pairing or discovery fails without it; raise the target after trying that on Android 17.
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
@@ -84,6 +88,13 @@ android {
     }
     buildFeatures {
         buildConfig = true
+    }
+    packaging {
+        // Compress the native libraries in the APK and let the installer unpack them. Stored, as AGP
+        // does for minSdk 23 and up, they make the APK 50 MB, of which 48 MB are two libraries that
+        // deflate to 18 MB. The app runs the same; the phone keeps the unpacked libraries next to the APK, so
+        // an install takes the compressed size more storage.
+        jniLibs.useLegacyPackaging = true
     }
 }
 

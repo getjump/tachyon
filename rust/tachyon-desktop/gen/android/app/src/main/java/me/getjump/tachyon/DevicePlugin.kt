@@ -26,8 +26,17 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
+
+/**
+ * Android 17's permission for the local network (the computer's LAN address, mDNS). The platform
+ * constant is spelled out so the code compiles against any SDK; before Android 17 the permission
+ * does not exist and the network is open.
+ */
+private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 
 /** What the phone's agent can ask of the phone (`src/device.rs`). */
 @TauriPlugin(
@@ -37,10 +46,16 @@ import org.json.JSONObject
       alias = "location"
     ),
     Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications"),
-    Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")
+    Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone"),
+    Permission(strings = [LOCAL_NETWORK], alias = "local_network")
   ]
 )
 class DevicePlugin(private val activity: Activity) : Plugin(activity) {
+  /** Location callbacks run here: one thread, reused by every call, which ends after 30 s idle. */
+  private val locationRun = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue()).apply {
+    allowCoreThreadTimeOut(true)
+  }
+
   private var tts: TextToSpeech? = null
   private var ttsReady = false
   private val waiting = mutableListOf<Pair<String, Invoke>>()
@@ -68,7 +83,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     }
     try {
       if (Build.VERSION.SDK_INT >= 30) {
-        lm.getCurrentLocation(provider, CancellationSignal(), Executors.newSingleThreadExecutor()) { loc ->
+        lm.getCurrentLocation(provider, CancellationSignal(), locationRun) { loc ->
           if (loc != null) invoke.resolve(place(loc, false))
           else last(lm, providers, invoke)
         }
@@ -300,6 +315,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     o.put("notifications", NotificationManagerCompat.from(ctx).areNotificationsEnabled())
     o.put("location", getPermissionState("location") == PermissionState.GRANTED)
     o.put("microphone", getPermissionState("microphone") == PermissionState.GRANTED)
+    o.put("localNetwork", localNetworkAllowed())
     val me = ComponentName(ctx, TachyService::class.java)
     val enabled = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
     o.put("tachy", enabled.split(':').any { ComponentName.unflattenFromString(it) == me })
@@ -309,6 +325,10 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     return o
   }
 
+  /** True before Android 17, where nothing guards the local network. */
+  private fun localNetworkAllowed() =
+    Build.VERSION.SDK_INT < 37 || getPermissionState("local_network") == PermissionState.GRANTED
+
   @Command
   fun setupState(invoke: Invoke) = invoke.resolve(setupView())
 
@@ -316,7 +336,14 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun setupAsk(invoke: Invoke) {
     val alias = invoke.getArgs().text("what")
-    if (alias !in listOf("notifications", "location", "microphone")) return invoke.reject("No permission called $alias.")
+    if (alias !in listOf("notifications", "location", "microphone", "local_network")) {
+      return invoke.reject("No permission called $alias.")
+    }
+    // Before Android 17 there is nothing to ask: the network is open.
+    if (alias == "local_network") {
+      if (localNetworkAllowed()) return invoke.resolve(setupView())
+      return requestPermissionForAlias(alias, invoke, "setupAsked")
+    }
     // Before Android 13 notifications need no permission, only the app's switch.
     if (alias == "notifications" && Build.VERSION.SDK_INT < 33) {
       openFirst(settingsFor("notifications"))
@@ -359,7 +386,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
         app
       )
-      "app", "location", "microphone" -> listOf(app)
+      "app", "location", "microphone", "local_network" -> listOf(app)
       else -> emptyList()
     }
   }

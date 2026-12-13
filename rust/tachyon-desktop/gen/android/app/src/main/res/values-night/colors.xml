@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the page's dark background (ui/tokens.css, graphite-950) -->
+    <color name="page_background">#FF0B0E13</color>
+</resources>

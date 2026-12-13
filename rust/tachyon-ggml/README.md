@@ -90,6 +90,8 @@ cargo test       # host build, CPU only
 ./hexagon.sh     # only for the `hexagon` feature: needs Docker
 ```
 
+On Android the build covers 64-bit ARM only (`arm64-v8a`); another Android target stops `build.rs` with a message. Moving `fetch.sh` to another llama.cpp commit rebuilds llama.cpp on the next build.
+
 `hexagon.sh` runs the public Snapdragon toolchain image
 (`ghcr.io/snapdragon-toolchain/arm64-android`, about 10 GB on disk, x86-64,
 so it runs emulated on Apple silicon; a few minutes per Hexagon version). It

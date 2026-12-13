@@ -1,6 +1,7 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Base application theme. -->
     <style name="Theme.tachyon_desktop" parent="Theme.Material3.DayNight.NoActionBar">
-        <!-- Customize your theme here. -->
+        <!-- Padded bands and the keyboard animation show this, not Material's surface color. -->
+        <item name="android:windowBackground">@color/page_background</item>
     </style>
 </resources>

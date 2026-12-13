@@ -53,6 +53,20 @@ fn main() {
         );
     }
     let android = env::var("CARGO_CFG_TARGET_OS").unwrap() == "android";
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    if android && target_arch != "aarch64" {
+        // ANDROID_ABI below is arm64-v8a and the kernels need armv8.2: any other ABI would build
+        // an arm64 llama.cpp and fail at link, minutes in.
+        panic!(
+            "tachyon-ggml builds for 64-bit ARM Android only, not {target_arch}: pass --target aarch64 to `cargo tauri android build`, or leave out the `ondevice` feature"
+        );
+    }
+    // A fetch.sh bump changes the checkout's HEAD and its headers; either rebuilds llama.cpp.
+    let head = llama.join(".git/HEAD");
+    if head.exists() {
+        println!("cargo:rerun-if-changed={}", head.display());
+    }
+    println!("cargo:rerun-if-changed={}", llama.join("include").display());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     let mut cfg = cmake::Config::new(&llama);

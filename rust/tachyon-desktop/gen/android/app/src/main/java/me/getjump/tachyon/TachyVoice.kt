@@ -35,6 +35,7 @@ import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 import org.json.JSONObject
@@ -827,7 +828,11 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
     }
   }
 
+  private val closed = AtomicBoolean(false)
+
+  /** Ends the voice for good. Called again (unbind, then destroy) it does nothing: the executors are gone. */
   fun close() {
+    if (!closed.compareAndSet(false, true)) return
     cancel()
     endMic(cancel = true)
     hush()

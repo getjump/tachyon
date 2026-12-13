@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17 asks before an app may reach a device on the local network (the computer's LAN address, mDNS).
+         targetSdk stays 36, where the system grants it; the setup page asks for it on 17 and later (DevicePlugin). -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- mDNS (finding shared servers) needs multicast packets, which Wi-Fi drops unless an app holds a lock -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- the ongoing notification while the app answers (WorkService) -->
@@ -11,6 +15,11 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- No FOREGROUND_SERVICE_MICROPHONE: Tachy listens from its accessibility service (TachyService), which
+         is not a foreground service, and WorkService (specialUse) runs only while an answer is going. A phone
+         that silences the microphone of background apps silences Tachy too; the app notices three seconds of
+         silence and says so. Listening all the time on such a phone needs a microphone-type foreground
+         service that runs while it is on. -->
     <!-- the phone's agent, when asked where the phone is (DevicePlugin) -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -19,6 +28,10 @@
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- The QR scanner plugin declares the camera as required, which hides the app from phones and TVs
+         without one. Scanning is optional (an address can be typed), so say so. -->
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" tools:node="replace" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -29,6 +42,7 @@
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"
             android:exported="true">

@@ -48,6 +48,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -132,7 +133,11 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   /** The elements of the last screen read, numbered from 1. */
   private val elements = mutableListOf<AccessibilityNodeInfo>()
 
+  /** Set by [gone]; the system calls `onUnbind` and then `onDestroy`, and the teardown must run once. */
+  private val torn = AtomicBoolean(false)
+
   override fun onServiceConnected() {
+    torn.set(false)
     instance = this
     wm = getSystemService(WINDOW_SERVICE) as WindowManager
     voice = TachyVoice(this, main, this)
@@ -164,6 +169,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   }
 
   private fun gone() {
+    if (!torn.compareAndSet(false, true)) return
     if (instance === this) instance = null
     main.removeCallbacks(tick)
     if (::talk.isInitialized) talk.stop()

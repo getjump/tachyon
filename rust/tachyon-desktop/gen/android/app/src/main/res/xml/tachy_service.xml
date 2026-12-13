@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Tachy (TachyService): reads the windows on the screen when the agent asks, taps with gestures and,
-     when the agent looks at the screen, takes a screenshot (Android 11 and later); it listens to no events. -->
+     when the agent looks at the screen, takes a screenshot (Android 11 and later). Nothing is done on events:
+     `onAccessibilityEvent` is empty. The window-change subscription stays because the service was made and
+     tried with it, and what it reads on demand has not been tried without; it costs one callback per window change. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/tachy_description"
     android:accessibilityEventTypes="typeWindowStateChanged"

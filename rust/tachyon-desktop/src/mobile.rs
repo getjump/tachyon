@@ -107,6 +107,38 @@ fn message_of(body: &[u8], fallback: String) -> String {
         .unwrap_or(fallback)
 }
 
+/// Android 17 and later let an app reach the local network (the computer's LAN
+/// address, mDNS) only with the "Local network" permission; without it the
+/// sockets time out as if the computer were away. True when that permission is
+/// the likely reason a LAN call failed.
+fn lan_blocked() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::device::call("setupState", serde_json::Value::Null)
+            .map(|s| s["localNetwork"] == false)
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
+const LAN_DENIED: &str = "Android is blocking the local network for this app. Allow \"Local network\" in Setup (menu, Setup), then try again.";
+
+/// Whether `base` is an address on the phone's own network, where that permission applies.
+fn is_lan(base: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+    else {
+        return false;
+    };
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => host.ends_with(".local"),
+    }
+}
+
 /// Asks the server for its model id with the token; this is also the check
 /// that an address and a token belong together.
 async fn check(http: &reqwest::Client, base: &str, token: &str) -> Res<String> {
@@ -157,7 +189,19 @@ pub async fn phone_connect(
     if token.is_empty() {
         return Err("Enter the token shown by the sharing app.".into());
     }
-    check(&phone.http, &base, &token).await?;
+    if let Err(e) = check(&phone.http, &base, &token).await {
+        // Only a failure to reach the address can be the permission: a refused
+        // token or a wrong server means the packets arrived.
+        if e.starts_with("Cannot reach")
+            && is_lan(&base)
+            && tokio::task::spawn_blocking(lan_blocked)
+                .await
+                .unwrap_or(false)
+        {
+            return Err(LAN_DENIED.into());
+        }
+        return Err(e);
+    }
     let name = name
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
@@ -189,6 +233,14 @@ pub async fn phone_find() -> Res<Vec<Seen>> {
         tauri::async_runtime::spawn_blocking(|| share::discover(Duration::from_millis(2500), None))
             .await
             .map_err(|e| e.to_string())??;
+    // mDNS finds nothing, without an error, when Android drops its packets.
+    if found.is_empty()
+        && tokio::task::spawn_blocking(lan_blocked)
+            .await
+            .unwrap_or(false)
+    {
+        return Err(LAN_DENIED.into());
+    }
     Ok(found
         .into_iter()
         .filter_map(|f| {
@@ -359,13 +411,16 @@ pub async fn phone_stop(
 #[cfg(mobile)]
 pub fn run() {
     use tauri::Manager;
-    tauri::Builder::default()
+    // The plugins go on the builder, not into `setup`: their Kotlin side is
+    // registered before the first page load, so the webview's navigation hook
+    // never waits on a plugin that is still being added.
+    let builder = tauri::Builder::default().plugin(tauri_plugin_barcode_scanner::init());
+    #[cfg(target_os = "android")]
+    let builder = builder
+        .plugin(crate::work::init())
+        .plugin(crate::device::init());
+    builder
         .setup(|app| {
-            app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
-            #[cfg(target_os = "android")]
-            app.handle().plugin(crate::work::init())?;
-            #[cfg(target_os = "android")]
-            app.handle().plugin(crate::device::init())?;
             let handle = app.handle().clone();
             crate::work::on_stop(move || {
                 if let Some(phone) = handle.try_state::<Phone>() {
@@ -492,6 +547,31 @@ fn phone_device(cloud: crate::cloud::Cloud) -> crate::phone_agent::Device {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    /// The permission message is for addresses on the phone's network only: a
+    /// public server failing is not Android's doing.
+    #[test]
+    fn only_local_addresses_are_blamed_on_the_permission() {
+        for lan in [
+            "http://192.168.1.20:9001",
+            "http://10.0.2.2:9001",
+            "http://172.20.10.2:9001",
+            "http://169.254.3.4:9001",
+            "http://mac.local:9001",
+            "http://[fd00::5]:9001",
+            "http://[fe80::1]:9001",
+        ] {
+            assert!(is_lan(lan), "{lan}");
+        }
+        for far in [
+            "http://8.8.8.8:9001",
+            "http://example.com:9001",
+            "http://127.0.0.1:9001",
+            "http://[2001:db8::1]:9001",
+        ] {
+            assert!(!is_lan(far), "{far}");
+        }
+    }
 
     #[test]
     fn addresses_reduce_to_an_origin() {
