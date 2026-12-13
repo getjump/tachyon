@@ -2016,11 +2016,10 @@ pub fn launch_agent(
         ));
     }
     if id == "omp" && launch.env.iter().any(|(k, _)| k == "PI_CODING_AGENT_DIR") {
-        agents::omp_profile(
-            &state.data_dir.join("agents/omp"),
-            &agent_target(&state, &cfg),
-        )
-        .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+        let omp_dir = state.data_dir.join("agents/omp");
+        agents::omp_profile(&omp_dir, &agent_target(&state, &cfg))
+            .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+        agents::hide_builtin_providers(&omp_dir);
     }
     let cwd = agent_cwd(&cfg, cwd)?;
     let scripts = state.data_dir.join("launch");
@@ -2106,6 +2105,7 @@ pub fn agent_descriptors(state: &App, trust_foreign: bool) -> Result<serde_json:
     if found.omp.is_some() {
         agents::omp_profile(&omp_dir, &t)
             .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+        agents::hide_builtin_providers(&omp_dir);
     }
     let mut doc = acp::document(&t, &omp_dir, &found);
     acp::write_launchers(&state.data_dir.join("agents/acp"), &mut doc)
@@ -2546,11 +2546,10 @@ pub async fn tern_apply(state: State<'_, App>, remove: bool) -> Res<String> {
         return Err("Nothing to add: neither omp nor Tern's Claude Code adapter was found.".into());
     }
     let cfg = state.store.get();
-    agents::omp_profile(
-        &state.data_dir.join("agents/omp"),
-        &agent_target(&state, &cfg),
-    )
-    .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+    let omp_dir = state.data_dir.join("agents/omp");
+    agents::omp_profile(&omp_dir, &agent_target(&state, &cfg))
+        .map_err(|e| format!("cannot write the omp profile: {e}"))?;
+    agents::hide_builtin_providers(&omp_dir);
     tern::apply(&dir, &want)?;
     let names: Vec<&str> = want.iter().filter_map(|a| a["name"].as_str()).collect();
     Ok(format!(
