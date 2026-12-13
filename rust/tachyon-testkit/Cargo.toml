@@ -11,10 +11,10 @@ publish = false
 # `rust/Cargo.toml`. When it becomes a workspace member these resolve to the
 # same crates the workspace uses.
 [dependencies]
-tachyon-core = { path = "../tachyon-core", version = "0.0.1" }
-tachyon-engine = { path = "../tachyon-engine", version = "0.0.1" }
-tachyon-model = { path = "../tachyon-model", version = "0.0.1" }
-tachyon-mlx = { path = "../tachyon-mlx", version = "0.0.1" }
+tachyon-core = { path = "../tachyon-core", version = "0.0.2" }
+tachyon-engine = { path = "../tachyon-engine", version = "0.0.2" }
+tachyon-model = { path = "../tachyon-model", version = "0.0.2" }
+tachyon-mlx = { path = "../tachyon-mlx", version = "0.0.2" }
 serde_json = "1"
 
 [dev-dependencies]

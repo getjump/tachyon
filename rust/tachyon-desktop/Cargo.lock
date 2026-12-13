@@ -4911,7 +4911,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4919,7 +4919,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -4958,7 +4958,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-engine"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "tachyon-core",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-model"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4986,7 +4986,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-portable"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "memmap2",

@@ -2137,7 +2137,7 @@ checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 
 [[package]]
 name = "tachyon-bench"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "serde",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-util",
  "libc",
@@ -2170,7 +2170,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-engine"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "serde_json",
@@ -2193,14 +2193,14 @@ version = "0.0.1"
 
 [[package]]
 name = "tachyon-io"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tachyon-mesh"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde_json",
  "sha2",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-mlx"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-model"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "memmap2",
  "safetensors",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-portable"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "memmap2",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-serve"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum",
  "futures-util",
@@ -2292,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-torch"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cxx",
  "cxx-build",

@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-desktop"
-version = "0.0.1"
+version = "0.0.2"
 publish = false
 edition = "2024"
 # Floor set by the locked dependencies (the webview crates).
