@@ -355,6 +355,9 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       ANDROID_FEATURES: npu
       NDK_VERSION: "30.0.16248370"
+      # tools/release/android-sign.sh signs with this build-tools version; it
+      # is installed here and in the publish job so both agree.
+      BUILD_TOOLS_VERSION: "36.0.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -384,14 +387,16 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           targets: aarch64-linux-android
-      - name: NDK and JDK
+      - name: NDK, build-tools and JDK
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" > /dev/null
           ndk=$ANDROID_HOME/ndk/$NDK_VERSION
           llvm=$ndk/toolchains/llvm/prebuilt/linux-x86_64
           {
             echo "NDK_HOME=$ndk"
             echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            echo "ANDROID_BUILD_TOOLS_VERSION=$BUILD_TOOLS_VERSION"
             # rquickjs has no prebuilt bindings for Android: bindgen makes
             # them from the NDK's headers and needs its libclang and a
             # versioned target (rust/tachyon-desktop/README.md).
@@ -427,6 +432,8 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
       VERSION: ${{ needs.version.outputs.version }}
+      # tools/release/android-sign.sh signs with this build-tools version.
+      BUILD_TOOLS_VERSION: "36.0.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -449,6 +456,14 @@ jobs:
           cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
+      # The APK is signed here, not in the android job: apksigner comes from
+      # the same pinned build-tools the android job installs, so a release and
+      # the signing self-test in ci.yml read the same verify output.
+      - name: Android build-tools for the APK signature
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "build-tools;$BUILD_TOOLS_VERSION" > /dev/null
+          echo "ANDROID_BUILD_TOOLS_VERSION=$BUILD_TOOLS_VERSION" >> "$GITHUB_ENV"
       - name: sign the APK with the Android release keystore
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}

@@ -7,6 +7,12 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # The desktop app's zip is held by sherpa-onnx-sys 1.13.8, which pins its
+    # own zip as a build-dependency; the split graph cannot take a bump, so
+    # every such pull request fails. The update arrives with the sherpa-onnx
+    # bump (rust/deny.toml, advisories, has the same pin).
+    ignore:
+      - dependency-name: zip
     groups:
       cargo-minor:
         update-types: [minor, patch]

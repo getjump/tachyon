@@ -33,13 +33,14 @@ env:
 jobs:
   changes:
     name: what changed
-    # The app bundle and Android jobs are slow and only the desktop app's
-    # files can break them; a pull request elsewhere skips them. Every other
-    # event (main, the weekly run, a manual run) builds both.
+    # The app bundle, Android and desktop cross jobs are slow and only the
+    # desktop app's files can break them; a pull request elsewhere skips them.
+    # Every other event (main, the weekly run, a manual run) builds all three.
     runs-on: ubuntu-latest
     outputs:
       desktop: ${{ steps.filter.outputs.desktop }}
       android: ${{ steps.filter.outputs.android }}
+      desktop_cross: ${{ steps.filter.outputs.desktop_cross }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,14 +51,20 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          desktop=true android=true
+          desktop=true android=true desktop_cross=true
           if [ "$EVENT" = pull_request ]; then
             files=$(git diff --name-only "$BASE_SHA...HEAD")
             grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/|tools/release/(check-macos-bundle|sherpa)|\.github/workflows/ci\.yml)' <<< "$files" || desktop=false
             grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/(src/|gen/android/|capabilities/|Cargo\.|build\.rs|tauri)|rust/tachyon-ggml/|\.github/workflows/ci\.yml)' <<< "$files" || android=false
+            # The whole desktop crate, the pinned toolchain, and the sherpa
+            # archive the cross job unpacks.
+            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/|tools/release/sherpa|\.github/workflows/ci\.yml)' <<< "$files" || desktop_cross=false
           fi
-          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
-          echo "android=$android" >> "$GITHUB_OUTPUT"
+          {
+            echo "desktop=$desktop"
+            echo "android=$android"
+            echo "desktop_cross=$desktop_cross"
+          } >> "$GITHUB_OUTPUT"
 
   lint:
     name: fmt and clippy
@@ -309,6 +316,66 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  desktop-cross:
+    name: desktop cross / ${{ matrix.os }}
+    # The desktop app on its other two targets: the Linux WebKitGTK/ALSA stack
+    # and the Windows MSVC build, which no other job compiles. `cargo check`
+    # is enough; the release workflow builds the bundles.
+    needs: changes
+    if: needs.changes.outputs.desktop_cross == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust/tachyon-desktop
+        # Windows runners default to PowerShell; every step here is bash.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/tachyon-desktop
+          key: cross-${{ matrix.os }}
+      # libasound2-dev: cpal's ALSA bindings (Tachy's microphone and voice);
+      # the rest is the WebKitGTK stack tauri-sys links against on Linux.
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+            libasound2-dev
+      # rust-cache keeps target/sherpa-onnx-prebuilt as empty folders, and the
+      # crate's build script takes an existing lib/ folder as the unpacked
+      # library: a rerun then links nothing. Without the folder a rerun unpacks
+      # the pinned archive. sherpa-onnx is a dependency of every desktop
+      # target, so this job needs it too (see the desktop job).
+      - name: sherpa-onnx archive, checked against its pinned SHA-256
+        working-directory: .
+        run: |
+          rm -rf rust/tachyon-desktop/target/sherpa-onnx-prebuilt
+          dir=$(tools/release/sherpa-archive.sh "${{ matrix.target }}" "$RUNNER_TEMP/sherpa")
+          echo "SHERPA_ONNX_ARCHIVE_DIR=$dir" >> "$GITHUB_ENV"
+      - name: cargo check (all targets)
+        run: cargo check --locked --all-targets
+
   desktop-bundle:
     name: desktop bundle / macos arm64
     # Signing and entitlements are properties of the .app, not of the binary;
@@ -368,6 +435,10 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       NDK_VERSION: "30.0.16248370"
+      # release.yml signs with this build-tools version; installing and
+      # exporting it here makes the signing self-test below exercise the same
+      # apksigner that signs a release.
+      BUILD_TOOLS_VERSION: "36.0.0"
     defaults:
       run:
         working-directory: rust/tachyon-desktop
@@ -390,14 +461,17 @@ jobs:
       # LIBCLANG_PATH and the versioned --target are what bindgen needs for
       # the NDK's headers (README, "Build the Android app"); the compiler
       # variables are what `cargo tauri android build` would set for C code.
-      - name: NDK and JDK
+      - name: NDK, build-tools and JDK
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" > /dev/null
           ndk=$ANDROID_HOME/ndk/$NDK_VERSION
           llvm=$ndk/toolchains/llvm/prebuilt/linux-x86_64
           {
             echo "NDK_HOME=$ndk"
             echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            # tools/release/android-sign.sh signs with exactly this build-tools.
+            echo "ANDROID_BUILD_TOOLS_VERSION=$BUILD_TOOLS_VERSION"
             echo "LIBCLANG_PATH=$llvm/lib"
             echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--target=aarch64-linux-android24 --sysroot=$llvm/sysroot"
             echo "CC_aarch64_linux_android=$llvm/bin/aarch64-linux-android24-clang"
@@ -405,6 +479,14 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: cargo check for aarch64-linux-android
         run: cargo check --locked --target aarch64-linux-android -p tachyon-desktop
+      # The signing script is otherwise only run by a release, so a new
+      # build-tools output label or a mis-read fingerprint surfaced as a
+      # failed publish. Building a real APK here would need the Gradle and NDK
+      # cross-build that release.yml does; --self-test signs a throwaway zip
+      # with a throwaway key through the same code path instead.
+      - name: Android signing self-test
+        working-directory: .
+        run: tools/release/android-sign.sh --self-test
 
   python:
     name: python harnesses

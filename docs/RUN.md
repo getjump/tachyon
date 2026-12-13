@@ -175,6 +175,35 @@ Qwen3.5 0.8B and 2B (4-bit MLX checkpoints) on tachyon's own portable
 runtime, on the phone's CPU. Build and usage:
 `rust/tachyon-desktop/README.md`; the share listener: `docs/API.md`.
 
+### The desktop app's signature
+
+macOS ties an app's Microphone, Accessibility, Screen Recording and Keychain
+grants to its code signature. `cargo tauri build` alone signs ad-hoc, and an
+ad-hoc app is identified by the hash of that build: every rebuild loses the
+grants, shows the old switches as on, and Tachy's voice hears silence.
+Released builds carry the project's self-signed `Tachyon Release Signing`
+certificate (SHA-256 in `tools/release/macos-cert.sha256`), so a local build
+signed with the same certificate shares their grants.
+
+The certificate and its password are in this Mac's Keychain, as
+`tachyon-macos-signing-p12` and `tachyon-macos-signing-password`.
+`tools/dev/build-macos-app.sh` imports them into
+`~/Library/Keychains/tachyon-release.keychain-db`, refuses a certificate whose
+fingerprint is not the pinned one, builds `Tachyon.app` with that identity and
+runs the bundle check; it prints the local designated requirement next to the
+released app's (`/Applications/Tachyon.app`, or `TACHYON_RELEASED_APP`).
+`--adhoc` builds the old way. codesign signs only with a certificate trusted
+for code signing, so the first run stops with the one command that trusts it:
+
+```sh
+sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$HOME/Library/Keychains/tachyon-release.pem"
+```
+
+Run it, then the script again; it builds only once the identity is valid. A
+Developer ID certificate is the future path for distribution: macOS trusts it
+through Apple, so there is no trust step, and builds can be notarized
+(self-signed ones cannot). Releases use the self-signed certificate today.
+
 Prebuilt engine and app, and the install script's options
 (`--cli`, `--desktop`, `TACHYON_*` variables): [Install](INSTALL.md).
 

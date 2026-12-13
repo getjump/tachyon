@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-formats"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "tachyon-io"
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-testkit"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "serde_json",

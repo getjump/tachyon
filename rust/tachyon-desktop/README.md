@@ -86,6 +86,12 @@ APPLE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" cargo tauri build
 tccutil reset Microphone me.getjump.tachyon
 ```
 
+The certificate the released app is signed with is in this Mac's Keychain:
+`tools/dev/build-macos-app.sh` imports it into a keychain of its own, checks
+its fingerprint against `tools/release/macos-cert.sha256`, builds with it and
+prints its designated requirement next to the released app's (`docs/RUN.md`,
+"The desktop app's signature"); `--adhoc` builds the old way.
+
 `tccutil reset Accessibility me.getjump.tachyon` and `tccutil reset ScreenCapture me.getjump.tachyon` do the same for the screen tools; Settings, Screen control shows both grants and asks for them.
 
 The speech engine (sherpa-onnx) downloads its static library, about 21 MB, from GitHub at the first build. To build offline, point `SHERPA_ONNX_ARCHIVE_DIR` at a folder that holds the archive the build asks for (`sherpa-onnx-vX.Y.Z-osx-arm64-static-lib.tar.bz2` on an Apple Silicon Mac, with the version of `sherpa-onnx-sys` in `Cargo.lock`; the error names it on other targets), or `SHERPA_ONNX_LIB_DIR` at the `lib` folder of an unpacked one.
@@ -400,6 +406,8 @@ keyPassword=...
 - **The release key**, the one CI signs releases with (`tools/release/android-cert.sha256` holds its certificate's SHA-256). A build signed with it installs over a CI release and the other way round, and keeps the app's data. Check the result with `apksigner verify --print-certs app-universal-release.apk` and compare the `certificate SHA-256 digest`.
 - **A local key** for builds only you install: `keytool -genkeypair -keystore gen/android/dev.keystore -alias tachyon -keyalg RSA -keysize 2048 -validity 10000` (git ignores `*.keystore`). Use it every time.
 - **The debug key** (`~/.android/debug.keystore`, alias `androiddebugkey`, password `android`) with `apksigner sign` after the build, only for a phone that already has a debug-signed install.
+
+CI signs with build-tools 36.0.0: the release workflow installs it and exports `ANDROID_BUILD_TOOLS_VERSION`, which `tools/release/android-sign.sh` reads (without it the script takes the newest build-tools). CI's signing self-test runs on the same version.
 
 A phone keeps the app's data (downloaded models, keys) only across updates signed by the same key, and Android refuses to update over an app with another signer. So moving a phone from a debug or local key to the release key takes one `adb uninstall me.getjump.tachyon`, which deletes the downloaded models and keys, and a fresh `adb install`; after that, `adb install -r` of every build signed with the release key keeps the data. (Uninstalling also switches the Tachy accessibility service off: turn it on again in the setup page.)
 
