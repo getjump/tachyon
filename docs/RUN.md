@@ -191,7 +191,7 @@ The certificate and its password are in this Mac's Keychain, as
 `~/Library/Keychains/tachyon-release.keychain-db`, refuses a certificate whose
 fingerprint is not the pinned one, builds `Tachyon.app` with that identity and
 runs the bundle check; it prints the local designated requirement next to the
-released app's (`/Applications/Tachyon.app`, or `TACHYON_RELEASED_APP`).
+released app's (`/Applications/Tachyon.app`, or `RELEASED_APP`).
 `--adhoc` builds the old way. codesign signs only with a certificate trusted
 for code signing, so the first run stops with the one command that trusts it:
 
