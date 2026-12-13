@@ -450,6 +450,14 @@ pub enum TemplateFamily {
     Qwen35,
 }
 
+impl TemplateFamily {
+    /// Whether the generation prompt opens the reasoning block when the
+    /// request does not say (Qwen3.5 closes it unless `enable_thinking`).
+    pub const fn thinks_by_default(self) -> bool {
+        !matches!(self, Self::Qwen35)
+    }
+}
+
 /// The engine-authored Qwen template with its options.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatTemplate {

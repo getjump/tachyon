@@ -71,7 +71,12 @@ follows `--ablation-default`.
   appears in a Chat Completions response is set by `--reasoning`.
 - **Tools.** Tool definitions are rendered into the chat template; tool-call
   markup in the model output comes back as OpenAI `tool_calls` or Anthropic
-  `tool_use` blocks. Tool results are ordinary messages: `role: "tool"` on
+  `tool_use` blocks. The chat shape follows the checkpoint's architecture:
+  Qwen3.5 gets its own template (thinking only when `enable_thinking` is
+  set, no developer role) and tool format, and its calls are read back from
+  the same `<tool_call><function=...><parameter=...>` XML as Qwen4's; the
+  Python-style `True`, `False` and `None` its template prints are typed by
+  the tool's schema. Tool results are ordinary messages: `role: "tool"` on
   Chat Completions, `tool_result` blocks (with `is_error`) on Messages.
   Messages takes `tool_choice` `auto`, `any`, `tool` (forces that tool; the
   thinking block is then skipped) and `none`, and

@@ -696,6 +696,30 @@ impl EngineBackend {
         )
     }
 
+    /// [`spawn_graph`](Self::spawn_graph) rendering chats in `template`'s
+    /// shape, which the caller takes from the checkpoint's family
+    /// (`tachyon_model::family::of(architecture).template`).
+    pub fn spawn_graph_for<G, F>(
+        template: TemplateFamily,
+        mut make_graph: F,
+        tokenizer_path: impl Into<PathBuf>,
+        models: Vec<String>,
+    ) -> Self
+    where
+        G: DecodeGraph + Introspect + 'static,
+        F: FnMut() -> Result<G, tachyon_core::Error> + Send + 'static,
+    {
+        let tokenizer_path = tokenizer_path.into();
+        Self::spawn_named(
+            "graph",
+            move || {
+                GraphEngine::load_graph(&tokenizer_path, &mut make_graph)
+                    .map(|engine| engine.with_chat_family(template, Vec::new()))
+            },
+            models,
+        )
+    }
+
     /// Spawn a ZAYA engine (`tachyon_engine::zaya`); weights quantize at load
     /// per `TACHYON_ZAYA_BITS`.
     #[cfg(feature = "mlx")]
@@ -1630,9 +1654,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 .map_err(|e| BackendError::Internal(format!("response_format: {e}")))?,
             None => None,
         };
+        // Without a request setting, the family's template decides: Qwen4
+        // opens the reasoning block, Qwen3.5 closes it.
         let thinking_on = req.prompt.is_none()
             && req.prefill.is_empty()
-            && req.thinking.is_none_or(|t| t.enabled);
+            && req
+                .thinking
+                .map_or(self.family.thinks_by_default(), |t| t.enabled);
         let budget = req.thinking.and_then(|t| t.budget_tokens);
         let top_logprobs = req.logprobs.map(|k| k as usize);
         let plain =

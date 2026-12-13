@@ -758,3 +758,49 @@ fn a_panic_in_a_step_fails_every_request_and_kills_the_engine() {
         );
     }
 }
+
+#[test]
+fn the_checkpoint_family_picks_the_chat_shape() {
+    use tachyon_core::architecture::Architecture;
+    use tachyon_model::family;
+    assert_eq!(
+        family::of(Architecture::Qwen4).template,
+        TemplateFamily::Qwen
+    );
+    assert_eq!(
+        family::of(Architecture::Zaya).template,
+        TemplateFamily::Zaya
+    );
+    let template = family::of(Architecture::Qwen35).template;
+    assert_eq!(template, TemplateFamily::Qwen35);
+
+    let chat = GenerateRequest {
+        messages: vec![Message::new(Role::User, "Hi")],
+        ..Default::default()
+    };
+    // The default shape is Qwen4's: a reasoning-effort line, an open block.
+    let default = engine(None).render(&chat).unwrap();
+    assert!(default.contains("Reasoning effort is set to"), "{default}");
+    assert!(TemplateFamily::Qwen.thinks_by_default() && !template.thinks_by_default());
+
+    // Qwen3.5 closes the reasoning block unless the request opens it.
+    let qwen35 = engine(None).with_chat_family(template, Vec::new());
+    assert_eq!(
+        qwen35.render(&chat).unwrap(),
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    let thinking = GenerateRequest {
+        thinking: Some(Thinking {
+            enabled: true,
+            effort: None,
+            budget_tokens: None,
+        }),
+        ..chat
+    };
+    assert!(
+        qwen35
+            .render(&thinking)
+            .unwrap()
+            .ends_with("<|im_start|>assistant\n<think>\n")
+    );
+}
