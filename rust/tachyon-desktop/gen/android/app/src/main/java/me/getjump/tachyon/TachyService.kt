@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import android.view.Display
 import android.text.Editable
 import android.text.InputType
@@ -64,6 +65,9 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   companion object {
     @Volatile var instance: TachyService? = null
     const val OFF = "Tachy is off: turn it on in the phone's Settings, Accessibility, Tachy."
+
+    /** Logcat tag of what Tachy does on the screen: `adb logcat -s Tachy`. */
+    private const val TAG = "Tachy"
 
     /** Nothing happened this long and the panel is closed: Tachy dozes off. */
     private const val SLEEP_MS = 180_000L
@@ -1121,10 +1125,15 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
   /** The screen as text: the app, then its elements, each with a number for [act]. */
   fun screen(): String {
     elements.clear()
-    val root = appRoot() ?: return "Nothing can be read on the screen now."
+    val root = appRoot()
+    if (root == null) {
+      Log.w(TAG, "read: no app window")
+      return "Nothing can be read on the screen now."
+    }
     val out = StringBuilder("App: ${appName(root.packageName)}\n")
     walk(root, out, false)
     if (elements.isEmpty()) out.append("(no text or buttons to read here)\n")
+    Log.i(TAG, "read: ${root.packageName}, ${elements.size} elements, ${out.length} chars")
     return out.toString().trimEnd()
   }
 
@@ -1140,7 +1149,25 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
 
   /** Does what the agent asked and answers with what happened and the screen after it. */
   fun act(a: JSONObject): JSObject {
-    val done = when (val what = a.text("action")) {
+    // What the agent asked, without the text it types: that can be private.
+    val asked = JSONObject(a.toString()).apply { if (has("text")) put("text", "(${optString("text").length} chars)") }
+    val done = try {
+      perform(a)
+    } catch (e: Exception) {
+      Log.w(TAG, "act $asked failed: ${e.message}")
+      throw e
+    }
+    Log.i(TAG, "act $asked: $done")
+    // Let the app answer the action before the screen is read again.
+    Thread.sleep(if (a.text("action") == "open_app") 1800 else 900)
+    val o = JSObject()
+    o.put("done", done)
+    o.put("screen", screen())
+    return o
+  }
+
+  private fun perform(a: JSONObject): String =
+    when (val what = a.text("action")) {
       "tap" -> tapAny(a, long = a.optBoolean("long"))
       "type" -> type(element(a), a.text("text"), a.optBoolean("enter"), a.text("mode"))
       "scroll" -> scroll(element(a), a.text("direction").ifEmpty { "down" })
@@ -1150,13 +1177,6 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
       "open_app" -> openApp(a.text("name"))
       else -> throw IllegalStateException("Tachy cannot $what.")
     }
-    // Let the app answer the action before the screen is read again.
-    Thread.sleep(if (a.text("action") == "open_app") 1800 else 900)
-    val o = JSObject()
-    o.put("done", done)
-    o.put("screen", screen())
-    return o
-  }
 
   /** A place on the screen given as percents of its width and height, from the top left. */
   private fun point(a: JSONObject, x: String, y: String): Pair<Float, Float> {
@@ -1412,7 +1432,10 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
       }
     })
     done.await(5, TimeUnit.SECONDS)
-    var b = bitmap ?: throw IllegalStateException(why.ifEmpty { "The screenshot took too long." })
+    var b = bitmap ?: run {
+      Log.w(TAG, "shot failed: ${why.ifEmpty { "timeout" }}")
+      throw IllegalStateException(why.ifEmpty { "The screenshot took too long." })
+    }
     val side = maxOf(b.width, b.height)
     if (side > 1600) {
       val k = 1600f / side
@@ -1425,6 +1448,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     o.put("width", b.width)
     o.put("height", b.height)
     o.put("what", "the phone's screen")
+    Log.i(TAG, "shot: ${b.width}x${b.height}, ${out.size()} bytes")
     b.recycle()
     return o
   }

@@ -800,6 +800,14 @@ impl Shown {
 }
 
 /// The start of `s` for a title, on one line.
+/// What a turn does, in the phone's log (`adb logcat -s tachyon`): names,
+/// sizes and errors, never the user's words.
+fn trace(line: impl FnOnce() -> String) {
+    if cfg!(target_os = "android") {
+        crate::device::log(&line());
+    }
+}
+
 /// A value as the model sent it, without the quotes of a string.
 fn bare(v: &Value) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_string)
@@ -1574,6 +1582,7 @@ impl Inner {
             let u = match r {
                 Ok(u) => u,
                 Err(e) => {
+                    trace(|| format!("agent {}: step {step}: model error: {e}", s.key));
                     error = Some(e);
                     break;
                 }
@@ -1592,6 +1601,17 @@ impl Inner {
                     answer = thought[i..].to_string();
                 }
             }
+            trace(|| {
+                let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                format!(
+                    "agent {}: step {step}: {} chars, calls {names:?}, finish {}, prompt {} of {}",
+                    s.key,
+                    answer.len(),
+                    u.finish,
+                    u.prompt,
+                    u.context
+                )
+            });
             // A model that only thought, or stopped at once, would otherwise end
             // the turn in silence.
             if answer.trim().is_empty() && !s.cancel.load(Ordering::SeqCst) {
@@ -1626,6 +1646,7 @@ impl Inner {
                 let n = s.calls.fetch_add(1, Ordering::SeqCst);
                 let id = format!("t{}-{n}", s.key);
                 let Some(def) = s.tools.iter().find(|t| t.name == call.name).cloned() else {
+                    trace(|| format!("agent {}: no function {}", s.key, call.name));
                     results.push(format!(
                         "There is no function {}. The functions are listed in <tools>.",
                         call.name
@@ -1651,6 +1672,7 @@ impl Inner {
                     } else {
                         "The user declined this call."
                     };
+                    trace(|| format!("agent {}: {}: {why}", s.key, def.name));
                     s.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "failed",
                         "content": [{ "type": "content", "content": { "type": "text", "text": why } }] }));
                     results.push(why.to_string());
@@ -1658,6 +1680,15 @@ impl Inner {
                 }
                 s.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress" }));
                 let out = self.run_tool(&s, &def, &call.args).await;
+                trace(|| match out.ok {
+                    true => format!("agent {}: {}: ok", s.key, def.name),
+                    false => format!(
+                        "agent {}: {} failed: {}",
+                        s.key,
+                        def.name,
+                        short(&out.text, 300)
+                    ),
+                });
                 let content = match &out.diff {
                     Some(d) if out.ok => json!([d]),
                     _ => {
@@ -1715,6 +1746,13 @@ impl Inner {
         }
         s.busy.store(false, Ordering::SeqCst);
         s.cancel.store(false, Ordering::SeqCst);
+        trace(|| {
+            format!(
+                "agent {}: turn {stop} in {} ms",
+                s.key,
+                t0.elapsed().as_millis()
+            )
+        });
         let mut ev = json!({
             "kind": "turn", "stopReason": stop,
             "usage": { "inputTokens": read, "outputTokens": generated },
