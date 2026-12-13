@@ -183,7 +183,7 @@
       required: ["request"],
     },
   };
-  const AGENT_VOICE = "You are the voice of the user's phone agent: you hear the user and speak for the agent. For anything beyond conversation, call ask_agent with the user's request in full and, before it answers, say in a few words that you are on it. When it answers, tell the user the result briefly and naturally, in the language the user speaks; do not read long lists, links or code aloud.";
+  const AGENT_VOICE = "You are the voice of the user's agent: you hear the user and speak for the agent. For anything beyond conversation, call ask_agent with the user's request in full and, before it answers, say in a few words that you are on it. When it answers, tell the user the result briefly and naturally, in the language the user speaks; do not read long lists, links or code aloud.";
 
   function context(messages, max = 6000, lead) {
     const lines = messages

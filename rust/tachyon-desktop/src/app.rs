@@ -1953,8 +1953,9 @@ fn acp_found(path: &str) -> acp::Found {
     }
 }
 
-/// The ACP agents the Agent page can run, and why others cannot. Writes
-/// nothing; opening one writes its profile.
+/// The agents the Agent page and Tachy can run, and why others cannot: the
+/// ACP agents found here, then the built-in one, which needs nothing
+/// installed. Writes nothing; opening one writes its profile.
 pub(crate) fn acp_kinds(state: &App) -> serde_json::Value {
     let cfg = state.store.get();
     let t = agent_target(state, &cfg);
@@ -1965,6 +1966,7 @@ pub(crate) fn acp_kinds(state: &App) -> serde_json::Value {
         .into_iter()
         .flatten()
         .map(|a| serde_json::json!({ "id": a["id"], "name": a["name"] }))
+        .chain([crate::builtin_agent::kind()])
         .collect();
     let cwd = agent_cwd(&cfg, None)
         .map(|p| p.display().to_string())
@@ -1997,6 +1999,17 @@ async fn acp_start(
     cwd: Option<String>,
     trust_foreign: bool,
 ) -> Res<AcpOpened> {
+    if agent == crate::builtin_agent::ID {
+        let cwd = agent_cwd(&app.state::<App>().store.get(), cwd)?;
+        let dir = cwd.display().to_string();
+        let o = crate::builtin_agent::open(app, Some(&dir), false).await?;
+        return Ok(AcpOpened {
+            key: o["key"].as_u64().map(|k| k as u32),
+            confirm: None,
+            info: o["info"].clone(),
+            cwd: dir,
+        });
+    }
     acp_start_with(app, agent, cwd, trust_foreign, Vec::new()).await
 }
 
@@ -2097,15 +2110,13 @@ const EVENTS_WAIT: Duration = Duration::from_secs(25);
 /// Events of session `key` from number `after` on ([`crate::acp_host`]).
 #[tauri::command]
 pub async fn acp_events(app: AppHandle, key: u32, after: u64) -> Res<serde_json::Value> {
-    app.state::<crate::acp_host::Host>()
-        .wait(key, after, EVENTS_WAIT)
-        .await
+    crate::builtin_agent::wait(&app, key, after, EVENTS_WAIT).await
 }
 
 /// Every open agent session, whoever started it.
 #[tauri::command]
 pub async fn acp_sessions(app: AppHandle) -> Res<Vec<serde_json::Value>> {
-    Ok(app.state::<crate::acp_host::Host>().list())
+    Ok(crate::builtin_agent::list(&app))
 }
 
 /// Starts a stopped local server for an agent and waits until it is ready.
@@ -2138,7 +2149,7 @@ async fn wait_for_server(state: &App, cfg: &Config) -> Res<()> {
 
 #[tauri::command]
 pub async fn acp_prompt(app: AppHandle, key: u32, text: String) -> Res<()> {
-    app.state::<crate::acp_host::Host>().prompt(key, &text)
+    crate::builtin_agent::prompt(&app, key, &text)
 }
 
 #[tauri::command]
@@ -2148,13 +2159,12 @@ pub async fn acp_answer(
     id: serde_json::Value,
     option: Option<String>,
 ) -> Res<()> {
-    app.state::<crate::acp_host::Host>()
-        .answer(key, &id, option.as_deref())
+    crate::builtin_agent::answer(&app, key, &id, option.as_deref())
 }
 
 #[tauri::command]
 pub async fn acp_cancel(app: AppHandle, key: u32) -> Res<()> {
-    app.state::<crate::acp_host::Host>().cancel(key)
+    crate::builtin_agent::cancel(&app, key)
 }
 
 async fn acp_set(
@@ -2164,8 +2174,7 @@ async fn acp_set(
     value: String,
 ) -> Res<serde_json::Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<crate::acp_host::Host>()
-            .set_option(key, &option, &value)
+        crate::builtin_agent::set_option(&app, key, &option, &value)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2183,7 +2192,7 @@ pub async fn acp_option(
 
 #[tauri::command]
 pub async fn acp_close(app: AppHandle, key: u32) -> Res<()> {
-    app.state::<crate::acp_host::Host>().close(key);
+    crate::builtin_agent::close(&app, key);
     Ok(())
 }
 
@@ -2219,14 +2228,14 @@ pub async fn agent_http(
         .or_else(|| arg("key").and_then(|k| k.parse().ok()))
         .unwrap_or(0) as u32;
     let text = |k: &str| b[k].as_str().map(String::from);
-    let host = app.state::<crate::acp_host::Host>();
+    use crate::builtin_agent as agent;
     let done = |r: Res<()>| r.map(|_| json!({}));
     let r: Res<serde_json::Value> = match (method, route) {
         ("GET", "/agent/agents") => Ok(acp_kinds(&app.state::<App>())),
-        ("GET", "/agent/sessions") => Ok(json!(host.list())),
+        ("GET", "/agent/sessions") => Ok(json!(agent::list(&app))),
         ("GET", "/agent/events") => {
             let after = arg("after").and_then(|a| a.parse().ok()).unwrap_or(0);
-            host.wait(key, after, EVENTS_WAIT).await
+            agent::wait(&app, key, after, EVENTS_WAIT).await
         }
         ("POST", "/agent/open") => {
             let agent = text("agent").unwrap_or_default();
@@ -2234,9 +2243,11 @@ pub async fn agent_http(
                 .await
                 .and_then(|o| serde_json::to_value(o).map_err(|e| e.to_string()))
         }
-        ("POST", "/agent/prompt") => done(host.prompt(key, &text("text").unwrap_or_default())),
-        ("POST", "/agent/answer") => done(host.answer(key, &b["id"], b["option"].as_str())),
-        ("POST", "/agent/cancel") => done(host.cancel(key)),
+        ("POST", "/agent/prompt") => {
+            done(agent::prompt(&app, key, &text("text").unwrap_or_default()))
+        }
+        ("POST", "/agent/answer") => done(agent::answer(&app, key, &b["id"], b["option"].as_str())),
+        ("POST", "/agent/cancel") => done(agent::cancel(&app, key)),
         ("POST", "/agent/option") => {
             let (o, v) = (
                 text("option").unwrap_or_default(),
@@ -2245,7 +2256,7 @@ pub async fn agent_http(
             acp_set(app.clone(), key, o, v).await
         }
         ("POST", "/agent/close") => {
-            host.close(key);
+            agent::close(&app, key);
             Ok(json!({}))
         }
         _ => return fail(404, "No such agent request."),

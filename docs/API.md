@@ -300,7 +300,12 @@ gateway that serves a phone. The app must be running.
 network, the share listener also answers `/agent/...`: the window's Agent
 page, for the phone app and the phone page. These requests run omp or Claude
 Code on this computer, in a folder the client names, and the agent reads,
-writes and runs commands there. So only the share token is let in, not client
+writes and runs commands there. The Tachyon agent (`tachyon-builtin`) runs
+inside the app instead, with the server's model or a cloud model picked on
+this computer, whose key stays in the app; it works on files in the folder,
+asks before it changes one, and gets no screen tools through the share. Its
+keys are above 1048576, and it also writes `status` and `note` events, as the
+phone's own agent below does. So only the share token is let in, not client
 tokens and not loopback without a token; anything else gets `403`. The
 requests never reach the server. Bodies are JSON, at most 256 KiB; errors are
 `{"error": {"message", "type"}}` with status `400`, `403`, `404` or `413`.

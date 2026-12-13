@@ -212,10 +212,26 @@ pub type Device = Arc<dyn Fn(&str, Value) -> Res<Value> + Send + Sync>;
 #[derive(Clone)]
 pub struct Agents(Arc<Inner>);
 
+/// The first session key of an agent on a computer, above those of the
+/// app's ACP agents ([`crate::acp_host`]), so one key names one session.
+pub const COMPUTER_KEYS: u32 = 1 << 20;
+
+/// Where the agent runs: its tools and how its prompt speaks of the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The phone app: the phone's screen, location, battery and speech.
+    Phone,
+    /// The computer's app (`src/builtin_agent.rs`): its screen through
+    /// [`Device`] for Tachy, no phone tools.
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    Computer,
+}
+
 struct Inner {
     model: Arc<dyn Model>,
     device: Device,
     dir: PathBuf,
+    place: Place,
     http: reqwest::Client,
     next: AtomicU32,
     open: Mutex<HashMap<u32, Arc<Session>>>,
@@ -456,6 +472,119 @@ fn pet_tools() -> Vec<ToolDef> {
     tools
 }
 
+/// The tools of a session on a computer: the phone agent's, less those of
+/// the phone itself.
+fn computer_tools() -> Vec<ToolDef> {
+    builtins()
+        .into_iter()
+        .filter(|t| !matches!(t.name.as_str(), "phone_location" | "phone_status" | "speak"))
+        .map(|mut t| {
+            // The workspace is a folder of the user's there, not the app's own.
+            t.ask |= matches!(t.kind, "edit" | "delete");
+            t
+        })
+        .collect()
+}
+
+/// The computer's screen, as `tachyon-desktop mac-mcp` offers it to other
+/// agents (`src/mac_mcp.rs`).
+fn computer_screen_tools() -> Vec<ToolDef> {
+    let s = |d: &str| json!({ "type": "string", "description": d });
+    let n = |d: &str| json!({ "type": "integer", "minimum": 1, "description": d });
+    vec![
+        builtin(
+            "screen_read",
+            "See the computer's front window: the app, and its buttons, fields, links and texts, each with a number for the other screen functions.",
+            "read",
+            false,
+            json!({}),
+            &[],
+        ),
+        builtin(
+            "screen_click",
+            "Press an element of the front window by its number from the last screen.",
+            "other",
+            true,
+            json!({ "element": n("The element's number, as in [12]") }),
+            &["element"],
+        ),
+        builtin(
+            "screen_type",
+            "Type text into a field, replacing what is in it; without an element, at the cursor. With enter true, then press Return.",
+            "other",
+            true,
+            json!({ "element": n("The field's number; leave out to type at the cursor"),
+                    "text": s("The text to type"),
+                    "enter": { "type": "boolean", "description": "Press Return after typing" } }),
+            &["text"],
+        ),
+        builtin(
+            "screen_key",
+            "Press a key or a shortcut: return, escape, tab, the arrows, f1 to f12, or one such as cmd+c or cmd+shift+t.",
+            "other",
+            true,
+            json!({ "key": s("The key or the shortcut") }),
+            &["key"],
+        ),
+        builtin(
+            "screen_scroll",
+            "Scroll the front window, or an element of it, to see more.",
+            "other",
+            false,
+            json!({ "direction": { "type": "string", "enum": ["down", "up", "left", "right"] },
+                    "element": n("An element's number; leave out for the window") }),
+            &["direction"],
+        ),
+        builtin(
+            "open_app",
+            "Open an app of the computer by its name.",
+            "other",
+            false,
+            json!({ "name": s("The app's name, such as Safari or Notes") }),
+            &["name"],
+        ),
+    ]
+}
+
+/// Tachy's tools on a computer: its screen and a few of the agent's.
+fn computer_pet_tools() -> Vec<ToolDef> {
+    let keep = [
+        "calculate",
+        "run_js",
+        "fetch_url",
+        "list_files",
+        "read_file",
+    ];
+    let mut tools = computer_screen_tools();
+    tools.extend(
+        builtins()
+            .into_iter()
+            .filter(|t| keep.contains(&t.name.as_str())),
+    );
+    tools
+}
+
+/// [`system_prompt`] for a computer: the same tools part, its own words after.
+fn computer_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> String {
+    let at = if now.is_empty() {
+        String::new()
+    } else {
+        format!(" The time now: {now}.")
+    };
+    let mut s = tools_prompt(tools);
+    if pet {
+        s.push_str(&format!(
+            "\n\nYou are Tachy, a small helper that floats over the apps on the user's computer. You can see its front window and use it like the user: screen_read shows the app's elements with numbers; click, type, press keys, scroll and open apps with the other screen functions, one step at a time. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the computer, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{at}"
+        ));
+    } else {
+        s.push_str(&format!(
+            "\n\nYou are an assistant on the user's computer. Use the functions when the task needs them: they work on files in your workspace, fetch web pages, run JavaScript and use the MCP servers the session has. A long text is not shown to you whole: you get its start and a JavaScript variable that holds it, and work on it with run_js. Paths are relative to your workspace ({}). Keep answers short and in the user's language.{at}",
+            dir.display()
+        ));
+    }
+    s
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -480,7 +609,9 @@ fn py_json(v: &Value) -> String {
 
 /// The system prompt: the tools as Qwen3.5's template lists them, then what
 /// the agent is for.
-fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> String {
+/// The functions part of the system prompt, as Qwen3.5's chat template
+/// writes it.
+fn tools_prompt(tools: &[ToolDef]) -> String {
     let mut s = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>");
     for t in tools {
         s.push('\n');
@@ -493,6 +624,11 @@ fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> String 
     }
     s.push_str("\n</tools>");
     s.push_str("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+    s
+}
+
+fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> String {
+    let mut s = tools_prompt(tools);
     if pet {
         s.push_str(&format!(
             "\n\nYou are Tachy, a small helper that floats over the apps on the user's phone, on a model that runs on the phone itself. You can see the screen and use it like the user: screen_read shows the open app's elements with numbers; tap, type, scroll, press keys and open apps with the other screen functions, one step at a time. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the phone, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{}",
@@ -1103,7 +1239,7 @@ impl Inner {
                     let v = tokio::task::spawn_blocking(move || device(cmd, a)).await.map_err(|e| e.to_string())??;
                     Ok(Outcome::ok(if v.is_null() || v == json!({}) { "Done.".into() } else { v.to_string() }))
                 }
-                (None, "screen_read" | "screen_tap" | "screen_type" | "screen_scroll" | "screen_key" | "open_app") => {
+                (None, "screen_read" | "screen_tap" | "screen_click" | "screen_type" | "screen_scroll" | "screen_key" | "open_app") => {
                     let device = self.device.clone();
                     let element = args["element"].as_u64().or_else(|| {
                         args["element"].as_str().and_then(|v| v.trim().trim_matches(|c| c == '[' || c == ']').parse().ok())
@@ -1499,16 +1635,24 @@ impl Inner {
 
 impl Agents {
     pub fn new(model: Arc<dyn Model>, device: Device, dir: PathBuf) -> Self {
+        Self::new_on(Place::Phone, model, device, dir)
+    }
+
+    pub fn new_on(place: Place, model: Arc<dyn Model>, device: Device, dir: PathBuf) -> Self {
         Self(Arc::new(Inner {
             model,
             device,
             dir,
+            place,
             http: reqwest::Client::builder()
                 .user_agent(concat!("tachyon-phone/", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(Duration::from_secs(10))
                 .build()
                 .expect("http client"),
-            next: AtomicU32::new(0),
+            next: AtomicU32::new(match place {
+                Place::Phone => 0,
+                Place::Computer => COMPUTER_KEYS,
+            }),
             open: Mutex::new(HashMap::new()),
         }))
     }
@@ -1532,7 +1676,7 @@ impl Agents {
         })
     }
 
-    fn list(&self) -> Value {
+    pub(crate) fn list(&self) -> Value {
         let mut all: Vec<Value> = self
             .0
             .open
@@ -1551,14 +1695,24 @@ impl Agents {
         Value::Array(all)
     }
 
-    async fn open(&self, body: &Value) -> Res<Value> {
+    pub(crate) async fn open(&self, body: &Value) -> Res<Value> {
         if let Some(m) = self.0.model.missing() {
             return Err(m);
         }
-        let dir = self.0.dir.clone();
+        // A computer's Agent page opens a session in the folder it names.
+        let dir = match (self.0.place, body["cwd"].as_str()) {
+            (Place::Computer, Some(c)) if Path::new(c).is_absolute() => PathBuf::from(c),
+            _ => self.0.dir.clone(),
+        };
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make the workspace: {e}"))?;
         let pet = body["pet"].as_bool().unwrap_or(false);
-        let mut tools = if pet { pet_tools() } else { builtins() };
+        let place = self.0.place;
+        let mut tools = match (place, pet) {
+            (Place::Phone, true) => pet_tools(),
+            (Place::Phone, false) => builtins(),
+            (Place::Computer, true) => computer_pet_tools(),
+            (Place::Computer, false) => computer_tools(),
+        };
         let mut servers = Vec::new();
         let mut notes = Vec::new();
         for (url, token) in servers_from(&body["mcp"]) {
@@ -1597,14 +1751,17 @@ impl Agents {
         }
         let now = body["now"].as_str().unwrap_or_default();
         let key = self.0.next.fetch_add(1, Ordering::SeqCst) + 1;
-        let name = if pet {
-            format!("Tachy ({})", self.0.model.name())
-        } else {
-            format!("Phone agent ({})", self.0.model.name())
+        let name = match (place, pet) {
+            (_, true) => format!("Tachy ({})", self.0.model.name()),
+            (Place::Phone, false) => format!("Phone agent ({})", self.0.model.name()),
+            (Place::Computer, false) => format!("Tachyon agent ({})", self.0.model.name()),
         };
         let s = Arc::new(Session {
             key,
-            system: system_prompt(&tools, &dir, now, pet),
+            system: match place {
+                Place::Phone => system_prompt(&tools, &dir, now, pet),
+                Place::Computer => computer_prompt(&tools, &dir, now, pet),
+            },
             dir: dir.clone(),
             log: Journal::default(),
             meta: Mutex::new(json!({
@@ -1639,7 +1796,7 @@ impl Agents {
         Ok(json!({ "key": key, "confirm": null, "info": info, "cwd": dir.display().to_string() }))
     }
 
-    fn prompt(&self, key: u32, text: &str) -> Res<()> {
+    pub(crate) fn prompt(&self, key: u32, text: &str) -> Res<()> {
         let s = self.get(key)?;
         if text.trim().is_empty() {
             return Err("There is nothing to send.".into());
@@ -1666,7 +1823,7 @@ impl Agents {
         Ok(())
     }
 
-    fn answer(&self, key: u32, id: &Value, option: &str) -> Res<()> {
+    pub(crate) fn answer(&self, key: u32, id: &Value, option: &str) -> Res<()> {
         let s = self.get(key)?;
         let id = id.as_str().unwrap_or_default();
         let tx = s
@@ -1680,7 +1837,7 @@ impl Agents {
         Ok(())
     }
 
-    fn cancel(&self, key: u32) -> Res<()> {
+    pub(crate) fn cancel(&self, key: u32) -> Res<()> {
         let s = self.get(key)?;
         if !s.busy.load(Ordering::SeqCst) {
             return Ok(());
@@ -1696,7 +1853,7 @@ impl Agents {
         Ok(())
     }
 
-    fn option(&self, key: u32, option: &str, value: &str) -> Res<Value> {
+    pub(crate) fn option(&self, key: u32, option: &str, value: &str) -> Res<Value> {
         let s = self.get(key)?;
         match option {
             "thinking" => {
@@ -1734,7 +1891,7 @@ impl Agents {
         choices(&*self.0.model, thinking)
     }
 
-    fn close(&self, key: u32) -> Res<()> {
+    pub(crate) fn close(&self, key: u32) -> Res<()> {
         let _ = self.cancel(key);
         let s = self.0.open.lock().unwrap().remove(&key).ok_or(CLOSED)?;
         s.closed.store(true, Ordering::SeqCst);
@@ -1742,7 +1899,7 @@ impl Agents {
         Ok(())
     }
 
-    async fn events(&self, key: u32, after: u64, limit: Duration) -> Res<Value> {
+    pub(crate) async fn events(&self, key: u32, after: u64, limit: Duration) -> Res<Value> {
         let s = self.get(key)?;
         Ok(s.log.wait(after, limit, || s.state()).await)
     }
@@ -2517,5 +2674,84 @@ mod tests {
             assert_eq!(seen.first().unwrap()["kind"], "answered");
             assert_eq!(seen.last().unwrap()["stopReason"], "cancelled");
         });
+    }
+
+    #[test]
+    fn on_a_computer_writes_ask_and_the_phone_s_own_tools_are_gone() {
+        let tools = computer_tools();
+        let ask = |n: &str| tools.iter().find(|t| t.name == n).map(|t| t.ask);
+        assert_eq!(ask("phone_location"), None);
+        assert_eq!(ask("speak"), None);
+        assert_eq!(ask("read_file"), Some(false));
+        assert_eq!(ask("write_file"), Some(true));
+        assert_eq!(ask("edit_file"), Some(true));
+        assert_eq!(ask("delete_file"), Some(true));
+        let pet: Vec<String> = computer_pet_tools().into_iter().map(|t| t.name).collect();
+        assert!(pet.contains(&"screen_click".to_string()), "{pet:?}");
+        assert!(!pet.contains(&"screen_tap".to_string()), "{pet:?}");
+        assert!(!pet.contains(&"write_file".to_string()), "{pet:?}");
+    }
+
+    #[test]
+    fn tachy_on_a_computer_reads_its_screen_in_the_folder_it_is_given() {
+        let home = scratch("computer-home");
+        let folder = scratch("computer-folder");
+        let model = Arc::new(Scripted(
+            Mutex::new(vec![
+                "<tool_call>\n<function=screen_read>\n</function>\n</tool_call>",
+                "Notes is open.",
+            ]),
+            Mutex::new(Vec::new()),
+        ));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let device: Device = {
+            let asked = asked.clone();
+            Arc::new(move |cmd, _| {
+                asked.lock().unwrap().push(cmd.to_string());
+                Ok(json!({ "screen": "App: Notes" }))
+            })
+        };
+        let agents = Agents::new_on(Place::Computer, model.clone(), device, home);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let said = rt.block_on(async {
+            let opened = agents
+                .open(&json!({ "pet": true, "cwd": folder.display().to_string() }))
+                .await
+                .unwrap();
+            assert_eq!(opened["cwd"], folder.display().to_string());
+            let key = opened["key"].as_u64().unwrap() as u32;
+            assert!(key > COMPUTER_KEYS, "{key}");
+            agents.prompt(key, "what is open").unwrap();
+            let (mut after, mut said, mut seen) = (0, String::new(), Vec::new());
+            while seen.last().is_none_or(|k| k != "turn") {
+                let r = agents
+                    .events(key, after, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                after = r["next"].as_u64().unwrap();
+                seen.extend(kinds(&r));
+                for e in r["events"].as_array().unwrap() {
+                    if e["update"]["sessionUpdate"] == "agent_message_chunk" {
+                        said.push_str(e["update"]["content"]["text"].as_str().unwrap_or(""));
+                    }
+                }
+            }
+            said
+        });
+        assert_eq!(said, "Notes is open.");
+        assert_eq!(*asked.lock().unwrap(), ["screen"]);
+        let calls = model.1.lock().unwrap();
+        let system = calls[0][0]["content"].as_str().unwrap();
+        assert!(system.contains("user's computer"), "{system}");
+        assert!(!system.contains("user's phone"), "{system}");
+        assert!(
+            calls[1]
+                .iter()
+                .any(|m| m.to_string().contains("App: Notes"))
+        );
     }
 }

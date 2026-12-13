@@ -306,6 +306,11 @@ details.think summary { cursor: pointer; color: var(--ink-faint); }
 .chat-input .mic svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .chat-input .mic.on { color: var(--accent); border-color: var(--accent); }
 .chat-input .mic.hearing svg { animation: pulse 1s ease-in-out infinite; }
+/* The voice conversation's wave: lit while it runs, its bars moved from app.js. */
+.chat-input .talk-btn { padding: 0 var(--space-3); }
+.chat-input .talk-btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; }
+.talk-btn path { transform-box: fill-box; transform-origin: center; }
+.chat-input .talk-btn.on { color: var(--accent); border-color: var(--accent); background: var(--accent-wash); }
 .chat-input { flex: none; display: grid; grid-template-columns: 1fr auto; gap: var(--space-2); align-items: end; padding: var(--space-3) var(--space-4) var(--space-4); }
 .chat-input textarea { min-height: 38px; max-height: 200px; padding: 9px var(--space-3); resize: none; font: var(--text-body); border-radius: var(--radius-md); }
 .md p { margin: 0 0 var(--space-2); }

@@ -680,7 +680,6 @@ impl Cloud {
         out
     }
 
-    /// The context window of the picked model `id`, when its provider said.
     /// The thinking levels model `id` takes, least first; None when not
     /// known, for the usual ones ([`USUAL`]).
     pub fn levels(&self, id: &str) -> Option<Vec<String>> {
@@ -703,6 +702,7 @@ impl Cloud {
         })
     }
 
+    /// The context window of the picked model `id`, when its provider said.
     pub fn context(&self, id: &str) -> Option<u64> {
         let (provider, model) = id.strip_prefix(PREFIX)?.split_once('/')?;
         let saved = self.0.saved.lock().unwrap();
@@ -1395,7 +1395,7 @@ mod tests {
     #[test]
     fn a_model_offers_the_thinking_levels_its_provider_lists() {
         let v = json!({ "data": [
-            // DeepSeek V4.1 Flash on OpenRouter, 2026-12-13.
+            // As OpenRouter lists DeepSeek V4.1 Flash.
             { "id": "ds", "reasoning": { "mandatory": false, "default_enabled": true,
                 "supported_efforts": ["max", "high", "low", "none"], "default_effort": "high" } },
             { "id": "gem", "reasoning": { "mandatory": true,

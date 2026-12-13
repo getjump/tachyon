@@ -78,6 +78,9 @@ body.open #panel { display: flex; animation: rise 0.16s var(--ease); }
 .ib.on { border-color: var(--accent); color: var(--accent-text); }
 .ib.warn { border-color: var(--signal-warn); color: var(--signal-warn); }
 .ib .slash, .ib .cross { display: none; }
+/* The voice conversation's wave: lit while it runs, its bars moved from tachy.js. */
+.talk-btn path { transform-box: fill-box; transform-origin: center; }
+.ib.talk-btn.on { border-color: var(--accent); color: var(--accent-text); background: var(--accent-wash); }
 #b-mic:not(.on) .slash { display: inline; }
 #b-sound.warn .cross { display: inline; }
 #b-sound.warn .waves { display: none; }

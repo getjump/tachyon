@@ -4,13 +4,14 @@
 //! as tools (`mac_mcp`), and with a voice (`voice_engine`): it can listen all
 //! the time or while held, and reads its answers aloud sentence by sentence.
 
-use crate::acp_host::Host;
+use crate::builtin_agent as agent;
 use crate::voice::{Kind, Voices};
 use crate::voice_engine::{Ear, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
@@ -212,6 +213,18 @@ impl Live {
                     self.push(json!({ "kind": "note", "text": err }));
                 }
             }
+            // The Tachyon agent's own: what it does now (loading the model), and
+            // what went wrong outside a turn.
+            "status" => match e["text"].as_str().filter(|t| !t.is_empty()) {
+                Some(t) => {
+                    self.tool = t.to_string();
+                    self.working = true;
+                }
+                None => self.working = false,
+            },
+            "note" if e["level"] == "err" => {
+                self.push(json!({ "kind": "note", "text": e["text"] }));
+            }
             "exit" => {
                 self.busy = false;
                 self.working = false;
@@ -262,6 +275,9 @@ pub struct Inner {
     /// Dictation into the main window (`voice_dictate`): while set, what the
     /// microphone hears goes there, not to Tachy.
     dictation: Mutex<Option<Channel<Value>>>,
+    /// A voice conversation runs in the panel (`tachy_talk`): it hears the
+    /// user and says the answers itself, so Tachy's own ears and voice rest.
+    talk: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -311,6 +327,9 @@ impl Ear for Ears {
         self.with(|t| {
             if let Some(d) = t.dictation.lock().unwrap().as_ref() {
                 let _ = d.send(json!({ "text": text }));
+                return;
+            }
+            if t.talk.load(Ordering::SeqCst) {
                 return;
             }
             let t = t.clone();
@@ -366,6 +385,7 @@ pub fn start(app: &AppHandle, voices: &Voices) -> tauri::Result<()> {
         voice: OnceLock::new(),
         cwd: data.join("tachy"),
         dictation: Mutex::new(None),
+        talk: AtomicBool::new(false),
     }));
     let engine = Engine::new(Arc::new(Ears(Arc::downgrade(&t.0))));
     let _ = t.voice.set(engine.clone());
@@ -640,64 +660,71 @@ impl Tachy {
                 return Ok(());
             }
         }
-        let host = self.app.state::<Host>();
         let alive = self.live.lock().unwrap().key.filter(|k| {
-            host.list()
+            agent::list(&self.app)
                 .iter()
                 .any(|s| s["key"] == *k && s["ended"] != true)
         });
-        let (key, first) = match alive {
+        let (key, brief) = match alive {
             Some(k) => (k, false),
             None => {
                 self.note("Waking up");
-                let agent = self.agent_choice(&self.live.lock().unwrap())["value"]
+                let kind = self.agent_choice(&self.live.lock().unwrap())["value"]
                     .as_str()
                     .map(String::from)
                     .ok_or("No agent can run here: install omp or Claude Code's ACP adapter (Agents page).")?;
                 std::fs::create_dir_all(&self.cwd).map_err(|e| e.to_string())?;
-                let opened = crate::app::acp_start_with(
-                    &self.app,
-                    &agent,
-                    Some(self.cwd.display().to_string()),
-                    false,
-                    // The screen tools exist on macOS only.
-                    #[cfg(target_os = "macos")]
-                    vec![crate::mac_mcp::acp_server()],
-                    #[cfg(not(target_os = "macos"))]
-                    Vec::new(),
-                )
-                .await?;
-                if let Some(c) = opened.confirm {
-                    return Err(c);
-                }
-                let key = opened.key.ok_or("The agent did not start.")?;
+                let cwd = self.cwd.display().to_string();
+                let key = if kind == agent::ID {
+                    // Its prompt is Tachy's own, with the screen tools in it.
+                    let opened = agent::open(&self.app, Some(&cwd), true).await?;
+                    opened["key"].as_u64().map(|k| k as u32)
+                } else {
+                    let opened = crate::app::acp_start_with(
+                        &self.app,
+                        &kind,
+                        Some(cwd),
+                        false,
+                        // The screen tools exist on macOS only.
+                        #[cfg(target_os = "macos")]
+                        vec![crate::mac_mcp::acp_server()],
+                        #[cfg(not(target_os = "macos"))]
+                        Vec::new(),
+                    )
+                    .await?;
+                    if let Some(c) = opened.confirm {
+                        return Err(c);
+                    }
+                    opened.key
+                };
+                let key = key.ok_or("The agent did not start.")?;
                 {
                     let mut l = self.live.lock().unwrap();
                     l.key = Some(key);
                     l.note.clear();
                 }
                 tauri::async_runtime::spawn(follow(self.clone(), key));
-                (key, true)
+                (key, kind != agent::ID)
             }
         };
-        let message = if first {
+        let message = if brief {
             format!("{BRIEF}{text}")
         } else {
             text.to_string()
         };
-        host.prompt(key, &message)
+        agent::prompt(&self.app, key, &message)
     }
 
     fn stop(&self) -> Res<()> {
         self.engine().hush();
         if let Some(k) = self.live.lock().unwrap().key {
-            let _ = self.app.state::<Host>().cancel(k);
+            let _ = agent::cancel(&self.app, k);
         }
         Ok(())
     }
 
     fn read(&self, text: &str) {
-        if self.prefs.lock().unwrap().muted {
+        if self.prefs.lock().unwrap().muted || self.talk.load(Ordering::SeqCst) {
             return;
         }
         let clean = speakable(text);
@@ -785,12 +812,7 @@ async fn follow(t: Tachy, key: u32) {
         if t.live.lock().unwrap().key != Some(key) {
             return;
         }
-        let r = match t
-            .app
-            .state::<Host>()
-            .wait(key, after, Duration::from_secs(25))
-            .await
-        {
+        let r = match agent::wait(&t.app, key, after, Duration::from_secs(25)).await {
             Ok(r) => r,
             Err(_) => {
                 let mut l = t.live.lock().unwrap();
@@ -903,7 +925,91 @@ pub async fn tachy_answer(t: State<'_, Tachy>, id: Value, option: Option<String>
             .ok_or("That question was already answered.")?;
         (l.key.ok_or("The session has ended.")?, ask)
     };
-    t.app.state::<Host>().answer(key, &ask, option.as_deref())
+    agent::answer(&t.app, key, &ask, option.as_deref())
+}
+
+/// A voice conversation in the panel starts or ends ([`Inner::talk`]).
+#[tauri::command]
+pub async fn tachy_talk(t: State<'_, Tachy>, on: bool) -> Res<()> {
+    t.talk.store(on, Ordering::SeqCst);
+    if on {
+        t.engine().hush();
+    }
+    Ok(())
+}
+
+/// What the voice conversation hands to Tachy's agent: sent as if said, and
+/// answered with the agent's words once its turn ends.
+#[tauri::command]
+pub async fn tachy_ask(t: State<'_, Tachy>, text: String) -> Res<String> {
+    let t = t.inner().clone();
+    let before = {
+        let l = t.live.lock().unwrap();
+        if l.busy {
+            return Ok("Tachy is still busy with the last request.".into());
+        }
+        l.next_id
+    };
+    t.say(&text).await?;
+    t.show();
+    let mine = |i: &Value| {
+        i["kind"] == "user"
+            && i["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix('i'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n > before)
+    };
+    let started = Instant::now();
+    loop {
+        {
+            let l = t.live.lock().unwrap();
+            let at = l.items.iter().rposition(mine);
+            match at {
+                Some(at) if !l.busy => {
+                    let words: Vec<&str> = l.items[at + 1..]
+                        .iter()
+                        .filter_map(|i| match i["kind"].as_str() {
+                            Some("answer" | "note") => i["text"].as_str(),
+                            _ => None,
+                        })
+                        // A permission the user gave is no news to them.
+                        .filter(|t| !t.starts_with("Answered: "))
+                        .collect();
+                    let words = words.join("\n");
+                    let words = words.trim();
+                    return Ok(if words.is_empty() {
+                        "Tachy finished without saying anything.".into()
+                    } else {
+                        words.chars().take(6000).collect()
+                    });
+                }
+                // Not sent: Tachy said why in its panel.
+                None if started.elapsed() > Duration::from_secs(30) => {
+                    return Ok(if l.note.is_empty() {
+                        "Tachy did not take the request.".into()
+                    } else {
+                        l.note.clone()
+                    });
+                }
+                _ if l.key.is_none() && at.is_some() => {
+                    return Ok("Tachy's agent stopped.".into());
+                }
+                _ => {}
+            }
+        }
+        if !t.talk.load(Ordering::SeqCst) {
+            return Ok("The voice conversation ended.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// The main window, from the panel.
+#[tauri::command]
+pub async fn tachy_open_app(app: AppHandle) -> Res<()> {
+    crate::show_main(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -927,7 +1033,7 @@ pub async fn tachy_new(t: State<'_, Tachy>) -> Res<()> {
         key
     };
     if let Some(k) = key {
-        t.app.state::<Host>().close(k);
+        agent::close(&t.app, k);
     }
     t.show();
     Ok(())
@@ -941,7 +1047,7 @@ pub async fn tachy_option(t: State<'_, Tachy>, option: String, value: String) ->
             t.save(|p| p.agent = Some(value));
             // The next message opens a session with the new agent.
             if let Some(k) = t.live.lock().unwrap().key.take() {
-                t.app.state::<Host>().close(k);
+                agent::close(&t.app, k);
             }
         }
         "voice-listen" | "voice-speak" => {
@@ -988,7 +1094,7 @@ pub async fn tachy_option(t: State<'_, Tachy>, option: String, value: String) ->
                 .unwrap()
                 .key
                 .ok_or("Say something first: the agent starts with the first message.")?;
-            let options = t.app.state::<Host>().set_option(key, &option, &value)?;
+            let options = agent::set_option(&t.app, key, &option, &value)?;
             if let Some(o) = options.as_array() {
                 t.live.lock().unwrap().options = o.clone();
             }
@@ -1086,6 +1192,32 @@ mod tests {
         // A stop inside an open code block ends nothing.
         assert_eq!(sentences_end("```\nx. y. ", 0), None);
         assert_eq!(sentences_end("Привет! Как", 0), Some("Привет!".len()));
+    }
+
+    #[test]
+    fn the_tachyon_agent_s_status_shows_and_its_errors_stay() {
+        let mut l = Live::default();
+        let mut say = Vec::new();
+        l.take(&json!({ "kind": "prompt", "text": "Open Notes" }), &mut say);
+        l.take(
+            &json!({ "kind": "status", "text": "Loading the model..." }),
+            &mut say,
+        );
+        assert!(l.working);
+        assert_eq!(l.tool, "Loading the model...");
+        l.take(&json!({ "kind": "status", "text": "" }), &mut say);
+        assert!(!l.working);
+        l.take(
+            &json!({ "kind": "note", "level": "", "text": "MCP x: 2 tools." }),
+            &mut say,
+        );
+        l.take(
+            &json!({ "kind": "note", "level": "err", "text": "MCP y: no answer." }),
+            &mut say,
+        );
+        let notes: Vec<&Value> = l.items.iter().filter(|i| i["kind"] == "note").collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["text"], "MCP y: no answer.");
     }
 
     #[test]

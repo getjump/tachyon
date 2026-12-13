@@ -1313,6 +1313,81 @@ $("#page-agents").addEventListener("change", async (e) => {
 
 /* ---------- agent page: ACP agents (omp, Claude Code) in the window ---------- */
 const AC = window.agentCore;
+/* A voice conversation with OpenAI (`ui/realtime.js`), one at a time, from
+   the chat or the Agent page. Its wave button lights while it runs and the
+   bars move with the voices; the input's placeholder says what it does. */
+const WAVE = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8.5v3"/><path d="M6.5 6v8"/><path d="M10 3.5v13"/><path d="M13.5 6v8"/><path d="M17 8.5v3"/></svg>`;
+// How far each bar may grow: the short outer ones most.
+const BAR_MAX = [2.6, 1.6, 1.25, 1.6, 2.6];
+const voice = {
+  session: null,
+  state: "",
+  page: "",
+  level: 0,
+  holder: null,
+  paint() {
+    const on = !!this.state;
+    document.querySelectorAll("[data-talk]").forEach((b) => {
+      const mine = on && b.dataset.talk === this.page;
+      b.hidden = !S.talkReady && !mine;
+      b.disabled = on && !mine;
+      b.classList.toggle("on", mine);
+      b.setAttribute("aria-pressed", String(mine));
+      b.title = mine ? `End the voice conversation (${this.state.toLowerCase()})` : "Talk by voice";
+      if (!mine) b.querySelectorAll("path").forEach((p) => { p.style.transform = ""; });
+    });
+    const h = this.holder;
+    if (h) h.el.placeholder = on ? `${this.state}...` : h.text;
+    if (!on) this.holder = null;
+  },
+  // Every frame while it runs: each bar follows the loudness, with a slow
+  // wave of its own so it stays alive while the model thinks.
+  bars(level) {
+    this.level = this.level * 0.6 + level * 0.4;
+    const t = performance.now() / 260;
+    document.querySelectorAll("[data-talk].on path").forEach((p, n) => {
+      const i = n % BAR_MAX.length;
+      const idle = 0.55 + 0.18 * Math.sin(t + i * 1.1);
+      const live = this.level * (0.75 + 0.25 * Math.sin(t * 2.3 + i * 2));
+      p.style.transform = `scaleY(${Math.min(BAR_MAX[i], idle + live * BAR_MAX[i]).toFixed(3)})`;
+    });
+  },
+  set(state) {
+    this.state = state;
+    this.paint();
+    chatPage.hint();
+  },
+  end() {
+    this.session?.stop();
+    this.session = null;
+    this.set("");
+  },
+  /* `o`: instructions, tools, call (a function the model calls) and on (its
+     events, after the button's own). */
+  async start(page, o) {
+    this.page = page;
+    const el = $(page === "agent" ? "#acp-text" : "#chat-text");
+    this.holder = el ? { el, text: el.placeholder } : null;
+    this.set("Connecting");
+    const session = await window.Realtime.start({
+      invoke,
+      instructions: o.instructions,
+      tools: o.tools || [],
+      call: o.call,
+      on: (ev) => {
+        if (ev.kind === "level") this.bars(Math.max(ev.you, ev.them));
+        else if (ev.kind === "state") { if (this.state) this.set(ev.text); }
+        else if (ev.kind === "error") toast("error", ev.message);
+        else if (ev.kind === "closed") { this.session = null; this.set(""); }
+        o.on?.(ev);
+      },
+    });
+    // Ended with a tap while it was still connecting: the call that came up goes too.
+    if (session && this.state) this.session = session;
+    else session?.stop();
+  },
+};
+
 const agentPage = {
   el: $("#page-agent"),
   ready: false,
@@ -1333,6 +1408,7 @@ const agentPage = {
           <div class="chat-hint small faint" id="acp-hint"></div>
           <form class="chat-input" id="acp-form">
             <textarea id="acp-text" rows="1" placeholder="Ask the agent. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
+            <button type="button" class="btn big talk-btn" data-talk="agent" id="acp-talk" aria-label="Talk by voice" hidden>${WAVE}</button>
             <button type="button" class="btn big mic" id="acp-mic" title="Dictate with Tachy's listening voice" aria-label="Dictate" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="7.5" y="2.5" width="5" height="9.5" rx="2.5"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/></svg></button>
             <button class="btn primary big" id="acp-go">Send</button>
           </form>
@@ -1342,6 +1418,7 @@ const agentPage = {
       ta.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#acp-form").requestSubmit(); }
       });
+      $("#acp-talk").addEventListener("click", () => this.talk());
       // Dictation through Tachy's ears (`voice_dictate`): phrases land in the
       // input as they are heard, until the button is pressed again.
       const mic = $("#acp-mic");
@@ -1396,11 +1473,13 @@ const agentPage = {
         if (k?.startsWith("td-") && s?.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = !d.open;
       }, true);
     }
+    cloudModels(true);
     if (!this.kinds) {
       try { this.kinds = await invoke("acp_agents"); } catch (e) { this.kinds = { agents: [], missing: [errText(e)], cwd: "" }; }
     }
     await this.sync();
     this.renderAll();
+    voice.paint();
     $("#acp-text").focus();
   },
   tick() {
@@ -1453,7 +1532,7 @@ const agentPage = {
   renderHead() {
     const s = this.current();
     const head = $("#acp-head");
-    if (!s) { head.innerHTML = `<span class="muted small">An agent works in a folder of yours, with the model this server runs.</span>`; return; }
+    if (!s) { head.innerHTML = `<span class="muted small">An agent works in a folder of yours, with the model this server runs or a cloud model.</span>`; return; }
     const selects = (s.st.options || []).filter((o) => o.type === "select" && (o.options || []).length > 1).map((o) => `<label class="small muted row">${esc(o.name)} <select data-opt="${esc(o.id)}" ${s.key && !s.st.ended ? "" : "disabled"}>${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>`).join("");
     morph(head, `<b class="chat-title" title="${esc(s.cwd)}">${esc(s.name)} <span class="faint mono small">${esc(s.cwd.replace(/^\/Users\/[^/]+/, "~"))}</span></b>${selects}<span class="small faint" data-key="usage">${esc(AC.usageText(s.st.usage))}</span><button class="btn ghost" data-act="acp-close">${s.st.ended ? "Remove" : "End"}</button>`);
   },
@@ -1465,8 +1544,8 @@ const agentPage = {
       const k = this.kinds || { agents: [], missing: [] };
       const pick = S.acpAgent || k.agents[0]?.id || "";
       morph(log, `<div class="agent-start" data-key="start">
-        <h3>Start a coding agent</h3>
-        <div class="small muted">It reads and edits files in the folder you pick and runs commands there, with the model this server runs. It asks before a shell command; file edits show up below as diffs.</div>
+        <h3>Start an agent</h3>
+        <div class="small muted">A coding agent (omp, Claude Code) reads and edits files in the folder you pick and runs commands there, with the model this server runs; it asks before a shell command. The Tachyon agent needs nothing installed: it answers with the server's model or a cloud model you picked, works on files there, fetches pages and runs JavaScript, and asks before it changes a file. File edits show up below as diffs.</div>
         <div class="row wrap">
           <label class="small muted row">Agent <select id="acp-agent" ${k.agents.length ? "" : "disabled"}>${k.agents.map((a) => `<option value="${esc(a.id)}" ${a.id === pick ? "selected" : ""}>${esc(a.name)}</option>`).join("") || `<option>None found</option>`}</select></label>
           <label class="small muted row" style="flex:1">Folder <input type="text" id="acp-cwd" style="flex:1" placeholder="home folder" spellcheck="false" value="${esc(S.acpCwd ?? k.cwd ?? "")}"></label>
@@ -1525,11 +1604,40 @@ const agentPage = {
       this.renderAll();
     }
   },
+  // The voice is the agent's: what needs doing it hands to the session on
+  // screen (`ask_agent`), whose model and tools do it, and it says the answer.
+  talk() {
+    if (voice.state) return voice.end();
+    const s = this.current();
+    const soFar = (s ? s.st.items : [])
+      .filter((i) => i.type === "user" || i.type === "text")
+      .map((i) => ({ role: i.type === "user" ? "user" : "assistant", content: i.text }));
+    return voice.start("agent", {
+      instructions: window.Realtime.context(soFar, 6000, window.Realtime.AGENT_VOICE),
+      tools: [window.Realtime.ASK_AGENT],
+      call: (name, args) => (name === "ask_agent" ? this.ask(String(args.request || "")) : "There is no such function."),
+    });
+  },
+  // A request the voice hands to the agent: sent as if typed, and answered
+  // with the agent's words once its turn ends.
+  async ask(text) {
+    text = text.trim();
+    if (!text) return "The request was empty.";
+    if (this.current()?.st.busy) return "The agent is still busy with the last request.";
+    const s = await this.send(text);
+    if (!s?.key) return "The agent did not start.";
+    while (s.st.busy && voice.state) await new Promise((r) => setTimeout(r, 300));
+    const items = s.st.items;
+    let from = items.length;
+    while (from > 0 && items[from - 1].type !== "user") from--;
+    const words = items.slice(from).filter((i) => i.type === "text" || (i.type === "note" && i.level === "err")).map((i) => i.text).join("\n").trim();
+    return (words || "The agent finished without saying anything.").slice(0, 6000);
+  },
   async send(text) {
     let s = this.current();
     try {
       if (!s || s.st.ended) s = await this.open();
-    } catch { return; }
+    } catch { return null; }
     if (s.title === "New session") s.title = text.replace(/\s+/g, " ").slice(0, 48);
     s.st.busy = true;
     this.renderAll();
@@ -1540,6 +1648,7 @@ const agentPage = {
       s.st.items.push({ type: "note", level: "err", text: errText(e) });
       this.renderAll();
     }
+    return s;
   },
 };
 agentPage.el.addEventListener("click", async (e) => {
@@ -1597,7 +1706,7 @@ const chatPage = {
           <div class="chat-hint small faint" id="chat-hint"></div>
           <form class="chat-input" id="chat-form">
             <textarea id="chat-text" rows="1" placeholder="Message the local model. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
-            <button type="button" class="btn big" id="chat-talk" data-act="chat-talk" hidden>Talk</button>
+            <button type="button" class="btn big talk-btn" data-talk="chat" data-act="chat-talk" aria-label="Talk by voice" hidden>${WAVE}</button>
             <button class="btn primary big" id="chat-go">Send</button>
           </form>
         </section></div>`;
@@ -1621,6 +1730,7 @@ const chatPage = {
       } catch {}
     }
     this.renderAll();
+    voice.paint();
     $("#chat-text").focus();
   },
   tick() { this.hint(); },
@@ -1647,28 +1757,22 @@ const chatPage = {
     const go = $("#chat-go");
     const label = S.chatBusy ? "Stop" : "Send";
     if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !S.chatBusy); }
-    const talk = $("#chat-talk");
-    talk.hidden = !S.talkReady && !S.talk;
-    const tl = S.talk || S.talkState ? `End${S.talkState ? ` (${S.talkState.toLowerCase()})` : ""}` : "Talk";
-    if (talk.textContent !== tl) { talk.textContent = tl; talk.classList.toggle("primary", !!S.talk); }
-    if (S.talk) el.textContent = "Voice conversation with OpenAI: your voice goes there, and the chat so far.";
+    if (voice.page === "chat" && voice.session) el.textContent = "Voice conversation with OpenAI: your voice goes there, and the chat so far.";
   },
-  // A voice conversation in this chat (`ui/realtime.js`): both sides' words
-  // land in the chat as they are said.
-  async talk() {
-    if (S.talk || S.talkState) { S.talk?.stop(); S.talkState = ""; this.hint(); return; }
+  // A voice conversation in this chat: both sides' words land in the chat as
+  // they are said.
+  talk() {
+    if (voice.state) return voice.end();
     const c = this.current(true);
     const heard = new Map();
     const said = new Map();
     let at = -1;
-    S.talkState = "Connecting";
     this.renderAll();
-    const session = await window.Realtime.start({
-      invoke,
+    return voice.start("chat", {
       instructions: window.Realtime.context(c.messages),
       on: (ev) => {
-        if (ev.kind === "state") S.talkState = ev.text;
-        else if (ev.kind === "turn") at = c.messages.length;
+        if (ev.kind === "level") return;
+        if (ev.kind === "turn") at = c.messages.length;
         else if (ev.kind === "you" || ev.kind === "reply") {
           const map = ev.kind === "you" ? heard : said;
           let m = map.get(ev.id);
@@ -1685,13 +1789,10 @@ const chatPage = {
           if (ev.done && m.role === "user" && c.title === "New chat") c.title = ev.text.replace(/\s+/g, " ").slice(0, 48) || c.title;
           if (S.page === "chat") this.renderLog();
           if (ev.done) this.save();
-        } else if (ev.kind === "error") toast("error", ev.message);
-        else if (ev.kind === "closed") { S.talk = null; S.talkState = ""; if (S.page === "chat") this.renderAll(); this.save(); }
+        } else if (ev.kind === "closed") { if (S.page === "chat") this.renderAll(); this.save(); }
         this.hint();
       },
     });
-    if (session && S.talkState) S.talk = session;
-    this.hint();
   },
   renderAll() {
     morph($("#chat-items"), S.chats.map((c) => `<button class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}" data-act="chat-open" data-id="${c.id}">${esc(c.title)}</button>`).join("") || `<div class="small faint">No chats yet.</div>`);
@@ -1825,6 +1926,7 @@ async function cloudModels(fresh) {
   try {
     const v = await invoke("cloud_state");
     S.talkReady = !!v.talk?.ready;
+    voice.paint();
     S.cloudModels = v.providers.flatMap((p) => p.models.map((m) => ({ id: `cloud:${p.id}/${m.id}`, name: `${m.name} (${p.name})`, levels: m.levels })));
   } catch { S.cloudModels = []; }
   return S.cloudModels;

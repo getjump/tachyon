@@ -429,7 +429,7 @@ pub struct Run {
 
 /// A provider's `finish_reason`, as far as the agent tells the user why an
 /// answer was empty.
-fn finish(reason: Option<&str>) -> &'static str {
+pub(crate) fn finish(reason: Option<&str>) -> &'static str {
     match reason {
         Some("length") => "length",
         Some("content_filter") => "content_filter",

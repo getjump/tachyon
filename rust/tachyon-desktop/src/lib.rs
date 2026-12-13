@@ -16,6 +16,8 @@ mod bench;
 #[cfg(desktop)]
 mod board;
 #[cfg(desktop)]
+mod builtin_agent;
+#[cfg(desktop)]
 mod caches;
 #[cfg(desktop)]
 mod catalog;
@@ -306,6 +308,9 @@ pub fn run() {
             tachy::tachy_sound,
             tachy::tachy_listen,
             tachy::tachy_layout,
+            tachy::tachy_talk,
+            tachy::tachy_ask,
+            tachy::tachy_open_app,
         ])
         .setup(move |app| {
             let config_dir = app.path().app_config_dir()?;
@@ -317,6 +322,7 @@ pub fn run() {
                 &config_dir,
                 cloud::system_keys(&config_dir),
             ));
+            app.manage(builtin_agent::agents(app.handle(), &config_dir, &data_dir));
             let state = App::new(config_dir, data_dir);
             app.manage(state);
             app.manage(tray::TrayState::new());
