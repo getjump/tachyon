@@ -65,7 +65,6 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     /** How long Tachy is pleased with a finished answer. */
     private const val DONE_MS = 3_600L
     private const val HOLD_MS = 450L
-    private val THINKING = listOf("off" to "Off", "low" to "Low", "medium" to "Medium", "high" to "High")
   }
 
   private val main = Handler(Looper.getMainLooper())
@@ -810,17 +809,28 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
     if (!::chip.isInitialized) return
     var model = ""
     var models: JSONArray? = null
+    // The levels the chosen model takes and the one it thinks at, as `src/pet.rs`
+    // sends them: none when the model has nothing to choose.
+    var levels = listOf<Pair<String, String>>()
+    var level = ""
     for (i in 0 until choices.length()) {
       val o = choices.getJSONObject(i)
-      if (o.text("id") != "model") continue
-      models = o.optJSONArray("options")
-      val cur = o.text("currentValue")
-      for (j in 0 until (models?.length() ?: 0)) {
-        if (models!!.getJSONObject(j).text("value") == cur) model = models.getJSONObject(j).text("name")
+      val opts = o.optJSONArray("options") ?: continue
+      val all = (0 until opts.length()).map { opts.getJSONObject(it) }.map { it.text("value") to it.text("name") }
+      val cur = all.firstOrNull { it.first == o.text("currentValue") }?.second.orEmpty()
+      when (o.text("id")) {
+        "model" -> {
+          models = opts
+          model = cur
+        }
+        "thinking" -> {
+          levels = all
+          level = cur
+        }
       }
     }
-    val level = THINKING.firstOrNull { it.first == thinking }?.second ?: "Off"
-    chip.text = listOf(model, "Thinking ${level.lowercase()}").filter { it.isNotEmpty() }.joinToString(" · ")
+    val current = choices.let { c -> (0 until c.length()).map { c.getJSONObject(it) }.firstOrNull { it.text("id") == "thinking" }?.text("currentValue") }
+    chip.text = listOf(model, if (level.isEmpty()) "" else "Thinking ${level.lowercase()}").filter { it.isNotEmpty() }.joinToString(" · ")
     chip.contentDescription = "Model and thinking: ${chip.text}. Change"
     if (choiceBox.visibility != View.VISIBLE) return
     choiceBox.removeAllViews()
@@ -836,19 +846,26 @@ class TachyService : AccessibilityService(), TachyVoice.Ear, TachyTalk.Listener 
           LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
       }
     }
+    if (levels.isEmpty()) return
     choiceBox.addView(label("Thinking", 12f, "#a3acb9"), LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
-    val levels = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-    for ((v, n) in THINKING) {
-      levels.addView(pill(n, v == thinking) { choose("thinking", v) },
-        LinearLayout.LayoutParams(0, -2, 1f).apply { if (v != "off") marginStart = dp(6) })
+    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    for ((n, pair) in levels.withIndex()) {
+      val (v, name) = pair
+      row.addView(pill(name, v == current) { choose("thinking", v) },
+        LinearLayout.LayoutParams(0, -2, 1f).apply { if (n > 0) marginStart = dp(6) })
     }
-    choiceBox.addView(levels, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+    choiceBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
   }
 
   private fun choose(option: String, value: String) {
     if (option == "thinking") {
       thinking = value
       prefs.edit().putString("thinking", value).apply()
+      // At once on screen; `src/pet.rs` answers with the level the model takes.
+      for (i in 0 until choices.length()) {
+        val o = choices.getJSONObject(i)
+        if (o.text("id") == "thinking") o.put("currentValue", value)
+      }
     } else {
       // At once on screen; `src/pet.rs` answers with the phone's real choice.
       for (i in 0 until choices.length()) {

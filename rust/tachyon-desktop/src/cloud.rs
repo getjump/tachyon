@@ -26,6 +26,37 @@ pub fn is_cloud(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// Every thinking level a chooser may offer, least first, with its name.
+/// `on` is thinking whose effort the model does not let one choose.
+pub const LEVELS: [(&str, &str); 8] = [
+    ("off", "Off"),
+    ("on", "On"),
+    ("minimal", "Minimal"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra high"),
+    ("max", "Max"),
+];
+
+/// The levels of a model that does not say which it has: the phone's own.
+pub const USUAL: [&str; 4] = ["off", "low", "medium", "high"];
+
+fn rank(level: &str) -> usize {
+    LEVELS.iter().position(|(l, _)| *l == level).unwrap_or(0)
+}
+
+/// `want` as one of `levels`: itself, or the nearest (the lower of two as
+/// near); empty when the model offers none.
+pub fn fit(want: &str, levels: &[String]) -> String {
+    let w = rank(want) as isize;
+    levels
+        .iter()
+        .min_by_key(|l| ((rank(l) as isize - w).abs(), rank(l)))
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// How a provider is asked to think; each API has its own way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Thinking {
@@ -101,6 +132,10 @@ pub struct Pick {
     /// The model's context window in tokens, as its provider lists it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
+    /// The thinking levels the model takes, least first ([`LEVELS`]), as its
+    /// provider lists them; empty when it has none to choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levels: Option<Vec<String>>,
 }
 
 /// A provider set up by the user: a preset, or a server of their own.
@@ -161,6 +196,8 @@ pub struct Listed {
     pub id: String,
     pub name: String,
     pub context: Option<u64>,
+    /// As [`Pick::levels`]; None when the list does not say.
+    pub levels: Option<Vec<String>>,
 }
 
 /// Where the keys are kept. Calls may block (the Android plugin, a Keychain
@@ -609,6 +646,11 @@ impl Cloud {
                 },
                 id: m.id,
                 context: m.context,
+                levels: m.levels.map(|l| {
+                    l.into_iter()
+                        .filter(|l| LEVELS.iter().any(|(x, _)| x == l))
+                        .collect()
+                }),
             })
             .collect();
         match saved.providers.iter_mut().find(|e| e.id == provider) {
@@ -639,6 +681,28 @@ impl Cloud {
     }
 
     /// The context window of the picked model `id`, when its provider said.
+    /// The thinking levels model `id` takes, least first; None when not
+    /// known, for the usual ones ([`USUAL`]).
+    pub fn levels(&self, id: &str) -> Option<Vec<String>> {
+        let (provider, model) = id.strip_prefix(PREFIX)?.split_once('/')?;
+        let listed = {
+            let saved = self.0.saved.lock().unwrap();
+            saved
+                .providers
+                .iter()
+                .find(|e| e.id == provider)
+                .and_then(|e| e.models.iter().find(|m| m.id == model))
+                .and_then(|m| m.levels.clone())
+        };
+        listed.or_else(|| match preset(provider)?.thinking {
+            // The effort would be ignored: nothing to choose.
+            Thinking::Ignored => Some(Vec::new()),
+            // As `body` asks DeepSeek's own API.
+            Thinking::DeepSeek => Some(["off", "low", "high"].map(String::from).to_vec()),
+            Thinking::Reasoning | Thinking::Effort => None,
+        })
+    }
+
     pub fn context(&self, id: &str) -> Option<u64> {
         let (provider, model) = id.strip_prefix(PREFIX)?.split_once('/')?;
         let saved = self.0.saved.lock().unwrap();
@@ -741,7 +805,49 @@ impl Cloud {
             "/models"
         };
         let v = check(&name, self.get(&t, path)).await?;
-        Ok(listed(&v))
+        let out = listed(&v);
+        self.refresh(provider, &out);
+        Ok(out)
+    }
+
+    /// The picks of `provider` take what its list says now of their window
+    /// and thinking levels: picks saved before the app read them get them.
+    fn refresh(&self, provider: &str, listed: &[Listed]) {
+        let mut saved = self.0.saved.lock().unwrap().clone();
+        let Some(e) = saved.providers.iter_mut().find(|e| e.id == provider) else {
+            return;
+        };
+        let mut changed = false;
+        for m in &mut e.models {
+            if let Some(l) = listed.iter().find(|l| l.id == m.id) {
+                let (context, levels) = (
+                    l.context.or(m.context),
+                    l.levels.clone().or(m.levels.take()),
+                );
+                changed |= context != m.context || levels != m.levels;
+                (m.context, m.levels) = (context, levels);
+            }
+        }
+        if changed && let Err(e) = self.save(saved) {
+            crate::device::log(&format!("cloud: {e}"));
+        }
+    }
+
+    /// Picks saved before the app read OpenRouter's thinking levels get them,
+    /// once, from its list. Only the phone asks at start: on the computer the
+    /// key's read could prompt for the Keychain.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub async fn heal(&self) {
+        let stale = {
+            let saved = self.0.saved.lock().unwrap();
+            saved
+                .providers
+                .iter()
+                .any(|e| e.id == "openrouter" && e.models.iter().any(|m| m.levels.is_none()))
+        };
+        if stale && let Err(e) = self.list("openrouter").await {
+            crate::device::log(&format!("cloud: the levels of OpenRouter's models: {e}"));
+        }
     }
 
     /// One answer of cloud model `id`, streamed to `on_delta` like the local
@@ -749,10 +855,17 @@ impl Cloud {
     pub async fn answer(
         &self,
         id: &str,
-        ask: Ask,
+        mut ask: Ask,
         cancel: &AtomicBool,
         on_delta: impl FnMut(&str, &str),
     ) -> Res<Stats> {
+        // A level the model does not take becomes the nearest it does: off
+        // for a model that must think is a 400 from OpenRouter.
+        if !ask.thinking.is_empty()
+            && let Some(levels) = self.levels(id)
+        {
+            ask.thinking = fit(&ask.thinking, &levels);
+        }
         let me = self.clone();
         let owned = id.to_string();
         let t = tokio::task::spawn_blocking(move || me.target(&owned))
@@ -818,19 +931,28 @@ fn body(t: &Target, ask: Ask) -> Value {
         b["temperature"] = x.into();
     }
     let level = match thinking {
-        "low" | "medium" | "high" => Some(thinking),
         "none" | "off" => None,
+        l if LEVELS.iter().any(|(x, _)| *x == l) => Some(l),
         _ => return b,
     };
     match (t.thinking, level) {
-        (Thinking::Reasoning, l) => b["reasoning"] = json!({ "effort": l.unwrap_or("none") }),
-        (Thinking::Effort, Some(l)) => b["reasoning_effort"] = l.into(),
+        // OpenRouter answers 400 to `effort: none` for a model that must
+        // think; the choosers do not offer off for one (`levels`).
+        (Thinking::Reasoning, None) => b["reasoning"] = json!({ "enabled": false }),
+        (Thinking::Reasoning, Some("on")) => b["reasoning"] = json!({ "enabled": true }),
+        (Thinking::Reasoning, Some(l)) => b["reasoning"] = json!({ "effort": l }),
+        (Thinking::Effort, Some(l)) if l != "on" => b["reasoning_effort"] = l.into(),
         (Thinking::DeepSeek, None) => b["thinking"] = json!({ "type": "disabled" }),
         (Thinking::DeepSeek, Some(l)) => {
             b["thinking"] = json!({ "type": "enabled" });
-            b["reasoning_effort"] = (if l == "low" { "low" } else { "high" }).into();
+            b["reasoning_effort"] = (match l {
+                "minimal" | "low" => "low",
+                "max" => "max",
+                _ => "high",
+            })
+            .into();
         }
-        (Thinking::Effort, None) | (Thinking::Ignored, _) => {}
+        (Thinking::Effort, _) | (Thinking::Ignored, _) => {}
     }
     b
 }
@@ -856,8 +978,41 @@ async fn check(provider: &str, req: reqwest::RequestBuilder) -> Res<Value> {
     .to_string())
 }
 
+/// The thinking levels OpenRouter lists for model `m`, least first: its
+/// `reasoning.supported_efforts`, without off when `mandatory`, and only on
+/// and off when it lists no efforts.
+fn levels_of(m: &Value, says: bool) -> Option<Vec<String>> {
+    let r = &m["reasoning"];
+    if !r.is_object() {
+        return says.then(Vec::new);
+    }
+    let mut out: Vec<String> = match r["supported_efforts"].as_array() {
+        Some(e) => LEVELS
+            .iter()
+            .map(|(l, _)| *l)
+            .filter(|l| {
+                let wire = if *l == "off" { "none" } else { l };
+                *l != "on" && e.iter().any(|x| x.as_str() == Some(wire))
+            })
+            .map(String::from)
+            .collect(),
+        None => vec!["off".into(), "on".into()],
+    };
+    if r["mandatory"].as_bool() == Some(true) {
+        out.retain(|l| l != "off");
+    } else if !out.iter().any(|l| l == "off") {
+        out.insert(0, "off".into());
+    }
+    Some(out)
+}
+
 /// The models of a `/models` answer, whichever provider's shape it has.
 fn listed(v: &Value) -> Vec<Listed> {
+    // A list that says how its models think (OpenRouter's) says it of each:
+    // a model without it there has no thinking to choose.
+    let says = v["data"]
+        .as_array()
+        .is_some_and(|d| d.iter().any(|m| m["reasoning"].is_object()));
     let mut out: Vec<Listed> = v["data"]
         .as_array()
         .into_iter()
@@ -873,7 +1028,13 @@ fn listed(v: &Value) -> Vec<Listed> {
                 .as_u64()
                 .or(m["context_window"].as_u64())
                 .or(m["max_input_tokens"].as_u64());
-            Some(Listed { id, name, context })
+            let levels = levels_of(m, says);
+            Some(Listed {
+                id,
+                name,
+                context,
+                levels,
+            })
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1041,8 +1202,17 @@ mod tests {
             max_tokens,
             temperature,
         };
-        let or = body(&target("openrouter"), ask("off", None, None));
-        assert_eq!(or["reasoning"], json!({ "effort": "none" }));
+        // Off by the switch, not `effort: none`: a model that must think
+        // answers 400 to that, and the choosers do not offer it off.
+        let or = |l: &str| body(&target("openrouter"), ask(l, None, None))["reasoning"].clone();
+        assert_eq!(or("off"), json!({ "enabled": false }));
+        assert_eq!(or("on"), json!({ "enabled": true }));
+        assert_eq!(or("max"), json!({ "effort": "max" }));
+        assert_eq!(or("minimal"), json!({ "effort": "minimal" }));
+        assert_eq!(
+            body(&target("deepseek"), ask("max", None, None))["reasoning_effort"],
+            "max"
+        );
         let oa = body(&target("openai"), ask("high", Some(64), Some(0.2)));
         assert_eq!(
             (
@@ -1105,6 +1275,7 @@ mod tests {
                 id: "anthropic/claude-sonnet-5-5".into(),
                 name: "Claude Sonnet 5.5".into(),
                 context: Some(1_000_000),
+                levels: None,
             }],
         )
         .unwrap();
@@ -1150,6 +1321,7 @@ mod tests {
                 id: "gpt-6.2-sol".into(),
                 name: String::new(),
                 context: None,
+                levels: None,
             }],
         )
         .unwrap();
@@ -1165,6 +1337,7 @@ mod tests {
                 id: "qwen".into(),
                 name: String::new(),
                 context: None,
+                levels: None,
             }],
         )
         .unwrap();
@@ -1217,6 +1390,49 @@ mod tests {
                 .get("instructions")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_model_offers_the_thinking_levels_its_provider_lists() {
+        let v = json!({ "data": [
+            // DeepSeek V4.1 Flash on OpenRouter, 2026-12-13.
+            { "id": "ds", "reasoning": { "mandatory": false, "default_enabled": true,
+                "supported_efforts": ["max", "high", "low", "none"], "default_effort": "high" } },
+            { "id": "gem", "reasoning": { "mandatory": true,
+                "supported_efforts": ["high", "medium", "low", "minimal"] } },
+            { "id": "must", "reasoning": { "mandatory": true } },
+            { "id": "may", "reasoning": { "mandatory": false } },
+            { "id": "plain" }
+        ]});
+        let l = listed(&v);
+        let of = |id: &str| {
+            l.iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .levels
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(of("ds"), ["off", "low", "high", "max"]);
+        assert_eq!(of("gem"), ["minimal", "low", "medium", "high"]);
+        assert_eq!(of("must"), ["on"]);
+        assert_eq!(of("may"), ["off", "on"]);
+        assert!(of("plain").is_empty());
+        // A list that does not say how its models think says nothing of any.
+        assert_eq!(listed(&json!({ "data": [{ "id": "x" }] }))[0].levels, None);
+    }
+
+    #[test]
+    fn a_level_a_model_lacks_becomes_the_nearest_it_has() {
+        let l = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(fit("medium", &l(&["off", "low", "high", "max"])), "low");
+        assert_eq!(fit("high", &l(&["off", "low", "high", "max"])), "high");
+        assert_eq!(
+            fit("off", &l(&["minimal", "low", "medium", "high"])),
+            "minimal"
+        );
+        assert_eq!(fit("high", &l(&["off", "on"])), "on");
+        assert_eq!(fit("low", &l(&[])), "");
     }
 
     #[test]

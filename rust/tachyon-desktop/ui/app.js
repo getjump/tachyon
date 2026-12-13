@@ -1700,12 +1700,23 @@ const chatPage = {
     if (c?.model && !models.some(([v]) => v === c.model)) models.push([c.model, `${c.model} (no longer picked)`]);
     $("#chat-head").innerHTML = c ? `<b class="chat-title">${esc(c.title)}</b>
       ${models.length > 1 || c.model ? `<label class="small muted row">Model <select data-opt="model">${models.map(([v, l]) => `<option value="${esc(v)}" ${(c.model || "") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label>` : ""}
-      <label class="small muted row">Reasoning <select data-opt="reasoning">${[["", "Server default"], ["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]].map(([v, l]) => `<option value="${v}" ${c.reasoning === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      ${this.reasoning(c)}
       <label class="small muted row">Temp <input type="number" step="0.1" min="0" max="2" data-opt="temperature" value="${esc(c.temperature)}" placeholder="auto"></label>
       <label class="small muted row">Max <input type="number" step="64" min="0" data-opt="maxTokens" value="${esc(c.maxTokens)}" placeholder="none"></label>
       <button class="btn ghost danger" data-act="chat-delete">Delete</button>` : `<span class="muted small">Chats stay in memory${S.prefs?.chat_save ? " and on disk" : ""}. Turn on saving in Preferences to keep them.</span>`;
     this.renderLog();
     this.hint();
+  },
+  /* The levels a cloud model takes as its provider lists them (`src/cloud.rs`
+     LEVELS); a server's and an unlisted model's, the usual ones. */
+  reasoning(c) {
+    const NAMES = { off: "Off", on: "On", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+    const levels = (S.cloudModels || []).find((m) => m.id === c.model)?.levels;
+    const opts = levels
+      ? [["", "Provider default"], ...levels.map((l) => [l === "off" ? "none" : l, NAMES[l] || l])]
+      : [["", "Server default"], ["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
+    if (opts.length < 2) return "";
+    return `<label class="small muted row">Reasoning <select data-opt="reasoning">${opts.map(([v, l]) => `<option value="${v}" ${c.reasoning === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>`;
   },
   renderLog() {
     const c = this.current(false);
@@ -1814,7 +1825,7 @@ async function cloudModels(fresh) {
   try {
     const v = await invoke("cloud_state");
     S.talkReady = !!v.talk?.ready;
-    S.cloudModels = v.providers.flatMap((p) => p.models.map((m) => ({ id: `cloud:${p.id}/${m.id}`, name: `${m.name} (${p.name})` })));
+    S.cloudModels = v.providers.flatMap((p) => p.models.map((m) => ({ id: `cloud:${p.id}/${m.id}`, name: `${m.name} (${p.name})`, levels: m.levels })));
   } catch { S.cloudModels = []; }
   return S.cloudModels;
 }

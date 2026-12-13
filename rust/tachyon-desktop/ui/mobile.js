@@ -686,16 +686,29 @@
 
   const optSelects = (s) => (s && !s.st.ended ? s.st.options : []).filter((o) => o.type === "select" && (o.options || []).length > 1);
   const valueName = (o) => ((o.options || []).find((v) => v.value === o.currentValue) || {}).name || o.currentValue || "";
-  const THINKING = [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]].map(([value, name]) => ({ value, name }));
+  // Every thinking level, least first (`src/cloud.rs` LEVELS); a model takes some.
+  const THINKING = [["off", "Off"], ["on", "On"], ["minimal", "Minimal"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra high"], ["max", "Max"]].map(([value, name]) => ({ value, name }));
+  const USUAL = ["off", "low", "medium", "high"];
+  // `want` as one of `levels`: itself or the nearest, the lower of two as near (`cloud::fit`).
+  function fitLevel(want, levels) {
+    const rank = (l) => Math.max(0, THINKING.findIndex((t) => t.value === l));
+    return levels.reduce((best, l) => {
+      if (best == null) return l;
+      const d = Math.abs(rank(l) - rank(want)), e = Math.abs(rank(best) - rank(want));
+      return d < e || (d === e && rank(l) < rank(best)) ? l : best;
+    }, null) ?? "";
+  }
 
   /* Before the first message there is no phone session yet: its choices are
      the phone's models and the level the session will start with. */
   function draftOpts() {
     const st = L.state;
     if (S.mode !== "local" || !st) return [];
+    // The levels the chosen model takes: a cloud model's own, the phone's otherwise.
+    const levels = (st.cloud || []).find((m) => m.id === st.active)?.levels || USUAL;
     return [
       { id: "model", name: "Model", category: "model", type: "select", currentValue: st.active, options: [...st.models.filter((m) => m.ready), ...(st.cloud || [])].map((m) => ({ value: m.id, name: m.name })) },
-      { id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: S.prefs.agentThinking || "off", options: THINKING },
+      { id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: fitLevel(S.prefs.agentThinking || "off", levels), options: THINKING.filter((t) => levels.includes(t.value)) },
     ].filter((o) => o.options.length > 1);
   }
   const choices = (s) => (s ? optSelects(s) : draftOpts());

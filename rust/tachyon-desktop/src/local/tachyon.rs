@@ -252,6 +252,7 @@ pub(super) fn answer_tachyon(
         ttft_ms: (!out.is_empty()).then_some(ttft.as_millis() as u64),
         context,
         cached: p.graph.cached_tokens(),
+        finish: "",
     })
 }
 

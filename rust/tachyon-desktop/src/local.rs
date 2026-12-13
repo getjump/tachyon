@@ -421,12 +421,28 @@ pub struct Run {
     ttft_ms: Option<u64>,
     context: usize,
     cached: usize,
+    /// A cloud model's reason for ending, when it was not just done:
+    /// `length` or `content_filter` ([`finish`]).
+    #[serde(skip)]
+    finish: &'static str,
+}
+
+/// A provider's `finish_reason`, as far as the agent tells the user why an
+/// answer was empty.
+fn finish(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("length") => "length",
+        Some("content_filter") => "content_filter",
+        _ => "",
+    }
 }
 
 #[derive(Serialize)]
 pub struct CloudView {
     id: String,
     name: String,
+    /// Its thinking levels, least first ([`crate::cloud::Cloud::levels`]).
+    levels: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -649,6 +665,13 @@ impl Inner {
         }
         let name = self.cloud.get()?.name(&id)?;
         Some((id, name))
+    }
+
+    /// The thinking levels of the model chats run on, least first.
+    pub fn levels(&self) -> Vec<String> {
+        self.cloud_choice()
+            .and_then(|(id, _)| self.cloud.get()?.levels(&id))
+            .unwrap_or_else(|| crate::cloud::USUAL.map(String::from).to_vec())
     }
 
     /// The model chats run on, on the phone or in the cloud, as `(id, name)`.
@@ -1094,7 +1117,15 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
         .map(|c| c.models())
         .unwrap_or_default()
         .into_iter()
-        .map(|(id, name)| CloudView { id, name })
+        .map(|(id, name)| CloudView {
+            levels: local
+                .cloud
+                .get()
+                .and_then(|c| c.levels(&id))
+                .unwrap_or_else(|| crate::cloud::USUAL.map(String::from).to_vec()),
+            id,
+            name,
+        })
         .collect();
     Ok(View {
         built: cfg!(feature = "ondevice"),
@@ -2003,6 +2034,7 @@ fn answer(
         ttft_ms: stats.ttft.map(|d| d.as_millis() as u64),
         context: engine.info.context,
         cached: engine.cached(),
+        finish: "",
     })
 }
 
@@ -2075,6 +2107,11 @@ where
 impl Run {
     pub fn generated(&self) -> usize {
         self.generated
+    }
+
+    /// Why a cloud answer ended, when not just done ([`finish`]).
+    pub fn finish(&self) -> &'static str {
+        self.finish
     }
 
     /// The prompt's tokens, those of them the cache already held, and the
@@ -2151,10 +2188,11 @@ where
         // The model's window when its provider listed one; 0 hides the meter.
         context: window,
         cached: 0,
+        finish: finish(stats.finish.as_deref()),
     };
     crate::device::log(&format!(
-        "answer {id}: prompt {prompt} tokens, {generated} generated, ttft {:?}",
-        run.ttft_ms
+        "answer {id}: prompt {prompt} tokens, {generated} generated, ttft {:?}, ended {:?}",
+        run.ttft_ms, stats.finish
     ));
     *local.last.lock().unwrap() = Some(run.clone());
     Ok(run)

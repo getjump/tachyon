@@ -385,6 +385,10 @@ pub fn run() {
             let local = crate::local::Local::new(models, app.path().download_dir().ok(), &config);
             let cloud = crate::cloud::Cloud::new(&config, crate::cloud::system_keys(&config));
             local.set_cloud(cloud.clone());
+            tauri::async_runtime::spawn({
+                let cloud = cloud.clone();
+                async move { cloud.heal().await }
+            });
             app.manage(cloud);
             let agents = crate::phone_agent::Agents::new(
                 std::sync::Arc::new(crate::phone_agent::PhoneModel(local.clone())),

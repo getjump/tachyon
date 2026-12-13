@@ -24,7 +24,7 @@
       const q = P.filter.trim().toLowerCase();
       const all = P.list.models.filter((m) => !q || m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q));
       const rows = all.slice(0, SHOWN).map((m) => `<label class="row small cloud-model">
-          <input type="checkbox" data-cloud="toggle" data-id="${esc(m.id)}" data-name="${esc(m.name)}" data-context="${m.context || ""}" ${have.has(m.id) ? "checked" : ""}>
+          <input type="checkbox" data-cloud="toggle" data-id="${esc(m.id)}" data-name="${esc(m.name)}" data-context="${m.context || ""}" data-levels="${esc(JSON.stringify(m.levels ?? null))}" ${have.has(m.id) ? "checked" : ""}>
           <span>${esc(m.name)}${m.name !== m.id ? ` <span class="faint mono">${esc(m.id)}</span>` : ""}</span>
           ${m.context ? `<span class="spacer"></span><span class="faint">${Math.round(m.context / 1000)}K</span>` : ""}</label>`).join("");
       const more = all.length > SHOWN ? `<div class="small faint">${all.length - SHOWN} more: narrow the search.</div>` : "";
@@ -155,7 +155,9 @@
       const p = provider(t.closest(".cloud-provider").dataset.p);
       const rest = p.models.filter((m) => m.id !== t.dataset.id);
       const context = Number(t.dataset.context) || undefined;
-      pick(p.id, t.checked ? [...rest, { id: t.dataset.id, name: t.dataset.name, context }] : rest);
+      let levels;
+      try { levels = JSON.parse(t.dataset.levels || "null") ?? undefined; } catch {}
+      pick(p.id, t.checked ? [...rest, { id: t.dataset.id, name: t.dataset.name, context, levels }] : rest);
     });
 
     el.addEventListener("input", (e) => {

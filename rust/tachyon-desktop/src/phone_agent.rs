@@ -58,11 +58,13 @@ pub struct Usage {
     pub read: usize,
     pub generated: usize,
     pub context: usize,
+    /// Why the answer ended when not just done: `length`, `content_filter`.
+    pub finish: &'static str,
 }
 
 /// One answer of the model: streams `Status` and `Delta` events to the sink.
 pub trait Model: Send + Sync {
-    /// `thinking`: `off`, `low`, `medium` or `high`, as [`THINKING`] names them.
+    /// `thinking`: one of [`Model::levels`] ([`THINKING`] names them), or empty.
     fn answer(
         &self,
         id: u64,
@@ -87,15 +89,16 @@ pub trait Model: Send + Sync {
     fn choose(&self, _id: &str) -> Res<()> {
         Err("There is no other model to choose.".into())
     }
+    /// The thinking levels the current model takes, least first; empty when
+    /// it has none to choose.
+    fn levels(&self) -> Vec<String> {
+        crate::cloud::USUAL.map(String::from).to_vec()
+    }
 }
 
-/// The levels of the composer's Thinking choice; see [`crate::local::Think`].
-const THINKING: [(&str, &str); 4] = [
-    ("off", "Off"),
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-];
+/// Every level of the composer's Thinking choice; each model takes some
+/// ([`Model::levels`]). The phone's own: [`crate::local::Think`].
+const THINKING: [(&str, &str); 8] = crate::cloud::LEVELS;
 
 /// `v` as one of [`THINKING`]'s levels, if it is one.
 pub(crate) fn level(v: Option<&str>) -> Option<&'static str> {
@@ -120,14 +123,22 @@ fn choices(model: &dyn Model, thinking: &str) -> Value {
             "options": models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
         }));
     }
-    out.push(json!({
-        "id": "thinking",
-        "name": "Thinking",
-        "category": "thought_level",
-        "type": "select",
-        "currentValue": thinking,
-        "options": THINKING.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
-    }));
+    // Only the levels this model takes; none at all when it has no choice.
+    let levels = model.levels();
+    if levels.len() > 1 {
+        out.push(json!({
+            "id": "thinking",
+            "name": "Thinking",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": crate::cloud::fit(thinking, &levels),
+            "options": THINKING
+                .iter()
+                .filter(|(v, _)| levels.iter().any(|l| l == v))
+                .map(|(v, n)| json!({ "value": v, "name": n }))
+                .collect::<Vec<_>>(),
+        }));
+    }
     Value::Array(out)
 }
 
@@ -165,6 +176,7 @@ impl Model for PhoneModel {
                 read: prompt.saturating_sub(reused),
                 generated: run.generated(),
                 context,
+                finish: run.finish(),
             })
         })
     }
@@ -187,6 +199,9 @@ impl Model for PhoneModel {
     }
     fn choose(&self, id: &str) -> Res<()> {
         self.0.choose(id)
+    }
+    fn levels(&self) -> Vec<String> {
+        self.0.levels()
     }
 }
 
@@ -1285,9 +1300,11 @@ impl Inner {
             let id = (1u64 << 62) | ((s.key as u64) << 24) | s.calls.fetch_add(1, Ordering::SeqCst);
             s.answering.store(id, Ordering::SeqCst);
             let content = Arc::new(Mutex::new((String::new(), Shown::default())));
+            let thought = Arc::new(Mutex::new(String::new()));
             let sink: Sink = {
                 let s = s.clone();
                 let content = content.clone();
+                let thought = thought.clone();
                 Arc::new(move |e: Event| match e {
                     Event::Status { text } => s.emit(json!({ "kind": "status", "text": text })),
                     Event::Delta {
@@ -1295,6 +1312,7 @@ impl Inner {
                         reasoning,
                     } => {
                         if !reasoning.is_empty() {
+                            thought.lock().unwrap().push_str(&reasoning);
                             s.update(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": reasoning } }));
                         }
                         if !c.is_empty() {
@@ -1311,8 +1329,9 @@ impl Inner {
                     _ => {}
                 })
             };
-            let thinking = *s.thinking.lock().unwrap();
-            let r = self.model.answer(id, messages, thinking, sink).await;
+            // The session's level, as near as the model now chosen takes.
+            let thinking = crate::cloud::fit(*s.thinking.lock().unwrap(), &self.model.levels());
+            let r = self.model.answer(id, messages, &thinking, sink).await;
             let (answer, rest) = {
                 let mut g = content.lock().unwrap();
                 let rest = g.1.finish();
@@ -1322,12 +1341,6 @@ impl Inner {
                 s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": rest } }));
             }
             s.emit(json!({ "kind": "status", "text": "" }));
-            // A model that only thought, or stopped at once, would otherwise end
-            // the turn in silence.
-            if r.is_ok() && answer.trim().is_empty() && !s.cancel.load(Ordering::SeqCst) {
-                s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text",
-                    "text": "(The model gave no answer. Ask again, or try another model or thinking level.)" } }));
-            }
             let u = match r {
                 Ok(u) => u,
                 Err(e) => {
@@ -1335,6 +1348,31 @@ impl Inner {
                     break;
                 }
             };
+            let mut answer = answer;
+            let mut calls = parse_calls(&answer, &s.tools);
+            // A cloud model may write its call while still thinking and stop
+            // there: the call is the step it meant, and history keeps it.
+            let thought = std::mem::take(&mut *thought.lock().unwrap());
+            if calls.is_empty()
+                && answer.trim().is_empty()
+                && let Some(i) = thought.find("<tool_call>")
+            {
+                calls = parse_calls(&thought[i..], &s.tools);
+                if !calls.is_empty() {
+                    answer = thought[i..].to_string();
+                }
+            }
+            // A model that only thought, or stopped at once, would otherwise end
+            // the turn in silence.
+            if answer.trim().is_empty() && !s.cancel.load(Ordering::SeqCst) {
+                let why = match u.finish {
+                    "length" => "The model reached its length limit before it answered",
+                    "content_filter" => "The provider withheld the answer",
+                    _ => "The model gave no answer",
+                };
+                s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text",
+                    "text": format!("({why}. Ask again, or try another model or thinking level.)") } }));
+            }
             read += u.read;
             generated += u.generated;
             // Size 0 (a cloud model whose window is not known) hides the meter
@@ -1348,7 +1386,6 @@ impl Inner {
                 stop = "cancelled";
                 break;
             }
-            let calls = parse_calls(&answer, &s.tools);
             if calls.is_empty() {
                 break;
             }
@@ -1890,7 +1927,8 @@ mod tests {
         );
     }
 
-    /// A model that answers from a script, one answer per call.
+    /// A model that answers from a script, one answer per call; an answer
+    /// that starts `think:` comes as its thinking.
     struct Scripted(Mutex<Vec<&'static str>>, Mutex<Vec<Vec<Value>>>);
 
     impl Model for Scripted {
@@ -1904,11 +1942,17 @@ mod tests {
             self.1.lock().unwrap().push(messages);
             let next = self.0.lock().unwrap().remove(0);
             Box::pin(async move {
+                let (thinks, next) = match next.strip_prefix("think:") {
+                    Some(t) => (true, t),
+                    None => (false, next),
+                };
                 for piece in next.split_inclusive(' ') {
-                    send(Event::Delta {
-                        content: piece.into(),
-                        reasoning: String::new(),
-                    });
+                    let (content, reasoning) = if thinks {
+                        (String::new(), piece.into())
+                    } else {
+                        (piece.into(), String::new())
+                    };
+                    send(Event::Delta { content, reasoning });
                 }
                 Ok(Usage::default())
             })
@@ -2305,6 +2349,102 @@ mod tests {
             last[5]["content"],
             "<tool_response>\n{\"latitude\":1,\"longitude\":2}\n</tool_response>"
         );
+    }
+
+    #[test]
+    fn a_call_written_while_thinking_is_made() {
+        let dir = scratch("thought-call");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let model = Arc::new(Scripted(
+            Mutex::new(vec![
+                "think:Let me look. <tool_call>\n<function=list_files>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>",
+                "One file.",
+            ]),
+            Mutex::new(Vec::new()),
+        ));
+        let device: Device = Arc::new(|_, _| Ok(json!({})));
+        let agents = Agents::new(model.clone(), device, dir.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let said = rt.block_on(async {
+            let opened = agents
+                .http("POST", "/agent/open", &json!({}))
+                .await
+                .unwrap();
+            let key = opened["key"].as_u64().unwrap();
+            let body = json!({ "key": key, "text": "what is here" });
+            agents.http("POST", "/agent/prompt", &body).await.unwrap();
+            let (mut after, mut said, mut seen) = (0, String::new(), Vec::new());
+            while seen.last().is_none_or(|k| k != "turn") {
+                let path = format!("/agent/events?key={key}&after={after}");
+                let r = agents.http("GET", &path, &json!({})).await.unwrap();
+                after = r["next"].as_u64().unwrap();
+                seen.extend(kinds(&r));
+                for e in r["events"].as_array().unwrap() {
+                    if e["update"]["sessionUpdate"] == "agent_message_chunk" {
+                        said.push_str(e["update"]["content"]["text"].as_str().unwrap_or(""));
+                    }
+                }
+            }
+            assert!(seen.iter().any(|k| k == "tool_call"), "{seen:?}");
+            said
+        });
+        assert_eq!(said, "One file.");
+        // The next answer sees the call it made, then its result.
+        let calls = model.1.lock().unwrap();
+        assert!(
+            calls[1][2]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("<tool_call>")
+        );
+        assert!(calls[1][3]["content"].as_str().unwrap().contains("a.txt"));
+    }
+
+    /// A model with the given thinking levels and nothing else.
+    struct Levels(Vec<&'static str>);
+
+    impl Model for Levels {
+        fn answer(
+            &self,
+            _id: u64,
+            _messages: Vec<Value>,
+            _t: &str,
+            _send: Sink,
+        ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>> {
+            Box::pin(async { Ok(Usage::default()) })
+        }
+        fn stop(&self, _id: u64) {}
+        fn missing(&self) -> Option<String> {
+            None
+        }
+        fn name(&self) -> String {
+            "levels".into()
+        }
+        fn levels(&self) -> Vec<String> {
+            self.0.iter().map(|l| l.to_string()).collect()
+        }
+    }
+
+    #[test]
+    fn the_composer_offers_only_the_levels_the_model_takes() {
+        let ds = choices(&Levels(vec!["off", "low", "high", "max"]), "medium");
+        let t = &ds[0];
+        assert_eq!(t["currentValue"], "low");
+        let offered: Vec<&str> = t["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(offered, ["off", "low", "high", "max"]);
+        // No choice at all for a model that has none, or only one.
+        assert_eq!(choices(&Levels(vec![]), "high"), json!([]));
+        assert_eq!(choices(&Levels(vec!["on"]), "high"), json!([]));
     }
 
     #[test]

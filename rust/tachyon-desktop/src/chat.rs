@@ -62,6 +62,8 @@ pub struct Stats {
     pub completion_tokens: Option<u64>,
     /// Prompt tokens the prefix cache served.
     pub cached_tokens: Option<u64>,
+    /// Why the answer ended (`finish_reason`): `stop`, `length`...
+    pub finish: Option<String>,
 }
 
 impl Stats {
@@ -141,6 +143,16 @@ pub fn parse_line(line: &str) -> Sse {
     Sse::Delta { content, reasoning }
 }
 
+/// Why the answer ended, when line `line` says (`finish_reason`); most say
+/// nothing, and only those that name it are read again.
+fn finish_of(line: &str) -> Option<String> {
+    if !line.contains("\"finish_reason\"") || line.contains("\"finish_reason\":null") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()?;
+    v["choices"][0]["finish_reason"].as_str().map(String::from)
+}
+
 /// Posts a streaming request and calls `on_delta` for every piece of text.
 /// Returns when the stream ends, fails or `cancel` is set; dropping the
 /// response closes the connection, which cancels the generation.
@@ -196,7 +208,12 @@ pub async fn stream_request(
         buf.extend_from_slice(&chunk.map_err(|e| format!("stream broke: {e}"))?);
         while let Some(i) = buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buf.drain(..=i).collect();
-            match parse_line(String::from_utf8_lossy(&line).trim_end()) {
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end();
+            if let Some(f) = finish_of(line) {
+                stats.finish = Some(f);
+            }
+            match parse_line(line) {
                 Sse::Delta { content, reasoning } => {
                     let now = t0.elapsed();
                     stats.ttft.get_or_insert(now);
@@ -439,6 +456,22 @@ mod tests {
         assert_eq!(
             parse_line(r#"data: {"error":{"message":"boom"}}"#),
             Sse::Error("boom".into())
+        );
+    }
+
+    #[test]
+    fn the_line_that_ends_an_answer_says_why() {
+        assert_eq!(
+            finish_of(r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#),
+            Some("length".into())
+        );
+        assert_eq!(
+            finish_of(r#"data: {"choices":[{"delta":{"content":"a"},"finish_reason":null}]}"#),
+            None
+        );
+        assert_eq!(
+            finish_of(r#"data: {"choices":[{"delta":{"content":"a"}}]}"#),
+            None
         );
     }
 
