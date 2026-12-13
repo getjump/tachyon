@@ -10,7 +10,12 @@
   const $ = (s) => document.querySelector(s);
   const core = window.__TAURI__ && window.__TAURI__.core;
   const native = !!core;
+  /* The Android app pads its WebView by the system bars and the keyboard
+     (MainActivity), so the page drops its own env() insets there. */
+  if (native) document.documentElement.classList.add("native-insets");
   const errText = (e) => (typeof e === "string" ? e : (e && e.message) || String(e));
+  // Dictation and talk (ui/voice.js): the app has them through its Rust side, a browser through its own recognizer.
+  window.Voice.init({ surface: "phone", toast: (message) => toast(message, { kind: "error" }) });
 
   const store = {
     get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -18,7 +23,6 @@
     del(k) { try { localStorage.removeItem(k); } catch { /* storage may be off */ } },
   };
   const TOKEN = "tachyon.token";
-  const CHAT = "tachyon.chat";
   const PREFS = "tachyon.prefs";
 
   /* An address with the token in its fragment, as the QR code of the sharing
@@ -201,21 +205,49 @@
 
   /* ---- shell ---- */
 
-  const views = { connect: $("#view-connect"), chat: $("#view-chat"), agent: $("#view-agent"), models: $("#view-models"), status: $("#view-status"), setup: $("#view-setup") };
-  let toastTimer = 0;
-  function toast(text) {
-    const t = $("#toast");
-    t.textContent = text;
-    t.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+  const views = { connect: $("#view-connect"), chat: $("#view-chat"), agent: $("#view-agent"), models: $("#view-models"), status: $("#view-status"), setup: $("#view-setup"), settings: $("#view-settings") };
+  /* The lowest bar over the page: the composer of a chat view or the tab
+     bar. toast.js asks where it ends, so a notice sits just above it instead
+     of covering the Send button. */
+  function toastBottom() {
+    let top = window.innerHeight;
+    const view = views[S.view];
+    const bars = [$("#tabs"), ...(view && view.classList.contains("chat") ? view.querySelectorAll("form") : [])];
+    for (const el of bars) {
+      if (!el || el.hidden || !el.offsetParent) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height && r.top < top) top = r.top;
+    }
+    return Math.round(window.innerHeight - top) + 8;
   }
+  toast.anchor = toastBottom;
 
   function setChip(kind, text) {
     const chip = $("#chip");
     chip.hidden = !S.link;
     chip.className = `chip ${kind}`;
     $("#chip-text").textContent = text;
+  }
+
+  /* Why a tab is greyed out, for the tap that finds it so. */
+  const TAB_WHY = {
+    chat: "On this phone the agent is the chat.",
+    agent: "This server has no coding agent.",
+    models: native ? "Models run on this phone. Open the menu and choose Run on this phone." : "Models are managed in the Tachyon app on the phone.",
+  };
+  /* The four slots never leave: a tab that does not apply greys out, so the bar does not reflow when the mode changes. */
+  function tabAvailable(view) {
+    if (view === "chat") return !(S.mode === "local" && api.agent);
+    if (view === "agent") return !!api.agent;
+    if (view === "models") return S.mode === "local";
+    return true;
+  }
+  function paintTabs() {
+    document.querySelectorAll(".tab").forEach((t) => {
+      const ok = tabAvailable(t.dataset.view);
+      t.classList.toggle("off", !ok);
+      t.setAttribute("aria-disabled", String(!ok));
+    });
   }
 
   function show(view) {
@@ -228,14 +260,12 @@
     $("#chip").hidden = !linked;
     $("#models-back").hidden = linked;
     $("#subtitle").textContent = linked ? S.link.name : "";
-    document.querySelector(".tab[data-view='models']").hidden = S.mode !== "local";
-    document.querySelector(".tab[data-view='agent']").hidden = !api.agent;
-    // On the phone's own model the agent is the chat: one with no tool call.
-    document.querySelector(".tab[data-view='chat']").hidden = S.mode === "local" && !!api.agent;
+    paintTabs();
     if (S.mode !== "local" && (view === "chat" || view === "agent")) { S.prefs.view = view; savePrefs(); }
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
     if (view === "chat") { scrollEnd(true); }
-    if (view === "models") { paintModels(); localRefresh(); voicesRefresh(); }
+    if (view === "models") { paintModels(); localRefresh(); }
+    if (view === "settings") { mountCloud(); voicesRefresh(); }
     if (view === "agent") { agentShow(); tachyState(); }
     if (view === "setup") setupRefresh();
     schedule(0);
@@ -252,7 +282,7 @@
   function openConnect(message) {
     $("#connect-title").textContent = native ? "Connect to a Mac" : "Enter the token";
     $("#connect-hint").textContent = native
-      ? "On the Mac, turn on Share on the network in Tachyon's preferences. Scan its QR code, or copy the address and the token."
+      ? "On the Mac, turn on Share on the network in Tachyon's Settings. Scan its QR code, or copy the address and the token."
       : `This page is served by ${location.host}. Scan the QR code shown by Tachyon on the Mac, or paste the token.`;
     $("#addr-row").hidden = !native;
     $("#scan").hidden = !native;
@@ -260,6 +290,9 @@
     $("#token").value = "";
     showError(message);
     show("connect");
+    // The card is reserved from the first frame, so what loads after it does not push the form.
+    $("#local-card").hidden = !native;
+    $("#local-card").classList.toggle("loading", native && !L.state);
     if (native) { find(); localRefresh(); }
   }
 
@@ -332,64 +365,89 @@
     }
   });
 
-  /* ---- chat ---- */
+  /* ---- chat ----
+     Several chats, kept on the phone when "Keep chats" is on (tachyon.chats)
+     and in memory otherwise. S.msgs is the open chat's messages. */
 
+  const CHATS = "tachyon.chats";
+  const { messageByKey, paintMessages, follow, delta } = window.chatCore;
   const log = $("#log");
-  const input = $("#input");
+  const pin = follow(log);
+  const EXAMPLES = ["Explain how attention works in a transformer", "Write a Python function that merges two sorted lists", "What are the trade-offs of running a model locally?", "Help me draft a short, polite follow-up email"];
+  const EFFORTS = [["", "Server default"], ["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
 
-  function bubble(m, live) {
-    if (m.role === "user") return esc(m.content);
-    if (live && !m.content && !m.reasoning && m.status) return `<span class="status-line">${esc(m.status)}</span>`;
-    const sp = splitThink(m.content);
-    const reasoning = [m.reasoning, sp.think].filter(Boolean).join("\n");
-    let h = "";
-    if (reasoning) h += `<details class="think"${live && !sp.answer ? " open" : ""}><summary>Thinking</summary><div>${esc(reasoning)}</div></details>`;
-    h += render(sp.answer);
-    if (m.error) h += `<div class="error">${esc(m.error)}</div>`;
-    if (m.stats && !live) {
-      const s = m.stats;
-      h += `<div class="stats">${[s.tokens != null ? `${s.tokens} tokens` : "", s.tps ? `${s.tps.toFixed(1)} tok/s` : "", s.ttft_ms != null ? `first token ${s.ttft_ms} ms` : ""].filter(Boolean).join(", ")}</div>`;
+  const chatTitle = (msgs) => {
+    const u = msgs.find((m) => m.role === "user");
+    return u ? u.content.replace(/\s+/g, " ").slice(0, 48) : "New chat";
+  };
+  const freshChat = () => ({ id: Date.now(), title: "New chat", msgs: [] });
+  let chats = []; // every chat that has a message, the open one first once it has
+  let cur = freshChat();
+  Object.defineProperty(S, "msgs", { get: () => cur.msgs, set: (v) => { cur.msgs = v; } });
+
+  function chatsLoad() {
+    if (S.prefs.keep) {
+      try {
+        const v = JSON.parse(store.get(CHATS) || "null");
+        if (v && Array.isArray(v.chats)) {
+          chats = v.chats.filter((c) => c && Array.isArray(c.msgs) && c.msgs.length);
+          cur = chats.find((c) => c.id === v.active) || freshChat();
+        }
+      } catch { /* a damaged copy is as good as none */ }
+      // The single chat an earlier version kept.
+      const old = store.get("tachyon.chat");
+      if (old && !chats.length) {
+        try {
+          const msgs = JSON.parse(old);
+          if (Array.isArray(msgs) && msgs.length) { cur = { id: Date.now(), title: chatTitle(msgs), msgs }; chats = [cur]; }
+        } catch { /* as above */ }
+      }
     }
-    return h;
+    store.del("tachyon.chat");
+  }
+  chatsLoad();
+
+  function persist() {
+    cur.title = chatTitle(cur.msgs);
+    chats = chats.filter((c) => c !== cur);
+    if (cur.msgs.length) chats.unshift(cur);
+    if (S.prefs.keep) store.set(CHATS, JSON.stringify({ active: cur.id, chats: chats.slice(0, 30).map((c) => ({ id: c.id, title: c.title, msgs: c.msgs.slice(-60).filter((m) => !m.pending) })) }));
+    else store.del(CHATS);
   }
 
-  function msgEl(m, live) {
-    const el = document.createElement("div");
-    el.className = `msg ${m.role === "user" ? "user" : "bot"}${m.error && !m.content ? " err" : ""}${live ? " cursor" : ""}`;
-    el.innerHTML = bubble(m, live);
-    return el;
+  const chatC = (() => {
+    document.getElementById("log").insertAdjacentHTML("afterend", window.Composer.html({ id: "chat", placeholder: "Message", enter: "newline", mic: true, talk: true }));
+    return window.Composer.mount($("#chat-form"), {
+      enter: "newline",
+      maxHeight: () => window.innerHeight * 0.4,
+      onSend: (text) => send(text),
+      onStop: () => api.stop(S.chatId),
+      onOpt: (id, v) => chatOpt(id, v),
+      voice: { key: "chat", talk: () => chatTalk() },
+    });
+  })();
+
+  function chatEmpty() {
+    const where = S.mode === "local" ? "It runs on this phone, without a network." : `It runs on ${S.link ? S.link.name : "the Mac"}.`;
+    return window.chatCore.emptyHtml({ hello: "What can I help with?", sub: S.model ? `Ask ${S.model} anything. ${where}` : "Ask anything.", say: EXAMPLES });
   }
 
   function renderLog() {
-    log.replaceChildren();
+    paintChat();
     if (!S.msgs.length) {
-      const e = document.createElement("div");
-      e.className = "empty";
-      e.textContent = S.mode === "local"
-        ? `Ask ${S.model || "the model"} anything. It runs on this phone, without a network.`
-        : S.model ? `Ask ${S.model} anything. It runs on ${S.link ? S.link.name : "the Mac"}.` : "Ask anything.";
-      log.append(e);
+      window.chatCore.morph(log, chatEmpty());
       return;
     }
-    S.msgs.forEach((m, i) => log.append(msgEl(m, S.busy && i === S.msgs.length - 1)));
+    paintMessages(log, S.msgs, S.busy);
+    pin.after();
   }
+  const scrollEnd = (force) => (force ? pin.stick() : pin.after());
 
-  function nearEnd() { return log.scrollHeight - log.scrollTop - log.clientHeight < 90; }
-  function scrollEnd(force) { if (force || nearEnd()) requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; }); }
-
+  // Streaming repaints once a frame, and only the message that changed.
   let frame = 0;
   function paintLast() {
     if (frame) return;
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      const last = log.lastElementChild;
-      const m = S.msgs[S.msgs.length - 1];
-      if (!last || !m) return;
-      const stick = nearEnd();
-      last.innerHTML = bubble(m, S.busy);
-      last.classList.toggle("cursor", S.busy);
-      if (stick) log.scrollTop = log.scrollHeight;
-    });
+    frame = requestAnimationFrame(() => { frame = 0; renderLog(); });
   }
 
   function temperature() {
@@ -401,31 +459,101 @@
     return S.prefs.maxTokens !== "" && n > 0 ? n : undefined;
   }
 
-  function persist() {
-    if (S.prefs.keep) store.set(CHAT, JSON.stringify(S.msgs.slice(-60)));
-    else store.del(CHAT);
-  }
-
   function setBusy(on) {
     S.busy = on;
-    $("#composer").classList.toggle("busy", on);
-    $("#send").setAttribute("aria-label", on ? "Stop" : "Send");
+    chatC.setBusy(on);
+  }
+
+  /* The settings of the chat: the composer's popover and the sheet behind
+     the title show the same ones. */
+  function chatGroups() {
+    return [
+      { id: "effort", name: "Thinking", value: S.prefs.effort, options: EFFORTS.map(([value, name]) => ({ value, name })) },
+      { id: "temperature", type: "number", name: "Temperature", placeholder: "Default", step: 0.1, min: 0, max: 2, value: S.prefs.temperature },
+      { id: "maxTokens", type: "number", name: "Max tokens", placeholder: "Default", step: 1, min: 1, value: S.prefs.maxTokens },
+    ];
+  }
+  function chatOpt(id, v) {
+    if (id === "keep") { S.prefs.keep = !!v; savePrefs(); persist(); return; }
+    if (id === "delete") { chatDelete(); return; }
+    S.prefs[id] = id === "effort" ? v : String(v).trim();
+    savePrefs();
+    paintChat();
+  }
+  function chatDelete() {
+    if (S.busy) return;
+    chats = chats.filter((c) => c !== cur);
+    cur = freshChat();
+    persist();
+    chatSheet.close();
+    paintChat();
+    renderLog();
+  }
+  function paintChat() {
+    $("#chat-title-text").textContent = cur.title;
+    $("#chat-title-sub").textContent = S.mode === "local" ? "This phone" : S.link ? S.link.name : "";
+    const level = (EFFORTS.find(([v]) => v === S.prefs.effort) || [])[1];
+    chatC.setPill([S.model || "Model", S.prefs.effort && level].filter(Boolean).join(" · "), false);
+    chatC.setPop(chatGroups());
+    if (chatSheet.open) paintChatSheet();
+  }
+
+  const chatSheet = $("#chat-sheet");
+  window.Composer.pop($("#chat-opts"), (id, v) => chatOpt(id, v), [], true);
+  // The model's name is on the button and under the title: they follow it.
+  let modelName = S.model;
+  Object.defineProperty(S, "model", { get: () => modelName, set: (v) => { if (v !== modelName) { modelName = v; paintChat(); } } });
+  function paintChatSheet() {
+    const row = (id, title, sub) => `<button type="button" class="item session${(id === "" ? !cur.msgs.length : id === cur.id) ? " on" : ""}" data-cid="${esc(String(id))}"><span class="session-text"><b>${esc(title)}</b>${sub ? `<span class="faint">${esc(sub)}</span>` : ""}</span></button>`;
+    $("#chat-list").innerHTML = row("", "New chat", "")
+      + chats.map((c) => {
+        const n = c.msgs.filter((m) => m.role === "user").length;
+        return row(c.id, c.title, `${n} ${n === 1 ? "message" : "messages"}`);
+      }).join("");
+    window.Composer.fill($("#chat-opts"), [
+      ...chatGroups(),
+      { id: "keep", type: "check", text: "Keep chats on this phone", value: S.prefs.keep },
+      ...(cur.msgs.length ? [{ id: "delete", type: "action", text: "Delete this chat", danger: true }] : []),
+    ]);
+  }
+  $("#chat-title-btn").addEventListener("click", () => { paintChatSheet(); chatSheet.showModal(); });
+  $("#chat-list").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-cid]");
+    if (!b) return;
+    chatSheet.close();
+    chatOpen(b.dataset.cid ? Number(b.dataset.cid) : 0);
+  });
+  $("#chat-new").addEventListener("click", () => { chatOpen(0); chatC.focus(); });
+
+  function chatOpen(id) {
+    // The reply being written belongs to the chat it was asked in.
+    if (S.busy) { toast("Stop the answer first"); return; }
+    persist();
+    cur = (id && chats.find((c) => c.id === id)) || freshChat();
+    persist();
+    paintChat();
+    renderLog();
+    pin.stick();
   }
 
   async function send(text) {
-    S.msgs.push({ role: "user", content: text });
+    // No text: the last answer again.
+    if (text === null) { if (S.msgs[S.msgs.length - 1]?.role === "assistant") S.msgs.pop(); }
+    else S.msgs.push({ role: "user", content: text });
     const bot = { role: "assistant", content: "", reasoning: "" };
     S.msgs.push(bot);
     const id = Date.now();
     S.chatId = id;
     setBusy(true);
+    persist();
+    paintChat();
     renderLog();
     scrollEnd(true);
     const wire = S.msgs.slice(0, -1).map((m) => ({ role: m.role, content: m.role === "user" ? m.content : splitThink(m.content).answer })).filter((m) => m.content);
     const req = { id, model: S.model || undefined, messages: wire, reasoning: S.prefs.effort || undefined, temperature: temperature(), max_tokens: maxTokens() };
     try {
       await api.chat(req, (e) => {
-        if (e.kind === "delta") { bot.content += e.content || ""; bot.reasoning += e.reasoning || ""; paintLast(); }
+        if (e.kind === "delta") { delta(bot, e.content || "", e.reasoning || ""); paintLast(); }
         else if (e.kind === "status") { bot.status = e.text; paintLast(); }
         else if (e.kind === "done") bot.stats = e;
         else if (e.kind === "error") bot.error = e.message;
@@ -437,25 +565,10 @@
     delete bot.status;
     if (!bot.content && !bot.reasoning && !bot.error) bot.error = S.mode === "local" ? "The model gave no answer." : "The server sent no answer.";
     persist();
+    paintChat();
     renderLog();
-    scrollEnd(false);
     if (bot.error && /refused the token/i.test(bot.error)) tokenRefused();
   }
-
-  $("#composer").addEventListener("submit", (e) => {
-    e.preventDefault();
-    if (S.busy) { api.stop(S.chatId); return; }
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = "";
-    grow();
-    send(text);
-  });
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("#composer").requestSubmit(); }
-  });
-  function grow() { input.style.height = "auto"; input.style.height = `${Math.min(input.scrollHeight, window.innerHeight * 0.4)}px`; }
-  input.addEventListener("input", grow);
 
   function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
@@ -467,11 +580,16 @@
     try { document.execCommand("copy"); } finally { t.remove(); }
     return Promise.resolve();
   }
+  const copied = (text) => copyText(text).then(() => toast("Copied.", { timeout: 1500 }), () => toast("Cannot copy here", { kind: "error" }));
+  window.chatCore.wireFolds(log, messageByKey(() => S.msgs));
   log.addEventListener("click", (e) => {
-    const b = e.target.closest("[data-act='copy-code']");
+    const say = e.target.closest("[data-say]");
+    if (say) { if (!S.busy) send(say.dataset.say); return; }
+    const b = e.target.closest("[data-act]");
     if (!b) return;
-    const pre = b.closest(".md-code").querySelector("pre");
-    copyText(pre.textContent).then(() => toast("Copied"), () => toast("Cannot copy here"));
+    if (b.dataset.act === "copy-code") copied(b.closest(".md-code").querySelector("pre").textContent);
+    else if (b.dataset.act === "msg-copy") copied(splitThink(S.msgs[Number(b.dataset.i)].content).answer);
+    else if (b.dataset.act === "msg-again" && !S.busy) send(null);
   });
 
   /* ---- status ---- */
@@ -569,18 +687,13 @@
 
   const menu = $("#menu");
   let armed = false;
+  const savePrefs = () => store.set(PREFS, JSON.stringify(S.prefs));
   $("#menu-btn").addEventListener("click", () => {
-    $("#effort").value = S.prefs.effort;
-    $("#temperature").value = S.prefs.temperature;
-    $("#max-tokens").value = S.prefs.maxTokens;
-    $("#keep").checked = S.prefs.keep;
     const isLocal = S.mode === "local";
-    $("#menu-chat").hidden = isLocal && !!api.agent;
     $("#menu-setup").hidden = !isLocal;
+    $("#menu-settings").hidden = !native;
     $("#menu-server-title").textContent = isLocal ? "This phone" : "Server";
-    $("#menu-server").textContent = isLocal
-      ? localWhere()
-      : S.link ? `${S.link.name} - ${S.link.base.replace(/^https?:\/\//, "")}` : "";
+    $("#menu-server").textContent = isLocal ? localWhere() : S.link ? linkLabel(S.link) : "";
     armed = false;
     $("#forget").textContent = "Disconnect";
     $("#forget").hidden = isLocal;
@@ -589,15 +702,39 @@
     sw.textContent = isLocal ? (L.remote ? `Use ${L.remote.name}` : "Connect to a Mac") : "Run on this phone";
     menu.showModal();
   });
-  const savePrefs = () => store.set(PREFS, JSON.stringify(S.prefs));
-  $("#effort").addEventListener("change", () => { S.prefs.effort = $("#effort").value; savePrefs(); });
-  $("#keep").addEventListener("change", () => { S.prefs.keep = $("#keep").checked; savePrefs(); persist(); });
-  $("#temperature").addEventListener("change", () => { S.prefs.temperature = $("#temperature").value.trim(); savePrefs(); });
-  $("#max-tokens").addEventListener("change", () => { S.prefs.maxTokens = $("#max-tokens").value.trim(); savePrefs(); });
-  menu.addEventListener("close", () => {
-    if (menu.returnValue === "clear" && !S.busy) { S.msgs = []; persist(); renderLog(); }
-    menu.returnValue = "";
+  /* The server's name and address, once when they are the same text. */
+  function linkLabel(link) {
+    const where = link.base.replace(/^https?:\/\//, "");
+    return link.name && link.name !== where && link.name !== link.base ? `${link.name} - ${where}` : where;
+  }
+  $("#menu-settings").addEventListener("click", () => { menu.close(); show("settings"); });
+  // A tap on the scrim closes the sheet; the handle drags it down to close.
+  menu.addEventListener("click", (e) => {
+    const r = menu.getBoundingClientRect();
+    if (e.clientY < r.top || e.clientY > r.bottom || e.clientX < r.left || e.clientX > r.right) menu.close();
   });
+  {
+    const handle = $("#menu-handle");
+    let from = null;
+    handle.addEventListener("pointerdown", (e) => {
+      from = e.clientY;
+      handle.setPointerCapture(e.pointerId);
+      menu.style.transition = "none";
+    });
+    handle.addEventListener("pointermove", (e) => {
+      if (from !== null) menu.style.transform = `translateY(${Math.max(0, e.clientY - from)}px)`;
+    });
+    const release = (e) => {
+      if (from === null) return;
+      const dy = e.clientY - from;
+      from = null;
+      menu.style.transition = "";
+      menu.style.transform = "";
+      if (dy > 80) menu.close();
+    };
+    handle.addEventListener("pointerup", release);
+    handle.addEventListener("pointercancel", release);
+  }
   $("#switch").addEventListener("click", async () => {
     menu.close();
     if (S.busy) return;
@@ -618,7 +755,10 @@
     leave();
   });
 
-  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => show(t.dataset.view)));
+  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
+    if (!tabAvailable(t.dataset.view)) { toast(TAB_WHY[t.dataset.view]); return; }
+    show(t.dataset.view);
+  }));
 
   /* ---- agent ----
      A coding agent on the linked computer, through its /agent API: the
@@ -629,7 +769,30 @@
 
   const A = { kinds: null, list: [], active: "", synced: 0, opening: 0, frame: 0, error: "", base: "" };
   const agentLog = $("#agent-log");
-  const agentInput = $("#agent-input");
+  const agentPin = window.chatCore.follow(agentLog);
+  let agentShown; // the session the log is showing
+  const agentC = (() => {
+    agentLog.insertAdjacentHTML("afterend", window.Composer.html({ id: "agent", placeholder: "Message the agent", enter: "newline", mic: true, talk: true }));
+    return window.Composer.mount($("#agent-form"), {
+      enter: "newline",
+      maxHeight: () => window.innerHeight * 0.4,
+      onSend: (text) => { agentPin.stick(); agentSend(text); },
+      onStop: () => {
+        const s = agentCurrent();
+        if (s && s.key != null) api.agent("POST", "/agent/cancel", { key: s.key }).catch((err) => toast(errText(err), { kind: "error" }));
+      },
+      onOpt: (id, v) => choose(agentCurrent(), id, v),
+      // The session's choices open over the composer; with none, the sheet.
+      onPill: (c) => {
+        if (choices(agentCurrent()).length) { c.pop.show(!c.pop.open); return; }
+        $("#agent-mcp").value = S.prefs.agentMcp || "";
+        paintSheet();
+        sheet.showModal();
+      },
+      voice: { key: "agent", talk: () => agentTalk() },
+    });
+  })();
+  window.agentCore.wireFolds(agentLog, agentCurrent);
 
   // Another computer's sessions and agents are not this one's.
   function agentRelink() {
@@ -715,12 +878,8 @@
 
   /* The composer's model button: the model, then the thinking level. */
   function pillText(s) {
-    const opts = choices(s);
-    const model = opts.find((o) => o.category === "model");
-    const think = opts.find((o) => o.category === "thought_level");
     const raw = s ? (s.st.agent && s.st.agent.name) || s.name || "" : (L.state && L.state.model) || "";
-    const name = model ? valueName(model) : (raw.match(/\(([^)]+)\)\s*$/) || [null, raw])[1];
-    return [name, think ? `${think.name} ${valueName(think).toLowerCase()}` : ""].filter(Boolean).join(" · ");
+    return AC.pillText(choices(s), raw);
   }
 
   function agentPaint() {
@@ -729,36 +888,34 @@
     $("#agent-title-text").textContent = s ? s.title : "New session";
     // A phone session's name ends with its model, which the button shows as it is now.
     const who = s && ((s.st.agent && s.st.agent.name) || s.name);
-    $("#agent-title-sub").textContent = s
-      ? [s.st.ended ? "Ended" : s.st.busy ? "Working" : phone ? who.replace(/\s*\([^)]*\)\s*$/, "") : who, phone ? "" : s.cwd].filter(Boolean).join(" · ")
-      : phone ? "Phone agent" : S.link ? `On ${S.link.name}` : "";
-    const pill = $("#agent-model");
-    pill.hidden = s ? !!s.st.ended : !draftOpts().length;
-    if (!pill.hidden) pill.textContent = pillText(s);
     const u = s && s.st.usage;
+    const pc = u && u.size ? Math.min(100, Math.round((100 * u.used) / u.size)) : 0;
+    $("#agent-title-sub").textContent = s
+      ? [s.st.ended ? "Ended" : s.st.busy ? "Working" : phone ? who.replace(/\s*\([^)]*\)\s*$/, "") : who, phone ? "" : s.cwd, pc ? `${pc}% of ${AC.kTokens(u.size)}` : ""].filter(Boolean).join(" · ")
+      : phone ? "Phone agent" : S.link ? `On ${S.link.name}` : "";
+    // The context in use is a line under the head, which takes no room of its own.
     const ctx = $("#agent-ctx");
-    ctx.hidden = !(u && u.size);
-    if (u && u.size) {
-      const pc = Math.min(100, Math.round((100 * u.used) / u.size));
-      $("#agent-ctx-fill").style.width = `${pc}%`;
-      $("#agent-ctx-text").textContent = `${pc}% of ${AC.kTokens(u.size)}`;
-      ctx.classList.toggle("full", pc >= 85);
-    }
-    $("#agent-composer").classList.toggle("busy", !!(s && s.st.busy && s.key != null));
+    ctx.hidden = !pc;
+    ctx.classList.toggle("full", pc >= 85);
+    $("#agent-ctx-fill").style.width = `${pc}%`;
+    const opts = choices(s);
+    agentC.setPill(pillText(s), s ? !!s.st.ended : !draftOpts().length);
+    agentC.setPop(AC.groups(opts));
+    agentC.setBusy(!!(s && s.st.busy && s.key != null));
     if (sheet.open) paintSheet();
-    paintQuick();
-    const atEnd = agentLog.scrollTop + agentLog.clientHeight >= agentLog.scrollHeight - 80;
+    const switched = agentShown !== s;
+    if (switched && agentShown) agentScrolls.set(agentShown, agentPin.save());
+    agentShown = s;
+    if (switched) agentLog.replaceChildren();
     if (!s) {
-      agentLog.innerHTML = emptyHtml();
+      window.chatCore.morph(agentLog, emptyHtml());
       return;
     }
-    // A repaint replaces the log: keep what the reader opened and where they were.
-    const opened = new Map([...agentLog.querySelectorAll("details[data-key]")].map((d) => [d.dataset.key, d.open]));
-    const top = agentLog.scrollTop;
-    agentLog.innerHTML = AC.planHtml(s.st.plan) + AC.html(s.st, s.cwd);
-    for (const d of agentLog.querySelectorAll("details[data-key]")) if (opened.has(d.dataset.key) && !d.dataset.key.startsWith("td-")) d.open = opened.get(d.dataset.key);
-    agentLog.scrollTop = atEnd ? agentLog.scrollHeight : top;
+    AC.paint(agentLog, s.st, s.cwd);
+    if (switched) agentPin.restore(agentScrolls.get(s));
+    else agentPin.after();
   }
+  const agentScrolls = new WeakMap();
 
   function emptyHtml() {
     const k = A.kinds || { agents: [], missing: [] };
@@ -767,11 +924,11 @@
     if (S.mode === "local") {
       const n = (S.prefs.agentMcp || "").split("\n").filter((l) => l.trim()).length;
       const tries = ["What can you do?", "Where am I, and how is the battery?", "Read a web page and sum it up", "Make a shopping list in a file"];
-      return `<div class="agent-empty">
-        <div class="agent-hello">What should I do?</div>
+      return `<div class="agent-empty" data-key="empty">
+        <div class="hello">What should I do?</div>
         <p class="muted small">Runs on this phone with ${esc((L.state && L.state.model) || "the model from the Models tab")}: files in its own folder, web pages, a calculator and JavaScript, the phone's location, battery and speech${n ? `, and ${n} MCP server${n > 1 ? "s" : ""}` : ""}. It asks before a web page, an MCP tool, the location or a deletion.</p>
         ${err}${notes}
-        <div class="agent-suggest">${tries.map((t) => `<button type="button" class="pill" data-say="${esc(t)}">${esc(t)}</button>`).join("")}</div>
+        <div class="suggest">${tries.map((t) => `<button type="button" class="chip-btn" data-say="${esc(t)}">${esc(t)}</button>`).join("")}</div>
         ${A.tachy == null ? "" : `<div class="tachy-card">
           <div class="tachy-face" aria-hidden="true"></div>
           <div class="tachy-text"><b>Tachy</b><p class="muted small">${A.tachy
@@ -782,8 +939,8 @@
       </div>`;
     }
     const choice = S.prefs.agent || (k.agents[0] && k.agents[0].id) || "";
-    return `<div class="agent-empty">
-        <div class="agent-hello">What should the agent do?</div>
+    return `<div class="agent-empty" data-key="empty">
+        <div class="hello">What should the agent do?</div>
         <p class="muted small">It runs on ${esc(S.link ? S.link.name : "the computer")}, in a folder there: reads and edits files and runs commands with the model the computer serves. It asks here before a shell command; edits show up as diffs.</p>
         ${err}
         ${k.agents.length ? `<label><span class="label">Agent</span><select id="agent-kind">${k.agents.map((a) => `<option value="${esc(a.id)}"${a.id === choice ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
@@ -792,42 +949,17 @@
       </div>`;
   }
 
-  /* Over the composer, from its model button: each of the session's
-     choices (the phone's models, how long it thinks) as buttons, one tap each. */
-  const quick = $("#agent-quick");
-  function paintQuick() {
-    if (quick.hidden) return;
-    const opts = choices(agentCurrent());
-    if (!opts.length) { quick.hidden = true; return; }
-    // Every event repaints the page: rewriting the same buttons would drop a tap in progress.
-    const html = opts.map((o) => `<div class="quick-group${o.category === "model" ? " list" : ""}" role="group" aria-label="${esc(o.name)}">
-        <span class="label">${esc(o.name)}</span>
-        <div class="quick-choices">${o.options.map((v) => `<button type="button" class="quick-choice" data-opt="${esc(o.id)}" data-val="${esc(v.value)}" aria-pressed="${v.value === o.currentValue}">${esc(v.name)}</button>`).join("")}</div>
-      </div>`).join("");
-    if (html !== quick.dataset.html) { quick.innerHTML = html; quick.dataset.html = html; }
-  }
-  quick.addEventListener("click", (e) => {
-    const b = e.target.closest("[data-opt]");
-    const s = agentCurrent();
-    if (!b || b.getAttribute("aria-pressed") === "true") return;
-    for (const x of quick.querySelectorAll(`[data-opt="${CSS.escape(b.dataset.opt)}"]`)) x.setAttribute("aria-pressed", String(x === b));
-    // Shown before the agent agrees: the next paint draws what it answered.
-    quick.dataset.html = "";
-    choose(s, b.dataset.opt, b.dataset.val);
-  });
+  /* The session's choices (the phone's models, how long it thinks) are the
+     composer's popover: one tap each. */
   async function choose(s, opt, value) {
     if (opt === "thinking" && S.mode === "local") { S.prefs.agentThinking = value; savePrefs(); }
     if (s) await setOption(s, opt, value);
     else if (opt === "model") {
-      try { await core.invoke("phone_local_use", { id: value }); } catch (err) { toast(errText(err)); }
+      try { await core.invoke("phone_local_use", { id: value }); } catch (err) { toast(errText(err), { kind: "error" }); }
     }
     if (opt === "model" && S.mode === "local") await localRefresh();
     agentPaint();
   }
-  // The path, not the target: a choice repaints the panel and drops the button it was.
-  document.addEventListener("click", (e) => {
-    if (!quick.hidden && !e.composedPath().some((n) => n === quick || n === $("#agent-model"))) quick.hidden = true;
-  });
 
   /* The sheet behind the session title: the sessions, this one's options,
      the phone agent's MCP servers, End. */
@@ -848,7 +980,7 @@
     try {
       const opts = await api.agent("POST", "/agent/option", { key: s.key, option: opt, value });
       if (Array.isArray(opts)) s.st.options = opts;
-    } catch (err) { toast(errText(err)); }
+    } catch (err) { toast(errText(err), { kind: "error" }); }
     agentPaint();
   }
 
@@ -906,64 +1038,14 @@
     }
   }
 
-  $("#agent-composer").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const s = agentCurrent();
-    if (s && s.st.busy && s.key != null) { api.agent("POST", "/agent/cancel", { key: s.key }).catch((err) => toast(errText(err))); return; }
-    const text = agentInput.value.trim();
-    if (!text) return;
-    agentInput.value = "";
-    agentGrow();
-    agentSend(text);
-  });
-  /* Talk: a voice conversation with OpenAI's realtime model (`ui/realtime.js`)
-     on this phone's own OpenAI key, from the chat or the agent. No sheet: the
-     wave button lights up, its bars move with the voices, and a second tap ends
-     it; the input's placeholder says what it does. In the chat the words land
-     as messages and the chat on screen is its context. In the agent the voice
-     is the agent's: what needs doing it hands to the session on screen
-     (`ask_agent`), whose model and tools do it there, and it says the answer. */
-  const T = { session: null, state: "", ready: false, level: 0, holders: new Map() };
-  // How far each bar of the wave may grow: the short outer ones most.
-  const BAR_MAX = [2.6, 1.6, 1.25, 1.6, 2.6];
-  async function talkReady() {
-    if (!native || !window.Realtime) return;
-    try { T.ready = !!(await core.invoke("cloud_state")).talk?.ready; } catch { T.ready = false; }
-    talkPaint();
-  }
-  function talkPaint() {
-    const on = !!T.state;
-    document.querySelectorAll("[data-talk]").forEach((b) => {
-      b.hidden = !T.ready && !on;
-      b.classList.toggle("on", on);
-      b.setAttribute("aria-pressed", String(on));
-      b.setAttribute("aria-label", on ? `End the voice conversation (${T.state.toLowerCase()})` : "Talk by voice");
-      if (!on) b.querySelectorAll("path").forEach((p) => { p.style.transform = ""; });
-    });
-    for (const el of [input, agentInput]) {
-      if (on && !T.holders.has(el)) T.holders.set(el, el.placeholder);
-      if (on) el.placeholder = `${T.state}...`;
-      else if (T.holders.has(el)) { el.placeholder = T.holders.get(el); T.holders.delete(el); }
-    }
-  }
-  // Every frame while it runs: each bar follows the loudness, with a slow wave
-  // of its own so it stays alive while the model thinks.
-  function talkBars(level) {
-    T.level = T.level * 0.6 + level * 0.4;
-    const t = performance.now() / 260;
-    document.querySelectorAll("[data-talk].on path").forEach((p, n) => {
-      const i = n % BAR_MAX.length;
-      const idle = 0.55 + 0.18 * Math.sin(t + i * 1.1);
-      const live = T.level * (0.75 + 0.25 * Math.sin(t * 2.3 + i * 2));
-      p.style.transform = `scaleY(${Math.min(BAR_MAX[i], idle + live * BAR_MAX[i]).toFixed(3)})`;
-    });
-  }
-  function talkEnd() {
-    T.session?.stop();
-    T.session = null;
-    T.state = "";
-    talkPaint();
-  }
+  /* Talk: a voice conversation with OpenAI's realtime model (`ui/realtime.js`,
+     run by `ui/voice.js`) on this phone's own OpenAI key, from the chat or the
+     agent. No sheet: the wave button lights up, its bars move with the voices,
+     and a second tap ends it; the input's placeholder says what it does. In the
+     chat the words land as messages and the chat on screen is its context. In
+     the agent the voice is the agent's: what needs doing it hands to the
+     session on screen (`ask_agent`), whose model and tools do it there, and it
+     says the answer. */
   // A request the voice hands to the agent: sent as if typed, and answered
   // with the agent's words once its turn ends.
   async function askAgent(text) {
@@ -974,7 +1056,7 @@
     await agentSend(text);
     const s = agentCurrent();
     if (!s) return "The agent did not start.";
-    while (s.st.busy && T.state) await new Promise((r) => setTimeout(r, 300));
+    while (s.st.busy && window.Voice.talking()) await new Promise((r) => setTimeout(r, 300));
     const items = s.st.items;
     let from = items.length;
     while (from > 0 && items[from - 1].type !== "user") from--;
@@ -982,33 +1064,28 @@
     return (words || "The agent finished without saying anything.").slice(0, 6000);
   }
   // The agent session's talk so far, for the voice to go on from it.
-  function agentTalk() {
+  function agentSoFar() {
     const s = agentCurrent();
     return (s ? s.st.items : [])
       .filter((i) => i.type === "user" || i.type === "text")
       .map((i) => ({ role: i.type === "user" ? "user" : "assistant", content: i.text }));
   }
-  async function talkStart() {
-    if (T.session || T.state) return talkEnd();
-    const inChat = S.view === "chat";
-    const inAgent = S.view === "agent";
+  function agentTalk() {
+    return {
+      instructions: window.Realtime.context(agentSoFar(), 6000, window.Realtime.AGENT_VOICE),
+      tools: [window.Realtime.ASK_AGENT],
+      call: (name, args) => (name === "ask_agent" ? askAgent(String(args.request || "")) : "There is no such function."),
+    };
+  }
+  function chatTalk() {
     const heard = new Map();
     const said = new Map();
     let at = -1;
-    const state = (t) => { T.state = t; talkPaint(); };
-    state("Connecting");
-    const session = await window.Realtime.start({
-      invoke: (c, a) => core.invoke(c, a),
-      instructions: inAgent
-        ? window.Realtime.context(agentTalk(), 6000, window.Realtime.AGENT_VOICE)
-        : window.Realtime.context(inChat ? S.msgs : []),
-      tools: inAgent ? [window.Realtime.ASK_AGENT] : [],
-      call: (name, args) => (name === "ask_agent" ? askAgent(String(args.request || "")) : "There is no such function."),
+    return {
+      instructions: window.Realtime.context(S.msgs),
       on: (ev) => {
-        if (ev.kind === "level") talkBars(Math.max(ev.you, ev.them));
-        else if (ev.kind === "state") { if (T.state) state(ev.text); }
-        else if (ev.kind === "turn") at = S.msgs.length;
-        else if (inChat && (ev.kind === "you" || ev.kind === "reply")) {
+        if (ev.kind === "turn") at = S.msgs.length;
+        else if (ev.kind === "you" || ev.kind === "reply") {
           const map = ev.kind === "you" ? heard : said;
           let m = map.get(ev.id);
           if (!m) {
@@ -1024,46 +1101,18 @@
           renderLog();
           scrollEnd();
           if (ev.done) persist();
-        } else if (ev.kind === "error") toast(ev.message);
-        else if (ev.kind === "closed") { T.session = null; T.state = ""; talkPaint(); if (inChat) persist(); }
+        } else if (ev.kind === "closed") persist();
       },
-    });
-    // Ended with a tap while it was still connecting: the call that came up goes too.
-    if (session && T.state) T.session = session;
-    else session?.stop();
+    };
   }
-  document.querySelectorAll("[data-talk]").forEach((b) => b.addEventListener("click", talkStart));
-  talkReady();
+  window.Voice.refresh();
 
-  // Dictation: one phrase into the input, heard by Tachy's ears (`phone_dictate`).
-  const agentMic = $("#agent-mic");
-  let dictating = false;
-  agentMic.addEventListener("click", async () => {
-    if (dictating) { core.invoke("phone_dictate", { action: "stop" }).catch(() => {}); return; }
-    dictating = true;
-    agentMic.classList.add("on");
-    agentMic.setAttribute("aria-pressed", "true");
-    try {
-      const r = await core.invoke("phone_dictate", { action: "start" });
-      const t = ((r && r.text) || "").trim();
-      if (t) {
-        const v = agentInput.value;
-        agentInput.value = v && !/\s$/.test(v) ? `${v} ${t}` : v + t;
-        agentGrow();
-      }
-    } catch (err) { toast(errText(err)); }
-    dictating = false;
-    agentMic.classList.remove("on");
-    agentMic.setAttribute("aria-pressed", "false");
-  });
-  function agentGrow() { agentInput.style.height = "auto"; agentInput.style.height = `${Math.min(agentInput.scrollHeight, window.innerHeight * 0.4)}px`; }
-  agentInput.addEventListener("input", agentGrow);
   $("#agent-title").addEventListener("click", () => {
     $("#agent-mcp").value = S.prefs.agentMcp || "";
     paintSheet();
     sheet.showModal();
   });
-  $("#agent-new").addEventListener("click", () => { A.active = ""; agentPaint(); agentInput.focus(); });
+  $("#agent-new").addEventListener("click", () => { A.active = ""; agentPaint(); agentC.focus(); });
   $("#agent-sessions").addEventListener("click", (e) => {
     const b = e.target.closest("[data-sid]");
     if (!b) return;
@@ -1077,17 +1126,6 @@
     if (s && opt) setOption(s, opt, e.target.value);
   });
   $("#agent-mcp").addEventListener("input", () => { S.prefs.agentMcp = $("#agent-mcp").value.trim(); savePrefs(); });
-  // The session's choices open over the composer; with none, the sheet.
-  $("#agent-model").addEventListener("click", () => {
-    if (choices(agentCurrent()).length) {
-      quick.hidden = !quick.hidden;
-      paintQuick();
-      return;
-    }
-    $("#agent-mcp").value = S.prefs.agentMcp || "";
-    paintSheet();
-    sheet.showModal();
-  });
   $("#agent-end").addEventListener("click", async () => {
     const s = agentCurrent();
     if (!s || s.key == null) return;
@@ -1106,7 +1144,7 @@
     if (b) agentSend(b.dataset.say);
     const t = e.target.closest("[data-tachy]");
     if (t && t.dataset.tachy === "setup") show("setup");
-    else if (t) core.invoke("phone_pet", { action: t.dataset.tachy }).catch((err) => toast(errText(err)));
+    else if (t) core.invoke("phone_pet", { action: t.dataset.tachy }).catch((err) => toast(errText(err), { kind: "error" }));
   });
   /* Tachy, the bubble over other apps, is an accessibility service of the
      Android app; the card says whether it is on. Elsewhere there is no card. */
@@ -1123,17 +1161,8 @@
     const id = JSON.parse(b.dataset.ask);
     AC.apply(s.st, { kind: "answered", id });
     agentPaint();
-    api.agent("POST", "/agent/answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast(errText(err)));
+    api.agent("POST", "/agent/answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast(errText(err), { kind: "error" }));
   });
-  // A tool the user folded or opened stays so. A click, not the toggle
-  // event: repaints toggle too.
-  agentLog.addEventListener("click", (e) => {
-    const sum = e.target.closest("summary");
-    const d = sum && sum.parentElement;
-    const k = d && d.dataset.key;
-    const s = agentCurrent();
-    if (k && k.startsWith("td-") && s && s.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = !d.open;
-  }, true);
   // Only on a change: a repaint replaces the buttons a tap may be on.
   setInterval(() => { if (S.view === "agent" && !document.hidden && Date.now() - A.synced > 4000) agentSync().then((changed) => { if (changed) agentPaint(); }); }, 2000);
 
@@ -1195,6 +1224,7 @@
     const st = L.state;
     const card = $("#local-card");
     card.hidden = !st || !st.built;
+    card.classList.remove("loading");
     if (card.hidden) return;
     const where = st.runtime === "tachyon" ? "CPU with tachyon's own runtime"
       : `${st.devices.some((d) => d.kind === "npu") ? "NPU, GPU" : "GPU"} or CPU`;
@@ -1259,6 +1289,10 @@
           ? "Switch greyed out, or Android says the setting is unavailable? Try the switch once, then in App info open the menu at the top right, tap Allow restricted settings, and come back to the switch."
           : "",
         helpAct: "App info", helpGo: () => setupOpen("app") },
+      // Only Android 17 and later report this (older ones leave the network open).
+      ...(st.localNetwork === undefined ? [] : [{ id: "local_network", title: "Local network", ok: !!st.localNetwork,
+        text: "To find a shared computer and talk to it over Wi-Fi. Without it Android blocks the connection and the computer looks away.",
+        act: asked("local_network"), go: () => setupAsk("local_network") }]),
       { id: "microphone", title: "Microphone", optional: true, ok: !!st.microphone,
         text: "To talk to Tachy: hold the bubble, or tap the mic in its panel. The phone's speech recognizer hears for it, on the phone when it has the language, otherwise through the phone's speech service.",
         act: asked("microphone"), go: () => setupAsk("microphone") },
@@ -1290,12 +1324,12 @@
   async function setupAsk(what) {
     if (SU.asked[what]) { setupOpen(what); return; }
     SU.asked[what] = true;
-    try { SU.state = await core.invoke("phone_setup", { action: "ask", what }); } catch (err) { toast(errText(err)); }
+    try { SU.state = await core.invoke("phone_setup", { action: "ask", what }); } catch (err) { toast(errText(err), { kind: "error" }); }
     paintSetup();
   }
 
   function setupOpen(what) {
-    core.invoke("phone_setup", { action: "open", what }).catch((err) => toast(errText(err)));
+    core.invoke("phone_setup", { action: "open", what }).catch((err) => toast(errText(err), { kind: "error" }));
   }
 
   $("#setup-list").addEventListener("click", (e) => {
@@ -1379,16 +1413,31 @@
     else main = act(partial ? "Resume" : "Download", "download", true, !!st.problem || !!st.download);
     const removable = !loading && (m.ready || partial || !m.builtin);
     const del = removable ? act(M.armed === m.id ? "Tap again" : m.builtin ? "Delete" : "Remove", "delete", false) : "";
-    const note = m.ready ? "On the phone"
-      : loading ? share(m.have, m.bytes)
-      : partial ? `Paused at ${share(m.have, m.bytes)}` : "";
-    const bar = loading || partial ? `<div class="progress"><span style="width:${Math.min(100, (m.have / m.bytes) * 100).toFixed(1)}%"></span></div>` : "";
+    const note = modelNote(m, loading, partial);
+    const bar = loading || partial ? `<div class="progress"><span style="width:${pct(m.have, m.bytes)}%"></span></div>` : "";
     const err = M.errors[m.id] ? `<div class="error">${esc(M.errors[m.id])}</div>` : "";
     return `<div class="model${active ? " on" : ""}" data-id="${esc(m.id)}">
       <div class="row"><b>${esc(m.name)}</b><span class="spacer"></span><span class="tags">${tags}</span></div>
       <small>${esc(meta)}</small>${bar}${err}
-      <div class="row"><span class="faint small">${esc(note)}</span><span class="spacer"></span>${del}${main}</div>
+      <div class="row"><span class="faint small note">${esc(note)}</span><span class="spacer"></span>${del}${main}</div>
     </div>`;
+  }
+  const pct = (have, bytes) => Math.min(100, (have / bytes) * 100).toFixed(1);
+  const modelNote = (m, loading, partial) => m.ready ? "On the phone"
+    : loading ? share(m.have, m.bytes)
+    : partial ? `Paused at ${share(m.have, m.bytes)}` : "";
+
+  /* The list is rebuilt only when what a row shows changes (ready, active,
+     which one downloads); a progress event moves the bar and the note of the
+     row alone, so a button under a finger is not replaced 2.5 times a second. */
+  function modelsShape(st) {
+    return JSON.stringify([st.active, st.download, st.problem, st.runtime, M.armed,
+      st.models.map((m) => [m.id, m.ready, m.have > 0, m.fit, !!M.errors[m.id], M.errors[m.id]]),
+      (st.cloud || []).map((m) => m.id)]);
+  }
+  function setOptions(sel, html, value) {
+    if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+    if (document.activeElement !== sel) sel.value = value;
   }
 
   function paintModels() {
@@ -1398,25 +1447,39 @@
     $("#ph-storage").textContent = st.storage_free != null ? `${gb(st.storage_free)} GB` : "-";
     const sel = $("#local-backend");
     const opts = ["auto", ...st.devices.map((d) => d.name)];
-    sel.innerHTML = opts.map((v) => `<option value="${esc(v)}">${esc(deviceLabel(v))}</option>`).join("");
-    sel.value = opts.includes(st.backend) ? st.backend : "auto";
+    setOptions(sel, opts.map((v) => `<option value="${esc(v)}">${esc(deviceLabel(v))}</option>`).join(""), opts.includes(st.backend) ? st.backend : "auto");
     // The device choice is llama.cpp's; tachyon's runtime runs on the CPU.
     $("#local-backend-row").hidden = !!st.problem || st.devices.length < 2 || st.runtime === "tachyon";
     const ctx = $("#local-context");
     const sizes = st.contexts || [];
-    ctx.innerHTML = sizes.map((n) => `<option value="${n}">${n / 1024}K tokens</option>`).join("");
-    ctx.value = String(st.context);
+    setOptions(ctx, sizes.map((n) => `<option value="${n}">${n / 1024}K tokens</option>`).join(""), String(st.context));
     $("#local-context-row").hidden = $("#local-context-hint").hidden = !!st.problem || !sizes.length;
     $("#models-hint").textContent = st.problem
       || "Chats on this phone run on the active model. The fit is an estimate against the phone's memory; a model that does not fit makes Android close other apps, or this one.";
-    $("#models-list").innerHTML = st.models.map(modelRow).join("") + (st.cloud || []).map(cloudRow).join("");
-    if (!M.cloud && native && window.CloudUI) {
-      M.cloud = window.CloudUI.mount($("#cloud-panel"), {
-        invoke: (cmd, args) => core.invoke(cmd, args),
-        say: (text, bad) => (bad ? modelsError(text) : toast(text)),
-        changed: () => { localRefresh(); talkReady(); },
-      });
+    const shape = modelsShape(st);
+    if (M.shape !== shape) {
+      M.shape = shape;
+      $("#models-list").innerHTML = st.models.map(modelRow).join("") + (st.cloud || []).map(cloudRow).join("");
+      return;
     }
+    for (const m of st.models) {
+      const row = $(`#models-list .model[data-id="${CSS.escape(m.id)}"]`);
+      if (!row) continue;
+      const bar = row.querySelector(".progress span");
+      if (bar) bar.style.width = `${pct(m.have, m.bytes)}%`;
+      const note = row.querySelector(".note");
+      if (note) note.textContent = modelNote(m, st.download === m.id, m.have > 0 && !m.ready);
+    }
+  }
+
+  /* Cloud models live under Settings, with Tachy's voices. */
+  function mountCloud() {
+    if (M.cloud || !native || !window.CloudUI) return;
+    M.cloud = window.CloudUI.mount($("#cloud-panel"), {
+      invoke: (cmd, args) => core.invoke(cmd, args),
+      say: (text, bad) => (bad ? modelsError(text) : toast(text)),
+      changed: () => { localRefresh(); window.Voice.refresh(); },
+    });
   }
 
   // A cloud model picked under Cloud models (`src/cloud.rs`): chats use it like the phone's.
@@ -1483,7 +1546,7 @@
     return `<div class="model${v.chosen ? " on" : ""}" data-id="${esc(v.id)}" data-kind="${esc(v.kind)}">
       <div class="row"><b>${esc(v.name)}</b><span class="spacer"></span><span class="tags">${tag(v.kind === "listen" ? "Listens" : "Speaks", "accent")}${tag(mb(v.bytes))}${v.chosen ? tag("In use", "ok") : ""}</span></div>
       <small>${esc(v.langs)} - ${esc(v.about)} - license: ${esc(v.license)}</small>${bar}
-      <div class="row"><span class="faint small">${esc(note)}</span><span class="spacer"></span>${listen}${del}${main}</div>
+      <div class="row"><span class="faint small note">${esc(note)}</span><span class="spacer"></span>${listen}${del}${main}</div>
     </div>`;
   }
   function paintVoices() {
@@ -1494,6 +1557,20 @@
     err.hidden = !V.error;
     if (!V.state) { box.innerHTML = ""; return; }
     const speaks = V.state.voices.some((v) => v.kind === "speak" && v.chosen);
+    // A download's progress moves the bar and the note of its row; the list is rebuilt only when a row changes.
+    const shape = JSON.stringify([V.state.voices.map((v) => [v.id, v.present, v.chosen, v.have > 0, v.downloading]), V.dl && V.dl.id, V.armed, V.playing, speaks]);
+    if (V.shape === shape) {
+      const dl = V.dl && $(`#voices-list .model[data-id="${CSS.escape(V.dl.id)}"]`);
+      const v = dl && V.state.voices.find((x) => x.id === V.dl.id);
+      if (dl && v) {
+        const bar = dl.querySelector(".progress span");
+        if (bar) bar.style.width = `${pct(V.dl.have, v.bytes)}%`;
+        const note = dl.querySelector(".note");
+        if (note) note.textContent = `${Math.floor((V.dl.have / v.bytes) * 100)}% of ${Math.round(v.bytes / 1e6)} MB`;
+      }
+      return;
+    }
+    V.shape = shape;
     box.innerHTML = V.state.voices.map(voiceRow).join("")
       + (speaks ? `<div class="row"><span class="faint small">Reading answers with a downloaded voice.</span><span class="spacer"></span><button type="button" class="btn small" data-act="system">Use the phone's voice</button></div>` : "");
   }
@@ -1623,7 +1700,7 @@
       try { id = await core.invoke("phone_local_add", { repo: add.dataset.repo, path: add.dataset.path }); } catch (err) {
         add.disabled = false;
         add.textContent = "Download";
-        toast(errText(err));
+        toast(errText(err), { kind: "error" });
         return;
       }
       await localRefresh();
@@ -1723,7 +1800,6 @@
 
   async function start() {
     if (!native) takeFragment();
-    if (S.prefs.keep) { try { S.msgs = JSON.parse(store.get(CHAT) || "[]"); } catch { S.msgs = []; } }
     if (native && S.prefs.mode === "local") {
       const st = await localRefresh();
       if (st && st.ready && !st.problem) { enterLocal(); return; }

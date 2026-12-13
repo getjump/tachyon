@@ -7,12 +7,27 @@ const out = document.getElementById("out");
 const stateEl = document.getElementById("state");
 const Q = { asked: "", answer: "", reasoning: "", busy: null, done: false, frame: 0 };
 
+// Replaces only the blocks that differ, from the first one: finished
+// paragraphs and code blocks keep their selection and copy buttons while the
+// tail streams.
+function patch(html) {
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  const next = [...t.content.childNodes];
+  let i = 0;
+  while (i < next.length && i < out.childNodes.length && out.childNodes[i].isEqualNode(next[i])) i++;
+  while (out.childNodes.length > i) out.lastChild.remove();
+  for (; i < next.length; i++) out.appendChild(next[i]);
+}
 function paint() {
   Q.frame = 0;
   const parts = splitThink(Q.answer);
   const answer = parts.answer;
-  out.innerHTML = answer ? render(answer) : Q.busy ? `<span class="faint">${esc(Q.status || ((Q.reasoning || parts.think) ? "Thinking..." : "..."))}</span>` : out.innerHTML;
-  out.scrollTop = out.scrollHeight;
+  // Follow the stream only while the reader is at the bottom.
+  const stuck = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+  if (answer) patch(render(answer));
+  else if (Q.busy) patch(`<span class="faint">${esc(Q.status || ((Q.reasoning || parts.think) ? "Thinking..." : "..."))}</span>`);
+  if (stuck) out.scrollTop = out.scrollHeight;
 }
 const schedule = () => { if (!Q.frame) Q.frame = requestAnimationFrame(paint); };
 const say = (t) => { stateEl.textContent = t; };

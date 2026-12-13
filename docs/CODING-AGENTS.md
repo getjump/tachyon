@@ -9,7 +9,7 @@ hand to an editor.
 
 This page covers the agents that are wired up today, the snippets to copy
 when the app is not used, and the checks that show an integration works.
-The app's Agents page generates the same snippets with the server's current
+The app's Integrations page generates the same snippets with the server's current
 address, model and key; the code behind it is
 `rust/tachyon-desktop/src/agents.rs`. Endpoints and request fields are in
 [HTTP API](API.md).
@@ -60,7 +60,7 @@ either header the request declares nothing.
 | Aider | OpenAI Chat | `OPENAI_API_BASE`, `OPENAI_API_KEY` |
 | Continue, Zed, Cline, Roo, other OpenAI-compatible clients | OpenAI Chat | base URL, key and model pasted into their settings |
 
-Agents are opened from a terminal window (Preferences, `terminal`). The
+Agents are opened from a terminal window (Settings, `terminal`). The
 launcher exports the variables and starts the program, and the app starts a
 stopped local server first. It does not edit the agent's config for that
 session.

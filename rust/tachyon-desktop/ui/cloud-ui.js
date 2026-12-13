@@ -1,8 +1,8 @@
 /* Cloud models with the user's own key (`src/cloud.rs`), the same panel in
-   the computer's Preferences and on the phone's Models tab. The page never
+   the computer's Settings and the phone's Settings. The page never
    sees a key: it sends one to be saved and gets back only whether it is there. */
 (() => {
-  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const { esc } = window.chatCore;
   const SHOWN = 60;
 
   // `opts`: invoke(cmd, args), say(text, isError), open(url) when the app
@@ -21,17 +21,33 @@
       if (P.busy === `list:${p.id}`) return `<div class="small muted">Asking ${esc(p.name)} for its models...</div>`;
       if (!P.list || P.list.provider !== p.id) return "";
       const have = picked(p);
-      const q = P.filter.trim().toLowerCase();
-      const all = P.list.models.filter((m) => !q || m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q));
-      const rows = all.slice(0, SHOWN).map((m) => `<label class="row small cloud-model">
+      // Every model is a row; the filter hides and shows them (applyFilter), so typing never rebuilds the field it types in.
+      const rows = P.list.models.map((m) => `<label class="row small cloud-model" data-search="${esc(`${m.id} ${m.name}`.toLowerCase())}">
           <input type="checkbox" data-cloud="toggle" data-id="${esc(m.id)}" data-name="${esc(m.name)}" data-context="${m.context || ""}" data-levels="${esc(JSON.stringify(m.levels ?? null))}" data-vision="${m.vision ?? ""}" ${have.has(m.id) ? "checked" : ""}>
           <span>${esc(m.name)}${m.name !== m.id ? ` <span class="faint mono">${esc(m.id)}</span>` : ""}</span>
           ${m.context ? `<span class="spacer"></span><span class="faint">${Math.round(m.context / 1000)}K</span>` : ""}</label>`).join("");
-      const more = all.length > SHOWN ? `<div class="small faint">${all.length - SHOWN} more: narrow the search.</div>` : "";
       return `<div class="stack cloud-list">
           <input type="search" data-cloud="filter" placeholder="Search ${P.list.models.length} models" value="${esc(P.filter)}" autocomplete="off" spellcheck="false">
-          ${rows || `<div class="small muted">No model matches.</div>`}${more}
+          ${rows}<div class="small muted cloud-none" hidden>No model matches.</div><div class="small faint cloud-more" hidden></div>
         </div>`;
+    }
+
+    function applyFilter() {
+      const box = el.querySelector(".cloud-list");
+      if (!box) return;
+      const q = P.filter.trim().toLowerCase();
+      let matched = 0, shown = 0;
+      for (const row of box.querySelectorAll(".cloud-model")) {
+        const hit = !q || row.dataset.search.includes(q);
+        if (hit) matched++;
+        const visible = hit && shown < SHOWN;
+        if (visible) shown++;
+        row.hidden = !visible;
+      }
+      box.querySelector(".cloud-none").hidden = matched > 0;
+      const more = box.querySelector(".cloud-more");
+      more.hidden = matched <= SHOWN;
+      more.textContent = `${matched - SHOWN} more: narrow the search.`;
     }
 
     // Speech in and out with OpenAI's realtime models: Talk in a chat.
@@ -89,6 +105,7 @@
             <input type="url" data-cloud="srv-api" placeholder="http://192.168.1.5:1234/v1" autocomplete="off" spellcheck="false">
             <div class="row"><span class="spacer"></span><button type="button" class="btn ghost" data-cloud="srv-cancel">Cancel</button><button type="button" class="btn primary" data-cloud="srv-add">Add</button></div></div>`
         : `<div class="row"><span class="spacer"></span><button type="button" class="btn ghost" data-cloud="srv">Add a server of your own</button></div>`}`;
+      applyFilter();
     }
 
     async function act(fn, done) {
@@ -183,11 +200,7 @@
     el.addEventListener("input", (e) => {
       if (e.target.dataset.cloud !== "filter") return;
       P.filter = e.target.value;
-      const at = e.target.selectionStart;
-      paint();
-      const f = el.querySelector('[data-cloud="filter"]');
-      f.focus();
-      f.setSelectionRange(at, at);
+      applyFilter();
     });
 
     el.addEventListener("keydown", (e) => {
@@ -203,15 +216,5 @@
     return { refresh };
   }
 
-  const style = document.createElement("style");
-  style.textContent = `
-    .cloud-provider { padding: 10px 0; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
-    .cloud-provider input[type=password], .cloud-provider input[type=text], .cloud-provider input[type=url], .cloud-list input[type=search] { flex: 1; min-width: 0; }
-    .cloud-list { max-height: 320px; overflow: auto; }
-    .cloud-model { gap: 8px; align-items: baseline; }
-    .cloud-chip { display: inline-flex; align-items: center; gap: 2px; padding: 0 0 0 8px; margin: 2px 4px 2px 0; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
-    .cloud-chip .btn { padding: 0 8px; min-height: 0; }
-    .cloud-chips, .cloud-provider > .row { flex-wrap: wrap; }`;
-  document.head.appendChild(style);
   window.CloudUI = { mount };
 })();

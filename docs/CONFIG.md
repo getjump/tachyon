@@ -366,7 +366,7 @@ width 4 from 0.73x to 0.84x; on short prompts it never fired.
 
 | variable | default | meaning |
 |---|---|---|
-| `TACHYON_CLI` | unset | path to `tachyon-cli`. The path set in Preferences wins; without either the app looks next to its executable, in a `target/release` of a parent folder, then on `PATH` |
+| `TACHYON_CLI` | unset | path to `tachyon-cli`. The path set in Settings, Engine wins; without either the app looks next to its executable, in a `target/release` of a parent folder, then on `PATH` |
 | `HF_TOKEN`, `HF_HOME`, `HF_ENDPOINT` | Hugging Face defaults | token, token directory and mirror for model downloads |
 
 `tachyon-desktop --hidden` starts in the tray without opening the window.

@@ -20,6 +20,8 @@
   let view = null;
   let pinned = true; // the log follows new text until the user scrolls up
   let pillsOpen = false;
+  let pendingOpen = 0; // the latest open/close request
+  let panelWaiting = false; // the window is growing for an open request
   let notes = []; // errors from invoke, shown after the view's own items
   const answered = new Set(); // permission requests already clicked, until the view drops them
 
@@ -169,16 +171,25 @@
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
   });
 
-  function setOpen(open) {
+  async function setOpen(open) {
     if (view) view.open = open;
-    document.body.classList.toggle("open", open);
-    if (!open) { pillsOpen = false; renderChoices(); }
-    call("tachy_layout", { open });
-    if (open) {
-      talkReady(); // a key for it may have been added since
-      pinned = true;
-      setTimeout(() => { el.ask.focus(); scrollDown(); }, 30);
+    const mine = ++pendingOpen;
+    if (!open) {
+      document.body.classList.remove("open");
+      pillsOpen = false; renderChoices();
+      call("tachy_layout", { open });
+      return;
     }
+    // The window grows first: the panel appearing in a window still the
+    // creature's size, or the creature moving after it, shows as a jump.
+    panelWaiting = true;
+    await call("tachy_layout", { open });
+    panelWaiting = false;
+    if (mine !== pendingOpen) return; // toggled again while the window was growing
+    document.body.classList.add("open");
+    window.Voice.refresh(); // a key for it may have been added since
+    pinned = true;
+    setTimeout(() => { el.ask.focus(); scrollDown(); }, 30);
   }
   function toggle() { setOpen(!(view && view.open)); }
 
@@ -453,77 +464,29 @@
 
   // --- talk by voice ------------------------------------------------------
 
-  /* A voice conversation with OpenAI (realtime.js). The voice is Tachy's:
-     what needs doing it hands to Tachy's agent (`tachy_ask`), which sees and
-     uses the screen, and it says the answer. Tachy's own ears and voice rest
-     meanwhile (`tachy_talk`). The wave button lights and its bars move. */
+  /* A voice conversation with OpenAI (ui/voice.js, realtime.js). The voice is
+     Tachy's: what needs doing it hands to Tachy's agent (`tachy_ask`), which
+     sees and uses the screen, and it says the answer. Tachy's own ears and
+     voice rest meanwhile (`tachy_talk`). */
   const VOICE = "You are the voice of Tachy, a small helper on the user's computer: you hear the user and speak for Tachy, which can see and use the computer's screen. For anything beyond conversation, call ask_agent with the user's request in full and, before it answers, say in a few words that you are on it. When it answers, tell the user the result briefly and naturally, in the language the user speaks; do not read long lists, links or code aloud.";
-  const BAR_MAX = [2.6, 1.6, 1.25, 1.6, 2.6];
-  const talk = { ready: false, session: null, state: "", level: 0 };
 
-  function paintTalk() {
-    const on = !!talk.state;
-    el.talk.hidden = !talk.ready && !on;
-    el.talk.classList.toggle("on", on);
-    el.talk.setAttribute("aria-pressed", String(on));
-    const tip = on ? `End the voice conversation (${talk.state.toLowerCase()})` : "Talk by voice";
-    el.talk.title = tip;
-    el.talk.setAttribute("aria-label", tip);
-    el.ask.placeholder = on ? `${talk.state}...` : "Ask Tachy, or just talk";
-    if (!on) el.talk.querySelectorAll("path").forEach((p) => { p.style.transform = ""; });
-  }
-  function talkBars(level) {
-    talk.level = talk.level * 0.6 + level * 0.4;
-    const t = performance.now() / 260;
-    el.talk.querySelectorAll("path").forEach((p, i) => {
-      const idle = 0.55 + 0.18 * Math.sin(t + i * 1.1);
-      const live = talk.level * (0.75 + 0.25 * Math.sin(t * 2.3 + i * 2));
-      p.style.transform = `scaleY(${Math.min(BAR_MAX[i], idle + live * BAR_MAX[i]).toFixed(3)})`;
-    });
-  }
-  function talkState(s) {
-    talk.state = s;
-    paintTalk();
-  }
-  function talkEnd() {
-    talk.session?.stop();
-    talk.session = null;
-    talkState("");
-    call("tachy_talk", { on: false });
-  }
-  async function talkStart() {
-    if (talk.session || talk.state) return talkEnd();
-    const items = (view && view.items) || [];
-    const soFar = items
-      .filter((i) => i.kind === "user" || i.kind === "answer")
-      .map((i) => ({ role: i.kind === "user" ? "user" : "assistant", content: i.text || "" }));
-    talkState("Connecting");
-    await call("tachy_talk", { on: true });
-    const session = await window.Realtime.start({
-      invoke: (c, a) => tauri.core.invoke(c, a),
-      instructions: window.Realtime.context(soFar, 6000, VOICE),
-      // The phone's words do not fit here: this agent has the Mac's screen.
-      tools: [{ ...window.Realtime.ASK_AGENT, description: "Hands a request to Tachy's agent, which sees every window on this Mac's screen and can click, type, press keys, scroll and open apps there, fetch pages and run JavaScript; it answers in text. Use it for anything beyond conversation: anything on the screen or in the user's apps, doing something, looking something up, or facts you are not sure of." }],
-      call: (name, args) => (name === "ask_agent"
-        ? tauri.core.invoke("tachy_ask", { text: String(args.request || "") }).catch((e) => String(e))
-        : "There is no such function."),
-      on: (ev) => {
-        if (ev.kind === "level") talkBars(Math.max(ev.you, ev.them));
-        else if (ev.kind === "state") { if (talk.state) talkState(ev.text); }
-        else if (ev.kind === "error") addNote(ev.message);
-        else if (ev.kind === "closed") { talk.session = null; if (talk.state) talkEnd(); }
-      },
-    });
-    // Ended with a tap while it was still connecting: the call that came up goes too.
-    if (session && talk.state) talk.session = session;
-    else session?.stop();
-  }
-  async function talkReady() {
-    if (!tauri || !window.Realtime) return;
-    try { talk.ready = !!(await tauri.core.invoke("cloud_state")).talk?.ready; } catch { talk.ready = false; }
-    paintTalk();
-  }
-  el.talk.addEventListener("click", talkStart);
+  window.Voice.init({ surface: "tachy", toast: addNote });
+  window.Voice.attach({ talk: el.talk, ta: el.ask }, {
+    key: "tachy",
+    talk: () => {
+      const soFar = ((view && view.items) || [])
+        .filter((i) => i.kind === "user" || i.kind === "answer")
+        .map((i) => ({ role: i.kind === "user" ? "user" : "assistant", content: i.text || "" }));
+      return {
+        instructions: window.Realtime.context(soFar, 6000, VOICE),
+        // The phone's words do not fit here: this agent has the Mac's screen.
+        tools: [{ ...window.Realtime.ASK_AGENT, description: "Hands a request to Tachy's agent, which sees every window on this Mac's screen and can click, type, press keys, scroll and open apps there, fetch pages and run JavaScript; it answers in text. Use it for anything beyond conversation: anything on the screen or in the user's apps, doing something, looking something up, or facts you are not sure of." }],
+        call: (name, args) => (name === "ask_agent"
+          ? tauri.core.invoke("tachy_ask", { text: String(args.request || "") }).catch((e) => String(e))
+          : "There is no such function."),
+      };
+    },
+  });
 
   // --- one view at a time ------------------------------------------------
 
@@ -532,8 +495,9 @@
     if (!v || typeof v !== "object") return;
     seq++;
     view = v;
+    awake();
     // Keep the open flag the user just set until Rust confirms it with its own.
-    document.body.classList.toggle("open", !!v.open);
+    if (!panelWaiting) document.body.classList.toggle("open", !!v.open);
     renderCreature(v);
     renderHead(v);
     const live = new Set((v.items || []).filter((i) => i.kind === "ask").map((i) => i.id));
@@ -553,8 +517,23 @@
     const before = seq;
     const first = await call("tachy_ready");
     if (seq === before) render(first); // an event that raced ahead is newer than this
-    talkReady();
+    window.Voice.refresh();
   }
+
+  // Idle animations cost a compositor frame each; stop them after a minute
+  // without a touch or an event, and whenever the window is hidden.
+  let idleTimer = 0;
+  function awake() {
+    document.body.classList.remove("idle");
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => document.body.classList.add("idle"), 60000);
+  }
+  ["pointerdown", "pointermove", "keydown"].forEach((t) => window.addEventListener(t, awake, { passive: true }));
+  document.addEventListener("visibilitychange", () => {
+    document.body.classList.toggle("hidden", document.hidden);
+    if (!document.hidden) awake();
+  });
+  awake();
 
   document.addEventListener("contextmenu", (e) => { if (!e.target.closest("#log, #ask")) e.preventDefault(); });
   blink();

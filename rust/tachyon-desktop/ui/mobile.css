@@ -10,17 +10,17 @@ body {
   height: 100dvh;
   background: var(--bg);
   color: var(--ink);
-  font: 400 16px/22px var(--font-sans);
+  font: var(--text-ui);
   -webkit-text-size-adjust: 100%;
   overscroll-behavior: none;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
 }
 [hidden] { display: none !important; }
 h2 { margin: 0; font: var(--text-title); }
 p { margin: 0; }
 .muted { color: var(--ink-muted); }
 .faint { color: var(--ink-faint); }
-.small { font-size: 13px; line-height: 18px; }
+.small { font: var(--text-help); }
 .mono { font-family: var(--font-mono); font-size: 13px; }
 .spacer { flex: 1; }
 .row { display: flex; align-items: center; gap: var(--space-3); }
@@ -29,7 +29,7 @@ p { margin: 0; }
 
 .bar { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--border); background: var(--surface); }
 .mark { width: 26px; height: 26px; fill: var(--ink); flex: none; }
-.mark-ring { fill: none; stroke: var(--accent); stroke-width: 1.6; }
+.mark-ring { fill: none; stroke: var(--accent); stroke-width: var(--icon-stroke); }
 .mark-dot { fill: var(--accent); }
 .title { display: grid; min-width: 0; flex: 1; }
 .title b { font: var(--text-title); letter-spacing: 0.01em; }
@@ -55,12 +55,13 @@ main { min-height: 0; position: relative; }
 .item b { display: block; }
 .item small { display: block; color: var(--ink-faint); font: var(--text-small); }
 
-input, select, textarea { width: 100%; font: inherit; font-size: 16px; color: var(--ink); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; }
+input, select, textarea { width: 100%; height: var(--control-h); font: var(--text-ui); color: var(--ink); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-control); padding: 0 var(--field-pad); }
+textarea { height: auto; padding: var(--field-pad); }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); outline-offset: 0; }
 .check { display: flex; align-items: center; gap: var(--space-3); }
 .check input { width: 22px; height: 22px; flex: none; }
 
-.btn { font: 600 15px/20px var(--font-sans); padding: 11px 16px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface-raised); color: var(--ink); min-height: 44px; }
+.btn { font: var(--text-btn); padding: var(--space-2) var(--control-pad); border-radius: var(--radius-control); border: 1px solid var(--border); background: var(--surface-raised); color: var(--ink); min-height: var(--control-h); }
 .btn:active { background: var(--surface-hover); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .btn.danger { color: var(--signal-err); }
@@ -71,42 +72,15 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 .progress span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
 .status-line { color: var(--ink-faint); font: var(--text-small); }
 
-.log { overflow-y: auto; padding: var(--space-4); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); align-content: start; -webkit-overflow-scrolling: touch; }
 .empty { color: var(--ink-faint); text-align: center; padding: var(--space-8) var(--space-4); }
-.msg { max-width: 92%; padding: 10px 14px; border-radius: var(--radius-lg); overflow-wrap: anywhere; }
-.msg.user { justify-self: end; background: var(--accent-wash); border: 1px solid var(--focus); white-space: pre-wrap; }
-.msg.bot { justify-self: start; background: var(--surface); border: 1px solid var(--border); }
-.msg.bot p, .msg.bot ul, .msg.bot ol, .msg.bot h4 { margin: 0 0 8px; }
-.msg.bot > :last-child { margin-bottom: 0; }
-.msg.bot h4 { font: var(--text-title); }
-.msg.bot ul, .msg.bot ol { padding-left: 22px; }
-.msg.bot code { font-family: var(--font-mono); font-size: 13px; background: var(--bg); padding: 1px 5px; border-radius: 5px; }
-.md-code { margin: 0 0 8px; border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: var(--bg); }
-.md-code-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; font: var(--text-label); color: var(--ink-faint); border-bottom: 1px solid var(--border); }
-.md-code-head .btn { min-height: 0; padding: 2px 8px; font-size: 12px; }
-.md-code pre { margin: 0; padding: 10px; overflow-x: auto; font: var(--text-mono); }
-.msg.err { color: var(--signal-err); border-color: var(--signal-err); }
-.think { margin-bottom: 8px; color: var(--ink-muted); font-size: 14px; line-height: 20px; }
-.think summary { cursor: pointer; font: var(--text-label); color: var(--ink-faint); }
-.think div { white-space: pre-wrap; margin-top: 4px; }
-.stats { margin-top: 6px; font: var(--text-small); color: var(--ink-faint); }
-.cursor::after { content: ""; display: inline-block; width: 8px; height: 16px; margin-left: 2px; vertical-align: -2px; background: var(--accent); animation: blink 1s steps(2) infinite; }
-@keyframes blink { 50% { opacity: 0; } }
 
-.composer { display: flex; align-items: flex-end; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--surface); }
-.composer textarea { resize: none; max-height: 40dvh; border-radius: 22px; padding: 10px 16px; }
-.send { width: 44px; height: 44px; flex: none; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; }
-.send svg { width: 20px; height: 20px; fill: currentColor; }
-.send .i-stop, .composer.busy .send .i-send { display: none; }
-.composer.busy .send .i-stop { display: block; }
-
-.tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: 1px solid var(--border); background: var(--surface); padding-bottom: env(safe-area-inset-bottom); }
-.tab { display: grid; justify-items: center; gap: 2px; padding: 8px 0 6px; border: 0; background: none; color: var(--ink-faint); font: var(--text-label); min-height: 52px; }
-.tab svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+/* Four fixed slots in every mode: a tab that does not apply greys out instead of leaving, so nothing moves. */
+.tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--border); background: var(--surface); padding-bottom: var(--safe-bottom); }
+.tab { display: grid; justify-items: center; align-content: center; gap: 2px; padding: 8px 0 6px; border: 0; background: none; color: var(--ink-faint); font: var(--text-label); min-height: 52px; min-width: 0; }
+.tab svg { width: 22px; height: 22px; }
 .tab.on { color: var(--accent-text); }
+.tab.off { opacity: 0.4; }
 body.no-tabs { grid-template-rows: auto minmax(0, 1fr); }
-.composer { padding-bottom: calc(var(--space-2) + env(safe-area-inset-bottom)); }
-body:not(.no-tabs) .composer { padding-bottom: var(--space-2); }
 
 .kv { display: flex; justify-content: space-between; gap: var(--space-3); align-items: baseline; }
 .kv span { color: var(--ink-muted); flex: none; white-space: nowrap; }
@@ -121,9 +95,18 @@ body:not(.no-tabs) .composer { padding-bottom: var(--space-2); }
 #st-state.err { color: var(--signal-err); }
 
 dialog { width: min(92vw, 420px); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); color: var(--ink); padding: var(--space-4); box-shadow: var(--shadow-pop); }
-dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+dialog::backdrop { background: var(--scrim); }
+dialog { z-index: var(--z-dialog); }
+/* A bottom sheet: pinned to the bottom edge, a handle to drag it away, the home-bar inset under the last button. */
+dialog.sheet { width: 100%; max-width: none; margin: auto 0 0; border-width: 1px 0 0; border-radius: var(--radius-xl) var(--radius-xl) 0 0; padding: var(--space-2) var(--space-4) calc(var(--space-4) + var(--safe-bottom)); background: var(--surface-raised); max-height: 85dvh; touch-action: pan-y; }
+dialog.sheet[open] { animation: sheet-up 220ms var(--ease); }
+@keyframes sheet-up { from { transform: translateY(100%); } }
+.sheet-handle { display: grid; place-items: center; height: 28px; margin: 0 calc(-1 * var(--space-4)); touch-action: none; }
+.sheet-handle::before { content: ""; width: 40px; height: 4px; border-radius: 2px; background: var(--border); }
+@media (prefers-reduced-motion: reduce) { dialog.sheet[open] { animation: none; } }
 
-.toast { position: fixed; left: var(--space-4); right: var(--space-4); bottom: calc(72px + env(safe-area-inset-bottom)); padding: 12px 16px; border-radius: var(--radius-md); background: var(--surface-raised); border: 1px solid var(--border); box-shadow: var(--shadow-pop); text-align: center; z-index: 10; }
+/* toast.js's stack, above the composer and the tab bar. mobile.js measures them into --toast-inset when a notice opens; the fallback is the tab bar. */
+.toasts { left: var(--space-4); right: var(--space-4); bottom: var(--toast-inset, calc(72px + var(--safe-bottom))); }
 
 .model { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); }
 .model.on { border-color: var(--accent); }
@@ -135,59 +118,35 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 .tag.warn { color: var(--signal-warn); border-color: currentColor; }
 .tag.err { color: var(--signal-err); border-color: currentColor; }
 .tag.accent { color: var(--accent-text); border-color: currentColor; }
-.btn.small { min-height: 36px; padding: 7px 12px; font-size: 14px; }
+.btn.small { min-height: var(--control-sm-h); padding: var(--space-1) var(--space-3); font: var(--text-btn-sm); }
 .files .row { flex-wrap: wrap; gap: 6px; }
 .files { display: grid; gap: var(--space-2); padding: var(--space-2) 0 0 var(--space-3); border-left: 2px solid var(--border); }
 #hub-form input { flex: 1; min-width: 0; }
 
+.found-list { min-height: 136px; max-height: 210px; overflow-y: auto; align-content: start; }
+#local-card.loading { min-height: 132px; }
+#local-card.loading > :not(h2):not(p) { visibility: hidden; }
 .offscreen { position: fixed; left: -9999px; top: 0; }
 
-/* Agent tab: the transcript styles come from agent.css; here they fit the
-   phone's log, whose .msg is otherwise a chat bubble. */
-/* Flex, not the chat's grid: the options row comes and goes. */
-.view.chat.agent { display: flex; flex-direction: column; }
-.view.chat.agent .log { flex: 1; min-height: 0; }
-.agent-bar { display: flex; align-items: center; gap: var(--space-1); padding: 4px var(--space-2) 4px var(--space-3); border-bottom: 1px solid var(--border); background: var(--surface); }
-.agent-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; background: none; color: var(--ink); padding: 6px 4px; text-align: left; border-radius: var(--radius-md); }
-.agent-title:active { background: var(--surface-hover); }
-.agent-title-text { display: grid; min-width: 0; }
-.agent-title-text b { font: 600 15px/20px var(--font-sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.agent-title-text span { font: var(--text-small); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.agent-title svg, .icon.line svg { width: 18px; height: 18px; fill: none; stroke: var(--ink-muted); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
-/* The composer is one card: the text, then the model and the send button. */
-.agent-composer { padding: var(--space-2) var(--space-3); background: var(--bg); }
-body:not(.no-tabs) .agent-composer { padding-bottom: var(--space-2); }
-/* The session's choices, over the composer: models as a list, levels in a row. */
-.agent-quick { display: grid; gap: var(--space-3); margin-bottom: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-raised); box-shadow: var(--shadow-pop); max-height: 45dvh; overflow-y: auto; }
-.agent-quick[hidden] { display: none; }
-.quick-group { display: grid; gap: var(--space-2); }
-.quick-choices { display: flex; flex-wrap: wrap; gap: 6px; }
-.quick-group.list .quick-choices { display: grid; }
-.quick-choice { min-height: 40px; padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface); color: var(--ink); font: 500 14px/20px var(--font-sans); text-align: left; }
-.quick-group.list .quick-choice { border-radius: var(--radius-md); }
-.quick-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-wash); color: var(--accent-text); font-weight: 600; }
-/* One column no wider than the box: a long model name ellipsizes in the pill instead of widening it. */
-.agent-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 8px 8px 8px 16px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface); }
-.agent-box:focus-within { border-color: var(--focus); }
-.agent-box textarea { border: 0; background: none; padding: 6px 8px 2px 0; border-radius: 0; resize: none; max-height: 40dvh; outline: none; }
-.agent-tools { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
-.icon.mic.on { background: var(--accent-wash); }
-.icon.mic.on svg { stroke: var(--accent); animation: mic-pulse 1.2s ease-in-out infinite; }
-@keyframes mic-pulse { 50% { opacity: 0.45; } }
-@media (prefers-reduced-motion: reduce) { .icon.mic.on svg { animation: none; } }
-.pill { min-width: 0; max-width: 75%; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-raised); color: var(--ink-muted); font: 600 13px/18px var(--font-sans); padding: 7px 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pill:active { background: var(--surface-hover); }
-.agent-box .send { width: 40px; height: 40px; }
-.agent-composer .send .i-stop, .agent-composer.busy .send .i-send { display: none; }
-.agent-composer.busy .send .i-stop { display: block; }
-.agent-ctx { display: flex; align-items: center; gap: var(--space-2); padding: 6px 12px 0; color: var(--ink-faint); font: var(--text-small); font-variant-numeric: tabular-nums; }
-.agent-ctx-bar { flex: 1; height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; }
-.agent-ctx-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
-.agent-ctx.full .agent-ctx-bar i { background: var(--signal-warn); }
-.agent-empty { display: grid; gap: var(--space-3); padding: 18dvh var(--space-2) 0; }
-.agent-hello { font: 600 22px/28px var(--font-sans); }
-.agent-suggest { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.agent-suggest .pill { max-width: 100%; color: var(--ink); font-weight: 500; }
+/* The phone's chat and agent views: a head (title and new), the log, the
+   composer. Messages, thinking, Markdown and the composer are chat.css's. */
+.view.chat { padding: 0; display: flex; flex-direction: column; gap: 0; overflow: hidden; }
+.chat-head { background: var(--surface); }
+.title-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; background: none; color: var(--ink); padding: 6px 4px; text-align: left; border-radius: var(--radius-md); }
+.title-btn:active { background: var(--surface-hover); }
+.title-text { display: grid; min-width: 0; }
+.title-text b { font: 600 15px/20px var(--font-sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.title-text span { font: var(--text-small); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.title-btn svg, .icon.line svg { width: 18px; height: 18px; stroke: var(--ink-muted); flex: none; }
+/* The context in use, as a line on the head's lower edge. */
+.ctx-bar { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: transparent; }
+.ctx-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
+.ctx-bar.full i { background: var(--signal-warn); }
+.composer { padding-bottom: calc(var(--space-2) + var(--safe-bottom)); }
+body:not(.no-tabs) .composer { padding-bottom: var(--space-2); }
+.agent-empty { display: grid; gap: var(--space-3); padding: 12dvh 0 0; }
+.agent-empty .hello { font: 600 22px/28px var(--font-sans); }
+.agent-empty .suggest { justify-content: flex-start; }
 .setup-list { display: grid; gap: var(--space-2); }
 .setup-item { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); }
 .setup-mark { flex: none; display: grid; place-items: center; width: 22px; height: 22px; margin-top: 1px; border: 2px solid var(--border); border-radius: 50%; }
@@ -196,36 +155,17 @@ body:not(.no-tabs) .agent-composer { padding-bottom: var(--space-2); }
 .setup-body { flex: 1; min-width: 0; }
 .setup-body p { margin: 2px 0 0; }
 .setup-body .link { padding: 0; font: inherit; color: var(--accent-text); }
-.setup-body .btn { margin-top: var(--space-2); min-height: 36px; padding: 7px 14px; font-size: 14px; }
+.setup-body .btn { margin-top: var(--space-2); min-height: var(--control-sm-h); padding: var(--space-1) var(--space-3); font: var(--text-btn-sm); }
 .setup-body .btn + p { margin-top: var(--space-2); }
 .tachy-card { display: flex; align-items: center; gap: var(--space-3); margin-top: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
 .tachy-text { flex: 1; min-width: 0; }
 .tachy-text p { margin: 2px 0 0; }
-.tachy-face { position: relative; flex: none; width: 40px; height: 40px; border-radius: 50%; background: radial-gradient(circle at 38% 32%, #9be7ff, #0a6fa8 80%); }
-.tachy-face::before, .tachy-face::after { content: ""; position: absolute; top: 13px; width: 9px; height: 9px; border-radius: 50%; background: radial-gradient(circle, #0b0e13 38%, #fff 42%); }
+.tachy-face { position: relative; flex: none; width: 40px; height: 40px; border-radius: 50%; background: radial-gradient(circle at 38% 32%, var(--cherenkov-soft), var(--cherenkov-deep) 80%); }
+.tachy-face::before, .tachy-face::after { content: ""; position: absolute; top: 13px; width: 9px; height: 9px; border-radius: 50%; background: radial-gradient(circle, var(--graphite-950) 38%, var(--white) 42%); }
 .tachy-face::before { left: 9px; }
 .tachy-face::after { right: 9px; }
 .session.on { border-color: var(--accent); }
 .session .faint { font: var(--text-small); }
-#agent-log { --agent-pad: var(--space-4); gap: var(--space-2); }
-#agent-log .msg { max-width: 100%; padding: 0; border: 0; border-radius: 0; background: none; }
-#agent-log .msg.user { justify-self: end; max-width: 92%; }
-#agent-log .msg.user .bubble { padding: 10px 14px; border-radius: var(--radius-lg); background: var(--accent-wash); border: 1px solid var(--focus); white-space: pre-wrap; }
-#agent-log .msg.assistant p, #agent-log .msg.assistant ul, #agent-log .msg.assistant ol, #agent-log .msg.assistant h4 { margin: 0 0 8px; }
-#agent-log .msg.assistant ul, #agent-log .msg.assistant ol { padding-left: 22px; }
-#agent-log .msg.assistant code { font-family: var(--font-mono); font-size: 13px; background: var(--bg); padding: 1px 5px; border-radius: 5px; }
-#agent-log .think div { white-space: normal; }
-#agent-log .think p { margin: 0 0 6px; }
-#agent-log .msg.note { padding: 2px 0; }
-#agent-log .tool summary { min-height: 40px; }
-#agent-log .tool-ask .btn { flex: 1 1 auto; }
-#agent-log .btn.ghost { background: transparent; }
-#agent-log .plan { max-width: none; margin-left: 0; margin-right: 0; }
 .agent-start .error { margin: 0; }
 
-/* Talk: a voice conversation with a cloud realtime model (ui/realtime.js). While it
-   runs the wave lights up and each bar follows the voices' loudness (mobile.js). */
-.composer .talk-btn { width: 44px; height: 44px; flex: none; }
-.talk-btn path { transform-box: fill-box; transform-origin: center; }
-.icon.talk-btn.on { background: var(--accent-wash); }
-.icon.talk-btn.on svg { stroke: var(--accent); }
+#agent-log { --agent-pad: var(--chat-pad); }

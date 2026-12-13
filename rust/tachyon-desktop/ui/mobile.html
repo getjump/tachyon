@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="touch">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0b0e13">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#0b0e13" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)">
   <meta name="color-scheme" content="dark light">
   <meta name="referrer" content="no-referrer">
   <meta name="apple-mobile-web-app-title" content="Tachyon">
@@ -11,12 +12,17 @@
   <link rel="icon" href="icon.png">
   <link rel="apple-touch-icon" href="icon.png">
   <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="chat.css">
   <link rel="stylesheet" href="agent.css">
+  <link rel="stylesheet" href="voice.css">
   <link rel="stylesheet" href="mobile.css">
   <script src="chat-core.js" defer></script>
+  <script src="toast.js" defer></script>
   <script src="agent-core.js" defer></script>
+  <script src="composer.js" defer></script>
   <script src="cloud-ui.js" defer></script>
   <script src="realtime.js" defer></script>
+  <script src="voice.js" defer></script>
   <script src="mobile.js" defer></script>
 </head>
 <body>
@@ -42,10 +48,6 @@
       <div class="card stack">
         <h2 id="connect-title">Connect to a Mac</h2>
         <p class="muted" id="connect-hint"></p>
-        <div id="found-box" hidden>
-          <div class="row"><span class="label">On this network</span><span class="spacer"></span><button type="button" class="link" id="rescan">Search again</button></div>
-          <div id="found" class="list"></div>
-        </div>
         <form id="connect-form" class="stack" autocomplete="off">
           <label id="addr-row"><span class="label">Address</span>
             <input id="addr" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="192.168.1.20:9001">
@@ -60,6 +62,10 @@
             <button type="submit" class="btn primary" id="connect-btn">Connect</button>
           </div>
         </form>
+      </div>
+      <div class="card stack" id="found-box" hidden>
+        <div class="row"><span class="label">On this network</span><span class="spacer"></span><button type="button" class="link" id="rescan">Search again</button></div>
+        <div id="found" class="list found-list"></div>
       </div>
       <div class="card stack" id="local-card" hidden>
         <h2>Run on this phone</h2>
@@ -76,43 +82,33 @@
     </section>
 
     <section id="view-chat" class="view chat" hidden>
-      <div id="log" class="log" aria-live="polite"></div>
-      <form id="composer" class="composer">
-        <textarea id="input" rows="1" placeholder="Message" autocapitalize="sentences" enterkeyhint="enter"></textarea>
-        <button type="button" class="icon line talk-btn" data-talk aria-label="Talk by voice" hidden><svg viewBox="0 0 20 20"><path d="M3 8.5v3"/><path d="M6.5 6v8"/><path d="M10 3.5v13"/><path d="M13.5 6v8"/><path d="M17 8.5v3"/></svg></button>
-        <button type="submit" class="send" id="send" aria-label="Send">
-          <svg class="i-send" viewBox="0 0 20 20"><path d="M3 10 17 3l-4 14-3-6z"/></svg>
-          <svg class="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>
+      <div class="chat-head">
+        <button type="button" class="title-btn" id="chat-title-btn" aria-haspopup="dialog">
+          <span class="title-text"><b id="chat-title-text">New chat</b><span id="chat-title-sub" class="faint"></span></span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
         </button>
-      </form>
+        <button type="button" class="icon line" id="chat-new" aria-label="New chat"><svg viewBox="0 0 20 20"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
+      </div>
+      <div id="log" class="chat-log" aria-live="polite"></div>
+      <dialog id="chat-sheet">
+        <form method="dialog" class="stack">
+          <div class="row"><h2>Chats</h2><span class="spacer"></span><button class="link" value="close">Close</button></div>
+          <div id="chat-list" class="list"></div>
+          <div id="chat-opts" class="stack"></div>
+        </form>
+      </dialog>
     </section>
 
     <section id="view-agent" class="view chat agent" hidden>
-      <div class="agent-bar">
-        <button type="button" class="agent-title" id="agent-title" aria-haspopup="dialog">
-          <span class="agent-title-text"><b id="agent-title-text">New session</b><span id="agent-title-sub" class="faint"></span></span>
+      <div class="chat-head">
+        <button type="button" class="title-btn" id="agent-title" aria-haspopup="dialog">
+          <span class="title-text"><b id="agent-title-text">New session</b><span id="agent-title-sub" class="faint"></span></span>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
         </button>
         <button type="button" class="icon line" id="agent-new" aria-label="New session"><svg viewBox="0 0 20 20"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
+        <span class="ctx-bar" id="agent-ctx" hidden><i id="agent-ctx-fill"></i></span>
       </div>
-      <div id="agent-log" class="log" aria-live="polite"></div>
-      <form id="agent-composer" class="agent-composer">
-        <div class="agent-quick" id="agent-quick" hidden></div>
-        <div class="agent-box">
-          <textarea id="agent-input" rows="1" placeholder="Message the agent" autocapitalize="sentences" enterkeyhint="enter"></textarea>
-          <div class="agent-tools">
-            <button type="button" class="pill" id="agent-model" hidden></button>
-            <span class="spacer"></span>
-            <button type="button" class="icon line talk-btn" data-talk aria-label="Talk by voice" hidden><svg viewBox="0 0 20 20"><path d="M3 8.5v3"/><path d="M6.5 6v8"/><path d="M10 3.5v13"/><path d="M13.5 6v8"/><path d="M17 8.5v3"/></svg></button>
-            <button type="button" class="icon line mic" id="agent-mic" aria-label="Dictate" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="7.5" y="2.5" width="5" height="9.5" rx="2.5"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/></svg></button>
-            <button type="submit" class="send" aria-label="Send">
-              <svg class="i-send" viewBox="0 0 20 20"><path d="M3 10 17 3l-4 14-3-6z"/></svg>
-              <svg class="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="agent-ctx" id="agent-ctx" hidden><span class="agent-ctx-bar"><i id="agent-ctx-fill"></i></span><span id="agent-ctx-text"></span></div>
-      </form>
+      <div id="agent-log" class="chat-log" aria-live="polite"></div>
     </section>
 
     <section id="view-setup" class="view" hidden>
@@ -144,6 +140,22 @@
         <div id="models-list" class="list"></div>
       </div>
       <div class="card stack">
+        <h2>Find on Hugging Face</h2>
+        <p class="muted small">Any public repo with GGUF files. Q4_0 files run fastest here: the phone's CPU, GPU and NPU kernels are made for them; other formats run, mostly on the CPU.</p>
+        <form id="hub-form" class="row" autocomplete="off">
+          <input id="hub-q" type="search" inputmode="search" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="qwen3.5, gemma, owner/repo" enterkeyhint="search">
+          <button type="submit" class="btn">Search</button>
+        </form>
+        <div id="hub-results" class="list"></div>
+      </div>
+    </section>
+
+    <section id="view-settings" class="view" hidden>
+      <div class="card stack">
+        <h2>Settings</h2>
+        <p class="muted small">Cloud models and Tachy's voices.</p>
+      </div>
+      <div class="card stack">
         <h2>Cloud models</h2>
         <div id="cloud-panel" class="stack"></div>
       </div>
@@ -152,15 +164,6 @@
         <p class="muted small">Tachy hears you with a listening voice and answers with a speaking one, both on this phone, without a network. A listening voice also lets Tachy listen all the time (the microphone button on its panel). Without them it uses the phone's own speech services.</p>
         <div class="error" id="voices-error" role="alert" hidden></div>
         <div id="voices-list" class="list"></div>
-      </div>
-      <div class="card stack">
-        <h2>Find on Hugging Face</h2>
-        <p class="muted small">Any public repo with GGUF files. Q4_0 files run fastest here: the phone's CPU, GPU and NPU kernels are made for them; other formats run, mostly on the CPU.</p>
-        <form id="hub-form" class="row" autocomplete="off">
-          <input id="hub-q" type="search" inputmode="search" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="qwen3.5, gemma, owner/repo" enterkeyhint="search">
-          <button type="submit" class="btn">Search</button>
-        </form>
-        <div id="hub-results" class="list"></div>
       </div>
     </section>
 
@@ -190,42 +193,21 @@
   </main>
 
   <nav class="tabs" id="tabs" hidden>
-    <button data-view="chat" class="tab"><svg viewBox="0 0 20 20"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3A1.5 1.5 0 0 1 4 11.5z"/></svg>Chat</button>
-    <button data-view="agent" class="tab" hidden><svg viewBox="0 0 20 20"><path d="m5 7 3 3-3 3M10 13h5"/><rect x="2.5" y="3.5" width="15" height="13" rx="2"/></svg>Agent</button>
-    <button data-view="models" class="tab" hidden><svg viewBox="0 0 20 20"><path d="M10 3 16.5 6.5v7L10 17l-6.5-3.5v-7z"/><path d="M3.5 6.5 10 10l6.5-3.5M10 10v7"/></svg>Models</button>
-    <button data-view="status" class="tab"><svg viewBox="0 0 20 20"><path d="M3 11h3l2-5 3 9 2-4h4"/></svg>Status</button>
+    <button data-view="chat" class="tab"><svg viewBox="0 0 20 20"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3A1.5 1.5 0 0 1 4 11.5z"/></svg><span>Chat</span></button>
+    <button data-view="agent" class="tab"><svg viewBox="0 0 20 20"><path d="m5 7 3 3-3 3M10 13h5"/><rect x="2.5" y="3.5" width="15" height="13" rx="2"/></svg><span>Agent</span></button>
+    <button data-view="models" class="tab"><svg viewBox="0 0 20 20"><path d="M10 3 16.5 6.5v7L10 17l-6.5-3.5v-7z"/><path d="M3.5 6.5 10 10l6.5-3.5M10 10v7"/></svg><span>Models</span></button>
+    <button data-view="status" class="tab"><svg viewBox="0 0 20 20"><rect x="3" y="3.5" width="14" height="5" rx="1.5"/><rect x="3" y="11.5" width="14" height="5" rx="1.5"/><path d="M6.5 6h.01M6.5 14h.01"/></svg><span>Server</span></button>
   </nav>
 
-  <dialog id="menu">
+  <dialog id="menu" class="sheet">
     <form method="dialog" class="stack">
-      <div class="stack" id="menu-chat">
-      <h2>Chat</h2>
-      <label><span class="label">Thinking</span>
-        <select id="effort">
-          <option value="">Server default</option>
-          <option value="none">Off</option>
-          <option value="low">Low</option>
-          <option value="medium">Medium</option>
-          <option value="high">High</option>
-        </select>
-      </label>
-      <div class="grid">
-        <label><span class="label">Temperature</span>
-          <input id="temperature" type="number" inputmode="decimal" min="0" max="2" step="0.1" placeholder="Default">
-        </label>
-        <label><span class="label">Max tokens</span>
-          <input id="max-tokens" type="number" inputmode="numeric" min="1" step="1" placeholder="Default">
-        </label>
-      </div>
-      <label class="check"><input type="checkbox" id="keep"> Keep this chat on the phone</label>
-      <button class="btn" id="clear" value="clear">New chat</button>
-      </div>
+      <span class="sheet-handle" id="menu-handle" aria-hidden="true"></span>
       <h2 id="menu-server-title">Server</h2>
       <div class="muted small" id="menu-server"></div>
+      <button type="button" class="btn" id="menu-settings" hidden>Settings</button>
       <button type="button" class="btn" id="menu-setup" hidden>Set up this phone</button>
       <button type="button" class="btn" id="switch" hidden>Run on this phone</button>
       <button type="button" class="btn danger" id="forget">Disconnect</button>
-      <button class="btn" value="close">Close</button>
     </form>
   </dialog>
 
@@ -241,7 +223,5 @@
       <button type="button" class="btn danger" id="agent-end" hidden>End this session</button>
     </form>
   </dialog>
-
-  <div class="toast" id="toast" role="status" hidden></div>
 </body>
 </html>

@@ -5,7 +5,8 @@
    `oai-events` data channel; the model hears an interruption by itself and
    drops what it had not said yet. */
 (() => {
-  // `on(event)`: {kind: "state", text} | {kind: "turn"} (the user starts
+  // `on(event)`: {kind: "state", phase} (starting, listening, hearing,
+  // thinking, working: the phases of ui/voice.js) | {kind: "turn"} (the user starts
   // speaking) | {kind: "you", id, text, done} |
   // {kind: "reply", id, text, done} | {kind: "speaking", on} |
   // {kind: "error", message} | {kind: "closed"} |
@@ -53,7 +54,7 @@
     // A function the model called: the app answers, and the model goes on from it.
     async function answer(item) {
       working++;
-      on({ kind: "state", text: "Working" });
+      on({ kind: "state", phase: "working" });
       let output;
       try {
         let args = {};
@@ -66,7 +67,7 @@
       if (closed) return;
       send({ type: "conversation.item.create", item: { type: "function_call_output", call_id: item.call_id, output } });
       send({ type: "response.create" });
-      on({ kind: "state", text: "Thinking" });
+      on({ kind: "state", phase: "thinking" });
     }
 
     function stop() {
@@ -91,14 +92,14 @@
 
     dc.onopen = () => {
       if (tools?.length) send({ type: "session.update", session: { type: "realtime", tools, tool_choice: "auto" } });
-      on({ kind: "state", text: "Listening" });
+      on({ kind: "state", phase: "listening" });
     };
     dc.onmessage = (m) => {
       let e;
       try { e = JSON.parse(m.data); } catch { return; }
       switch (e.type) {
-        case "input_audio_buffer.speech_started": on({ kind: "turn" }); on({ kind: "state", text: "Hearing you" }); break;
-        case "input_audio_buffer.speech_stopped": on({ kind: "state", text: "Thinking" }); break;
+        case "input_audio_buffer.speech_started": on({ kind: "turn" }); on({ kind: "state", phase: "hearing" }); break;
+        case "input_audio_buffer.speech_stopped": on({ kind: "state", phase: "thinking" }); break;
         case "conversation.item.input_audio_transcription.delta": {
           const t = (heard.get(e.item_id) || "") + (e.delta || "");
           heard.set(e.item_id, t);
@@ -122,7 +123,7 @@
         case "output_audio_buffer.stopped":
         case "output_audio_buffer.cleared":
           on({ kind: "speaking", on: false });
-          on({ kind: "state", text: working ? "Working" : "Listening" });
+          on({ kind: "state", phase: working ? "working" : "listening" });
           break;
         case "response.done":
           for (const item of e.response?.output || []) if (item.type === "function_call") answer(item);
@@ -132,7 +133,7 @@
     };
 
     try {
-      on({ kind: "state", text: "Connecting" });
+      on({ kind: "state", phase: "starting" });
       if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) throw new Error("This window cannot use the microphone for a call.");
       const key = await invoke("cloud_talk_key", { instructions: instructions || null });
       const mic = await navigator.mediaDevices.getUserMedia({

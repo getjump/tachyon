@@ -1,8 +1,8 @@
 /* A coding agent's session, built from the events of acp_host.rs and
    rendered as HTML: the window's Agent page and the phone page share it.
-   It needs chat-core.js for esc and markdown. */
+   It needs chat-core.js for esc, markdown and the keyed list. */
 (() => {
-  const { esc, render } = window.chatCore;
+  const { esc, render, syncList } = window.chatCore;
 
   const session = () => ({ items: [], tools: {}, plan: null, usage: null, options: [], commands: [], busy: false, status: "", ended: null, agent: null });
 
@@ -190,18 +190,24 @@
     return { rows: out, added, removed };
   }
 
+  // A diff of a long file is the costliest thing a repaint can ask for: it is
+  // built once per change of the content, not once per event of the session.
   function diffHtml(c, cwd) {
+    const m = c._diff;
+    if (m && m.o === c.oldText && m.n === c.newText && m.cwd === cwd) return m.html;
     const d = lineDiff(c.oldText, c.newText);
     const body = d.rows.slice(0, 400).map((r) => r.op === "gap"
       ? `<div class="dl gap"><span></span><span></span><code>...</code></div>`
       : `<div class="dl ${r.op === "+" ? "add" : r.op === "-" ? "del" : ""}"><span>${r.o}</span><span>${r.n}</span><code>${esc(r.text) || " "}</code></div>`).join("");
-    return `<div class="diff"><div class="diff-head"><span class="mono">${esc(rel(c.path, cwd))}</span><span class="add">+${d.added}</span><span class="del">-${d.removed}</span></div><div class="diff-body">${body}${d.rows.length > 400 ? `<div class="dl gap"><span></span><span></span><code>${d.rows.length - 400} more lines</code></div>` : ""}</div></div>`;
+    const html = `<div class="diff"><div class="diff-head"><span class="mono">${esc(rel(c.path, cwd))}</span><span class="add">+${d.added}</span><span class="del">-${d.removed}</span></div><div class="diff-body">${body}${d.rows.length > 400 ? `<div class="dl gap"><span></span><span></span><code>${d.rows.length - 400} more lines</code></div>` : ""}</div></div>`;
+    c._diff = { o: c.oldText, n: c.newText, cwd, html };
+    return html;
   }
 
   const rel = (p, cwd) => (p && cwd && p.startsWith(cwd + "/") ? p.slice(cwd.length + 1) : p || "");
   const clip = (t, n = 4000) => (t.length > n ? `${t.slice(0, n)}\n... ${t.length - n} more characters` : t);
 
-  function toolHtml(t, cwd) {
+  function buildTool(t, cwd) {
     const texts = [];
     let diffs = "";
     const paths = [];
@@ -225,36 +231,105 @@
     const ask = t.ask ? `<div class="tool-ask">${t.ask.options.map((o) => `<button class="btn ${o.kind === "allow_once" ? "primary" : o.kind?.startsWith("reject") ? "ghost" : ""}" data-act="acp-answer" data-ask="${esc(JSON.stringify(t.ask.id))}" data-opt="${esc(o.optionId)}">${esc(o.name)}</button>`).join("")}</div>` : "";
     const open = t.open ?? (t.ask || t.status === "failed" || (diffs && t.status !== "pending"));
     return `<div class="tool ${esc(t.status)}${t.ask ? " asking" : ""}" data-key="tool-${esc(t.id)}">
-      <details ${open ? "open" : ""} data-key="td-${esc(t.id)}"><summary>
+      <details ${open ? "open" : ""} data-open="${open ? 1 : 0}" data-key="td-${esc(t.id)}"><summary>
         <span class="tool-icon">${KIND[t.kind] || KIND.other}</span>
         <span class="tool-title">${esc(title)}</span>
         <span class="tool-state">${t.status === "in_progress" && !t.ask ? `<span class="spin"></span>` : ""}${esc(state)}</span>
       </summary>${body || `<div class="tool-out faint">No output.</div>`}</details>${ask}</div>`;
   }
 
-  function planHtml(plan) {
-    if (!plan?.length) return "";
-    const done = plan.filter((e) => e.status === "completed").length;
-    const mark = { completed: "done", in_progress: "now", pending: "" };
-    return `<details class="plan" open data-key="plan"><summary>Plan <span class="faint">${done}/${plan.length}</span></summary><ol>${plan.map((e, i) => `<li class="${mark[e.status] || ""}" data-key="pl${i}">${esc(e.content)}</li>`).join("")}</ol></details>`;
+  /* A tool card is built again only when something it shows changed; `v`
+     counts the builds and stands for the card in the list's signature. */
+  function toolCard(t, cwd) {
+    const m = t._card;
+    if (m && m.content === t.content && m.locations === t.locations && m.status === t.status && m.ask === t.ask && m.title === t.title && m.kind === t.kind) return m;
+    const next = { content: t.content, locations: t.locations, status: t.status, ask: t.ask, title: t.title, kind: t.kind, v: (m ? m.v : 0) + 1, html: "" };
+    t._card = next;
+    return next;
+  }
+  function toolHtml(t, cwd) {
+    const m = toolCard(t, cwd);
+    if (!m.html) m.html = buildTool(t, cwd);
+    return m.html;
   }
 
-  function html(st, cwd) {
-    const parts = [];
+  function planHtml(st) {
+    const plan = st.plan;
+    const done = plan.filter((e) => e.status === "completed").length;
+    const mark = { completed: "done", in_progress: "now", pending: "" };
+    return `<details class="plan"${st.planOpen === false ? "" : " open"} data-open="${st.planOpen === false ? 0 : 1}" data-key="plan"><summary>Plan <span class="faint">${done}/${plan.length}</span></summary><ol>${plan.map((e, i) => `<li class="${mark[e.status] || ""}" data-key="pl${i}">${esc(e.content)}</li>`).join("")}</ol></details>`;
+  }
+
+  /* The transcript as keyed items (the plan first), for chatCore.syncList:
+     what did not change since the last repaint is not rendered again. */
+  function items(st, cwd) {
+    const out = [];
+    if (st.plan?.length) {
+      if (st._plan !== st.plan) { st._plan = st.plan; st._planV = (st._planV || 0) + 1; }
+      out.push({ key: "plan", sig: `${st._planV}`, html: () => planHtml(st) });
+    }
+    const n = st.items.length;
     st.items.forEach((it, i) => {
-      if (it.type === "user") parts.push(`<div class="msg user" data-key="i${i}"><div class="bubble selectable">${esc(it.text)}</div></div>`);
-      else if (it.type === "text") { if (it.text.trim()) parts.push(`<div class="msg assistant" data-key="i${i}"><div class="md selectable">${render(it.text.trim())}</div></div>`); }
-      else if (it.type === "thought") { if (it.text.trim()) parts.push(`<details class="think msg" data-key="i${i}"><summary>Thinking</summary><div class="md selectable">${render(it.text.trim())}</div></details>`); }
-      else if (it.type === "tool") parts.push(`<div class="msg" data-key="i${i}">${toolHtml(st.tools[it.id], cwd)}</div>`);
-      else if (it.type === "note") parts.push(`<div class="msg note ${it.level}" data-key="i${i}">${esc(it.text)}</div>`);
-      else if (it.type === "meta") { const m = metaText(it); if (m) parts.push(`<div class="msg meta" data-key="i${i}">${esc(m)}</div>`); }
+      const key = `i${i}`;
+      if (it.type === "user") out.push({ key, sig: `${it.text.length}`, html: () => `<div class="msg user" data-key="${key}"><div class="bubble selectable">${esc(it.text)}</div></div>` });
+      else if (it.type === "text") {
+        if (!it.text.trim()) return;
+        const live = st.busy && i === n - 1;
+        out.push({ key, sig: `${it.text.length}|${live}`, html: () => `<div class="msg assistant${live ? " live" : ""}" data-key="${key}"><div class="md answer selectable">${render(it.text.trim())}</div></div>` });
+      } else if (it.type === "thought") {
+        if (!it.text.trim()) return;
+        const live = st.busy && i === n - 1;
+        out.push({ key, sig: `${it.text.length}|${live}`, html: () => `<details class="think msg" data-key="${key}"${it.open ? " open" : ""} data-open="${it.open ? 1 : 0}"><summary>${live ? "Thinking" : "Thought"}</summary><div class="md selectable">${render(it.text.trim())}</div></details>` });
+      } else if (it.type === "tool") {
+        const t = st.tools[it.id];
+        out.push({ key, sig: `${toolCard(t, cwd).v}`, html: () => `<div class="msg" data-key="${key}">${toolHtml(t, cwd)}</div>` });
+      } else if (it.type === "note") out.push({ key, sig: "", html: () => `<div class="msg note ${it.level}" data-key="${key}">${esc(it.text)}</div>` });
+      else if (it.type === "meta") { const m = metaText(it); if (m) out.push({ key, sig: "", html: () => `<div class="msg meta" data-key="${key}">${esc(m)}</div>` }); }
     });
-    if (st.offline) parts.push(`<div class="msg note err" data-key="offline">${esc(st.offline)} Trying again.</div>`);
-    if (st.busy && st.status) parts.push(`<div class="msg note" data-key="status"><span class="spin"></span>${esc(st.status)}</div>`);
-    else if (st.busy) parts.push(`<div class="msg note" data-key="status"><span class="spin"></span>Working</div>`);
-    if (st.ended?.closed) parts.push(`<div class="msg note" data-key="ended">This session was ended.</div>`);
-    else if (st.ended) parts.push(`<div class="msg note err" data-key="ended">The agent stopped${st.ended.code != null ? ` (exit code ${st.ended.code})` : ""}.${st.ended.stderr ? `<pre class="tool-out selectable">${esc(clip(st.ended.stderr, 2000))}</pre>` : ""}</div>`);
-    return parts.join("");
+    const tail = (key, sig, html) => out.push({ key, sig, html });
+    if (st.offline) tail("offline", st.offline, () => `<div class="msg note err" data-key="offline">${esc(st.offline)} Trying again.</div>`);
+    if (st.busy) { const w = st.status || "Working"; tail("status", w, () => `<div class="msg note" data-key="status"><span class="spin"></span>${esc(w)}</div>`); }
+    if (st.ended?.closed) tail("ended", "closed", () => `<div class="msg note" data-key="ended">This session was ended.</div>`);
+    else if (st.ended) tail("ended", `${st.ended.code}|${st.ended.stderr}`, () => `<div class="msg note err" data-key="ended">The agent stopped${st.ended.code != null ? ` (exit code ${st.ended.code})` : ""}.${st.ended.stderr ? `<pre class="tool-out selectable">${esc(clip(st.ended.stderr, 2000))}</pre>` : ""}</div>`);
+    return out;
+  }
+
+  /* The composer's pill and popover for a session's select options: the
+     model and how long it thinks, then any other. `extra` is one more entry
+     for the model list (a link to the cloud models). */
+  function pillText(opts, fallback) {
+    const model = opts.find((o) => o.category === "model");
+    const think = opts.find((o) => o.category === "thought_level");
+    const nameOf = (o) => ((o.options || []).find((v) => v.value === o.currentValue) || {}).name || o.currentValue || "";
+    const name = model ? nameOf(model) : (String(fallback || "").match(/\(([^)]+)\)\s*$/) || [null, fallback || ""])[1];
+    return [name, think ? `${think.name} ${nameOf(think).toLowerCase()}` : ""].filter(Boolean).join(" · ");
+  }
+  const groups = (opts, extra) => opts.map((o) => ({
+    id: o.id,
+    name: o.name,
+    layout: o.category === "model" ? "list" : "row",
+    value: o.currentValue,
+    options: [...(o.options || []).map((v) => ({ value: v.value, name: v.name })), ...(extra && o.id === "model" ? [extra] : [])],
+  }));
+
+  /* Paints a session into its log. */
+  const paint = (host, st, cwd) => syncList(host, items(st, cwd));
+
+  /* A fold the reader opened or closed stays so, in the session: a repaint
+     builds nodes again (or the page is left and opened). */
+  function fold(st, key, open) {
+    if (key === "plan") st.planOpen = open;
+    else if (key.startsWith("td-")) { const t = st.tools[key.slice(3)]; if (t) t.open = open; }
+    else if (key.startsWith("i")) { const it = st.items[Number(key.slice(1))]; if (it) it.open = open; }
+  }
+  /* A click, not the toggle event: repaints toggle too. `current()` gives
+     the session on screen. */
+  function wireFolds(root, current) {
+    root.addEventListener("click", (e) => {
+      const d = e.target.closest("summary")?.parentElement;
+      const s = d && d.tagName === "DETAILS" && current();
+      if (s) fold(s.st, d.getAttribute("data-key") || "", !d.open);
+    }, true);
   }
 
   const kTokens = (n) => (n % 1024 === 0 ? `${n / 1024}K` : n >= 1000 ? `${Math.round(n / 1000)}K` : `${n}`);
@@ -270,5 +345,5 @@
   }
   const usageText = (u) => (u?.size ? `${Math.round((100 * u.used) / u.size)}% of ${kTokens(u.size)} context` : "");
 
-  window.agentCore = { session, apply, follow, html, planHtml, lineDiff, usageText, kTokens };
+  window.agentCore = { session, apply, follow, items, paint, wireFolds, pillText, groups, lineDiff, usageText, kTokens };
 })();

@@ -1,0 +1,4 @@
+/* The mic and talk buttons' error state (ui/voice.js); their other states
+   (on, hearing, disabled) are the composer's and Tachy's own. */
+.ci.err, .ib.err, .ib.talk-btn.err { color: var(--signal-err); }
+.ci.err { background: color-mix(in srgb, var(--signal-err) 14%, transparent); }

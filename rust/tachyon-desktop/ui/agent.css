@@ -1,7 +1,7 @@
 /* A coding agent's transcript (agent-core.js): tool cards, diffs, the plan.
    Shared by the window's Agent page and the phone page; both load tokens.css
-   first. --agent-pad is the padding of the scrolling log, which the sticky
-   plan sits flush against. */
+   and chat.css first. The log is chat.css's .chat-log; --agent-pad is its top
+   padding, which the sticky plan sits flush against. */
 .msg.note { color: var(--ink-faint); font: var(--text-small); display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .msg.note.err { color: var(--signal-err); }
 .msg.meta { color: var(--ink-faint); font: var(--text-mono); font-size: 11px; font-variant-numeric: tabular-nums; padding-bottom: var(--space-2); }
@@ -11,10 +11,10 @@
 .tool { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); overflow: hidden; }
 .tool.asking { border-color: var(--signal-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal-warn) 16%, transparent); }
 .tool.failed { border-color: color-mix(in srgb, var(--signal-err) 60%, var(--border)); }
-.tool summary { display: flex; align-items: center; gap: var(--space-2); padding: 7px var(--space-3); cursor: pointer; list-style: none; font: var(--text-small); }
+.tool summary { display: flex; align-items: center; gap: var(--space-2); min-height: var(--tap-h); padding: 7px var(--space-3); cursor: pointer; list-style: none; font: var(--text-small); }
 .tool summary::-webkit-details-marker { display: none; }
 .tool summary:hover { background: var(--surface-hover); }
-.tool-icon svg { width: 15px; height: 15px; fill: none; stroke: var(--ink-muted); stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; display: block; }
+.tool-icon svg { width: 15px; height: 15px; fill: none; stroke: var(--ink-muted); display: block; }
 .tool-title { flex: 1; min-width: 0; font-family: var(--font-mono); color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool-state { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-faint); white-space: nowrap; }
 .tool.completed .tool-state { color: var(--signal-ok); }
@@ -35,7 +35,11 @@
 .dl.add { background: color-mix(in srgb, var(--signal-ok) 13%, transparent); }
 .dl.del { background: color-mix(in srgb, var(--signal-err) 13%, transparent); }
 .dl.gap code { color: var(--ink-faint); }
-.plan { position: sticky; top: calc(-1 * var(--agent-pad, var(--space-6))); z-index: 1; max-width: 760px; margin: calc(-1 * var(--agent-pad, var(--space-6))) auto var(--space-4); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-top: 0; border-radius: 0 0 var(--radius-md) var(--radius-md); background: var(--surface); font: var(--text-small); box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18); }
+.chat-log > .msg.note, .chat-log > .msg.meta, .chat-log > .msg:has(> .tool) { margin-bottom: var(--space-2); }
+.chat-log > .msg:has(> .tool) + .msg.assistant, .chat-log > .msg:has(> .tool) + details.think { margin-top: var(--space-4); }
+.msg.note { padding: 2px 0; }
+.tool-ask .btn { flex: 1 1 auto; }
+.plan { position: sticky; top: calc(-1 * var(--agent-pad, var(--chat-pad))); z-index: var(--z-sticky); margin: calc(-1 * var(--agent-pad, var(--chat-pad))) auto var(--space-4); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-top: 0; border-radius: 0 0 var(--radius-md) var(--radius-md); background: var(--surface); font: var(--text-small); box-shadow: var(--shadow-sm); }
 .plan summary { cursor: pointer; color: var(--ink-muted); font: var(--text-label); text-transform: uppercase; letter-spacing: 0.04em; }
 .plan ol { margin: var(--space-2) 0 0; padding-left: 20px; display: grid; gap: 2px; }
 .plan li { color: var(--ink-muted); }

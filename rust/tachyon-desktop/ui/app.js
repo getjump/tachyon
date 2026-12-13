@@ -3,16 +3,14 @@
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const { esc } = window.chatCore;
 const gb = (b) => `${(b / 1e9).toFixed(b >= 1e11 ? 0 : 1)} GB`;
 const bytes = (b) => (b >= 1e9 ? gb(b) : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.round(b / 1e3)} KB`);
 const dur = (s) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`);
 const errText = (e) => (typeof e === "string" ? e : e?.message || JSON.stringify(e));
 
-if (/Mac/.test(navigator.platform || navigator.userAgent)) document.documentElement.classList.add("mac");
-
 const S = {
-  page: "server",
+  page: "chat",
   snap: null,
   schema: null,
   saved: null,
@@ -24,7 +22,7 @@ const S = {
   agents: null,
   prefs: null,
   smoke: null,
-  localToasts: [],
+  closedNotices: new Set(),
   seenNotices: new Set(),
   chats: [],
   chatActive: null,
@@ -43,74 +41,47 @@ const ICON = {
   term: '<svg viewBox="0 0 16 16"><path d="m3.5 5 3 3-3 3M8.5 11h4"/></svg>',
 };
 
-/* ---------- small DOM morph: keeps nodes, focus and clicks stable ---------- */
-function morph(el, html) {
-  const t = document.createElement("template");
-  t.innerHTML = html;
-  morphChildren(el, t.content);
-}
-function morphChildren(a, b) {
-  const an = [...a.childNodes];
-  const bn = [...b.childNodes];
-  bn.forEach((y, i) => {
-    const x = an[i];
-    if (!x) return a.appendChild(y);
-    const same = x.nodeType === y.nodeType && x.nodeName === y.nodeName && (x.nodeType !== 1 || x.getAttribute("data-key") === y.getAttribute("data-key"));
-    if (!same) return a.replaceChild(y, x);
-    if (x.nodeType !== 1) {
-      if (x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue;
-      return;
-    }
-    for (const at of [...x.attributes]) if (!y.hasAttribute(at.name) && !(at.name === "open" && x.tagName === "DETAILS")) x.removeAttribute(at.name);
-    for (const at of [...y.attributes]) if (x.getAttribute(at.name) !== at.value) x.setAttribute(at.name, at.value);
-    morphChildren(x, y);
-  });
-  for (let i = an.length - 1; i >= bn.length; i--) a.removeChild(an[i]);
-}
+/* The DOM morph is chat-core.js's: keeps nodes, focus and folds stable. */
+const morph = window.chatCore.morph;
 
-/* ---------- toasts, dialogs, clipboard ---------- */
-function toast(level, text, ms = 5000) {
-  const id = `l${Date.now()}${Math.random()}`;
-  S.localToasts.push({ id, level, text });
-  renderToasts();
-  if (ms) setTimeout(() => { S.localToasts = S.localToasts.filter((t) => t.id !== id); renderToasts(); }, ms);
-}
+/* Voice (ui/voice.js): dictation and talk, one module on every surface. */
+Voice.init({ surface: "desktop", toast: (message) => toast(message, { kind: "error" }) });
+
+/* ---------- notices, dialogs, clipboard ---------- */
+/* toast.js draws them. The server's notices (the snapshot) are mirrored into
+   it by key on every tick; one the person closed stays closed until the
+   server stops listing it. */
+const NOTICE_ACTION = {
+  "start-force": ["Start anyway", () => startServer(true)],
+  restart: ["Restart now", () => run(() => invoke("server_restart"), "Restarting the server.")],
+  "stop-server": ["Stop server", () => run(() => invoke("server_stop"))],
+  update: ["Details", () => go("prefs")],
+};
 function renderToasts() {
   const notices = S.snap?.notices || [];
+  const listed = new Set();
   for (const n of notices) {
+    const key = `n${n.id}`;
+    listed.add(key);
+    if (S.closedNotices.has(n.id)) continue;
     if (n.level === "info" && !n.action && !S.seenNotices.has(n.id)) {
       S.seenNotices.add(n.id);
       setTimeout(() => invoke("notice_dismiss", { id: n.id }), 6000);
     }
+    const act = NOTICE_ACTION[n.action];
+    toast(n.text, {
+      key,
+      kind: n.level,
+      timeout: 0,
+      actions: act ? [{ label: act[0], run: act[1] }] : [],
+      onDismiss: () => {
+        S.closedNotices.add(n.id);
+        invoke("notice_dismiss", { id: n.id }).then(tick);
+      },
+    });
   }
-  const act = { "start-force": "Start anyway", restart: "Restart now", "stop-server": "Stop server", update: "Details" };
-  const items = [
-    ...notices.map((n) => ({ key: `n${n.id}`, level: n.level, text: n.text, action: n.action, id: n.id })),
-    ...S.localToasts.map((t) => ({ key: t.id, level: t.level, text: t.text, local: true })),
-  ];
-  morph($("#toasts"), items.map((t) => `
-    <div class="toast ${t.level}" data-key="${esc(t.key)}">
-      <span class="dot"></span>
-      <div class="body"><div class="selectable">${esc(t.text)}</div>
-        ${t.action && act[t.action] ? `<div class="acts"><button class="btn primary" data-act="notice-act" data-a="${t.action}" data-id="${t.id}">${act[t.action]}</button></div>` : ""}
-      </div>
-      <button class="btn ghost icon" data-act="${t.local ? "toast-x" : "notice-x"}" data-id="${esc(t.local ? t.key : t.id)}" aria-label="Dismiss">x</button>
-    </div>`).join(""));
+  for (const key of toast.keys()) if (key.startsWith("n") && !listed.has(key)) toast.dismiss(key);
 }
-$("#toasts").addEventListener("click", async (e) => {
-  const b = e.target.closest("[data-act]");
-  if (!b) return;
-  const id = b.dataset.id;
-  if (b.dataset.act === "toast-x") { S.localToasts = S.localToasts.filter((t) => t.key !== id && t.id !== id); renderToasts(); return; }
-  await invoke("notice_dismiss", { id: Number(id) });
-  if (b.dataset.act === "notice-act") {
-    if (b.dataset.a === "start-force") await startServer(true);
-    if (b.dataset.a === "restart") await run(() => invoke("server_restart"), "Restarting the server.");
-    if (b.dataset.a === "stop-server") await run(() => invoke("server_stop"));
-    if (b.dataset.a === "update") go("prefs");
-  }
-  tick();
-});
 
 function ask({ title, body = "", ok = "OK", danger = false, input = null, cancel = "Cancel" }) {
   const d = $("#dialog");
@@ -140,17 +111,17 @@ async function copy(text) {
     document.execCommand("copy");
     ta.remove();
   }
-  toast("info", "Copied.", 1500);
+  toast("Copied.", { timeout: 1500 });
 }
 
 async function run(fn, ok) {
   try {
     const r = await fn();
     const msg = typeof ok === "function" ? ok(r) : ok;
-    if (msg) toast("info", msg);
+    if (msg) toast(msg);
     return r;
   } catch (e) {
-    toast("error", errText(e), 9000);
+    toast(errText(e), { kind: "error", timeout: 9000 });
     return undefined;
   } finally {
     tick();
@@ -158,8 +129,9 @@ async function run(fn, ok) {
 }
 
 /* ---------- chrome ---------- */
-const TITLES = { server: "Server", chat: "Chat", agent: "Agent", models: "Models", settings: "Settings", agents: "Agents", logs: "Log", prefs: "Preferences" };
-const ORDER = ["server", "chat", "agent", "models", "settings", "agents", "logs"];
+// Page ids are internal; the names below are what the user reads (the sidebar in index.html says the same).
+const TITLES = { chat: "Chat", agent: "Agent", models: "Models", server: "Server", settings: "Server settings", agents: "Integrations", logs: "Log", prefs: "Settings" };
+const ORDER = ["chat", "agent", "models", "server", "settings", "agents", "logs"];
 function go(page) {
   S.page = page;
   $$(".nav").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
@@ -198,8 +170,8 @@ function renderChrome() {
   const banner = $("#banner");
   let msg = "";
   if (s.remote) msg = `Connected to a remote server at ${esc(s.remote)}. Start and stop it on that machine.`;
-  else if (!s.cli_found && s.engine_installable) msg = `The engine is not installed. <a data-act="banner-engine">Install engine ${esc(s.version)}</a>, or set the path to an existing tachyon-cli in Preferences.`;
-  else if (!s.cli_found) msg = `tachyon-cli was not found${s.cli ? ` at ${esc(s.cli)}` : ""}. Build it with <code>cargo build --release -p tachyon-cli</code> or set its path in Preferences.`;
+  else if (!s.cli_found && s.engine_installable) msg = `The engine is not installed. <a data-act="banner-engine">Install engine ${esc(s.version)}</a>, or set the path to an existing tachyon-cli in Settings.`;
+  else if (!s.cli_found) msg = `tachyon-cli was not found${s.cli ? ` at ${esc(s.cli)}` : ""}. Build it with <code>cargo build --release -p tachyon-cli</code> or set its path in Settings.`;
   banner.hidden = !msg;
   if (msg && banner.dataset.msg !== msg) { banner.innerHTML = msg; banner.dataset.msg = msg; }
   if (!banner.dataset.wired) {
@@ -234,7 +206,7 @@ async function startServer(force) {
       if (ok) await startServer(true);
     }
   } catch (e) {
-    toast("error", errText(e), 10000);
+    toast(errText(e), { kind: "error", timeout: 10000 });
   }
   tick();
 }
@@ -266,13 +238,14 @@ function sparkChart(samples, x, total, label, series) {
 
 /* Last hour of memory in use (line) and swap (amber), from 10 s samples. */
 function spark(h, total) {
-  if (!h || h.length < 2 || !total) return "";
+  // The slot is there from the first paint, so the chart arriving later does not move the cards below.
+  if (!h || h.length < 2 || !total) return `<div class="spark-box"><div class="empty-note">The memory chart fills in after a minute or two.</div></div>`;
   const t0 = h[0].t, span = Math.max(60, h[h.length - 1].t - t0);
   const swapMax = Math.max(...h.map((s) => s.swap));
   const series = [["a", (s) => s.used]];
   if (swapMax > 1e8) series.push(["b", (s) => s.swap]);
-  return `${sparkChart(h, (s) => (s.t - t0) / span, total, "Memory over the last hour", series)}
-    <div class="row small faint"><span>${dur(h[h.length - 1].t - t0)} ago</span><span class="spacer"></span><span><i class="legend-key a"></i>in use${swapMax > 1e8 ? ` <i class="legend-key b"></i>swap` : ""}</span></div>`;
+  return `<div class="spark-box">${sparkChart(h, (s) => (s.t - t0) / span, total, "Memory over the last hour", series)}
+    <div class="row small faint"><span>${dur(h[h.length - 1].t - t0)} ago</span><span class="spacer"></span><span><i class="legend-key a"></i>in use${swapMax > 1e8 ? ` <i class="legend-key b"></i>swap` : ""}</span></div></div>`;
 }
 
 function benchTrends(history) {
@@ -362,10 +335,13 @@ function workerCard(s) {
   else if (w.phase === "ready" && st.head) chip = `<span class="chip accent">Serving a head</span>`;
   else if (w.phase === "ready") chip = `<span class="chip ok">Listening</span>`;
   const blocked = w.issues.filter((i) => i.error);
+  // A missing mesh token is not an error until the user tries to share: the card says what it needs, and shows the problem after a press.
+  if (!blocked.length) S.workerTried = false;
+  const showBlocked = blocked.length && S.workerTried;
   const serverBusy = s.server.owned && s.server.phase !== "stopped" && s.server.phase !== "failed";
   const button = running
     ? `<button class="btn" data-act="worker-stop" ${w.phase === "stopping" ? "disabled" : ""}>Stop</button>`
-    : `<button class="btn" data-act="worker-start" ${blocked.length || serverBusy ? "disabled" : ""} title="${serverBusy ? "Stop the server first" : ""}">Share as a worker</button>`;
+    : `<button class="btn" data-act="worker-start" ${serverBusy ? "disabled" : ""} title="${serverBusy ? "Stop the server first" : ""}">Share as a worker</button>`;
   const fact = (label, value) => `<span>${label} <span class="mono selectable">${value}</span></span>`;
   let body;
   if (running) {
@@ -378,16 +354,16 @@ function workerCard(s) {
         ${st.receiving ? fact("Received", `${st.receiving.done_gb.toFixed(1)} of ${st.receiving.total_gb.toFixed(1)} GB`) : w.cache_bytes ? fact("Received layers", gb(w.cache_bytes)) : ""}
         ${w.uptime_s != null ? fact("Up", dur(w.uptime_s)) : ""}
       </div>
-      <div class="small muted">${w.announced ? "Announced on the network: heads list it with Find in Settings, Mesh." : st.listening ? "Heads on this network reach it at the address above with the same mesh token." : "Starting the worker..."}${st.model ? ` Checkpoint <span class="mono">${esc(st.model)}</span>; a head with another one sends its layers.` : " No checkpoint here: a head sends the layers it assigns, and they are kept for the next time."}</div>
+      <div class="small muted">${w.announced ? "Announced on the network: heads list it with Find in Server settings, Mesh." : st.listening ? "Heads on this network reach it at the address above with the same mesh token." : "Starting the worker..."}${st.model ? ` Checkpoint <span class="mono">${esc(st.model)}</span>; a head with another one sends its layers.` : " No checkpoint here: a head sends the layers it assigns, and they are kept for the next time."}</div>
       ${st.refused ? `<div class="small" style="color:var(--signal-warn)">Turned away ${esc(st.refused)}</div>` : ""}`;
   } else {
     const cache = w.cache_bytes
       ? `<div class="row small"><span class="muted">Layers received from heads: <span class="mono">${gb(w.cache_bytes)}</span></span><span class="spacer"></span><button class="btn ghost danger" data-act="worker-forget">Forget</button></div>`
       : "";
-    body = `<div class="small muted">Lends this computer to a head on another one: it holds a span of the model's layers and runs them for every token. Needs the head's mesh token; without a copy of the head's checkpoint here the head sends the layers it assigns, and they are kept for the next time. Heads find it with Find in Settings, Mesh.</div>
+    body = `<div class="small muted">Lends this computer to a head on another one: it holds a span of the model's layers and runs them for every token. Needs the head's mesh token; without a copy of the head's checkpoint here the head sends the layers it assigns, and they are kept for the next time. Heads find it with Find in Server settings, Mesh.</div>
       ${cache}
-      ${blocked.map((i) => `<div class="small" style="color:var(--signal-err)">${esc(i.message)}</div>`).join("")}
-      ${blocked.length ? `<div class="row"><button class="btn ghost" data-act="settings">Open Settings, Mesh</button></div>` : ""}
+      ${showBlocked ? blocked.map((i) => `<div class="small" style="color:var(--signal-err)">${esc(i.message)}</div>`).join("") : ""}
+      ${showBlocked ? `<div class="row"><button class="btn ghost" data-act="settings">Open Server settings, Mesh</button></div>` : ""}
       ${w.phase === "failed" && w.detail ? `<div class="small" style="color:var(--signal-err)">${esc(w.detail)}</div>` : ""}
       <pre class="cmd selectable">${esc(w.command)}</pre>`;
   }
@@ -415,13 +391,37 @@ function crashCard(c) {
 
 const serverPage = {
   el: $("#page-server"),
+  loaded: false,
+  loading: false,
   show() {
-    invoke("profile_get").then((p) => { S.profileView = p; this.tick(); });
+    if (this.loaded) invoke("profile_get").then((p) => { S.profileView = p; this.tick(); }).catch(() => {});
+    this.tick();
+  },
+  /* The first paint waits for everything that adds a card or a line to this
+     page, so nothing pops in and pushes the rest down a second later. */
+  async preload() {
+    if (this.loading) return;
+    this.loading = true;
+    const remote = !!S.snap.remote;
+    const [profile, clients, history, bench] = await Promise.allSettled([
+      invoke("profile_get"),
+      remote ? [] : invoke("clients_get"),
+      invoke("history_get"),
+      invoke("bench_history"),
+    ]);
+    if (profile.status === "fulfilled") S.profileView = profile.value;
+    S.clients = clients.status === "fulfilled" ? clients.value : remote ? undefined : [];
+    if (history.status === "fulfilled") S.history = history.value;
+    if (bench.status === "fulfilled") S.bench = bench.value;
+    this.clientsAt = this.histAt = Date.now();
+    this.loaded = true;
+    this.loading = false;
     this.tick();
   },
   tick() {
     const s = S.snap;
     if (!s) return;
+    if (!this.loaded) { this.preload(); return; }
     const v = s.server;
     const m = v.metrics || {};
     const running = ["ready", "starting", "stopping"].includes(v.phase);
@@ -535,7 +535,7 @@ const serverPage = {
       ${S.profileView && !s.remote ? `<div class="card stack">
         <div class="row"><h3>Command</h3><span class="spacer"></span>
           <button class="btn ghost" data-act="copy-cmd">${ICON.copy} Copy</button>
-          <button class="btn ghost" data-act="settings">Edit settings</button></div>
+          <button class="btn ghost" data-act="settings">Edit server settings</button></div>
         <pre class="cmd selectable">${esc(S.profileView.command)}</pre></div>` : ""}
     `);
   },
@@ -582,7 +582,7 @@ serverPage.el.addEventListener("click", async (e) => {
     case "client-add": {
       const input = $("#client-name");
       const made = await run(() => invoke("client_add", { name: input.value }));
-      if (made) { input.value = ""; await copy(made.token); toast("info", `Made a token for ${made.name} and copied it.`); }
+      if (made) { input.value = ""; await copy(made.token); toast(`Made a token for ${made.name} and copied it.`); }
       return refreshClients();
     }
     case "client-copy": return copy((S.clients || []).find((c) => c.name === name)?.token || "");
@@ -601,7 +601,10 @@ serverPage.el.addEventListener("click", async (e) => {
     case "copy-cmd": return copy(S.profileView.command);
     case "logs": return go("logs");
     case "settings": return go("settings");
-    case "worker-start": await run(() => invoke("worker_start"), "Sharing this computer as a mesh worker."); return tick();
+    case "worker-start": {
+      if (S.snap?.worker?.issues.some((i) => i.error)) { S.workerTried = true; return serverPage.tick(); }
+      await run(() => invoke("worker_start"), "Sharing this computer as a mesh worker."); return tick();
+    }
     case "worker-stop": await run(() => invoke("worker_stop")); return tick();
     case "worker-forget": {
       const ok = await ask({ title: "Forget received layers?", body: `Deletes the layers heads sent this computer (${gb(S.snap?.worker?.cache_bytes || 0)}). A head sends them again the next time it needs them.`, ok: "Forget", danger: true });
@@ -658,7 +661,7 @@ const modelsPage = {
       <div class="row"><h3>Found on this computer</h3><span class="spacer"></span><span class="small muted">In the Hugging Face cache and LM Studio; used where they are, not copied.</span></div>
       ${list.map((f) => `<div class="row" data-key="${esc(f.path)}"><b>${esc(f.repo)}</b><span class="chip">${esc(f.source)}</span>${f.complete ? "" : `<span class="chip warn">Incomplete</span>`}
         ${f.bytes ? `<span class="mono small">${gb(f.bytes)}</span>` : ""}<span class="mono faint small selectable" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1">${esc(f.path)}</span>
-        <button class="btn" data-act="adopt-found" data-repo="${esc(f.repo)}" data-path="${esc(f.path)}" ${f.complete ? "" : "disabled"}>Add</button></div>`).join("")}
+        <button class="btn primary" data-act="adopt-found" data-repo="${esc(f.repo)}" data-path="${esc(f.path)}" ${f.complete ? "" : "disabled"}>Add</button></div>`).join("")}
     </div>` : "");
   },
   setTab(tab) {
@@ -726,12 +729,13 @@ const modelsPage = {
         <a data-act="hub-open" data-i="${i}" class="mono">${esc(r.id)}</a>
         <span class="small faint">${r.downloads != null ? `${Number(r.downloads).toLocaleString()} downloads` : ""}</span>
         <span class="row">${chips}</span>
-        <button class="btn ${r.added ? "" : "primary"}" data-act="hub-add" data-i="${i}" ${r.added ? "disabled" : ""}>${r.added ? "Added" : "Add"}</button>
+        <button class="btn ${r.added ? "ghost" : "primary"}" data-act="hub-add" data-i="${i}" ${r.added ? "disabled" : ""}>${r.added ? "Added" : "Add"}</button>
       </div>`;
     }).join("") || `<div class="small faint">Nothing found.</div>`);
   },
   tick() {
     if (this.tab === "mine" && Date.now() - this.timer > 1500) this.refresh();
+    else if (this.tab === "best") this.board.poll();
   },
   async refresh() {
     this.timer = Date.now();
@@ -782,10 +786,10 @@ const modelsPage = {
           </div>
           ${(m.found || []).map((f) => `<div class="row small"><span class="chip ${f.complete ? "ok" : "warn"}">${f.complete ? "Found" : "Found, incomplete"}</span><span class="muted">in the ${esc(f.source)}</span>
             <span class="mono faint selectable" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${esc(f.path)}</span>
-            ${f.complete ? `<button class="btn" data-act="adopt" data-path="${esc(f.path)}" title="Use this folder as it is; nothing is copied">Use this copy</button>` : ""}</div>`).join("")}
+            ${f.complete ? `<button class="btn ghost" data-act="adopt" data-path="${esc(f.path)}" title="Use this folder as it is; nothing is copied">Use this copy</button>` : ""}</div>`).join("")}
         </div>
         <div class="actions">${primary}
-          ${m.status !== "missing" ? `<button class="btn icon" data-act="reveal" title="Show in file manager">${ICON.folder}</button>` : ""}
+          ${m.status !== "missing" ? `<button class="btn icon ghost" data-act="reveal" title="Show in file manager">${ICON.folder}</button>` : ""}
           <button class="btn ghost" data-act="locate" title="Use a folder you already have">Locate</button>
           ${m.status !== "missing" && !active ? `<button class="btn ghost danger" data-act="delete">Delete</button>` : ""}
           ${!m.builtin ? `<button class="btn ghost" data-act="forget">Remove</button>` : ""}
@@ -793,50 +797,81 @@ const modelsPage = {
         ${progress}${err}
       </div>`;
     });
-    morph(this.list, rows.join("") || `<div class="empty">No models.</div>`);
+    morph(this.list, rows.join("") || `<div class="empty"><b>No models yet</b>Search Hugging Face below, or locate a folder you already have.</div>`);
   },
 };
 /* Best open models: public benchmark results per open-weight model. */
 const BOARD_GROUPS = {
-  all: { label: "Overview", keys: ["aa_intelligence", "arena_text", "gpqa_diamond", "swe_bench_verified", "terminal_bench", "aime"] },
+  all: { label: "Overview", keys: ["aa_intelligence", "arena_text", "gpqa_diamond", "swe_bench_verified"] },
   coding: { label: "Coding", keys: ["aa_coding", "swe_bench_verified", "aider_polyglot", "webdev_arena"] },
   agentic: { label: "Agents", keys: ["aa_agentic", "terminal_bench"] },
   reasoning: { label: "Reasoning", keys: ["aa_intelligence", "gpqa_diamond", "hle", "aime", "math_level_5", "livebench"] },
   chat: { label: "Chat", keys: ["arena_text"] },
 };
+/* What a model does on this computer, from the Rust verdict: the badge, and
+   which states the "Runs on this computer" filter keeps. */
+const BOARD_VERDICT = {
+  runs: ["ok", "Runs here"],
+  runs_ssd: ["warn", "Experts from SSD"],
+  mesh: ["warn", "With mesh"],
+  mesh_possible: ["warn", "Mesh possible"],
+  cpu: ["ok", "cpu backend"],
+  cpu_slow: ["warn", "cpu, from disk"],
+  too_big: ["", "Too big"],
+  unsupported: ["", "Not supported"],
+  no_weights: ["", "No MLX weights"],
+  unknown: ["", "Size unknown"],
+};
+const BOARD_RUNS = new Set(["runs", "runs_ssd", "mesh", "cpu"]);
+const BOARD_FAMILY = { qwen4: "Qwen4", qwen35: "Qwen3.5", zaya: "ZAYA" };
+const boardB = (b) => b >= 1000 ? `${+(b / 1000).toFixed(1)}T` : `${+b.toFixed(1)}B`;
 modelsPage.board = {
   data: null,
   loading: false,
   error: "",
   group: "all",
   sort: "",
-  fits: false,
+  runs: true,
   repo: false,
   q: "",
   limit: 50,
+  // Lookups of 4-bit builds by repo: "wait", "load" or { error }; the rest wait in `queue`.
+  quants: {},
+  queue: [],
+  busy: 0,
+  polled: 0,
+  hot: 0,
+  roadmapOpen: false,
+  roadmapAll: false,
   async show(refresh = false) {
     const box = $("#tab-best");
     if (!box.firstChild) {
       box.innerHTML = `<div class="card stack">
           <div class="row"><h3>Best open models</h3><span class="spacer"></span><span class="small muted" id="board-at"></span><button class="btn ghost" data-act="board-refresh">Refresh</button></div>
-          <div class="small muted">Open-weight models ranked by public benchmark results. Sources test different setups, so compare within a column, not across columns. A score is the best a model reached over its effort settings.</div>
+          <div class="small muted">Open-weight models ranked by public benchmark results. Sources test different setups, so compare within a column, not across columns. A score is the best a model reached over its effort settings. Runs here says what tachyon does with the model on this computer; hover the badge for the numbers.</div>
           <form class="row wrap board-filters" id="board-filters">
             <div class="seg" id="board-groups">${Object.entries(BOARD_GROUPS).map(([k, g]) => `<button type="button" data-act="board-group" data-g="${k}" class="${k === this.group ? "on" : ""}">${g.label}</button>`).join("")}</div>
-            <label class="check"><input type="checkbox" name="fits"> Fits this computer at 4-bit</label>
+            <label class="check"><input type="checkbox" name="runs" ${this.runs ? "checked" : ""}> Runs on this computer</label>
+            <span class="small muted" id="board-count"></span>
             <label class="check"><input type="checkbox" name="repo"> Weights on Hugging Face</label>
             <span class="spacer"></span>
             <input type="search" name="q" placeholder="Filter by name" autocomplete="off" spellcheck="false">
           </form>
+          <div class="small muted" id="board-machine"></div>
           <div id="board-table"></div>
+          <div id="board-roadmap"></div>
         </div>
         <div class="small faint" id="board-sources"></div>`;
       $("#board-filters").addEventListener("input", (e) => {
         const f = e.currentTarget;
-        Object.assign(this, { fits: f.fits.checked, repo: f.repo.checked, q: f.q.value.trim().toLowerCase(), limit: 50 });
+        Object.assign(this, { runs: f.runs.checked, repo: f.repo.checked, q: f.q.value.trim().toLowerCase(), limit: 50 });
         this.render();
       });
       $("#board-filters").addEventListener("submit", (e) => e.preventDefault());
+      // `toggle` does not bubble: the section's open state is kept across renders.
+      $("#board-roadmap").addEventListener("toggle", (e) => { this.roadmapOpen = e.target.open; }, true);
     }
+    if (!S.models) modelsPage.refresh();
     if (this.loading || (this.data && !refresh)) return this.render();
     this.loading = true;
     this.render();
@@ -844,14 +879,15 @@ modelsPage.board = {
     this.loading = false;
     this.render();
   },
+  /** Rows of the group that match the text and repo filters (`pool`), and of those the ones the Runs filter keeps. */
   rows() {
     const keys = BOARD_GROUPS[this.group].keys;
     const sort = keys.includes(this.sort) ? this.sort : keys[0];
-    const rows = (this.data?.models || []).filter((m) =>
+    const pool = (this.data?.models || []).filter((m) =>
       keys.some((k) => m.scores[k] != null)
-      && (!this.fits || m.fit === "fits" || m.fit === "budget")
-      && (!this.repo || m.hf)
+      && (!this.repo || (m.hf && m.weights?.public !== false))
       && (!this.q || `${m.name} ${m.hf || ""} ${m.org}`.toLowerCase().includes(this.q)));
+    const rows = pool.filter((m) => !this.runs || BOARD_RUNS.has(m.verdict.state));
     // Sorted by the chosen column; rows without it follow, by how many of the
     // group's columns they have.
     rows.sort((a, b) => {
@@ -859,39 +895,160 @@ modelsPage.board = {
       if (x != null || y != null) return x == null ? 1 : y == null ? -1 : y - x;
       return keys.filter((k) => b.scores[k] != null).length - keys.filter((k) => a.scores[k] != null).length;
     });
-    return { keys, sort, rows };
+    return { keys, sort, rows, pool };
+  },
+  /** The size line of the model cell: what Hugging Face counts, else the name's guess, so it is never empty. */
+  size(m) {
+    const total = m.weights?.params ? `${boardB(m.weights.params / 1e9)} total` : m.params_b != null ? `${boardB(m.params_b)} from the name` : "Size unknown";
+    return m.active_b ? `${total} · A${boardB(m.active_b)} active` : total;
+  },
+  /** The tooltip of the badge: the numbers behind the state. */
+  tip(m) {
+    const v = m.verdict, g = m.weights?.gguf4;
+    return [
+      v.tip,
+      v.quants_pending && "The size is an estimate from the parameter count; the 4-bit weights are being looked up.",
+      v.speed && `Speed: ${v.speed}.`,
+      v.disk === false && `The download needs ${v.disk_need_gb.toFixed(1)} GB free on the models disk, ${v.disk_free_gb.toFixed(1)} GB are free.`,
+      v.phone_min_gb && `A phone needs about ${v.phone_min_gb} GB of RAM for a 4-bit GGUF of it${g ? ` (${g.file})` : ", if one exists"}.`,
+      m.weights?.mlx4 && `4-bit weights: ${m.weights.mlx4.repo} (${gb(m.weights.mlx4.bytes)})`,
+    ].filter(Boolean).join("\n");
   },
   render() {
     if (!$("#board-table")) return;
     const d = this.data;
     $("#board-at").textContent = this.loading ? "Updating..." : d ? `Updated ${dur(Math.max(60, Date.now() / 1000 - d.at))} ago` : "";
     if (!d) {
+      $("#board-count").textContent = "";
+      $("#board-machine").textContent = "";
       morph($("#board-table"), this.error ? `<div class="small" style="color:var(--signal-err)">${esc(this.error)}</div>` : `<div class="small muted">Loading benchmark results...</div>`);
+      morph($("#board-roadmap"), "");
       return;
     }
     const metric = Object.fromEntries(d.metrics.map((m) => [m.key, m]));
-    const { keys, sort, rows } = this.rows();
+    const { keys, sort, rows, pool } = this.rows();
+    const mc = d.machine;
+    $("#board-count").textContent = `${pool.filter((m) => BOARD_RUNS.has(m.verdict.state)).length} of ${pool.length} run here`;
+    $("#board-machine").textContent = `This computer: ${(mc.mem_total / 1e9).toFixed(1)} GB of memory, ${mc.backend} backend${mc.disk_free != null ? `, ${(mc.disk_free / 1e9).toFixed(1)} GB free on the models disk` : ""}${mc.workers ? `, ${mc.workers} mesh worker${mc.workers > 1 ? "s" : ""}` : ""}.`;
     const fmt = (m, v) => v == null ? `<span class="faint">-</span>` : m.unit === "%" ? v.toFixed(1) : Math.round(v);
-    const FIT = { fits: ["ok", "Fits"], budget: ["warn", S.snap?.system.engine_supported ? "With a budget" : "From disk"], too_big: ["", "Too big"] };
-    const size = (m) => m.params_b == null ? "" : `${m.params_b >= 1000 ? `${+(m.params_b / 1000).toFixed(1)}T` : `${+m.params_b.toFixed(1)}B`}${m.active_b ? ` · A${+m.active_b.toFixed(1)}B` : ""}`;
-    const head = `<tr><th>#</th><th>Model</th><th>Size</th><th></th>${keys.map((k) => `<th class="num"><a data-act="board-sort" data-k="${k}" class="${k === sort ? "on" : ""}" title="${esc(`${metric[k].label}: ${metric[k].source}`)}">${esc(metric[k].label)}${k === sort ? " ↓" : ""}</a></th>`).join("")}<th></th></tr>`;
-    const body = rows.slice(0, this.limit).map((m, i) => {
-      const fit = FIT[m.fit];
+    const head = `<tr><th>Model</th><th class="board-verdict">Runs here</th>${keys.map((k) => `<th class="num"><a data-act="board-sort" data-k="${k}" class="${k === sort ? "on" : ""}" title="${esc(`${metric[k].label}: ${metric[k].source}`)}">${esc(metric[k].label)}${k === sort ? " ↓" : ""}</a></th>`).join("")}</tr>`;
+    const shown = rows.slice(0, this.limit);
+    const body = shown.map((m) => {
+      const v = m.verdict;
+      const [cls, label] = BOARD_VERDICT[v.state] || ["", v.state];
+      const where = [m.hf || m.org, m.matched && "Repo found by searching the name on Hugging Face", m.license && `License: ${m.license}`].filter(Boolean).join("\n");
+      const g = m.weights?.gguf4;
+      const chips = [
+        v.disk === false && `<span class="chip warn" title="${esc(`The download needs ${v.disk_need_gb.toFixed(1)} GB free on the models disk; ${v.disk_free_gb.toFixed(1)} GB are free.`)}">needs ${Math.ceil(v.disk_need_gb)} GB free</span>`,
+        g ? `<a class="chip" data-act="board-gguf" data-k="${esc(m.key)}" title="${esc(`For the phone: ${g.repo}/${g.file}, ${gb(g.bytes)}. A phone needs about ${v.phone_min_gb ?? "?"} GB of RAM for it. Download it from the phone's Models page. Click to open it on Hugging Face.`)}">GGUF ${esc(g.quant)} · ${gb(g.bytes)}</a>`
+          : v.phone_min_gb && `<span class="chip" title="A 4-bit GGUF needs about this much phone RAM, if one exists.">phone ≥ ${Math.ceil(v.phone_min_gb)} GB</span>`,
+      ].filter(Boolean).join("");
+      const action = this.action(m);
       return `<tr data-key="${esc(m.key)}">
-        <td class="faint mono">${i + 1}</td>
-        <td><div class="board-name">${m.hf ? `<a data-act="board-open" data-k="${esc(m.key)}">${esc(m.name)}</a>` : esc(m.name)}${m.serves ? ` <span class="chip accent" title="A Qwen4 MoE model: tachyon serves its MLX 4-bit quants.">tachyon</span>` : ""}</div>
-          <div class="small faint board-sub" title="${esc([m.hf || m.org, m.license && `License: ${m.license}`].filter(Boolean).join("\n"))}">${esc(m.hf || m.org || "")}</div></td>
-        <td class="mono small">${size(m)}</td>
-        <td>${fit ? `<span class="chip ${fit[0]}" title="Estimated from the parameter count at 4-bit.">${fit[1]}</span>` : ""}</td>
+        <td><div class="board-name">${m.hf ? `<a data-act="board-open" data-k="${esc(m.key)}">${esc(m.name)}</a>` : esc(m.name)}${v.family ? ` <span class="chip accent" title="tachyon serves this architecture (${esc(BOARD_FAMILY[v.family] || v.family)}).">${esc(BOARD_FAMILY[v.family] || v.family)}</span>` : ""}</div>
+          <div class="small faint board-sub" title="${esc(where)}">${esc(this.size(m))}</div></td>
+        <td class="board-verdict"><div class="board-verdict-box"><span class="chip ${cls}" title="${esc(this.tip(m))}">${esc(label)}</span>${v.resident_pct != null ? `<span class="small muted">${v.resident_pct}% in memory</span>` : v.size_gb != null ? `<span class="small muted">${v.quants_pending ? "~" : ""}${+v.size_gb.toFixed(1)} GB</span>` : ""}${action.html ?? `<button type="button" class="btn ghost board-find" data-act="board-find" data-k="${esc(m.key)}" title="Search Hugging Face for MLX weights of this model">MLX</button>`}</div>${chips ? `<div class="board-verdict-box">${chips}</div>` : ""}</td>
         ${keys.map((k) => `<td class="num mono${k === sort ? " on" : ""}">${fmt(metric[k], m.scores[k])}</td>`).join("")}
-        <td><button class="btn ghost" data-act="board-find" data-k="${esc(m.key)}" title="Search Hugging Face for MLX weights of this model">MLX</button></td>
       </tr>`;
     }).join("");
+    const count = (...states) => pool.filter((m) => states.includes(m.verdict.state)).length;
+    const unsupported = count("unsupported"), unknown = count("unknown");
+    const rest = pool.length - count(...BOARD_RUNS) - unsupported - unknown;
     morph($("#board-table"), rows.length
-      ? `<div class="board-scroll"><table class="board"><thead>${head}</thead><tbody>${body}</tbody></table></div>
+      ? `<div class="board-scroll"><table class="board board-models"><thead>${head}</thead><tbody>${body}</tbody></table></div>
          ${rows.length > this.limit ? `<div class="row"><button class="btn ghost" data-act="board-more">Show all ${rows.length}</button></div>` : ""}`
-      : `<div class="small faint">No models match.</div>`);
-    morph($("#board-sources"), `Sources: ${d.sources.map((s) => `<a data-act="board-src" data-url="${esc(s.url)}">${esc(s.name)}</a> (${esc(s.license)}, ${s.rows} results${s.error ? `, <span style="color:var(--signal-warn)" title="${esc(s.error)}">last update failed</span>` : ""})`).join("; ")}.`);
+      : this.runs && pool.length
+        ? `<div class="empty">${this.q ? `None of the models matching "${esc(this.q)}" runs here with tachyon.` : "No ranked model runs here with tachyon yet."} Of ${pool.length}: ${unsupported} use architectures tachyon does not serve, ${unknown} have no Hugging Face repo to check, ${rest} are too big or have no 4-bit MLX weights. <button type="button" class="btn ghost" data-act="board-showall">Show all</button></div>`
+        : `<div class="small faint">No models match.</div>`);
+    morph($("#board-roadmap"), this.roadmap(d, metric));
+    morph($("#board-sources"), `Sources: ${d.sources.map((s) => `<a data-act="board-src" data-url="${esc(s.url)}">${esc(s.name)}</a> (${esc(s.license)}, ${s.rows} results${s.error ? `, <span style="color:var(--signal-warn)" title="${esc(s.error)}">last update failed</span>` : ""})`).join("; ")}. Sizes and architectures: Hugging Face.`);
+    this.lookup(shown);
+  },
+  /** "Not supported yet": the models of architectures tachyon does not serve, grouped by architecture, the biggest group first. */
+  roadmap(d, metric) {
+    const groups = d.roadmap || [];
+    if (!groups.length) return "";
+    const total = groups.reduce((n, g) => n + g.count, 0);
+    const shown = this.roadmapAll ? groups : groups.slice(0, 12);
+    const score = (r) => { const m = metric[r.metric]; return `${esc(m?.label || r.metric)} ${m?.unit === "%" ? r.score.toFixed(1) : Math.round(r.score)}`; };
+    const rows = shown.map((g) => {
+      const [best, ...others] = g.models;
+      const names = others.map((r) => r.name);
+      return `<tr data-key="${esc(g.arch)}"><td class="mono">${esc(g.arch)}</td><td class="num">${g.count}</td>
+        <td class="board-best">${esc(best.name)} <span class="faint">${score(best)}</span></td>
+        <td class="small faint board-sub" title="${esc(names.join(", "))}">${names.length ? `${esc(names.slice(0, 3).join(", "))}${names.length > 3 ? ` and ${names.length - 3} more` : ""}` : ""}</td></tr>`;
+    }).join("");
+    return `<details class="board-roadmap" ${this.roadmapOpen ? "open" : ""}>
+      <summary>Not supported yet <span class="chip">${total} models in ${groups.length} architectures</span></summary>
+      <div class="small muted">Ranked models whose architecture no engine of this build serves, by architecture: a group with many models, or a high-ranked one, is what supporting that architecture would unlock first.</div>
+      <div class="board-scroll"><table class="board"><thead><tr><th>Architecture</th><th class="num">Models</th><th>Best ranked</th><th>Others</th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${groups.length > shown.length ? `<div class="row"><button class="btn ghost" data-act="board-roadmap-all">Show all ${groups.length} architectures</button></div>` : ""}
+    </details>`;
+  },
+  /** The Download action of a row, in My models' own terms: the 4-bit MLX repo found for it, and where that stands. `html` is null for a row without one. */
+  action(m) {
+    const v = m.verdict;
+    if (!m.hf || !v.family) return {};
+    const st = this.quants[m.hf];
+    if (st === "wait" || st === "load") return { html: `<span class="small muted">Looking for 4-bit weights...</span>` };
+    if (st?.error) return { html: `<span class="chip warn" title="${esc(st.error)}">Lookup failed</span><button type="button" class="btn ghost board-find" data-act="board-retry" data-repo="${esc(m.hf)}">Retry</button>` };
+    const q = m.weights?.mlx4;
+    if (!q || !["runs", "runs_ssd", "mesh", "mesh_possible", "cpu", "cpu_slow"].includes(v.state)) return {};
+    const mine = S.models?.find((x) => x.repo === q.repo);
+    const d = mine?.download;
+    const link = `<a class="small mono board-repo" data-act="board-open-repo" data-repo="${esc(q.repo)}" title="Open ${esc(q.repo)} on Hugging Face">${esc(q.repo)}</a>`;
+    if (d && (d.phase === "downloading" || d.phase === "listing")) {
+      const pct = d.total > 0 ? Math.floor((d.done * 100) / d.total) : null;
+      return { html: `<span class="chip accent">${pct != null ? `Downloading ${pct}%` : "Listing files"}</span><button type="button" class="btn ghost board-find" data-act="board-cancel" data-k="${esc(m.key)}">Cancel</button>` };
+    }
+    if (mine?.status === "ready") return { html: `<span class="chip ok" title="${esc(`${q.repo} is on disk`)}">On disk</span><button type="button" class="btn ghost board-find" data-act="board-mine" title="Open My models to serve it">My models</button>` };
+    const resume = mine?.status === "partial";
+    const full = v.disk === false;
+    return { html: `${link}<button type="button" class="btn primary board-find" data-act="board-download" data-k="${esc(m.key)}" ${full ? "disabled" : ""} title="${esc(full ? `Needs ${v.disk_need_gb.toFixed(1)} GB free on the models disk; ${v.disk_free_gb.toFixed(1)} GB are free.` : d?.phase === "failed" ? `The last attempt failed: ${d.error}` : `Downloads ${q.repo} into the models folder; it appears in My models.`)}">${resume ? "Resume" : "Download"} ${gb(q.bytes)}</button>` };
+  },
+  /** Adds the repo to My models when it is not there, then starts the download: the same two steps as Find a model on Hugging Face. */
+  async download(m) {
+    const q = m.weights.mlx4;
+    await modelsPage.refresh();
+    if (!S.models?.some((x) => x.repo === q.repo)) {
+      const out = await run(() => invoke("model_add", { repo: q.repo, kind: "checkpoint" }));
+      if (!out) return;
+      if (!out.supported) toast("warn", `${q.repo} is added, but the active profile's backend does not serve this architecture. Pick the backend it needs in Server settings before serving it.`, 9000);
+    }
+    if ((await run(() => invoke("model_download", { id: q.repo }))) === undefined) return;
+    this.poll(true);
+  },
+  /** Looks the 4-bit builds up for the shown rows tachyon serves, two at a time; the row's verdict then counts the real size. */
+  lookup(rows) {
+    for (const m of rows) {
+      if (m.hf && m.verdict.family && !m.weights?.quants_checked && !this.quants[m.hf]) {
+        this.quants[m.hf] = "wait";
+        this.queue.push(m.hf);
+      }
+    }
+    while (this.busy < 2 && this.queue.length) {
+      const repo = this.queue.shift();
+      this.busy++;
+      this.quants[repo] = "load";
+      invoke("board_quants", { repo })
+        .then((row) => {
+          const i = this.data?.models.findIndex((x) => x.hf === repo);
+          if (i >= 0) this.data.models[i] = row;
+          delete this.quants[repo];
+        })
+        .catch((e) => { this.quants[repo] = { error: errText(e) }; })
+        .finally(() => { this.busy--; this.render(); });
+    }
+  },
+  /** Keeps the rows' download state fresh while a download of one runs, or right after one was asked for. */
+  async poll(force = false) {
+    if (!this.data || (!force && Date.now() - this.polled < 1500)) return;
+    const active = (S.models || []).some((x) => x.download && ["downloading", "listing"].includes(x.download.phase));
+    if (!force && !active && Date.now() - this.hot > 5000) return;
+    this.polled = Date.now();
+    if (force) this.hot = this.polled;
+    try { S.models = await invoke("models"); } catch { return; }
+    this.render();
   },
 };
 modelsPage.el.addEventListener("click", async (e) => {
@@ -909,8 +1066,19 @@ modelsPage.el.addEventListener("click", async (e) => {
       return bd.render();
     case "board-sort": bd.sort = b.dataset.k; return bd.render();
     case "board-more": bd.limit = Infinity; return bd.render();
+    case "board-showall":
+      bd.runs = false;
+      $("#board-filters").runs.checked = false;
+      return bd.render();
     case "board-open": return bm && run(() => invoke("open_url", { url: `https://huggingface.co/${bm.hf}` }));
+    case "board-open-repo": return run(() => invoke("open_url", { url: `https://huggingface.co/${b.dataset.repo}` }));
     case "board-find": return bm && modelsPage.findMlx(bm.hf ? bm.hf.split("/")[1] : bm.name);
+    case "board-download": return bm && bd.download(bm);
+    case "board-cancel": return bm && run(() => invoke("model_cancel", { id: bm.weights.mlx4.repo }), "Download paused. Resume continues where it stopped.").then(() => bd.poll(true));
+    case "board-retry": delete bd.quants[b.dataset.repo]; return bd.render();
+    case "board-mine": return modelsPage.setTab("mine");
+    case "board-gguf": return bm?.weights?.gguf4 && run(() => invoke("open_url", { url: `https://huggingface.co/${bm.weights.gguf4.repo}/blob/main/${bm.weights.gguf4.file}` }));
+    case "board-roadmap-all": bd.roadmapAll = true; return bd.render();
     case "board-src": return run(() => invoke("open_url", { url: b.dataset.url }));
     case "hub-probe": return modelsPage.probe(r);
     case "hub-open": return run(() => invoke("open_url", { url: `https://huggingface.co/${r.id}` }));
@@ -919,7 +1087,7 @@ modelsPage.el.addEventListener("click", async (e) => {
       if (out) {
         r.added = true;
         modelsPage.renderResults();
-        toast(out.supported || out.kind !== "checkpoint" ? "info" : "warn", `Added ${out.repo}. Download it from the list above.${out.kind === "other" ? " It is not a model tachyon serves." : ""}`);
+        toast(`Added ${out.repo}. Download it from the list above.${out.kind === "other" ? " It is not a model tachyon serves." : ""}`, { kind: out.supported || out.kind !== "checkpoint" ? "info" : "warn" });
         modelsPage.refresh();
       }
       return;
@@ -1046,7 +1214,7 @@ const settingsPage = {
         return `<div class="card group"><div class="group-head"><h3>${esc(g.name)}</h3></div>
           ${items.map((s) => `<div class="setting${this.applies(s, backend) ? "" : " ignored"}" data-row="${s.key}">
             <div><span class="name">${esc(s.label)}</span><span class="key">${esc(s.key)}</span>
-              <div class="help">${esc(s.help)}</div><div class="issue" hidden></div></div>
+              <div class="help">${esc(s.help)}</div></div>
             <div class="control">${this.control(s)}</div>
             ${s.key === "--mesh" ? `<div class="mesh-found stack" id="mesh-found" hidden></div>` : ""}</div>`).join("")}
         </div>`;
@@ -1080,23 +1248,24 @@ const settingsPage = {
     for (const row of $$("[data-row]", this.el)) {
       const key = row.dataset.row;
       const issue = pv.issues.find((i) => i.key === key);
-      const box = $(".issue", row);
-      box.hidden = !issue;
-      box.textContent = issue ? issue.message : "";
-      box.classList.toggle("warn", issue && !issue.error);
+      // A problem takes the place of the row's help line, so a message
+      // appearing 200 ms after a keystroke does not push the rows below it.
+      const help = $(".help", row);
+      help.dataset.base ??= help.textContent;
+      let text = help.dataset.base;
+      if (issue) text = issue.message;
+      else if (pv.speed && key === pv.speed.key) {
+        // One row also says what speed to expect: the memory budget on mlx, the backend on cpu.
+        const sp = pv.speed;
+        text += sp.high > 0
+          ? ` Expect about ${sp.low.toFixed(0)}-${sp.high.toFixed(0)} tok/s decoding (${sp.note}; ${sp.source}).`
+          : ` ${sp.note}.`;
+      }
+      if (help.textContent !== text) help.textContent = text;
+      help.classList.toggle("err", !!issue?.error);
+      help.classList.toggle("warn", !!issue && !issue.error);
       row.classList.toggle("field-error", !!issue?.error);
       row.classList.toggle("changed", (S.draft[key] ?? "") !== (S.saved[key] ?? ""));
-      // One row also says what speed to expect: the memory budget on mlx,
-      // the backend on cpu.
-      box.classList.remove("info");
-      if (pv.speed && key === pv.speed.key && !issue) {
-        const sp = pv.speed;
-        box.hidden = false;
-        box.classList.add("info");
-        box.textContent = sp.high > 0
-          ? `Expect about ${sp.low.toFixed(0)}-${sp.high.toFixed(0)} tok/s decoding (${sp.note}; ${sp.source}).`
-          : `${sp.note}.`;
-      }
     }
   },
 };
@@ -1196,7 +1365,8 @@ const agentsPage = {
   timer: 0,
   async show() {
     if (!this.list) {
-      this.el.innerHTML = `<div class="card row wrap">
+      this.el.innerHTML = `<div class="muted">Terminal coding agents and editor setups that use this server. Each card starts one pointed at it, or writes the settings so it uses it by default.</div>
+        <div class="card row wrap">
           <div style="flex:1;min-width:240px"><h3>Working folder</h3><div class="small muted">Agents open in a new terminal window in this folder, pointed at the local server. Your own agent configs are not changed.</div></div>
           <input type="text" id="agent-cwd" style="width:340px" placeholder="home folder" spellcheck="false">
         </div>
@@ -1313,13 +1483,13 @@ $("#page-agents").addEventListener("change", async (e) => {
 
 /* ---------- agent page: ACP agents (omp, Claude Code) in the window ---------- */
 const AC = window.agentCore;
-/* A voice conversation with OpenAI (`ui/realtime.js`), one at a time, from
-   the chat or the Agent page. Its wave button lights while it runs and the
-   bars move with the voices; the input's placeholder says what it does. */
-/* The Model choice that opens Preferences, where cloud models are added
-   with the user's own key. */
+/* The Model choice that opens Settings, where cloud models are added with
+   the user's own key. */
 const CLOUD_PICK = "+cloud";
-const CLOUD_OPTION = `<option value="${CLOUD_PICK}">Cloud models...</option>`;
+const CLOUD_ENTRY = { value: CLOUD_PICK, name: "Cloud models..." };
+const PLUS = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
+// Where each chat or session was scrolled to when it was left.
+const scrolls = new WeakMap();
 /* The Tachyon agent (`src/builtin_agent.rs`): its id, and its sessions' keys. */
 const BUILTIN = "tachyon-builtin";
 const isBuiltin = (key) => key > 1048576;
@@ -1338,85 +1508,9 @@ const TACHY_LINE = "You can also see and use the user's Mac: for anything about 
 const SCREEN = document.documentElement.classList.contains("mac");
 const askTachy = (args) => invoke("tachy_ask", { text: String(args.request || "") }).catch((e) => errText(e));
 
-const WAVE = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8.5v3"/><path d="M6.5 6v8"/><path d="M10 3.5v13"/><path d="M13.5 6v8"/><path d="M17 8.5v3"/></svg>`;
-// How far each bar may grow: the short outer ones most.
-const BAR_MAX = [2.6, 1.6, 1.25, 1.6, 2.6];
-const voice = {
-  session: null,
-  state: "",
-  page: "",
-  level: 0,
-  holder: null,
-  paint() {
-    const on = !!this.state;
-    document.querySelectorAll("[data-talk]").forEach((b) => {
-      const mine = on && b.dataset.talk === this.page;
-      b.hidden = !S.talkReady && !mine;
-      b.disabled = on && !mine;
-      b.classList.toggle("on", mine);
-      b.setAttribute("aria-pressed", String(mine));
-      b.title = mine ? `End the voice conversation (${this.state.toLowerCase()})` : "Talk by voice";
-      if (!mine) b.querySelectorAll("path").forEach((p) => { p.style.transform = ""; });
-    });
-    const h = this.holder;
-    if (h) h.el.placeholder = on ? `${this.state}...` : h.text;
-    if (!on) this.holder = null;
-  },
-  // Every frame while it runs: each bar follows the loudness, with a slow
-  // wave of its own so it stays alive while the model thinks.
-  bars(level) {
-    this.level = this.level * 0.6 + level * 0.4;
-    const t = performance.now() / 260;
-    document.querySelectorAll("[data-talk].on path").forEach((p, n) => {
-      const i = n % BAR_MAX.length;
-      const idle = 0.55 + 0.18 * Math.sin(t + i * 1.1);
-      const live = this.level * (0.75 + 0.25 * Math.sin(t * 2.3 + i * 2));
-      p.style.transform = `scaleY(${Math.min(BAR_MAX[i], idle + live * BAR_MAX[i]).toFixed(3)})`;
-    });
-  },
-  set(state) {
-    this.state = state;
-    this.paint();
-    chatPage.hint();
-  },
-  end() {
-    this.session?.stop();
-    this.session = null;
-    this.set("");
-    this.rest(false);
-  },
-  /* Tachy's own ears and voice rest while this one talks, and its agent
-     answers ask_tachy only then (`tachy_talk`). */
-  rest(on) { invoke("tachy_talk", { on }).catch(() => {}); },
-  /* `o`: instructions, tools, call (a function the model calls) and on (its
-     events, after the button's own). */
-  async start(page, o) {
-    this.page = page;
-    const el = $(page === "agent" ? "#acp-text" : "#chat-text");
-    this.holder = el ? { el, text: el.placeholder } : null;
-    this.set("Connecting");
-    this.rest(true);
-    const session = await window.Realtime.start({
-      invoke,
-      instructions: o.instructions,
-      tools: o.tools || [],
-      call: o.call,
-      on: (ev) => {
-        if (ev.kind === "level") this.bars(Math.max(ev.you, ev.them));
-        else if (ev.kind === "state") { if (this.state) this.set(ev.text); }
-        else if (ev.kind === "error") toast("error", ev.message);
-        else if (ev.kind === "closed") { this.session = null; this.set(""); this.rest(false); }
-        o.on?.(ev);
-      },
-    });
-    // Ended with a tap while it was still connecting: the call that came up goes too.
-    if (session && this.state) this.session = session;
-    else { session?.stop(); if (!this.state) this.rest(false); }
-  },
-};
-
 const agentPage = {
   el: $("#page-agent"),
+  shown: undefined,
   ready: false,
   list: [],
   active: null,
@@ -1430,77 +1524,24 @@ const agentPage = {
     if (!this.ready) {
       this.ready = true;
       this.el.innerHTML = `<div class="chat">
-        <aside class="chat-list"><button class="btn" data-act="acp-new">New session</button><div id="acp-items" class="stack"></div></aside>
+        <aside class="chat-list"><button class="btn new" data-act="acp-new">${PLUS}New session</button><div id="acp-items" class="chat-items"></div></aside>
         <section class="chat-main">
-          <div class="chat-head row" id="acp-head"></div>
+          <div class="chat-head" id="acp-head"></div>
           <div class="chat-log" id="acp-log"></div>
-          <div class="chat-hint small faint" id="acp-hint"></div>
-          <form class="chat-input" id="acp-form">
-            <textarea id="acp-text" rows="1" placeholder="Ask the agent. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
-            <button type="button" class="btn big talk-btn" data-talk="agent" id="acp-talk" aria-label="Talk by voice" hidden>${WAVE}</button>
-            <button type="button" class="btn big mic" id="acp-mic" title="Dictate with Tachy's listening voice" aria-label="Dictate" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="7.5" y="2.5" width="5" height="9.5" rx="2.5"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/></svg></button>
-            <button class="btn primary big" id="acp-go">Send</button>
-          </form>
+          ${Composer.html({ id: "acp", placeholder: "Message the agent", enter: "send", hint: true, mic: true, talk: true })}
         </section></div>`;
-      const ta = $("#acp-text");
-      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = `${Math.min(200, ta.scrollHeight)}px`; });
-      ta.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#acp-form").requestSubmit(); }
+      this.pin = window.chatCore.follow($("#acp-log"));
+      this.c = Composer.mount($("#acp-form"), {
+        enter: "send",
+        onSend: (text) => { this.pin.stick(); this.send(text); },
+        onStop: () => {
+          const s = this.current();
+          if (s?.key != null) invoke("acp_cancel", { key: s.key }).catch((err) => toast(errText(err), { kind: "error" }));
+        },
+        onOpt: (id, v) => this.choose(id, v),
+        voice: { key: "agent", talk: () => this.talkOptions() },
       });
-      $("#acp-talk").addEventListener("click", () => this.talk());
-      // Dictation through Tachy's ears (`voice_dictate`): phrases land in the
-      // input as they are heard, until the button is pressed again.
-      const mic = $("#acp-mic");
-      let dictation = null;
-      let late = 0;
-      const end = () => {
-        dictation = null;
-        clearTimeout(late);
-        mic.classList.remove("on", "hearing");
-        mic.setAttribute("aria-pressed", "false");
-      };
-      mic.addEventListener("click", async () => {
-        if (dictation) {
-          invoke("voice_dictate_stop").catch(() => {});
-          late = setTimeout(end, 4000); // the last phrase normally ends it first
-          return;
-        }
-        const ch = new window.__TAURI__.core.Channel();
-        ch.onmessage = (m) => {
-          if (dictation !== ch) return;
-          if (m.text) {
-            const v = ta.value;
-            ta.value = v && !/\s$/.test(v) ? `${v} ${m.text}` : v + m.text;
-            ta.dispatchEvent(new Event("input"));
-          }
-          if ("hearing" in m) mic.classList.toggle("hearing", !!m.hearing);
-          if (m.error) { toast("error", m.error); end(); }
-          if (m.done) end();
-        };
-        dictation = ch;
-        mic.classList.add("on");
-        mic.setAttribute("aria-pressed", "true");
-        try { await invoke("voice_dictate", { onEvent: ch }); }
-        catch (err) { end(); toast("error", errText(err)); }
-      });
-      $("#acp-form").addEventListener("submit", (e) => {
-        e.preventDefault();
-        const s = this.current();
-        if (s?.st.busy && s.key) return invoke("acp_cancel", { key: s.key }).catch((err) => toast("error", errText(err)));
-        const text = ta.value.trim();
-        if (!text) return;
-        ta.value = "";
-        ta.style.height = "auto";
-        this.send(text);
-      });
-      // A tool the user folded or opened stays so. A click, not the toggle
-      // event: repaints toggle too.
-      this.el.addEventListener("click", (e) => {
-        const d = e.target.closest("summary")?.parentElement;
-        const k = d?.dataset.key;
-        const s = this.current();
-        if (k?.startsWith("td-") && s?.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = !d.open;
-      }, true);
+      AC.wireFolds(this.el, () => this.current());
     }
     cloudModels(true);
     if (!this.kinds) {
@@ -1509,8 +1550,7 @@ const agentPage = {
     this.choices = await invoke("builtin_choices").catch(() => null);
     await this.sync();
     this.renderAll();
-    voice.paint();
-    $("#acp-text").focus();
+    this.c.focus();
   },
   tick() {
     this.hint();
@@ -1543,52 +1583,78 @@ const agentPage = {
   follow(s) {
     AC.follow(s.st, (after) => invoke("acp_events", { key: s.key, after }), () => this.schedule(), () => s.gone);
   },
-  hint() {
+  /* The agent the start card has picked. */
+  picked() { return S.acpAgent || this.kinds?.agents[0]?.id || ""; },
+  /* The select options of the composer's popover: the session's, or before
+     the first message the Tachyon agent's own. */
+  options() {
     const s = this.current();
-    const go = $("#acp-go");
-    if (!go) return;
-    const busy = !!(s?.st.busy && s.key);
-    const label = busy ? "Stop" : "Send";
-    if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !busy); }
-    const t = s?.st.ended ? "This session is over. Type to start a new one." : !s && !this.kinds?.agents.length ? "No agent to run: see below." : "";
-    if ($("#acp-hint").textContent !== t) $("#acp-hint").textContent = t;
+    if (!s) return this.picked() === BUILTIN ? this.choices || [] : [];
+    if (s.st.ended || s.key == null) return [];
+    return (s.st.options || []).filter((o) => o.type === "select" && ((o.options || []).length > 1 || (isBuiltin(s.key) && o.id === "model")));
+  },
+  async choose(id, value) {
+    if (value === CLOUD_PICK) { this.c.pop.show(false); go("prefs"); return; }
+    const s = this.current();
+    try {
+      if (!s) this.choices = await invoke("builtin_choose", { option: id, value });
+      else if (s.key != null) {
+        const opts = await invoke("acp_option", { key: s.key, option: id, value });
+        if (Array.isArray(opts)) s.st.options = opts;
+      }
+    } catch (err) { toast(errText(err), { kind: "error" }); }
+    this.renderAll();
+  },
+  hint() {
+    if (!this.c) return;
+    const s = this.current();
+    this.c.setBusy(!!(s?.st.busy && s.key != null));
+    this.c.setHint(s?.st.ended ? "This session is over. Type to start a new one." : !s && !this.kinds?.agents.length ? "No agent to run: see below." : "");
   },
   renderAll() {
-    morph($("#acp-items"), this.list.map((s) => `<button class="chat-item ${s.id === this.active ? "active" : ""}" data-key="${s.id}" data-act="acp-open" data-id="${s.id}"><span class="dot ${s.st.ended ? "" : s.st.busy ? "warn" : "ok"}"></span>${esc(s.title)}</button>`).join("") || `<div class="small faint">No sessions yet.</div>`);
+    morph($("#acp-items"), this.list.map((s) => `<div class="chat-item ${s.id === this.active ? "active" : ""}" data-key="${s.id}"><button class="chat-item-main" data-act="acp-open" data-id="${s.id}"><span class="dot ${s.st.ended ? "" : s.st.busy ? "warn" : "ok"}"></span><span class="chat-item-title">${esc(s.title)}</span></button></div>`).join("") || `<div class="small faint chat-none">No sessions yet.</div>`);
     this.renderHead();
     this.renderLog();
+    const s = this.current();
+    const opts = this.options();
+    this.c.setPill(AC.pillText(opts, s ? s.st.agent?.name || s.name : ""), !opts.length);
+    this.c.setPop(AC.groups(opts, CLOUD_ENTRY));
     this.hint();
   },
   renderHead() {
     const s = this.current();
     const head = $("#acp-head");
-    if (!s) { head.innerHTML = `<span class="muted small">An agent works in a folder of yours, with the model this server runs or a cloud model.</span>`; return; }
-    const cloud = (o) => isBuiltin(s.key) && o.id === "model";
-    const selects = (s.st.options || []).filter((o) => o.type === "select" && ((o.options || []).length > 1 || cloud(o))).map((o) => `<label class="small muted row">${esc(o.name)} <select data-opt="${esc(o.id)}" ${s.key && !s.st.ended ? "" : "disabled"}>${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}${cloud(o) ? CLOUD_OPTION : ""}</select></label>`).join("");
-    morph(head, `<b class="chat-title" title="${esc(s.cwd)}">${esc(s.name)} <span class="faint mono small">${esc(s.cwd.replace(/^\/Users\/[^/]+/, "~"))}</span></b>${selects}<span class="small faint" data-key="usage">${esc(AC.usageText(s.st.usage))}</span><button class="btn ghost" data-act="acp-close">${s.st.ended ? "Remove" : "End"}</button>`);
+    if (!s) { morph(head, `<span class="chat-title muted" data-key="t">An agent works in a folder of yours, with the model this server runs or a cloud model.</span>`); return; }
+    morph(head, `<b class="chat-title" data-key="t" title="${esc(s.cwd)}">${esc(s.name)} <span class="faint mono small">${esc(s.cwd.replace(/^\/Users\/[^/]+/, "~"))}</span></b><span class="small faint" data-key="usage">${esc(AC.usageText(s.st.usage))}</span><button class="btn ghost" data-key="end" data-act="acp-close">${s.st.ended ? "Remove" : "End"}</button>`);
   },
   renderLog() {
     const log = $("#acp-log");
     const s = this.current();
-    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 60;
+    const switched = this.shown !== s;
+    if (switched) {
+      if (this.shown) scrolls.set(this.shown, this.pin.save());
+      // Items of two sessions share keys: a node must never be taken for the other's.
+      log.replaceChildren();
+    }
+    this.shown = s;
     if (!s) {
       const k = this.kinds || { agents: [], missing: [] };
-      const pick = S.acpAgent || k.agents[0]?.id || "";
+      const pick = this.picked();
       morph(log, `<div class="agent-start" data-key="start">
         <h3>Start an agent</h3>
-        <div class="small muted">A coding agent (omp, Claude Code) reads and edits files in the folder you pick and runs commands there, with the model this server runs; it asks before a shell command. The Tachyon agent needs nothing installed: it answers with the server's model or a cloud model you picked, works on files there, fetches pages and runs JavaScript, and asks before it changes a file. File edits show up below as diffs.</div>
+        <div class="small muted">A coding agent (omp, Claude Code) reads and edits files in the folder you pick and runs commands there, with the model this server runs; it asks before a shell command. The Tachyon agent needs nothing installed: it answers with the server's model or a cloud model you picked, works on files there, fetches pages and runs JavaScript, and asks before it changes a file. File edits show up below as diffs. Its model and thinking level are on the button in the message box.</div>
         <div class="row wrap">
           <label class="small muted row">Agent <select id="acp-agent" ${k.agents.length ? "" : "disabled"}>${k.agents.map((a) => `<option value="${esc(a.id)}" ${a.id === pick ? "selected" : ""}>${esc(a.name)}</option>`).join("") || `<option>None found</option>`}</select></label>
           <label class="small muted row" style="flex:1">Folder <input type="text" id="acp-cwd" style="flex:1" placeholder="home folder" spellcheck="false" value="${esc(S.acpCwd ?? k.cwd ?? "")}"></label>
         </div>
-        ${pick === BUILTIN ? `<div class="row wrap">${(this.choices || []).map((o) => `<label class="small muted row">${esc(o.name)} <select data-pre="${esc(o.id)}">${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}${o.id === "model" ? CLOUD_OPTION : ""}</select></label>`).join("")}</div>` : ""}
         ${(k.missing || []).map((m) => `<div class="small faint">${esc(m)}</div>`).join("")}
         <div class="small faint">Type below to start.</div>
       </div>`);
       return;
     }
-    morph(log, AC.planHtml(s.st.plan) + AC.html(s.st, s.cwd));
-    if (atBottom) log.scrollTop = log.scrollHeight;
+    AC.paint(log, s.st, s.cwd);
+    if (switched) this.pin.restore(scrolls.get(s));
+    else this.pin.after();
   },
   schedule() {
     if (this.frame) return;
@@ -1638,20 +1704,19 @@ const agentPage = {
   },
   // The voice is the agent's: what needs doing it hands to the session on
   // screen (`ask_agent`), whose model and tools do it, and it says the answer.
-  talk() {
-    if (voice.state) return voice.end();
+  talkOptions() {
     const s = this.current();
     const soFar = (s ? s.st.items : [])
       .filter((i) => i.type === "user" || i.type === "text")
       .map((i) => ({ role: i.type === "user" ? "user" : "assistant", content: i.text }));
-    return voice.start("agent", {
+    return {
       instructions: window.Realtime.context(soFar, 6000, SCREEN ? `${window.Realtime.AGENT_VOICE} ${TACHY_LINE}` : window.Realtime.AGENT_VOICE),
       tools: [
         { ...window.Realtime.ASK_AGENT, description: "Hands a request to the agent of this session, which works on the files in its folder, fetches pages and runs JavaScript (a coding agent also runs commands there); it answers in text. Use it for anything about the files or the work in hand." },
         ...(SCREEN ? [ASK_TACHY] : []),
       ],
       call: (name, args) => (name === "ask_agent" ? this.ask(String(args.request || "")) : name === "ask_tachy" ? askTachy(args) : "There is no such function."),
-    });
+    };
   },
   // A request the voice hands to the agent: sent as if typed, and answered
   // with the agent's words once its turn ends.
@@ -1661,7 +1726,7 @@ const agentPage = {
     if (this.current()?.st.busy) return "The agent is still busy with the last request.";
     const s = await this.send(text);
     if (!s?.key) return "The agent did not start.";
-    while (s.st.busy && voice.state) await new Promise((r) => setTimeout(r, 300));
+    while (s.st.busy && Voice.talking()) await new Promise((r) => setTimeout(r, 300));
     const items = s.st.items;
     let from = items.length;
     while (from > 0 && items[from - 1].type !== "user") from--;
@@ -1697,7 +1762,7 @@ agentPage.el.addEventListener("click", async (e) => {
     const id = JSON.parse(b.dataset.ask);
     AC.apply(s.st, { kind: "answered", id });
     agentPage.renderAll();
-    return invoke("acp_answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast("error", errText(err)));
+    return invoke("acp_answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast(errText(err), { kind: "error" }));
   }
   if (b.dataset.act === "acp-close") {
     if (!s.st.ended && s.st.busy && !(await ask({ title: `End ${s.name}?`, body: "It is still working; ending stops it.", ok: "End", danger: true }))) return;
@@ -1711,72 +1776,72 @@ agentPage.el.addEventListener("click", async (e) => {
     agentPage.renderAll();
   }
 });
-agentPage.el.addEventListener("change", async (e) => {
-  if (e.target.value === CLOUD_PICK) { agentPage.renderAll(); go("prefs"); return; }
-  if (e.target.id === "acp-agent") { S.acpAgent = e.target.value; agentPage.renderAll(); return; }
-  const pre = e.target.dataset?.pre;
-  if (pre) {
-    try { agentPage.choices = await invoke("builtin_choose", { option: pre, value: e.target.value }); } catch (err) { toast("error", errText(err)); }
-    agentPage.renderAll();
-    return;
-  }
-  const s = agentPage.current();
-  const opt = e.target.dataset?.opt;
-  if (!s || !opt || !s.key) return;
-  try {
-    const opts = await invoke("acp_option", { key: s.key, option: opt, value: e.target.value });
-    if (Array.isArray(opts)) s.st.options = opts;
-  } catch (err) { toast("error", errText(err)); }
-  agentPage.renderAll();
+agentPage.el.addEventListener("change", (e) => {
+  if (e.target.id === "acp-agent") { S.acpAgent = e.target.value; agentPage.renderAll(); }
 });
 
 /* ---------- chat page ---------- */
-const { render: mdRender, splitThink, chatStream } = window.chatCore;
+const { splitThink, chatStream } = window.chatCore;
+const EXAMPLES = [
+  "Explain how attention works in a transformer",
+  "Write a Python function that merges two sorted lists",
+  "What are the trade-offs of running a model locally?",
+  "Help me draft a short, polite follow-up email",
+];
 const chatPage = {
   el: $("#page-chat"),
+  search: "",
   ready: false,
   saveTimer: 0,
   frame: 0,
+  shown: undefined,
+  noModel: false,
   async show() {
     cloudModels(true).then(() => { if (S.page === "chat") this.renderAll(); });
+    this.checkModel();
     if (!this.ready) {
       this.ready = true;
       this.el.innerHTML = `<div class="chat">
-        <aside class="chat-list"><button class="btn" data-act="chat-new">New chat</button><div id="chat-items" class="stack"></div></aside>
+        <aside class="chat-list"><button class="btn new" data-act="chat-new">${PLUS}New chat</button><div id="chat-items" class="chat-items"></div></aside>
         <section class="chat-main">
-          <div class="chat-head row" id="chat-head"></div>
+          <div class="chat-head" id="chat-head">
+            <b class="chat-title" id="chat-title"></b>
+            <button class="btn ghost icon" id="chat-menu-btn" data-act="chat-menu" aria-haspopup="true" aria-expanded="false" aria-label="Chat settings" title="Chat settings"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4.5" cy="10" r="1.2"/><circle cx="10" cy="10" r="1.2"/><circle cx="15.5" cy="10" r="1.2"/></svg></button>
+            <div class="pop down" id="chat-menu" hidden></div>
+          </div>
           <div class="chat-log" id="chat-log"></div>
-          <div class="chat-hint small faint" id="chat-hint"></div>
-          <form class="chat-input" id="chat-form">
-            <textarea id="chat-text" rows="1" placeholder="Message the local model. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
-            <button type="button" class="btn big talk-btn" data-talk="chat" data-act="chat-talk" aria-label="Talk by voice" hidden>${WAVE}</button>
-            <button class="btn primary big" id="chat-go">Send</button>
-          </form>
+          ${Composer.html({ id: "chat", placeholder: "Message the model", enter: "send", hint: true, mic: true, talk: true })}
         </section></div>`;
-      const ta = $("#chat-text");
-      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = `${Math.min(200, ta.scrollHeight)}px`; });
-      ta.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#chat-form").requestSubmit(); }
+      this.pin = window.chatCore.follow($("#chat-log"));
+      this.menu = Composer.pop($("#chat-menu"), (id, v) => this.menuOpt(id, v), [$("#chat-menu-btn")]);
+      this.c = Composer.mount($("#chat-form"), {
+        enter: "send",
+        onSend: (text) => this.send(this.current(true), text),
+        onStop: () => { if (S.chatBusy) invoke("chat_stop", { id: S.chatBusy.id }); },
+        onOpt: (id, v) => this.composerOpt(id, v),
+        voice: { key: "chat", talk: () => this.talkOptions() },
       });
-      $("#chat-form").addEventListener("submit", (e) => {
-        e.preventDefault();
-        if (S.chatBusy) return invoke("chat_stop", { id: S.chatBusy.id });
-        const text = ta.value.trim();
-        if (!text) return;
-        ta.value = "";
-        ta.style.height = "auto";
-        this.send(this.current(true), text);
-      });
+      Voice.subscribe(() => this.hint());
+      window.chatCore.wireFolds(this.el, window.chatCore.messageByKey(() => this.current(false)?.messages || []));
       try {
         const saved = await invoke("chats_load");
         if (Array.isArray(saved) && !S.chats.length) S.chats = saved;
       } catch {}
     }
     this.renderAll();
-    voice.paint();
-    $("#chat-text").focus();
+    this.c.focus();
   },
   tick() { this.hint(); },
+  /* Whether there is a model to ask at all: none on disk and served, no
+     server elsewhere, no cloud model. */
+  async checkModel() {
+    try {
+      const models = await invoke("models");
+      const serving = ["ready", "external"].includes(S.snap?.server.phase);
+      const none = !serving && !S.snap?.remote && !(S.cloudModels || []).length && !(models || []).some((m) => m.in_use && m.status === "ready");
+      if (none !== this.noModel) { this.noModel = none; if (S.page === "chat") this.renderLog(); }
+    } catch {}
+  },
   current(create) {
     let c = S.chats.find((x) => x.id === S.chatActive);
     if (!c && create) {
@@ -1788,35 +1853,37 @@ const chatPage = {
     return c;
   },
   hint() {
-    const el = $("#chat-hint");
-    if (!el) return;
+    if (!this.c) return;
     const s = S.snap;
     const phase = s?.server.phase;
     let t = "";
-    const cloud = this.current(false)?.model;
+    const current = this.current(false);
+    const cloud = current ? current.model : S.chatModel;
     if (cloud) t = `The messages of this chat go to ${cloudName(cloud)}.`;
     else if (s && !["ready", "external"].includes(phase)) t = s.remote ? "The remote server does not answer." : phase === "starting" ? "The model is loading." : "The server starts when you send a message.";
-    if (el.textContent !== t) el.textContent = t;
-    const go = $("#chat-go");
-    const label = S.chatBusy ? "Stop" : "Send";
-    if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !S.chatBusy); }
-    if (voice.page === "chat" && voice.session) el.textContent = "Voice conversation with OpenAI: your voice goes there, and the chat so far.";
+    if (this.search.startsWith("answers:")) {
+      const count = Number(this.search.split(":")[1]) + 1;
+      t = `Next reply: up to ${count} requests${cloud ? " to " + cloudName(cloud) + " (billed separately)" : ""}, including selection. Max applies per request.`;
+    } else if (this.search.startsWith("tokens:")) {
+      t = "Next reply: greedy lookahead on a Tachyon MLX server. Overrides Temp.";
+    }
+    if (Voice.talking("chat")) t = "Voice conversation with OpenAI: your voice goes there, and the chat so far.";
+    this.c.setHint(t);
+    this.c.setBusy(!!S.chatBusy);
   },
   // A voice conversation in this chat: both sides' words land in the chat as
   // they are said.
-  talk() {
-    if (voice.state) return voice.end();
+  talkOptions() {
     const c = this.current(true);
     const heard = new Map();
     const said = new Map();
     let at = -1;
     this.renderAll();
-    return voice.start("chat", {
+    return {
       instructions: window.Realtime.context(c.messages, 6000, SCREEN ? `You are talking with the user by voice. Answer briefly and naturally, in the language the user speaks. ${TACHY_LINE}` : undefined),
       tools: SCREEN ? [ASK_TACHY] : [],
       call: (name, args) => (name === "ask_tachy" ? askTachy(args) : "There is no such function."),
       on: (ev) => {
-        if (ev.kind === "level") return;
         if (ev.kind === "turn") at = c.messages.length;
         else if (ev.kind === "you" || ev.kind === "reply") {
           const map = ev.kind === "you" ? heard : said;
@@ -1832,74 +1899,130 @@ const chatPage = {
           }
           m.content = ev.text;
           if (ev.done && m.role === "user" && c.title === "New chat") c.title = ev.text.replace(/\s+/g, " ").slice(0, 48) || c.title;
-          if (S.page === "chat") this.renderLog();
+          if (S.page === "chat") this.schedule();
           if (ev.done) this.save();
         } else if (ev.kind === "closed") { if (S.page === "chat") this.renderAll(); this.save(); }
         this.hint();
       },
-    });
+    };
   },
-  renderAll() {
-    morph($("#chat-items"), S.chats.map((c) => `<button class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}" data-act="chat-open" data-id="${c.id}">${esc(c.title)}</button>`).join("") || `<div class="small faint">No chats yet.</div>`);
-    const c = this.current(false);
-    // Before the first message the choice is the next chat's model.
-    const model = c ? c.model : S.chatModel;
-    const models = [["", S.snap?.remote ? "Remote server" : "Tachyon server"], ...(S.cloudModels || []).map((m) => [m.id, m.name])];
-    if (model && !models.some(([v]) => v === model)) models.push([model, `${model} (no longer picked)`]);
-    const pick = `<label class="small muted row">Model <select data-opt="model">${models.map(([v, l]) => `<option value="${esc(v)}" ${(model || "") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}${CLOUD_OPTION}</select></label>`;
-    $("#chat-head").innerHTML = c ? `<b class="chat-title">${esc(c.title)}</b>
-      ${pick}
-      ${this.reasoning(c)}
-      <label class="small muted row">Temp <input type="number" step="0.1" min="0" max="2" data-opt="temperature" value="${esc(c.temperature)}" placeholder="auto"></label>
-      <label class="small muted row">Max <input type="number" step="64" min="0" data-opt="maxTokens" value="${esc(c.maxTokens)}" placeholder="none"></label>
-      <button class="btn ghost danger" data-act="chat-delete">Delete</button>` : `${pick}<span class="muted small">Chats stay in memory${S.prefs?.chat_save ? " and on disk" : ""}. Turn on saving in Preferences to keep them.</span>`;
-    this.renderLog();
-    this.hint();
+  /* The model list: this server (or the remote one), then the cloud models
+     picked in Settings. A model that is no longer picked stays in the list. */
+  models(model) {
+    const list = [["", S.snap?.remote ? "Remote server" : "Tachyon server"], ...(S.cloudModels || []).map((m) => [m.id, m.name])];
+    if (model && !list.some(([v]) => v === model)) list.push([model, `${model} (no longer picked)`]);
+    return list;
   },
   /* The levels a cloud model takes as its provider lists them (`src/cloud.rs`
      LEVELS); a server's and an unlisted model's, the usual ones. */
-  reasoning(c) {
+  levels(model) {
     const NAMES = { off: "Off", on: "On", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
-    const levels = (S.cloudModels || []).find((m) => m.id === c.model)?.levels;
-    const opts = levels
+    const levels = (S.cloudModels || []).find((m) => m.id === model)?.levels;
+    return levels
       ? [["", "Provider default"], ...levels.map((l) => [l === "off" ? "none" : l, NAMES[l] || l])]
       : [["", "Server default"], ["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
-    if (opts.length < 2) return "";
-    return `<label class="small muted row">Reasoning <select data-opt="reasoning">${opts.map(([v, l]) => `<option value="${v}" ${c.reasoning === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>`;
+  },
+  renderAll() {
+    morph($("#chat-items"), S.chats.map((c) => `<div class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}"><button class="chat-item-main" data-act="chat-open" data-id="${c.id}"><span class="chat-item-title">${esc(c.title)}</span></button><button class="chat-item-x" data-act="chat-del" data-id="${c.id}" title="Delete this chat" aria-label="Delete this chat">&times;</button></div>`).join("") || `<div class="small faint chat-none">No chats yet.${S.prefs?.chat_save ? "" : " They stay in memory; turn on saving in Settings to keep them."}</div>`);
+    const c = this.current(false);
+    // Before the first message the choice is the next chat's model.
+    const model = c ? c.model : S.chatModel;
+    $("#chat-title").textContent = c ? c.title : "New chat";
+    $("#chat-menu-btn").disabled = !c;
+    if (!c) this.menu.show(false);
+    this.menu.set(this.menuGroups(c, model));
+    const models = this.models(model);
+    const levels = this.levels(model);
+    const level = c ? c.reasoning : "";
+    this.c.setPill([models.find(([v]) => v === (model || ""))?.[1] || "Model", level && levels.find(([v]) => v === level)?.[1]].filter(Boolean).join(" · "), false);
+    this.c.setPop([
+      { id: "model", name: "Model", layout: "list", value: model || "", options: [...models.map(([value, name]) => ({ value, name })), CLOUD_ENTRY] },
+      { id: "reasoning", name: "Thinking", value: level, options: levels.map(([value, name]) => ({ value, name })) },
+    ]);
+    this.renderLog();
+    this.hint();
+  },
+  /* The chat's less common settings, in the menu of its header. */
+  menuGroups(c, model) {
+    const widths = (kind, label) => [2, 4, 8].map((n) => ({ value: `${kind}:${n}`, name: `${label} x${n}` }));
+    return [
+      { id: "temperature", type: "number", name: "Temperature", placeholder: "auto", step: 0.1, min: 0, max: 2, value: c ? c.temperature : "" },
+      { id: "maxTokens", type: "number", name: "Max tokens", placeholder: "none", step: 64, min: 0, value: c ? c.maxTokens : "" },
+      { id: "search", name: "Search for the next reply", value: this.search, options: [{ value: "", name: "Off" }, ...widths("answers", "Answers"), ...(model ? [] : widths("tokens", "Tokens"))] },
+      { id: "delete", type: "action", text: "Delete this chat", danger: true },
+    ];
+  },
+  menuOpt(id, v) {
+    const c = this.current(false);
+    if (id === "search") { this.search = v; this.hint(); return; }
+    if (!c) return;
+    if (id === "delete") { this.menu.show(false); this.remove(c); return; }
+    c[id] = String(v).trim();
+    this.save();
+  },
+  composerOpt(id, v) {
+    if (id === "model") {
+      if (v === CLOUD_PICK) { this.c.pop.show(false); go("prefs"); return; }
+      this.search = "";
+      const c = this.current(false);
+      if (c) c.model = v;
+      S.chatModel = v;
+    } else {
+      this.current(true).reasoning = v;
+    }
+    this.renderAll();
+    this.save();
   },
   renderLog() {
     const c = this.current(false);
     const log = $("#chat-log");
-    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
+    const switched = this.shown !== c;
+    if (switched && this.shown) scrolls.set(this.shown, this.pin.save());
+    this.shown = c;
     if (!c || !c.messages.length) {
-      morph(log, `<div class="chat-empty"><svg class="mark big" viewBox="0 0 48 48" aria-hidden="true">${$(".brand .mark").innerHTML}</svg><div class="muted">${(c ? c.model : S.chatModel) ? `Ask ${esc(cloudName(c ? c.model : S.chatModel))}. The chat's messages go to that provider.` : `Ask the model running in tachyon. Nothing leaves this computer${S.snap?.remote ? " except to your remote server" : ""}.`}</div></div>`);
+      morph(log, this.emptyHtml(c ? c.model : S.chatModel));
+      if (switched) this.pin.stick();
       return;
     }
-    morph(log, c.messages.map((m, i) => this.message(m, i, i === c.messages.length - 1)).join(""));
-    if (atBottom) log.scrollTop = log.scrollHeight;
+    const last = c.messages[c.messages.length - 1];
+    window.chatCore.paintMessages(log, c.messages, !!last.pending);
+    if (switched) this.pin.restore(scrolls.get(c));
+    else this.pin.after();
   },
-  message(m, i, last) {
-    if (m.role === "user") return `<div class="msg user" data-key="m${i}"><div class="bubble selectable">${esc(m.content)}</div></div>`;
-    const parts = splitThink(m.content);
-    const think = (m.reasoning || "") + parts.think;
-    const thinking = m.pending && !parts.answer && (think || parts.open);
-    const foot = m.stats ? `${m.stats.tokens ?? "-"} tokens${m.stats.tps ? `, ${m.stats.tps.toFixed(1)} tok/s` : ""}${m.stats.ttft_ms != null ? `, first token ${m.stats.ttft_ms} ms` : ""}` : "";
-    return `<div class="msg assistant" data-key="m${i}">
-      ${think ? `<details class="think" data-key="t${i}" ${thinking ? "open" : ""}><summary>${thinking ? "Thinking..." : "Reasoning"}</summary><div class="md selectable">${mdRender(think)}</div></details>` : ""}
-      <div class="md selectable">${mdRender(parts.answer)}${m.pending && !parts.answer && !think ? `<span class="muted">${esc(m.status || "...")}</span>` : ""}</div>
-      ${m.error ? `<div class="msg-err selectable">${esc(m.error)}</div>` : ""}
-      ${m.pending ? "" : `<div class="msg-foot"><span>${foot}</span><button class="btn ghost" data-act="msg-copy" data-i="${i}">${ICON.copy} Copy</button>${last ? `<button class="btn ghost" data-act="msg-again">Regenerate</button>` : ""}</div>`}
-    </div>`;
+  emptyHtml(model) {
+    if (this.noModel) {
+      return window.chatCore.emptyHtml({
+        hello: "Set up a model to start",
+        sub: "Tachyon runs a model on this computer. Download one on the Models page, or add a cloud model with your own key in Settings.",
+        actions: [{ act: "go-models", text: "Open Models", primary: true }, { act: "go-settings", text: "Settings" }],
+      });
+    }
+    return window.chatCore.emptyHtml({
+      hello: "What can I help with?",
+      sub: model ? `Ask ${cloudName(model)}. The chat's messages go to that provider.` : `Ask the model running in tachyon. Nothing leaves this computer${S.snap?.remote ? " except to your remote server" : ""}.`,
+      say: EXAMPLES,
+    });
   },
   schedule() {
     if (this.frame) return;
-    this.frame = requestAnimationFrame(() => { this.frame = 0; if (S.page === "chat") this.renderLog(); });
+    this.frame = requestAnimationFrame(() => { this.frame = 0; if (S.page === "chat") { this.renderLog(); this.hint(); } });
   },
   save() {
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => invoke("chats_store", { chats: S.chats.map((c) => ({ ...c, messages: c.messages.filter((m) => !m.pending) })) }).catch(() => {}), 800);
   },
+  async remove(c) {
+    if (c.messages.length && !(await ask({ title: "Delete this chat?", body: esc(c.title), ok: "Delete", danger: true }))) return;
+    if (S.chatBusy?.chat === c.id) await invoke("chat_stop", { id: S.chatBusy.id });
+    S.chats = S.chats.filter((x) => x !== c);
+    if (S.chatActive === c.id) S.chatActive = S.chats[0]?.id ?? null;
+    this.search = "";
+    this.renderAll();
+    this.save();
+  },
   async send(c, text) {
+    const search = this.search || null;
+    this.search = "";
     if (text) {
       c.messages.push({ role: "user", content: text });
       if (c.title === "New chat") c.title = text.replace(/\s+/g, " ").slice(0, 48);
@@ -1909,6 +2032,7 @@ const chatPage = {
     const id = Date.now();
     S.chatBusy = { id, chat: c.id };
     this.renderAll();
+    this.pin.stick();
     const history = c.messages.filter((m) => m !== msg && !m.error).map((m) => ({ role: m.role, content: m.role === "assistant" ? splitThink(m.content).answer : m.content }));
     const done = () => { msg.pending = false; if (S.chatBusy?.id === id) S.chatBusy = null; };
     try {
@@ -1919,9 +2043,11 @@ const chatPage = {
         max_tokens: c.maxTokens === "" ? null : Number(c.maxTokens),
         reasoning: c.reasoning || null,
         model: c.model || null,
+        search,
       }, (ev) => {
         if (ev.kind === "status") msg.status = ev.text;
-        else if (ev.kind === "delta") { msg.content += ev.content; msg.reasoning += ev.reasoning; }
+        else if (ev.kind === "search") msg.search = ev.report;
+        else if (ev.kind === "delta") window.chatCore.delta(msg, ev.content, ev.reasoning);
         else if (ev.kind === "done") { msg.stats = ev; done(); }
         else if (ev.kind === "error") { msg.error = ev.message; done(); }
         this.schedule();
@@ -1935,20 +2061,32 @@ const chatPage = {
   },
 };
 chatPage.el.addEventListener("click", async (e) => {
+  const say = e.target.closest("[data-say]");
+  if (say) { chatPage.send(chatPage.current(true), say.dataset.say); return; }
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const c = chatPage.current(false);
   switch (b.dataset.act) {
-    case "chat-talk": return chatPage.talk();
-    case "chat-new": S.chatActive = null; chatPage.current(true); chatPage.renderAll(); $("#chat-text").focus(); break;
-    case "chat-open": S.chatActive = Number(b.dataset.id); chatPage.renderAll(); break;
-    case "chat-delete":
-      if (S.chatBusy?.chat === c.id) await invoke("chat_stop", { id: S.chatBusy.id });
-      S.chats = S.chats.filter((x) => x !== c);
-      S.chatActive = S.chats[0]?.id ?? null;
+    case "chat-new":
+      chatPage.search = "";
+      S.chatActive = null;
+      chatPage.current(true);
       chatPage.renderAll();
-      chatPage.save();
+      chatPage.c.focus();
       break;
+    case "chat-open":
+      chatPage.search = "";
+      S.chatActive = Number(b.dataset.id);
+      chatPage.renderAll();
+      break;
+    case "chat-del": {
+      const x = S.chats.find((k) => k.id === Number(b.dataset.id));
+      if (x) chatPage.remove(x);
+      break;
+    }
+    case "chat-menu": chatPage.menu.show(!chatPage.menu.open); break;
+    case "go-models": go("models"); break;
+    case "go-settings": go("prefs"); break;
     case "copy-code": copy(b.closest(".md-code").querySelector("pre").textContent); break;
     case "msg-copy": copy(splitThink(c.messages[Number(b.dataset.i)].content).answer); break;
     case "msg-again":
@@ -1958,28 +2096,13 @@ chatPage.el.addEventListener("click", async (e) => {
       break;
   }
 });
-chatPage.el.addEventListener("change", (e) => {
-  const k = e.target.dataset.opt;
-  if (!k) return;
-  if (e.target.value === CLOUD_PICK) { chatPage.renderAll(); go("prefs"); return; }
-  const c = chatPage.current(false);
-  if (!c) {
-    if (k === "model") { S.chatModel = e.target.value; chatPage.renderAll(); }
-    return;
-  }
-  c[k] = e.target.value;
-  // A new chat starts with the model picked last.
-  if (k === "model") { S.chatModel = c.model; chatPage.hint(); }
-  chatPage.save();
-});
 
-// The cloud models picked in Preferences (`src/cloud.rs`), for the chat's model list.
+// The cloud models picked in Settings (`src/cloud.rs`), for the chat's model list.
 async function cloudModels(fresh) {
   if (S.cloudModels && !fresh) return S.cloudModels;
   try {
     const v = await invoke("cloud_state");
-    S.talkReady = !!v.talk?.ready;
-    voice.paint();
+    Voice.refresh(v);
     S.cloudModels = v.providers.flatMap((p) => p.models.map((m) => ({ id: `cloud:${p.id}/${m.id}`, name: `${m.name} (${p.name})`, levels: m.levels })));
   } catch { S.cloudModels = []; }
   return S.cloudModels;
@@ -1997,14 +2120,14 @@ const logsPage = {
     if (!this.pre) {
       this.el.innerHTML = `<div class="row"><span class="muted small">Output of the server this app started. The last 4000 lines are kept.</span><span class="spacer"></span>
         <button class="btn ghost" data-act="diagnostics" title="App and engine versions, OS and chip, backend, the active profile without tokens, and the last 200 log lines. Read it before pasting a bug report.">${ICON.copy} Copy diagnostics</button><button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
-        <pre class="log selectable mono" id="log"></pre>`;
+        <pre class="log selectable mono" id="log" data-empty="No output yet. Start the server to see its log."></pre>`;
       this.pre = $("#log", this.el);
       this.el.addEventListener("click", async (e) => {
         const b = e.target.closest("[data-act]");
         if (!b) return;
         if (b.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
         if (b.dataset.act === "diagnostics") {
-          try { await copy(await invoke("diagnostics")); } catch (e) { toast("error", errText(e), 9000); }
+          try { await copy(await invoke("diagnostics")); } catch (e) { toast(errText(e), { kind: "error", timeout: 9000 }); }
         }
         if (b.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
       });
@@ -2072,16 +2195,19 @@ const prefsPage = {
     <div class="card stack"><h3>Cloud models</h3><div id="cloud-card" class="stack"></div></div>
     <div class="card stack" id="voice-card"></div>
     <div class="card stack" id="share-card"></div>
+    <div class="card stack" id="access-card" hidden></div>
     <div class="card stack" id="engine-card"></div>
     <div class="card stack" id="update-card"></div>`;
     window.CloudUI.mount($("#cloud-card"), {
       invoke,
-      say: (text, bad) => toast(bad ? "error" : "info", text),
+      say: (text, bad) => toast(text, { kind: bad ? "error" : "info" }),
       open: (url) => run(() => invoke("open_url", { url })),
       changed: () => cloudModels(true),
     });
+    this.probeTries = 0;
     this.voices();
     this.share();
+    this.access();
     this.engine();
     this.updates();
   },
@@ -2124,7 +2250,7 @@ const prefsPage = {
         this.audio = a;
         a.onended = () => { if (this.audio === a) { URL.revokeObjectURL(a.src); this.audio = null; this.playing = ""; this.voices(); } };
         await a.play();
-      } catch (err) { this.playing = ""; toast("error", errText(err)); }
+      } catch (err) { this.playing = ""; toast(errText(err), { kind: "error" }); }
     }
     this.voices();
   },
@@ -2136,10 +2262,26 @@ const prefsPage = {
       this.voiceDl = { id, have: p.have, total: p.total };
       if (Date.now() - last > 400) { last = Date.now(); this.voices(); }
     };
-    try { await invoke("voice_download", { id, onEvent: ch }); toast("info", "Downloaded."); }
-    catch (err) { toast("error", errText(err)); }
+    try { await invoke("voice_download", { id, onEvent: ch }); toast("Downloaded."); }
+    catch (err) { toast(errText(err), { kind: "error" }); }
     this.voiceDl = null;
     this.voices();
+  },
+  // Screen control: the Accessibility and Screen Recording grants of the app
+  // that runs it. macOS lists an app there only after it asked, so Allow asks.
+  async access() {
+    clearTimeout(this.accessTimer);
+    let a;
+    try { a = await invoke("screen_access"); } catch { return; }
+    const card = $("#access-card");
+    card.hidden = !a.supported;
+    if (!a.supported) return;
+    const line = (name, why, on, act) => `<div class="row small"><div style="min-width:0"><b>${name}</b><div class="muted">${why}</div></div><span class="spacer"></span>${on ? `<span class="chip ok">Allowed</span>` : `<button type="button" class="btn" data-act="${act}">Allow</button>`}</div>`;
+    morph(card, `<h3>Screen control</h3>
+      <div class="small muted">Lets an agent see and operate other apps on this Mac. macOS gives these permissions to the app that runs the agent: Tachyon, or the terminal or agent app that started <span class="mono">mac-mcp</span>. After an update that changed Tachyon's signature, turn Tachyon off and on again in the list, or reset it with <span class="mono">tccutil reset Accessibility me.getjump.tachyon</span>.</div>
+      ${line("Accessibility", "Reads windows, clicks and types in them.", a.accessibility, "access-accessibility")}
+      ${line("Screen Recording", "Takes the screenshot a cloud model looks at. Applies after Tachyon is reopened.", a.screen_recording, "access-screen")}`);
+    if (S.page === "prefs" && !(a.accessibility && a.screen_recording)) this.accessTimer = setTimeout(() => this.access(), 2000);
   },
   async engine() {
     let e;
@@ -2147,20 +2289,31 @@ const prefsPage = {
     const pr = e.progress;
     const busy = ["downloading", "checking", "unpacking"].includes(pr.phase);
     const mb = (n) => `${Math.round(n / 1048576)} MB`;
+    // What the CLI's probe said (the snapshot has it): a build older than the
+    // app starts nothing, and the path is the user's to change.
+    const sn = S.snap;
+    const ver = sn?.cli_api != null ? ` <span class="faint">build ${esc(sn.cli_build || "unknown")}, API ${sn.cli_api}</span>` : "";
     const state = busy
       ? `${pr.phase === "downloading" ? `Downloading ${mb(pr.done)}${pr.total ? ` of ${mb(pr.total)}` : ""}` : pr.phase === "checking" ? "Checking the signature" : "Unpacking"}...`
-      : e.cli ? `<span class="mono selectable">${esc(e.cli)}</span>` : "No tachyon-cli found on this computer.";
+      : e.cli ? `<span class="mono selectable">${esc(e.cli)}</span>${ver}` : "No tachyon-cli found on this computer.";
     const own = e.managed_version;
+    const stale = !busy && e.cli ? sn?.cli_stale : null;
+    const useOwn = stale && e.managed && e.managed !== e.cli;
     const action = !e.available || busy ? ""
       : !e.cli ? `Install engine ${esc(e.version)}`
-      : own && own !== e.version ? `Update engine to ${esc(e.version)}` : "";
+      : own && own !== e.version ? `Update engine to ${esc(e.version)}`
+      : stale && !e.managed ? `Install engine ${esc(e.version)}` : "";
     morph($("#engine-card"), `<div class="row"><h3>Engine</h3><span class="spacer"></span>
-        ${action ? `<button class="btn primary" data-act="engine-install">${action}</button>` : ""}</div>
+        ${useOwn ? `<button class="btn primary" data-act="engine-use" data-path="${esc(e.managed)}">Use the installed engine</button>` : ""}
+        ${action ? `<button class="btn ${useOwn ? "" : "primary"}" data-act="engine-install">${action}</button>` : ""}</div>
       <div class="small muted">${state}</div>
+      ${stale ? `<div class="small" style="color:var(--signal-err)">${esc(stale)}</div>` : ""}
       ${pr.phase === "failed" && pr.error ? `<div class="small" style="color:var(--signal-err)">${esc(pr.error)}</div>` : ""}
       ${!e.cli && !e.available ? `<div class="small muted">Install tachyon-cli from the release page or with the install script, or set its path above.</div>` : ""}`);
     clearTimeout(this.engineTimer);
     if (busy) this.engineTimer = setTimeout(() => this.engine(), 1000);
+    // The first probe of a binary runs in the background; look again for it.
+    else if (S.page === "prefs" && sn?.cli_found && sn.cli_api == null && !sn.cli_stale && this.probeTries++ < 6) this.engineTimer = setTimeout(() => this.engine(), 1500);
   },
   async share() {
     let sh;
@@ -2248,7 +2401,7 @@ prefsPage.el.addEventListener("click", async (e) => {
       const f = prefsPage.found[Number(b.dataset.i)];
       $("#prefs-form").remote_url.value = f.url;
       $("#prefs-form").remote_token.focus();
-      return toast("info", "Paste the other computer's token, then Save.");
+      return toast("Paste the other computer's token, then Save.");
     }
     case "share-copy-url": return copy(sh.url || "");
     case "share-copy-token": return copy(sh.token);
@@ -2270,6 +2423,13 @@ prefsPage.el.addEventListener("click", async (e) => {
       if (!(await ask({ title: `Install ${prefsPage.updateResult.latest}?`, body: "Tachyon stops a server it started, installs the update and restarts.", ok: "Install and restart" }))) return;
       b.disabled = true;
       return run(() => invoke("update_install"));
+    case "access-accessibility":
+    case "access-screen":
+      await run(() => invoke("screen_access_request", { which: b.dataset.act === "access-screen" ? "screen_recording" : "accessibility" }));
+      return prefsPage.access();
+    case "engine-use":
+      await run(() => invoke("prefs_set", { prefs: { binary: b.dataset.path } }), "Using the installed engine.");
+      return prefsPage.show();
     case "engine-install":
       b.disabled = true;
       setTimeout(() => prefsPage.engine(), 300);
@@ -2289,5 +2449,5 @@ document.addEventListener("keydown", (e) => {
 window.__TAURI__.event.listen("go", (e) => { if (PAGES[e.payload]) go(e.payload); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 setInterval(() => { if (!document.hidden) tick(); }, 1000);
-go("server");
+go("chat");
 tick();

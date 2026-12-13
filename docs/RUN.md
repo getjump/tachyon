@@ -34,8 +34,12 @@ cargo build --release -p tachyon-cli
 ./target/release/tachyon-cli probe
 ```
 
-`probe` prints the backends in the binary, the MLX version, the device and a
-small quantized-matmul timing; if it fails, the MLX install is the problem,
+`probe` prints one JSON object: the backends in the binary, the MLX version,
+the device and a small quantized-matmul timing, plus `build` (the git commit
+the binary was built from, `unknown` outside a checkout) and `api` (an integer
+that goes up when the commands or output fields the desktop app reads change;
+the app refuses a `tachyon-cli` whose `api` is missing or below the one it
+needs, and says to rebuild it). If it fails, the MLX install is the problem,
 not the model. `tachyon-cli --version` prints the version; quote it in bug
 reports.
 
@@ -157,7 +161,7 @@ PI_CODING_AGENT_DIR="$PWD/harness/omp" omp --model tachyon/qwen4-35b
 it. It does not link MLX and runs on macOS, Windows and Linux; away from an
 Apple Silicon Mac it runs the Mock profile or connects to a remote server.
 It is optional and does not carry the engine: it uses the `tachyon-cli` it
-finds, or downloads and checks the engine of its own version (Preferences,
+finds, or downloads and checks the engine of its own version (Settings,
 Engine).
 
 The same app shares a running server on the local network behind a token; an

@@ -1,4 +1,8 @@
-/* tachyon tokens. Dark is the primary theme; light follows the OS setting. */
+/* tachyon tokens and the few rules every surface shares (the line-icon
+   stroke, the notice stack). Dark is the primary theme; light follows the OS
+   setting. Density is a token too: html.touch (set by mobile.html) swaps the
+   control sizes below, so app.css and mobile.css carry no sizes of their own
+   for buttons, fields and small text. */
 :root {
   --graphite-950: #0b0e13;
   --graphite-900: #11151c;
@@ -12,6 +16,7 @@
   --white: #ffffff;
   --cherenkov: #2fc4f2;
   --cherenkov-deep: #0a6fa8;
+  --cherenkov-soft: #9be7ff;
   --photon: #e9fbff;
   --ok: #34c27f;
   --ok-deep: #13784a;
@@ -36,6 +41,7 @@
   --signal-warn: var(--warn);
   --signal-err: var(--err);
   --focus: rgba(47, 196, 242, 0.55);
+  --switch-off: var(--graphite-700);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Inter, Cantarell, Ubuntu, system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
@@ -47,6 +53,13 @@
   --text-label: 600 11px/14px var(--font-sans);
   --text-mono: 400 12px/18px var(--font-mono);
   --text-metric: 600 22px/26px var(--font-mono);
+  /* Conversation text on every surface (window, phone, Tachy, quick prompt). */
+  --text-chat: 400 15px/24px var(--font-sans);
+  /* What the density changes: the default text of a surface and the help
+     line under a field. Buttons take their text from their parent unless a
+     surface sets --text-btn (the phone does, in html.touch below). */
+  --text-ui: var(--text-body);
+  --text-help: var(--text-small);
 
   --space-1: 4px;
   --space-2: 8px;
@@ -55,15 +68,74 @@
   --space-6: 24px;
   --space-8: 32px;
 
+  --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
   --radius-pill: 999px;
+  --radius-xl: 20px;
 
+  /* Layout shared by the window and the phone page. */
+  --chat-max: 768px;
+  --chat-pad: var(--space-6);
+  --head-h: 48px;
+  --send-size: 36px;
+  --control-h: 30px;
+  --control-sm-h: 24px;
+  --control-pad: var(--space-3);
+  --field-pad: var(--space-2);
+  --radius-control: var(--radius-sm);
+  /* Least height of a tappable row, and of a button inside a message. */
+  --tap-h: 0px;
+  --action-h: 26px;
+  --icon-stroke: 1.6;
+  --z-sticky: 1;
+  --z-popover: 30;
+  --z-toast: 40;
+  --z-dialog: 50;
+  --scrim: rgba(5, 7, 10, 0.55);
+
+  /* System bars and cutouts. The Android app pads its WebView itself and
+     sets html.native-insets, so the page must not add them a second time;
+     a phone browser gets them from env(). */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  --shadow-sm: 0 6px 16px rgba(0, 0, 0, 0.18);
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.04);
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
   color-scheme: dark;
+}
+
+html.native-insets {
+  --safe-top: 0px;
+  --safe-right: 0px;
+  --safe-bottom: 0px;
+  --safe-left: 0px;
+}
+
+/* The phone page (mobile.html sets the class; the Android app and a phone
+   browser load the same file) gets finger-sized controls and 16 px text,
+   which also keeps iOS from zooming into a field. The window keeps its
+   density. */
+html.touch {
+  --control-h: 44px;
+  --control-sm-h: 36px;
+  --control-pad: var(--space-4);
+  --field-pad: var(--space-3);
+  --radius-control: var(--radius-md);
+  --text-ui: 400 16px/22px var(--font-sans);
+  --text-btn: 600 15px/20px var(--font-sans);
+  --text-btn-sm: 600 14px/20px var(--font-sans);
+  --text-help: 400 13px/18px var(--font-sans);
+  --tap-h: 40px;
+  --action-h: 32px;
+  --chat-pad: var(--space-4);
+  --head-h: 52px;
+  --send-size: 40px;
 }
 
 @media (prefers-color-scheme: light) {
@@ -84,7 +156,38 @@
     --signal-warn: var(--warn-deep);
     --signal-err: var(--err-deep);
     --focus: rgba(10, 111, 168, 0.45);
+    --switch-off: #c9ced6;
+    --shadow-sm: 0 6px 16px rgba(15, 20, 30, 0.1);
     --shadow-pop: 0 12px 32px rgba(15, 20, 30, 0.14), 0 0 0 1px rgba(15, 20, 30, 0.06);
+    --scrim: rgba(15, 20, 30, 0.32);
     color-scheme: light;
   }
 }
+
+/* One weight for every line icon, whichever file draws its box. The few
+   strokes that are not icons (a chart line, the creature) keep their own. */
+:is(.nav, .btn, .tab, .ci, .pill, .ib, .act, .toast-x, .tool-icon, .title-btn, .icon.line) svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: var(--icon-stroke);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* The notice stack (toast.js). Each surface says where it sits; the notice
+   itself is the same everywhere. */
+.toasts { position: fixed; z-index: var(--z-toast); display: flex; flex-direction: column; gap: var(--space-2); pointer-events: none; }
+.toasts > * { pointer-events: auto; }
+.toast { display: flex; gap: var(--space-3); align-items: flex-start; padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); color: var(--ink); box-shadow: var(--shadow-pop); animation: toast-in 180ms var(--ease); }
+.toast-dot { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--accent); }
+.toast.warn .toast-dot { background: var(--signal-warn); }
+.toast.error .toast-dot { background: var(--signal-err); }
+.toast-body { flex: 1; min-width: 0; }
+.toast-text { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.toast-acts { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+/* The hit area reaches into the padding, so a one-line notice stays one line tall. */
+.toast-x { flex: none; display: grid; place-items: center; width: var(--control-h); height: var(--control-h); margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-3)) calc(-1 * var(--space-2)) 0; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--ink-faint); cursor: pointer; }
+.toast-x:hover { background: var(--surface-hover); color: var(--ink); }
+.toast-x svg { width: 14px; height: 14px; }
+@keyframes toast-in { from { transform: translateY(6px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }

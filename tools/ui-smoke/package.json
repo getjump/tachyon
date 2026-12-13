@@ -1,0 +1,9 @@
+{
+  "name": "tachyon-ui-smoke",
+  "private": true,
+  "type": "module",
+  "description": "Opens every page of the desktop UI and the phone page against a fake backend and fails on any error.",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": { "test": "node smoke.mjs" },
+  "dependencies": { "puppeteer-core": "26.1.0" }
+}

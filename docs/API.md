@@ -225,7 +225,7 @@ removing one or changing what it means raises the version.
 **Share.** With Share on the network on, the app listens on all interfaces
 (default port 9001) and passes requests to the server, which stays on
 loopback. Every API request needs a token, as `Authorization: Bearer <token>` or
-`x-api-key: <token>`: the share token from Preferences, or a client token
+`x-api-key: <token>`: the share token from Settings, or a client token
 from `tachyon-desktop clients add NAME`. The proxy sets `x-tachyon-client` to
 the client's name (see [Clients and metrics](#clients-and-metrics)) and
 serves one request per connection: no keep-alive, no WebSocket. The address
@@ -242,7 +242,7 @@ host name, `tachyon-<host>.local`, with these TXT records:
 | `auth` | `bearer`: requests need a token |
 
 **Phone page.** `GET` and `HEAD` of exactly `/`, `/mobile.css`, `/mobile.js`,
-`/tokens.css`, `/chat-core.js`, `/agent-core.js`, `/agent.css`, `/icon.png`
+`/tokens.css`, `/chat.css`, `/chat-core.js`, `/agent-core.js`, `/composer.js`, `/toast.js`, `/voice.js`, `/voice.css`, `/cloud-ui.js`, `/realtime.js`, `/agent.css`, `/icon.png`
 and `/favicon.ico` are answered
 without a token, on the share listener only. They are fixed files built into
 the app: no secrets, no per-installation data, nothing read from disk, no
@@ -252,7 +252,7 @@ only its own files and this origin, and `Referrer-Policy: no-referrer`.
 Connections that have not shown a token yet are limited (128 at once, 16
 from one address) and must send their request head within 10 seconds.
 
-**Token in the link.** The QR code in Preferences encodes
+**Token in the link.** The QR code in Settings encodes
 `http://<address>:<port>/#token=<token>`. The token travels in the fragment,
 which a browser does not send, and never in the query string: the page reads
 it once, stores it and removes it from the address bar, and a query string is
