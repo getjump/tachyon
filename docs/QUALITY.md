@@ -78,8 +78,10 @@ their numbers as model quality.
 
 ## Model families
 
-The runner serves every family `tachyon-cli serve` loads (the table in
-`rust/tachyon-core/src/architecture.rs`; a test keeps the two lists equal).
+The runner serves every family the MLX and torch backends of `tachyon-cli
+serve` load (the table in `rust/tachyon-core/src/architecture.rs`; a test
+keeps the two lists equal). A family only the portable backend runs, such as
+the phone-sized Qwen3.5, has no row here.
 The family comes from `--model-dir`'s `config.json` (`architectures`), or from
 `--family` when no directory is given; a `--family` the config contradicts is
 refused, as is a `--family` that differs from the one the runner reports. The

@@ -568,10 +568,20 @@ class Scoring(unittest.TestCase):
 
 class FamilyTable(unittest.TestCase):
     def test_table_matches_the_architectures_serve_supports(self):
-        # architecture.rs names every class `serve` loads; each needs a family.
-        text = ARCHITECTURE_RS.read_text()
-        classes = set(re.findall(r'"(\w+For(?:CausalLM|ConditionalGeneration))"',
-                                 text.split("#[cfg(test)]")[0]))
+        # architecture.rs names every class the MLX and torch servers load;
+        # each needs a family. Families only the portable backend runs (the
+        # phone-sized Qwen3.5) are outside this harness: it measures a served
+        # checkpoint against mlx_lm or libtorch with release baselines.
+        text = ARCHITECTURE_RS.read_text().split("#[cfg(test)]")[0]
+        classes = set()
+        for spec in text.split("Spec {"):
+            names = re.search(r"\bnames: &\[(.*?)\]", spec, re.S)
+            backends = re.search(r"\bbackends: &\[(.*?)\]", spec, re.S)
+            if not names:  # the struct definition, not a table row
+                continue
+            self.assertTrue(backends, spec[:200])
+            if re.search(r"Backend::(?:Mlx|Torch)\b", backends.group(1)):
+                classes.update(re.findall(r'"(\w+)"', names.group(1)))
         known = {name for fam in families.FAMILIES.values()
                  for name in fam.architectures}
         self.assertTrue(classes, "no architecture classes found in architecture.rs")

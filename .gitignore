@@ -4,6 +4,8 @@
 models/
 *.safetensors
 !rust/tachyon-testkit/fuzz/corpus/**/*.safetensors
+# The tiny test fixtures are the CI parity inputs; the portable tests need them.
+!rust/tachyon-torch/fixtures/tiny*/model.safetensors
 *.gguf
 *.mlxfn
 *.log
