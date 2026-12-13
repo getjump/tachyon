@@ -8,6 +8,19 @@ all-features = false
 # Unmaintained crates are reported but do not fail the build; vulnerabilities do.
 unmaintained = "workspace"
 yanked = "warn"
+# zip 2.6.1 is only a build-dependency of sherpa-onnx-sys 1.13 (the desktop
+# app's voices), which unpacks the sherpa-onnx release archive it downloads;
+# CI and releases pin that archive's sha256 (tools/release/sherpa-onnx.sha256).
+# The fixed zip is 9.x, which only sherpa-onnx-sys 2.x takes, and 2.x dropped
+# espeak-ng that the Piper and Kokoro voices need. Drop these with that bump.
+ignore = [
+  { id = "RUSTSEC-2026-0367", reason = "zip: build-dependency of sherpa-onnx-sys, pinned archive" },
+  { id = "RUSTSEC-2026-0368", reason = "zip: build-dependency of sherpa-onnx-sys, pinned archive" },
+  { id = "RUSTSEC-2026-0369", reason = "zip: build-dependency of sherpa-onnx-sys, pinned archive" },
+  { id = "RUSTSEC-2026-0429", reason = "zip: build-dependency of sherpa-onnx-sys, pinned archive" },
+  { id = "RUSTSEC-2026-0545", reason = "zip: build-dependency of sherpa-onnx-sys, pinned archive" },
+  { id = "RUSTSEC-2026-0548", reason = "zip: build-dependency of sherpa-onnx-sys, pinned archive" },
+]
 
 [licenses]
 confidence-threshold = 0.9

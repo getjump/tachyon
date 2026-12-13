@@ -27,8 +27,38 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   MLX_VERSION: "0.32.5"
+  # The release workflow builds with the same Tauri CLI.
+  TAURI_CLI_VERSION: "2.13.0"
 
 jobs:
+  changes:
+    name: what changed
+    # The app bundle and Android jobs are slow and only the desktop app's
+    # files can break them; a pull request elsewhere skips them. Every other
+    # event (main, the weekly run, a manual run) builds both.
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          desktop=true android=true
+          if [ "$EVENT" = pull_request ]; then
+            files=$(git diff --name-only "$BASE_SHA...HEAD")
+            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/|tools/release/(check-macos-bundle|sherpa)|\.github/workflows/ci\.yml)' <<< "$files" || desktop=false
+            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/(src/|gen/android/|capabilities/|Cargo\.|build\.rs|tauri)|rust/tachyon-ggml/|\.github/workflows/ci\.yml)' <<< "$files" || android=false
+          fi
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+          echo "android=$android" >> "$GITHUB_OUTPUT"
+
   lint:
     name: fmt and clippy
     runs-on: ubuntu-latest
@@ -36,9 +66,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -69,9 +103,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
@@ -105,9 +143,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -142,9 +184,13 @@ jobs:
         run: |
           xcrun -sdk macosx metal --version \
             || { xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal --version; }
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -169,16 +215,118 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust/tachyon-desktop
+      - name: sherpa-onnx archive, checked against its pinned SHA-256
+        working-directory: .
+        run: echo "SHERPA_ONNX_ARCHIVE_DIR=$(tools/release/sherpa-archive.sh aarch64-apple-darwin "$RUNNER_TEMP/sherpa")" >> "$GITHUB_ENV"
       - name: build
         run: cargo build --locked
       - name: test
         run: cargo test --locked
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  desktop-bundle:
+    name: desktop bundle / macos arm64
+    # Signing and entitlements are properties of the .app, not of the binary;
+    # missing ones gave users a silent microphone before.
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: rust/tachyon-desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      # The cache holds ~/.cargo/bin, so the CLI below installs once.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/tachyon-desktop
+          key: bundle
+      - name: Tauri CLI
+        run: |
+          [[ "$(cargo tauri --version 2> /dev/null)" == *" $TAURI_CLI_VERSION" ]] \
+            || cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
+      - name: sherpa-onnx archive, checked against its pinned SHA-256
+        working-directory: .
+        run: echo "SHERPA_ONNX_ARCHIVE_DIR=$(tools/release/sherpa-archive.sh aarch64-apple-darwin "$RUNNER_TEMP/sherpa")" >> "$GITHUB_ENV"
+      - name: bundle
+        run: cargo tauri build --debug --bundles app --ci
+      - name: signature, microphone entitlement and usage text, minimum macOS
+        working-directory: .
+        run: >-
+          tools/release/check-macos-bundle.sh
+          rust/tachyon-desktop/target/debug/bundle/macos/Tachyon.app
+          rust/tachyon-desktop/tauri.conf.json
+
+  android:
+    name: android / aarch64 check
+    # The cheapest real check of the Rust side of the Android build: the
+    # #[cfg(mobile)] code, the Android-only dependencies and their build
+    # scripts (rquickjs makes its bindings with bindgen from the NDK).
+    # Kotlin, Gradle and the llama.cpp cross-build are covered by the release
+    # workflow's APK build only.
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: "30.0.16248370"
+    defaults:
+      run:
+        working-directory: rust/tachyon-desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/tachyon-desktop
+          key: android
+      # LIBCLANG_PATH and the versioned --target are what bindgen needs for
+      # the NDK's headers (README, "Build the Android app"); the compiler
+      # variables are what `cargo tauri android build` would set for C code.
+      - name: NDK and JDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          ndk=$ANDROID_HOME/ndk/$NDK_VERSION
+          llvm=$ndk/toolchains/llvm/prebuilt/linux-x86_64
+          {
+            echo "NDK_HOME=$ndk"
+            echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            echo "LIBCLANG_PATH=$llvm/lib"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--target=aarch64-linux-android24 --sysroot=$llvm/sysroot"
+            echo "CC_aarch64_linux_android=$llvm/bin/aarch64-linux-android24-clang"
+            echo "AR_aarch64_linux_android=$llvm/bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+      - name: cargo check for aarch64-linux-android
+        run: cargo check --locked --target aarch64-linux-android -p tachyon-desktop
 
   python:
     name: python harnesses
@@ -201,6 +349,33 @@ jobs:
           python -m unittest discover -s bench/mlx-versions -p 'test_*.py' -v
           python bench/energy/energy_bench.py --self-test
           python -m unittest discover -s bench/energy -p 'test_*.py' -v
+
+  ui-smoke:
+    name: UI smoke test
+    # Every page of the desktop UI and the phone page, in the Chrome of the
+    # runner, against a fake backend (tools/ui-smoke). Needs no build.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/ui-smoke
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts
+      - name: pages, chat stream, Best open models, phone page
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+        run: node smoke.mjs --out "$RUNNER_TEMP/ui-smoke"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-smoke-screenshots
+          path: ${{ runner.temp }}/ui-smoke/
+          if-no-files-found: ignore
 
   mlx-bump:
     name: MLX pin and bump report

@@ -25,6 +25,8 @@ env:
   CARGO_TERM_COLOR: always
   SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
   MLX_VERSION: "0.32.5"
+  # The fuzzers need nightly (sanitizers); this beats rust/rust-toolchain.toml.
+  RUSTUP_TOOLCHAIN: nightly
 
 jobs:
   formats:

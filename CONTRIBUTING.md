@@ -21,6 +21,17 @@ cargo build --workspace --all-targets
 
 `build.rs` finds MLX in `.venv` at the repo root; `MLX_ROOT` overrides it.
 
+The Rust version is pinned in `rust/rust-toolchain.toml`, which also covers
+`rust/tachyon-desktop` and `rust/tachyon-ggml`. With rustup, the first
+`cargo` command in `rust/` asks you to run
+`rustup toolchain install` there; CI reads the version from the same file, so
+local builds and every workflow job use one compiler. The file lists no
+targets: add what you cross-build for (`rustup target add ...`). Fuzzing needs
+nightly: `cargo +nightly fuzz run <target>`. Bump the version in its own change
+after a clean `cargo clippy --workspace --all-targets -- -D warnings` on it.
+`rust-version` in `rust/Cargo.toml` is the oldest compiler the code supports,
+not the one CI uses.
+
 MLX is pinned in the workflows and in these docs. A change to the pin has to
 update every place and commit the version report of
 `bench/mlx-versions/run.sh` (`docs/BENCH.md`, "Bumping MLX"); CI checks both.
@@ -68,6 +79,24 @@ cargo test -p tachyon-portable --features mesh
 
 Fuzz targets live in `rust/tachyon-testkit/fuzz` (seed corpora checked in)
 and `rust/tachyon-formats/fuzz`; run them with `cargo fuzz run <target>`.
+
+The desktop app's UI has a smoke test that needs no build, model or app
+window. It opens every page of the desktop UI, the quick prompt, Tachy and the
+phone page in headless Chrome against a fake backend, sends a chat, opens
+Models, Best open models, and fails on any uncaught error, unhandled rejection,
+`console.error`, failed request, or call of a command that has no answer in
+`tools/ui-smoke/fixtures.js`. Needs Node 22 and Chrome (`CHROME_BIN` if it is
+not in a usual place):
+
+```bash
+cd tools/ui-smoke
+npm ci
+node smoke.mjs        # screenshots go to tools/ui-smoke/out
+```
+
+A new Tauri command that the UI calls needs a line in `fixtures.js`; the test
+reads the command list from `generate_handler!` in `src/lib.rs` and the pages
+from the nav in `ui/index.html`.
 
 ## Changes that touch numerics
 

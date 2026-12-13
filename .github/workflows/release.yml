@@ -12,11 +12,19 @@
 # (docs/RELEASING.md).
 #
 # Supply chain: no job here restores a cache, so nothing a pull request wrote
-# into the Actions cache can reach a release binary. Only the publish job
-# holds the signing keys and can write to the repository: the APK is built
-# unsigned and signed there with apksigner. The publish job runs in the
-# `release` environment, which deploys only from v* tags (and a tag ruleset
-# lets only maintainers create them).
+# into the Actions cache can reach a release binary. The publish job holds the
+# release key and the Android keystore and is the only one that can write to
+# the repository: the APK is built unsigned and signed there with apksigner.
+# The publish job runs in the `release` environment, which deploys only from
+# v* tags (and a tag ruleset lets only maintainers create them). The other
+# secret it holds is the Apple certificate, so the desktop job runs in the same
+# environment: Tauri signs the app while it bundles it, so the macOS leg reads
+# APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY
+# (optional) and, for notarization, APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID,
+# imports the certificate into a keychain it deletes afterwards, and falls back
+# to an ad-hoc signature when they are not set. The certificate is either a
+# Developer ID or the project's own self-signed one, whose fingerprint is
+# committed in tools/release/macos-cert.sha256 (docs/RELEASING.md).
 name: release
 
 on:
@@ -108,9 +116,13 @@ jobs:
           .venv/bin/pip install --disable-pip-version-check "mlx==$MLX_VERSION"
           xcrun -sdk macosx metal --version \
             || { xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal --version; }
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           targets: ${{ matrix.target }}
       - name: build
         shell: bash
@@ -154,6 +166,7 @@ jobs:
   desktop:
     name: desktop / ${{ matrix.target }}
     needs: version
+    environment: release
     strategy:
       fail-fast: false
       matrix:
@@ -165,6 +178,9 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
+    outputs:
+      # Set by the macOS leg only: developer-id-notarized, developer-id, self-signed or adhoc.
+      macos-signing: ${{ steps.signing.outputs.signing }}
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
@@ -172,9 +188,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           targets: ${{ matrix.target }}
       - name: Linux build dependencies
         if: runner.os == 'Linux'
@@ -189,12 +209,114 @@ jobs:
         run: |
           echo "TACHYON_RELEASES_REPO=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
           echo "TACHYON_UPDATE_PUBKEY=$(tr -d '[:space:]' < tools/release/release-key.pub)" >> "$GITHUB_ENV"
+      # The crate's build script downloads sherpa-onnx's static library
+      # without a check; this fetches the pinned archive instead.
+      - name: sherpa-onnx archive, checked against its pinned SHA-256
+        run: echo "SHERPA_ONNX_ARCHIVE_DIR=$(tools/release/sherpa-archive.sh "$TARGET" "$RUNNER_TEMP/sherpa")" >> "$GITHUB_ENV"
+      # A stable certificate keeps the app's identity across updates, so macOS
+      # keeps its microphone, Accessibility and Keychain grants. Without one
+      # (a fork, a prerelease dry run) the config's ad-hoc signature applies.
+      - name: macOS signing certificate
+        id: signing
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_CERTIFICATE_PASSWORD" ]; then
+            echo "::notice::no Apple signing certificate: the app gets an ad-hoc signature and is not notarized"
+            echo "signing=adhoc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keychain=$RUNNER_TEMP/tachyon-signing.keychain-db
+          password=$(openssl rand -hex 24)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          keychains=("$keychain")
+          while IFS= read -r k; do keychains+=("$k"); done \
+            < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')
+          security list-keychains -d user -s "${keychains[@]}"
+          # codesign signs only with a certificate trusted for code signing. A
+          # Developer ID chains to Apple; the project's self-signed certificate
+          # is trusted here, on this throwaway runner, once its fingerprint
+          # matches the committed one, so a swapped secret cannot sign.
+          kind=developer-id
+          if ! grep -q '^ *[0-9]*) ' < <(security find-identity -v -p codesigning "$keychain"); then
+            security find-certificate -a -p "$keychain" > "$RUNNER_TEMP/signing.pem"
+            got=$(openssl x509 -in "$RUNNER_TEMP/signing.pem" -noout -fingerprint -sha256 | sed 's/^.*=//')
+            want=$(sed -n 's/^SHA256: *//p' tools/release/macos-cert.sha256)
+            [ "$got" = "$want" ] || { echo "::error::the certificate is neither trusted nor the project's own (SHA-256 $got)"; exit 1; }
+            sudo security authorizationdb write com.apple.trust-settings.admin allow
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k "$keychain" "$RUNNER_TEMP/signing.pem"
+            grep -q '^ *[0-9]*) ' < <(security find-identity -v -p codesigning "$keychain") \
+              || { echo "::error::the self-signed certificate is still not trusted for code signing"; exit 1; }
+            kind=self-signed
+          fi
+          identity=$APPLE_SIGNING_IDENTITY
+          if [ -z "$identity" ]; then
+            identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"$/\1/p' | head -n 1)
+          fi
+          [ -n "$identity" ] || { echo "::error::the certificate holds no code signing identity"; exit 1; }
+          {
+            echo "APPLE_SIGNING_IDENTITY=$identity"
+            echo "TACHYON_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+          if [ "$kind" = self-signed ]; then
+            # Apple notarizes only Developer ID signatures.
+            echo "TACHYON_SELF_SIGNED=true" >> "$GITHUB_ENV"
+            echo "signing=self-signed" >> "$GITHUB_OUTPUT"
+          elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            echo "TACHYON_NOTARIZE=true" >> "$GITHUB_ENV"
+            echo "signing=developer-id-notarized" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no notarization credentials: the app is signed but not notarized"
+            echo "signing=developer-id" >> "$GITHUB_OUTPUT"
+          fi
       - name: bundle
         shell: bash
         working-directory: rust/tachyon-desktop
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: cargo tauri build --ci --target "$TARGET"
+          # Tauri notarizes whenever these are set, even empty, so they are
+          # unset below unless the signing step found all three.
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          [ "${TACHYON_NOTARIZE:-}" = true ] || unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          cargo tauri build --ci --target "$TARGET"
+      - name: macOS bundle checks
+        if: runner.os == 'macOS'
+        run: |
+          app=rust/tachyon-desktop/target/$TARGET/release/bundle/macos/Tachyon.app
+          config=rust/tachyon-desktop/tauri.conf.json
+          if [ "${TACHYON_SELF_SIGNED:-}" = true ]; then
+            tools/release/check-macos-bundle.sh --cert tools/release/macos-cert.sha256 "$app" "$config"
+          elif [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            tools/release/check-macos-bundle.sh --stable "$app" "$config"
+          else
+            tools/release/check-macos-bundle.sh "$app" "$config"
+          fi
+          if [ "${TACHYON_NOTARIZE:-}" = true ]; then
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose "$app"
+          fi
+      - name: remove the signing keychain
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [ -n "${TACHYON_KEYCHAIN:-}" ]; then
+            security delete-keychain "$TACHYON_KEYCHAIN" || true
+          fi
       - name: collect
         shell: bash
         run: |
@@ -244,15 +366,28 @@ jobs:
           rust/tachyon-ggml/hexagon.sh
           docker image prune -af > /dev/null
           df -h /
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           targets: aarch64-linux-android
       - name: NDK and JDK
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
-          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          ndk=$ANDROID_HOME/ndk/$NDK_VERSION
+          llvm=$ndk/toolchains/llvm/prebuilt/linux-x86_64
+          {
+            echo "NDK_HOME=$ndk"
+            echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            # rquickjs has no prebuilt bindings for Android: bindgen makes
+            # them from the NDK's headers and needs its libclang and a
+            # versioned target (rust/tachyon-desktop/README.md).
+            echo "LIBCLANG_PATH=$llvm/lib"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--target=aarch64-linux-android24 --sysroot=$llvm/sysroot"
+          } >> "$GITHUB_ENV"
       - name: Tauri CLI
         run: cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
       - name: unsigned APK
@@ -292,6 +427,13 @@ jobs:
           pattern: "*-*"
           merge-multiple: true
           path: dist
+      - id: rust
+        name: pinned Rust version (rust/rust-toolchain.toml)
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/rust/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
       - name: Tauri CLI and minisign
         run: |
           cargo install tauri-cli --locked --version "=$TAURI_CLI_VERSION"
@@ -316,7 +458,15 @@ jobs:
       - name: every signature checks against the committed public key
         run: tools/release/verify-sigs.sh tools/release/release-key.pub dist
       - name: release notes from the commit subjects since the previous tag
+        env:
+          MACOS_SIGNING: ${{ needs.desktop.outputs.macos-signing }}
         run: |
+          case "$MACOS_SIGNING" in
+            developer-id-notarized) macos="macOS builds are signed with a Developer ID certificate and notarized." ;;
+            developer-id) macos="macOS builds are signed with a Developer ID certificate and not notarized." ;;
+            self-signed) macos="macOS builds are signed with the project's own certificate (SHA-256 in tools/release/macos-cert.sha256), so macOS keeps the app's permissions across updates; they are not notarized, so a downloaded .dmg opens after System Settings, Privacy & Security, Open Anyway." ;;
+            *) macos="macOS builds carry an ad-hoc signature and are not notarized." ;;
+          esac
           prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)
           {
             if [ -n "$prev" ]; then
@@ -329,8 +479,8 @@ jobs:
             echo
             echo "Archives: aarch64-apple-darwin bundles MLX $MLX_VERSION and runs the mlx and cpu backends;"
             echo "the other targets carry the portable cpu backend. The desktop app is optional and"
-            echo "installs the engine of its own version when none is found; macOS builds are not"
-            echo "notarized. The Android APK is for 64-bit ARM phones with Android 7 or newer;"
+            echo "installs the engine of its own version when none is found; $macos"
+            echo "The Android APK is for 64-bit ARM phones with Android 7 or newer;"
             echo "its signing certificate's SHA-256 is in tools/release/android-cert.sha256."
             echo "Verify with SHA256SUMS, the .sig files (minisign, release key in"
             echo "tools/release/release-key.pub) or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."

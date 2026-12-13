@@ -1,0 +1,11 @@
+# The Rust version every build, test and CI job uses, for the workspace here
+# and for the separate workspaces below it (tachyon-desktop, tachyon-ggml).
+# CI reads the version from this file. Bump it deliberately, in its own
+# change, after a clean `cargo clippy` of every workspace on the new version.
+# The minimum supported version (`rust-version` in Cargo.toml) is lower.
+#
+# Targets are not listed: the jobs that cross-build add their own.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
