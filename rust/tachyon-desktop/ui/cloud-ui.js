@@ -34,6 +34,15 @@
         </div>`;
     }
 
+    // Speech in and out with OpenAI's realtime models: Talk in a chat.
+    function talkHtml() {
+      const t = P.view.talk;
+      const sel = (what, items, cur) => `<select data-cloud="${what}">${items.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+      return `<div class="stack"><b class="small">Voice conversation</b>
+        <div class="small muted">Talk in a chat speaks with this model: your voice goes to OpenAI and it answers aloud. The full model costs about three times the mini one per minute.</div>
+        <div class="row">${sel("talk-model", t.models.map((m) => [m.id, m.name]), t.model)}${sel("talk-voice", t.voices.map((v) => [v, v[0].toUpperCase() + v.slice(1)]), t.voice)}</div></div>`;
+    }
+
     function providerHtml(p) {
       const busy = P.busy.endsWith(`:${p.id}`);
       const chips = p.models.map((m) => `<span class="cloud-chip small">${esc(m.name)}<button type="button" class="btn ghost" data-cloud="unpick" data-p="${p.id}" data-id="${esc(m.id)}" aria-label="Remove">x</button></span>`).join("");
@@ -51,7 +60,8 @@
             ${p.key || p.own ? `<button type="button" class="btn" data-cloud="list" data-p="${p.id}" ${busy ? "disabled" : ""}>Models</button>` : ""}
             ${p.key || p.models.length || p.own ? `<button type="button" class="btn ghost danger" data-cloud="forget" data-p="${p.id}">${p.own ? "Remove" : "Forget"}</button>` : ""}</div>
           ${listHtml(p)}
-          <div class="row"><input type="text" data-cloud="byid" placeholder="Or a model's id" autocomplete="off" spellcheck="false"><button type="button" class="btn ghost" data-cloud="addid" data-p="${p.id}">Add</button></div>`
+          <div class="row"><input type="text" data-cloud="byid" placeholder="Or a model's id" autocomplete="off" spellcheck="false"><button type="button" class="btn ghost" data-cloud="addid" data-p="${p.id}">Add</button></div>
+          ${p.id === "openai" && p.key ? talkHtml() : ""}`
         : `<div class="row">${chips || `<span class="small faint">${p.key ? "No models picked." : ""}</span>`}<span class="spacer"></span><button type="button" class="btn ghost" data-cloud="open" data-p="${p.id}">${p.key || p.models.length ? "Change" : "Set up"}</button></div>`}
         ${open && chips ? `<div class="row cloud-chips">${chips}</div>` : ""}
       </div>`;
@@ -133,8 +143,14 @@
       }
     });
 
-    el.addEventListener("change", (e) => {
+    el.addEventListener("change", async (e) => {
       const t = e.target;
+      if (t.dataset.cloud === "talk-model" || t.dataset.cloud === "talk-voice") {
+        const model = el.querySelector('[data-cloud="talk-model"]').value;
+        const voice = el.querySelector('[data-cloud="talk-voice"]').value;
+        if (await act(() => opts.invoke("cloud_talk_set", { model, voice }))) { await refresh(); opts.changed?.(); }
+        return;
+      }
       if (t.dataset.cloud !== "toggle") return;
       const p = provider(t.closest(".cloud-provider").dataset.p);
       const rest = p.models.filter((m) => m.id !== t.dataset.id);

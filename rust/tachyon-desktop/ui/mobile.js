@@ -903,6 +903,68 @@
     agentGrow();
     agentSend(text);
   });
+  /* Talk: a voice conversation with OpenAI's realtime model (`ui/realtime.js`)
+     on this phone's own OpenAI key, from the chat or the agent. Its words show
+     in a sheet; the chat on screen is its context. */
+  const T = { session: null, state: "", ready: false };
+  async function talkReady() {
+    if (!native || !window.Realtime) return;
+    try { T.ready = !!(await core.invoke("cloud_state")).talk?.ready; } catch { T.ready = false; }
+    document.querySelectorAll("[data-talk]").forEach((b) => { b.hidden = !T.ready; });
+  }
+  function talkLine(cls, text) {
+    const p = document.createElement("p");
+    p.className = cls;
+    p.textContent = text;
+    $("#talk-log").append(p);
+    return p;
+  }
+  function talkEnd() {
+    T.session?.stop();
+    T.session = null;
+    T.state = "";
+    if ($("#talk-dialog").open) $("#talk-dialog").close();
+  }
+  async function talkStart() {
+    if (T.session || T.state) return;
+    const lines = new Map();
+    let at = null;
+    $("#talk-log").replaceChildren();
+    $("#talk-hint").textContent = "Speak when it says Listening: your voice goes to OpenAI and it answers aloud. Speaking over it stops it.";
+    $("#talk-dialog").showModal();
+    const state = (t) => { T.state = t; $("#talk-state").textContent = t; };
+    state("Connecting");
+    const context = S.view === "chat" ? S.msgs : [];
+    const session = await window.Realtime.start({
+      invoke: (c, a) => core.invoke(c, a),
+      instructions: window.Realtime.context(context),
+      on: (ev) => {
+        if (ev.kind === "state") state(ev.text);
+        else if (ev.kind === "turn") at = talkLine("you", "...");
+        else if (ev.kind === "you" || ev.kind === "reply") {
+          let p = lines.get(ev.id);
+          if (!p) {
+            if (!ev.text) return;
+            // The words of a turn can come after the answer to it has begun.
+            p = ev.kind === "you" && at ? at : talkLine(ev.kind === "you" ? "you" : "reply", "");
+            if (ev.kind === "you") at = null;
+            lines.set(ev.id, p);
+          }
+          p.textContent = ev.kind === "you" ? `You: ${ev.text}` : ev.text;
+          $("#talk-log").scrollTop = $("#talk-log").scrollHeight;
+        } else if (ev.kind === "error") { toast(ev.message); }
+        else if (ev.kind === "closed") { T.session = null; state(""); }
+      },
+    });
+    if (session && T.state) T.session = session;
+    else if (!session) { at?.remove(); }
+  }
+  document.querySelectorAll("[data-talk]").forEach((b) => b.addEventListener("click", talkStart));
+  $("#talk-end").addEventListener("click", talkEnd);
+  $("#talk-hush").addEventListener("click", () => T.session?.hush());
+  $("#talk-dialog").addEventListener("close", () => { if (T.session || T.state) talkEnd(); });
+  talkReady();
+
   // Dictation: one phrase into the input, heard by Tachy's ears (`phone_dictate`).
   const agentMic = $("#agent-mic");
   let dictating = false;
@@ -1282,7 +1344,7 @@
       M.cloud = window.CloudUI.mount($("#cloud-panel"), {
         invoke: (cmd, args) => core.invoke(cmd, args),
         say: (text, bad) => (bad ? modelsError(text) : toast(text)),
-        changed: () => localRefresh(),
+        changed: () => { localRefresh(); talkReady(); },
       });
     }
   }

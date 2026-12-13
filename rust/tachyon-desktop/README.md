@@ -159,7 +159,9 @@ Keys are kept in the macOS Keychain (item "Tachyon cloud key", one per provider)
 
 The thinking level maps to each API: `reasoning.effort` on OpenRouter, `reasoning_effort` on OpenAI and Groq (Off sends nothing, since some models refuse `none`), `thinking.type` plus `reasoning_effort` on DeepSeek; Anthropic's compatible endpoint ignores it. OpenAI gets `max_completion_tokens`; OpenAI and Anthropic get no temperature, which their newer models refuse.
 
-Commands: `cloud_state`, `cloud_key`, `cloud_server`, `cloud_remove`, `cloud_list`, `cloud_pick`; `chat_send` takes `model`.
+With an OpenAI key the chat also has Talk: a voice conversation with OpenAI's realtime model (`gpt-realtime-2.1-mini` by default or `gpt-realtime-2.1`, voice `marin` by default; set under Cloud models, OpenAI). The app makes a key for one session with the user's key (`POST /v1/realtime/client_secrets`, good for 60 seconds) and gives the page only that; the page connects over WebRTC (`ui/realtime.js`), so the web engine records, plays and cancels the echo, and the model stops when spoken over. The chat so far goes along as the session's instructions. On the computer both sides' words land in the chat; on the phone they show in a sheet, from the chat or the agent. The page may reach `https://api.openai.com` (the CSP's `connect-src`) for this alone.
+
+Commands: `cloud_state`, `cloud_key`, `cloud_server`, `cloud_remove`, `cloud_list`, `cloud_pick`, `cloud_talk_set`, `cloud_talk_key`; `chat_send` takes `model`.
 
 `TACHYON_RELEASES_REPO=owner/name`, set at build time or at run time, names the GitHub repository the update check reads; without it the build has no release channel and makes no update requests. `TACHYON_UPDATE_PUBKEY`, set at build time only, is the release key (the public key of `cargo tauri signer generate`, as printed); with it the app installs updates in place and can download the engine, and both refuse anything the key did not sign. Release builds set both.
 

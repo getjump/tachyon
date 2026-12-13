@@ -286,6 +286,8 @@ pub fn run() {
             cloud::cloud_remove,
             cloud::cloud_list,
             cloud::cloud_pick,
+            cloud::cloud_talk_set,
+            cloud::cloud_talk_key,
             voice::voice_state,
             voice::voice_download,
             voice::voice_cancel,

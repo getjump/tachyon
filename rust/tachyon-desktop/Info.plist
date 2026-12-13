@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Tachy listens for what you say to it. The speech is recognized on this Mac and is not sent anywhere.</string>
+	<string>Tachy listens for what you say to it. The speech is recognized on this Mac; only a voice conversation you start with a cloud model sends it to that provider.</string>
 </dict>
 </plist>

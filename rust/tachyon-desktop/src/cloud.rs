@@ -115,7 +115,42 @@ struct Entry {
 #[serde(default)]
 struct Saved {
     providers: Vec<Entry>,
+    realtime: Talk,
 }
+
+/// Talking with OpenAI's realtime models: speech in and out over WebRTC from
+/// the page (`ui/realtime.js`), which gets a short-lived key, never the
+/// user's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Talk {
+    pub model: String,
+    pub voice: String,
+}
+
+impl Default for Talk {
+    fn default() -> Self {
+        Self {
+            // A third of the full model's price per audio token.
+            model: TALK_MODELS[0].0.into(),
+            voice: "marin".into(),
+        }
+    }
+}
+
+pub const TALK_MODELS: &[(&str, &str)] = &[
+    ("gpt-realtime-2.1-mini", "GPT Realtime 2.1 mini"),
+    ("gpt-realtime-2.1", "GPT Realtime 2.1"),
+];
+
+/// OpenAI recommends the first two for the best quality.
+pub const TALK_VOICES: &[&str] = &[
+    "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
+];
+
+/// How long the page's key may wait before it connects; the session it
+/// opens then runs on its own (up to an hour).
+const TALK_KEY_SECONDS: u32 = 60;
 
 /// A model the provider lists.
 #[derive(Clone, Debug, Serialize)]
@@ -486,7 +521,14 @@ impl Cloud {
                              "key": self.0.keys.has(&e.id), "models": e.models }),
             );
         }
-        json!({ "providers": out, "place": self.0.keys.place() })
+        let talk = json!({
+            "model": saved.realtime.model,
+            "voice": saved.realtime.voice,
+            "models": TALK_MODELS.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+            "voices": TALK_VOICES,
+            "ready": self.0.keys.has("openai"),
+        });
+        json!({ "providers": out, "place": self.0.keys.place(), "talk": talk })
     }
 
     fn known(&self, provider: &str) -> Res<()> {
@@ -810,6 +852,75 @@ fn listed(v: &Value) -> Vec<Listed> {
     out
 }
 
+impl Cloud {
+    pub fn set_talk(&self, model: &str, voice: &str) -> Res<()> {
+        if !TALK_MODELS.iter().any(|(id, _)| *id == model) {
+            return Err(format!("There is no realtime model {model}."));
+        }
+        if !TALK_VOICES.contains(&voice) {
+            return Err(format!("There is no voice {voice}."));
+        }
+        let mut saved = self.0.saved.lock().unwrap().clone();
+        saved.realtime = Talk {
+            model: model.into(),
+            voice: voice.into(),
+        };
+        self.save(saved)
+    }
+
+    /// A key for one realtime session, made with the user's OpenAI key: the
+    /// page connects with it within a minute and it is good for nothing
+    /// else. `instructions` steer the voice, the chat so far included.
+    pub async fn talk_key(&self, instructions: &str) -> Res<Value> {
+        let me = self.clone();
+        let key = tokio::task::spawn_blocking(move || me.0.keys.get("openai"))
+            .await
+            .map_err(|e| e.to_string())??
+            .ok_or(
+                "Add your OpenAI key under Cloud models first: the voice conversation runs there.",
+            )?;
+        let talk = self.0.saved.lock().unwrap().realtime.clone();
+        let api = preset("openai").unwrap().api;
+        let req = self
+            .0
+            .http
+            .post(format!("{api}/realtime/client_secrets"))
+            .bearer_auth(key)
+            .json(&talk_body(&talk, instructions));
+        let v = check("OpenAI", req).await?;
+        let value = v["value"].as_str().ok_or("OpenAI sent no session key.")?;
+        Ok(json!({
+            "value": value,
+            "expires_at": v["expires_at"],
+            "model": talk.model,
+            "voice": talk.voice,
+        }))
+    }
+}
+
+/// The session a realtime key opens: the user's speech transcribed for the
+/// chat, turns found by meaning rather than by silence alone.
+fn talk_body(talk: &Talk, instructions: &str) -> Value {
+    let mut session = json!({
+        "type": "realtime",
+        "model": talk.model,
+        "audio": {
+            "input": {
+                "transcription": { "model": "gpt-transcribe" },
+                "turn_detection": { "type": "semantic_vad" },
+            },
+            "output": { "voice": talk.voice },
+        },
+    });
+    if !instructions.trim().is_empty() {
+        session["instructions"] = instructions.into();
+    }
+    json!({
+        "expires_after": { "anchor": "created_at", "seconds": TALK_KEY_SECONDS },
+        "session": session,
+    })
+}
+
 // --- commands, the same on the computer and the phone ---
 
 type St<'a> = tauri::State<'a, Cloud>;
@@ -846,6 +957,19 @@ pub async fn cloud_remove(cloud: St<'_>, provider: String) -> Res<()> {
 #[tauri::command]
 pub async fn cloud_list(cloud: St<'_>, provider: String) -> Res<Vec<Listed>> {
     cloud.list(&provider).await
+}
+
+#[tauri::command]
+pub async fn cloud_talk_set(cloud: St<'_>, model: String, voice: String) -> Res<()> {
+    cloud.set_talk(&model, &voice)
+}
+
+/// A short-lived key for one voice conversation (`ui/realtime.js`).
+#[tauri::command]
+pub async fn cloud_talk_key(cloud: St<'_>, instructions: Option<String>) -> Res<Value> {
+    cloud
+        .talk_key(instructions.as_deref().unwrap_or_default())
+        .await
 }
 
 #[tauri::command]
@@ -1017,6 +1141,33 @@ mod tests {
         k.set(who, None).unwrap();
         assert!(!k.has(who) && k.get(who).unwrap().is_none());
         k.set(who, None).unwrap();
+    }
+
+    #[test]
+    fn a_voice_session_keeps_its_choice_and_asks_for_a_short_key() {
+        let c = cloud("talk");
+        assert_eq!(c.0.saved.lock().unwrap().realtime, Talk::default());
+        assert!(c.set_talk("gpt-realtime-9", "marin").is_err());
+        assert!(c.set_talk("gpt-realtime-2.1", "nobody").is_err());
+        c.set_talk("gpt-realtime-2.1", "cedar").unwrap();
+        let again = Cloud::new(
+            c.0.path.parent().unwrap(),
+            Box::new(FileKeys(c.0.path.with_file_name("keys.json"))),
+        );
+        let talk = again.0.saved.lock().unwrap().realtime.clone();
+        assert_eq!(
+            (talk.model.as_str(), talk.voice.as_str()),
+            ("gpt-realtime-2.1", "cedar")
+        );
+        let b = talk_body(&talk, "Answer in Russian.");
+        assert_eq!(b["expires_after"]["seconds"], TALK_KEY_SECONDS);
+        assert_eq!(b["session"]["audio"]["output"]["voice"], "cedar");
+        assert_eq!(b["session"]["instructions"], "Answer in Russian.");
+        assert!(
+            talk_body(&talk, " ")["session"]
+                .get("instructions")
+                .is_none()
+        );
     }
 
     #[test]

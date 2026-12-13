@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Talking to Tachy: the phone's speech recognizer hears for the app. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- WebRTC in the page (ui/realtime.js) sets the call's audio mode. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- the phone's agent, when asked where the phone is (DevicePlugin) -->

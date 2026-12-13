@@ -1597,6 +1597,7 @@ const chatPage = {
           <div class="chat-hint small faint" id="chat-hint"></div>
           <form class="chat-input" id="chat-form">
             <textarea id="chat-text" rows="1" placeholder="Message the local model. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
+            <button type="button" class="btn big" id="chat-talk" data-act="chat-talk" hidden>Talk</button>
             <button class="btn primary big" id="chat-go">Send</button>
           </form>
         </section></div>`;
@@ -1646,6 +1647,51 @@ const chatPage = {
     const go = $("#chat-go");
     const label = S.chatBusy ? "Stop" : "Send";
     if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !S.chatBusy); }
+    const talk = $("#chat-talk");
+    talk.hidden = !S.talkReady && !S.talk;
+    const tl = S.talk || S.talkState ? `End${S.talkState ? ` (${S.talkState.toLowerCase()})` : ""}` : "Talk";
+    if (talk.textContent !== tl) { talk.textContent = tl; talk.classList.toggle("primary", !!S.talk); }
+    if (S.talk) el.textContent = "Voice conversation with OpenAI: your voice goes there, and the chat so far.";
+  },
+  // A voice conversation in this chat (`ui/realtime.js`): both sides' words
+  // land in the chat as they are said.
+  async talk() {
+    if (S.talk || S.talkState) { S.talk?.stop(); S.talkState = ""; this.hint(); return; }
+    const c = this.current(true);
+    const heard = new Map();
+    const said = new Map();
+    let at = -1;
+    S.talkState = "Connecting";
+    this.renderAll();
+    const session = await window.Realtime.start({
+      invoke,
+      instructions: window.Realtime.context(c.messages),
+      on: (ev) => {
+        if (ev.kind === "state") S.talkState = ev.text;
+        else if (ev.kind === "turn") at = c.messages.length;
+        else if (ev.kind === "you" || ev.kind === "reply") {
+          const map = ev.kind === "you" ? heard : said;
+          let m = map.get(ev.id);
+          if (!m) {
+            if (!ev.text) return;
+            m = { role: ev.kind === "you" ? "user" : "assistant", content: "", reasoning: "" };
+            map.set(ev.id, m);
+            // The words of a turn can come after the answer to it has begun.
+            if (ev.kind === "you" && at >= 0 && at < c.messages.length) c.messages.splice(at, 0, m);
+            else c.messages.push(m);
+            if (ev.kind === "you") at = -1;
+          }
+          m.content = ev.text;
+          if (ev.done && m.role === "user" && c.title === "New chat") c.title = ev.text.replace(/\s+/g, " ").slice(0, 48) || c.title;
+          if (S.page === "chat") this.renderLog();
+          if (ev.done) this.save();
+        } else if (ev.kind === "error") toast("error", ev.message);
+        else if (ev.kind === "closed") { S.talk = null; S.talkState = ""; if (S.page === "chat") this.renderAll(); this.save(); }
+        this.hint();
+      },
+    });
+    if (session && S.talkState) S.talk = session;
+    this.hint();
   },
   renderAll() {
     morph($("#chat-items"), S.chats.map((c) => `<button class="chat-item ${c.id === S.chatActive ? "active" : ""}" data-key="${c.id}" data-act="chat-open" data-id="${c.id}">${esc(c.title)}</button>`).join("") || `<div class="small faint">No chats yet.</div>`);
@@ -1733,6 +1779,7 @@ chatPage.el.addEventListener("click", async (e) => {
   if (!b) return;
   const c = chatPage.current(false);
   switch (b.dataset.act) {
+    case "chat-talk": return chatPage.talk();
     case "chat-new": S.chatActive = null; chatPage.current(true); chatPage.renderAll(); $("#chat-text").focus(); break;
     case "chat-open": S.chatActive = Number(b.dataset.id); chatPage.renderAll(); break;
     case "chat-delete":
@@ -1766,6 +1813,7 @@ async function cloudModels(fresh) {
   if (S.cloudModels && !fresh) return S.cloudModels;
   try {
     const v = await invoke("cloud_state");
+    S.talkReady = !!v.talk?.ready;
     S.cloudModels = v.providers.flatMap((p) => p.models.map((m) => ({ id: `cloud:${p.id}/${m.id}`, name: `${m.name} (${p.name})` })));
   } catch { S.cloudModels = []; }
   return S.cloudModels;

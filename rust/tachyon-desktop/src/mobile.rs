@@ -447,7 +447,9 @@ pub fn run() {
             crate::cloud::cloud_server,
             crate::cloud::cloud_remove,
             crate::cloud::cloud_list,
-            crate::cloud::cloud_pick
+            crate::cloud::cloud_pick,
+            crate::cloud::cloud_talk_set,
+            crate::cloud::cloud_talk_key
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");
