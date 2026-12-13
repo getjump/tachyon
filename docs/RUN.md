@@ -25,6 +25,52 @@ swapping (`docs/CONFIG.md`). When the budget holds every expert, the load
 reads them all before the server reports ready, so the first request runs at
 full speed; otherwise the load prints a warning with the budget that would.
 
+## Experimental Vulkan on Linux
+
+The optional Vulkan backend runs dense and GGUF matrix products on a hardware
+Vulkan 1.2 compute device. It prefers an integrated GPU. Attention, recurrent
+state, routing and affine-quantized products run on the host. The backend
+caches up to 3 GiB of reusable weights and stages routed experts in batches.
+GPU floating-point reductions can change logits and greedy choices. This path
+does not implement speculative decoding.
+
+Install a C++17 compiler, Vulkan headers and loader, a hardware driver and
+`glslc`. Run these commands from `rust/` with `TACHYON_QWEN4_DIR` pointing
+to the directory containing both Qwen4-35B-A3B UD-IQ4_XS GGUF shards.
+
+```bash
+cargo build --release -p tachyon-cli --no-default-features --features vulkan
+./target/release/tachyon-cli probe
+./target/release/tachyon-cli serve --backend vulkan --addr 127.0.0.1:9000
+```
+
+For an integrated GPU with ample shared memory, select `--backend vulkan-resident`
+to reuse expert weights across decode steps. At load time the backend copies
+compatible banks into GPU memory and reports the resident matrix count.
+This increases startup time and avoids repeated copies during generation.
+The extra allocation limit is the smaller of 17 GiB and 75% of the device-local
+heap, in addition to the standard weight cache. Standard staging handles
+unsupported devices, banks that do not fit and calls that mix banks.
+On systems with limited RAM or signs of swapping, use `--backend vulkan`.
+
+Set `TACHYON_VULKAN_FUSED=1` with `vulkan-resident` to chain dependent
+projections during single-token decode. Each resident routed expert group,
+shared expert pair and combining hyper-connection uses one submission.
+The GPU evaluates SiLU, mixes streams and combines selected experts.
+The CPU evaluates single-output F32 gates in the shader’s reduction order.
+Floating-point contraction and GPU exponentials can change logits
+and generated tokens. Leave the variable unset for the exact path. Prompt
+batches and layers without compatible resident weights use the standard path.
+
+The probe lists compiled backends. Loading a model verifies device access.
+Stop the server before running the checkpoint checks or measuring decode.
+
+```bash
+TACHYON_RUN_QWEN4=1 cargo test --release -p tachyon-portable --features vulkan -- --test-threads=1
+TACHYON_PROMPT_IDS=248045,846,198,3710,369,220,17,10,17,30,248046,198,248045,74455,198,248068 \
+TACHYON_TOKENS=64 cargo run --release -p tachyon-portable --features vulkan --bin tachyon-portable-run -- vulkan
+```
+
 ## Build
 
 ```bash

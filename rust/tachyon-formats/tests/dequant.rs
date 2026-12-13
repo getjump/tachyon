@@ -497,8 +497,8 @@ fn tensor_shape_validation() {
 
     // Unsupported type is rejected before the extent check.
     assert_eq!(
-        dequantize_tensor(GgmlType::Q5K, &[256], &q4).unwrap_err(),
-        DequantError::UnsupportedType(GgmlType::Q5K)
+        dequantize_tensor(GgmlType::Iq1S, &[256], &q4).unwrap_err(),
+        DequantError::UnsupportedType(GgmlType::Iq1S)
     );
 }
 
@@ -514,6 +514,78 @@ fn tensor_decode_matches_raw_payload_decode() {
     let raw = dequantize_q6_k(&payload).unwrap();
     let shaped = dequantize_tensor(GgmlType::Q6K, &[256, 3], &payload).unwrap();
     assert_same_bits(&raw, &shaped);
+}
+
+#[test]
+fn q8_0_q5_k_iq4_nl_iq4_xs_bf16_dequant_exact() {
+    use tachyon_formats::{
+        IQ4_NL_BLOCK_BYTES, IQ4_XS_BLOCK_BYTES, KVALUES_IQ4NL, Q5_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
+        bf16_to_f32, dequantize_iq4_nl, dequantize_iq4_xs, dequantize_q5_k, dequantize_q8_0,
+        dequantize_row_into,
+    };
+
+    // Q8_0: d=0.5 (0x3800), qs=[0, 1, -1, 127, -128, ...]
+    let mut q8 = vec![0u8; Q8_0_BLOCK_BYTES];
+    q8[0..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    q8[2] = 0;
+    q8[3] = 1;
+    q8[4] = (-1i8) as u8;
+    q8[5] = 127i8 as u8;
+    q8[6] = (-128i8) as u8;
+    let out = dequantize_q8_0(&q8).unwrap();
+    assert_eq!(out.len(), 32);
+    assert_eq!(out[0], 0.0);
+    assert_eq!(out[1], 0.5);
+    assert_eq!(out[2], -0.5);
+    assert_eq!(out[3], 63.5);
+    assert_eq!(out[4], -64.0);
+
+    // IQ4_NL: d=1.0 (0x3c00), qs[j]=0xF0 -> low=0 (-127), high=15 (113)
+    let mut iq4nl = vec![0u8; IQ4_NL_BLOCK_BYTES];
+    iq4nl[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+    for b in &mut iq4nl[2..18] {
+        *b = 0xf0;
+    }
+    let out = dequantize_iq4_nl(&iq4nl).unwrap();
+    assert_eq!(out.len(), 32);
+    assert_eq!(out[0], f32::from(KVALUES_IQ4NL[0]));
+    assert_eq!(out[16], f32::from(KVALUES_IQ4NL[15]));
+
+    // Q5_K: d=1.0, dmin=0.5, sc=[2;8], m=[1;8], qh[0]=3 (high bit set for lo0 & hi0), qs[0]=0x43
+    let mut q5 = vec![0u8; Q5_K_BLOCK_BYTES];
+    q5[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+    q5[2..4].copy_from_slice(&0x3800u16.to_le_bytes());
+    q5[4..16].copy_from_slice(&pack_q4_k_scales(&[2; 8], &[1; 8]));
+    q5[16] = 0b0000_0011;
+    q5[48] = 0x43; // lo=3+16=19, hi=4+16=20
+    let out = dequantize_q5_k(&q5).unwrap();
+    assert_eq!(out[0], 2.0 * 19.0 - 0.5);
+    assert_eq!(out[32], 2.0 * 20.0 - 0.5);
+    assert_eq!(out[1], -0.5);
+
+    // IQ4_XS: d=0.5 (0x3800), ls for ib=0 is 34 (dl = 0.5*(34-32) = 1.0), ib=7 is 30 (dl = -1.0)
+    // ls[0] = 34 = 0x22 -> scales_l[0] low nibble = 2, scales_h bits 0..1 = 2
+    // ls[7] = 30 = 0x1e -> scales_l[3] high nibble = 14, scales_h bits 14..15 = 1
+    let mut iq4xs = vec![0u8; IQ4_XS_BLOCK_BYTES];
+    iq4xs[0..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    let scales_h: u16 = 2 | (1 << 14);
+    iq4xs[2..4].copy_from_slice(&scales_h.to_le_bytes());
+    iq4xs[4] = 0x02;
+    iq4xs[7] = 0xe0;
+    iq4xs[8] = 0x80; // ib=0, j=0: lo=0 (-127), hi=8 (+1)
+    iq4xs[8 + 7 * 16] = 0x80; // ib=7, j=0
+    let out = dequantize_iq4_xs(&iq4xs).unwrap();
+    assert_eq!(out[0], -127.0);
+    assert_eq!(out[16], 1.0);
+    assert_eq!(out[7 * 32], 127.0);
+    assert_eq!(out[7 * 32 + 16], -1.0);
+
+    // BF16 & dequantize_row_into
+    assert_eq!(bf16_to_f32(0x3f80), 1.0);
+    assert_eq!(bf16_to_f32(0xc000), -2.0);
+    let mut row = vec![0.0f32; 256];
+    dequantize_row_into(GgmlType::Iq4Xs, &iq4xs, &mut row).unwrap();
+    assert_same_bits(&out, &row);
 }
 
 /// Random payloads can contain NaN/Inf halves, so compare raw bits.

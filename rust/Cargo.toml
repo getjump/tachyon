@@ -26,6 +26,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 tachyon-core = { path = "tachyon-core" }
+tachyon-formats = { path = "tachyon-formats" }
 tachyon-mlx = { path = "tachyon-mlx" }
 tachyon-model = { path = "tachyon-model", default-features = false }
 tachyon-engine = { path = "tachyon-engine", default-features = false }

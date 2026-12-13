@@ -45,8 +45,10 @@ mod value;
 
 pub use awq::AwqConfig;
 pub use dequant::{
-    DequantError, Q4_K_BLOCK_BYTES, Q4KBlocks, Q6_K_BLOCK_BYTES, Q6KBlocks, QK_K, dequantize_q4_k,
-    dequantize_q6_k, dequantize_tensor,
+    DequantError, IQ4_NL_BLOCK_BYTES, IQ4_XS_BLOCK_BYTES, KVALUES_IQ4NL, Q4_K_BLOCK_BYTES,
+    Q4KBlocks, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q6KBlocks, Q8_0_BLOCK_BYTES, QK_32, QK_K,
+    bf16_to_f32, dequantize_iq4_nl, dequantize_iq4_xs, dequantize_q4_k, dequantize_q5_k,
+    dequantize_q6_k, dequantize_q8_0, dequantize_row_into, dequantize_tensor, f16_to_f32,
 };
 pub use detect::{detect, plan, plan_with_digest};
 pub use error::{FormatError, GgufError};

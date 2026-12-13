@@ -1,0 +1,235 @@
+#version 450
+
+#ifdef MATVEC_SHUFFLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint cols; uint rows; uint indexed_rows; uint offsets[28]; } p;
+layout(constant_id = 0) const uint pipeline_id = 0;
+const uint weight_type = pipeline_id & 63;
+const bool prompt = pipeline_id >= 64;
+shared vec4 partial[64];
+
+// A prompt tile reuses each decoded weight across four input rows. Replicate
+// the last valid input for the tail, then store only the requested outputs.
+vec4 inputs(uint at) {
+    if (!prompt) return vec4(x[at], 0.0, 0.0, 0.0);
+    uint left = p.offsets[1] - 4 * gl_WorkGroupID.y - 1;
+    return vec4(x[at], x[at + min(1u, left) * p.cols],
+                x[at + min(2u, left) * p.cols], x[at + min(3u, left) * p.cols]);
+}
+
+// Packed signed bytes keep the nonlinear table in registers.
+float iq4(uint index) {
+    uint word = index < 8 ? (index < 4 ? 0xbfad9881u : 0xf6eaddcfu)
+                          : (index < 12 ? 0x26190d01u : 0x71594535u);
+    return float(bitfieldExtract(int(word), int(index & 3) * 8, 8));
+}
+
+uint byte_at(uint offset) {
+    return (weights[offset >> 2] >> (8 * (offset & 3))) & 255;
+}
+uint u16_at(uint offset) {
+    return (weights[offset >> 2] >> (8 * (offset & 2))) & 65535;
+}
+float half_at(uint offset) {
+    return unpackHalf2x16(u16_at(offset)).x;
+}
+int signed_byte(uint b) {
+    return int(b ^ 128) - 128;
+}
+
+float value_at(uint row, uint col, uint offset) {
+    uint t = weight_type;
+    if (t == 0) {
+        uint at = offset + (row * p.cols + col) * 4;
+        return uintBitsToFloat(weights[at >> 2]);
+    }
+    if (t == 1 || t == 30) {
+        uint at = offset + (row * p.cols + col) * 2;
+        return t == 1 ? half_at(at) : uintBitsToFloat(u16_at(at) << 16);
+    }
+    uint block_size = 32;
+    uint block_bytes = t == 8 ? 34 : 18;
+    uint b = offset + (row * (p.cols / block_size) + col / block_size) * block_bytes;
+    uint i = col % block_size;
+    if (t == 8) return half_at(b) * float(signed_byte(byte_at(b + 2 + i)));
+    if (t == 20) {
+        uint q = byte_at(b + 2 + i % 16);
+        return half_at(b) * iq4((q >> (4 * (i / 16))) & 15);
+    }
+    return 0.0;
+}
+
+// A lane owns the same position in each of four 64-column groups.
+vec4 block_values(uint b, uint lane) {
+    uint side = lane >> 5;
+    if (weight_type == 14) {
+        float d = half_at(b + 208);
+        vec4 result;
+        for (uint j = 0; j < 2; ++j) {
+            uint lo = byte_at(b + j * 64 + lane);
+            uint hi = byte_at(b + 128 + j * 32 + lane % 32) >> (2 * side);
+            uint scales = b + 192 + j * 8 + lane / 16;
+            int v0 = int((lo & 15) | ((hi & 3) << 4)) - 32;
+            int v1 = int((lo >> 4) | (hi & 48)) - 32;
+            result[2 * j] = (d * float(signed_byte(byte_at(scales)))) * float(v0);
+            result[2 * j + 1] = (d * float(signed_byte(byte_at(scales + 4)))) * float(v1);
+        }
+        return result;
+    }
+    if (weight_type == 23) {
+        uint header = weights[b >> 2];
+        uint scales = weights[(b >> 2) + 1];
+        vec4 result;
+        for (uint j = 0; j < 4; ++j) {
+            uint sub = side + j * 2;
+            uint lo = (scales >> (4 * sub)) & 15;
+            uint hi = (header >> (16 + 2 * sub)) & 3;
+            float d = unpackHalf2x16(header).x * float(int(lo | (hi << 4)) - 32);
+            uint q = byte_at(b + 8 + sub * 16 + lane % 16);
+            result[j] = d * iq4((q >> (4 * ((lane >> 4) & 1))) & 15);
+        }
+        return result;
+    }
+
+    vec2 d = unpackHalf2x16(weights[b >> 2]);
+    uint high = weight_type == 13 ? byte_at(b + 16 + lane % 32) : 0;
+    uint qbase = b + (weight_type == 13 ? 48 : 16) + lane % 32;
+    vec4 result;
+    for (uint j = 0; j < 2; ++j) {
+        uint sub = side + j * 2;
+        uint sc = byte_at(b + 4 + sub);
+        uint mn = byte_at(b + 8 + sub);
+        uint packed = byte_at(b + 12 + sub);
+        uint q0 = (byte_at(qbase + 32 * j) >> (4 * side)) & 15;
+        uint q1 = (byte_at(qbase + 32 * j + 64) >> (4 * side)) & 15;
+        q0 |= ((high >> sub) & 1) << 4;
+        q1 |= ((high >> (sub + 4)) & 1) << 4;
+        result[j] = (d.x * float(sc & 63)) * float(q0) - d.y * float(mn & 63);
+        result[j + 2] = (d.x * float((packed & 15) | ((sc >> 6) << 4))) * float(q1)
+                      - d.y * float((packed >> 4) | ((mn >> 6) << 4));
+    }
+    return result;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint batch = gl_WorkGroupID.y;
+#ifdef MATVEC_SHUFFLE
+    uint lane = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#else
+    uint lane = gl_LocalInvocationID.x;
+#endif
+    // One SiLU product per hidden unit of each selected expert.
+    if (weight_type == 31) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            uint at = batch * 2 * p.cols + i;
+            float gate = x[at];
+            y[batch * p.cols + i] = (gate / (1.0 + exp(-gate))) * x[at + p.cols];
+        }
+        return;
+    }
+    if (weight_type == 32) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            precise float acc = 0.0;
+            for (uint j = 0; j < p.rows; ++j)
+                acc += x[j * p.cols + i] * uintBitsToFloat(p.offsets[j]);
+            y[i] = acc;
+        }
+        return;
+    }
+    if (weight_type == 33) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            float scaled = x[i] / float(p.rows);
+            y[i] = scaled / (1.0 + exp(-scaled));
+        }
+        return;
+    }
+    if (weight_type == 34) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            precise float sum = 0.0;
+            for (uint j = 0; j < p.rows; ++j) {
+                uint at = j * p.cols + i;
+                sum += (1.0 / (1.0 + exp(-x[at]))) * uintBitsToFloat(weights[at]);
+            }
+            y[i] = sum / float(p.rows);
+        }
+        return;
+    }
+    uint offset = p.offsets[p.indexed_rows == 0 ? 0 : batch];
+    vec4 sum = vec4(0.0);
+    if (prompt) batch *= 4;
+    uint base = p.indexed_rows == 2 ? 0 : batch * p.cols;
+    if (weight_type == 12 || weight_type == 13 || weight_type == 14 || weight_type == 23) {
+        uint stride = weight_type == 23 ? 136 : weight_type == 12 ? 144 : weight_type == 13 ? 176 : 210;
+        uint b = offset + row * (p.cols / 256) * stride;
+        uint col = lane;
+        // Issue adjacent block reads together, retaining lane accumulation order.
+        for (; col + 256 < p.cols; col += 512, b += 2 * stride) {
+            vec4 v = block_values(b, lane);
+            vec4 w = block_values(b + stride, lane);
+            sum += v.x * inputs(base + col);
+            sum += v.y * inputs(base + col + 64);
+            sum += v.z * inputs(base + col + 128);
+            sum += v.w * inputs(base + col + 192);
+            sum += w.x * inputs(base + col + 256);
+            sum += w.y * inputs(base + col + 320);
+            sum += w.z * inputs(base + col + 384);
+            sum += w.w * inputs(base + col + 448);
+        }
+        if (col < p.cols) {
+            vec4 v = block_values(b, lane);
+            sum += v.x * inputs(base + col);
+            sum += v.y * inputs(base + col + 64);
+            sum += v.z * inputs(base + col + 128);
+            sum += v.w * inputs(base + col + 192);
+        }
+    } else {
+        uint col = lane;
+        // Unroll full groups while retaining the original accumulation order.
+        for (; col + 192 < p.cols; col += 256) {
+            sum += value_at(row, col, offset) * inputs(base + col);
+            sum += value_at(row, col + 64, offset) * inputs(base + col + 64);
+            sum += value_at(row, col + 128, offset) * inputs(base + col + 128);
+            sum += value_at(row, col + 192, offset) * inputs(base + col + 192);
+        }
+        for (; col < p.cols; col += 64)
+            sum += value_at(row, col, offset) * inputs(base + col);
+    }
+#ifdef MATVEC_SHUFFLE
+    if (gl_SubgroupSize == 32) {
+        partial[lane] = sum;
+        barrier();
+        if (lane < 32) sum += partial[lane + 32];
+    }
+    for (uint stride = gl_SubgroupSize / 2; stride > 0; stride >>= 1) {
+        vec4 other = subgroupShuffleXor(sum, stride);
+        sum += other;
+    }
+#else
+    partial[lane] = sum;
+    barrier();
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (lane < stride) partial[lane] += partial[lane + stride];
+        barrier();
+    }
+    sum = partial[0];
+#endif
+    if (lane == 0) {
+        y[batch * p.rows + row] = sum.x;
+        if (prompt) {
+            for (uint i = 1; i < 4 && batch + i < p.offsets[1]; ++i)
+                y[(batch + i) * p.rows + row] = sum[i];
+        }
+    }
+}

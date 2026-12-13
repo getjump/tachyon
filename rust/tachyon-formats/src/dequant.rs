@@ -79,6 +79,26 @@ pub const Q4_K_BLOCK_BYTES: usize = 144;
 /// Encoded bytes of one Q6_K super-block (256 elements).
 pub const Q6_K_BLOCK_BYTES: usize = 210;
 
+/// Elements in one Q8_0 or IQ4_NL block (`QK8_0`, `QK4_NL`).
+pub const QK_32: usize = 32;
+
+/// Encoded bytes of one Q8_0 block (32 elements).
+pub const Q8_0_BLOCK_BYTES: usize = 34;
+
+/// Encoded bytes of one Q5_K super-block (256 elements).
+pub const Q5_K_BLOCK_BYTES: usize = 176;
+
+/// Encoded bytes of one IQ4_NL block (32 elements).
+pub const IQ4_NL_BLOCK_BYTES: usize = 18;
+
+/// Encoded bytes of one IQ4_XS super-block (256 elements).
+pub const IQ4_XS_BLOCK_BYTES: usize = 136;
+
+/// Non-linear 4-bit lookup table shared by IQ4_NL and IQ4_XS (`kvalues_iq4nl` in `ggml-common.h`).
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 /// Elements per Q4_K sub-block.
 const Q4_K_SUB_BLOCK: usize = 32;
 
@@ -164,6 +184,95 @@ pub fn f16_to_f32(bits: u16) -> f32 {
         return f32::from_bits(sign | 0x7f80_0000 | (mantissa << 13));
     }
     f32::from_bits(sign | ((exponent + 127 - 15) << 23) | (mantissa << 13))
+}
+
+/// Decode a bfloat16 bit pattern to `f32`.
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Decode one exactly-34-byte Q8_0 block.
+#[inline]
+pub fn decode_q8_0_block(block: &[u8]) -> [f32; QK_32] {
+    debug_assert_eq!(block.len(), Q8_0_BLOCK_BYTES);
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let mut out = [0.0f32; QK_32];
+    for j in 0..QK_32 {
+        out[j] = f32::from(block[2 + j] as i8) * d;
+    }
+    out
+}
+
+/// Decode one exactly-18-byte IQ4_NL block.
+#[inline]
+pub fn decode_iq4_nl_block(block: &[u8]) -> [f32; QK_32] {
+    debug_assert_eq!(block.len(), IQ4_NL_BLOCK_BYTES);
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let qs = &block[2..18];
+    let mut out = [0.0f32; QK_32];
+    for j in 0..16 {
+        let q = qs[j];
+        out[j] = d * f32::from(KVALUES_IQ4NL[(q & 0x0f) as usize]);
+        out[j + 16] = d * f32::from(KVALUES_IQ4NL[(q >> 4) as usize]);
+    }
+    out
+}
+
+/// Decode one exactly-176-byte Q5_K super-block.
+pub fn decode_q5_k_block(block: &[u8]) -> [f32; QK_K] {
+    debug_assert_eq!(block.len(), Q5_K_BLOCK_BYTES);
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let scales = &block[4..16];
+    let qh = &block[16..48];
+    let qs = &block[48..176];
+
+    let mut out = [0.0f32; QK_K];
+    let mut u1 = 1u8;
+    let mut u2 = 2u8;
+    for group in 0..4 {
+        let (sc_lo, m_lo) = q4_k_scale_min(scales, 2 * group);
+        let (sc_hi, m_hi) = q4_k_scale_min(scales, 2 * group + 1);
+        let d_lo = d * f32::from(sc_lo);
+        let b_lo = dmin * f32::from(m_lo);
+        let d_hi = d * f32::from(sc_hi);
+        let b_hi = dmin * f32::from(m_hi);
+        let q = &qs[group * 32..(group + 1) * 32];
+        let base = group * 64;
+        for l in 0..32 {
+            let lo = (q[l] & 0x0f) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+            let hi = (q[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+            out[base + l] = d_lo * f32::from(lo) - b_lo;
+            out[base + 32 + l] = d_hi * f32::from(hi) - b_hi;
+        }
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+    out
+}
+
+/// Decode one exactly-136-byte IQ4_XS super-block.
+pub fn decode_iq4_xs_block(block: &[u8]) -> [f32; QK_K] {
+    debug_assert_eq!(block.len(), IQ4_XS_BLOCK_BYTES);
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let scales_h = u16::from_le_bytes([block[2], block[3]]);
+    let scales_l = &block[4..8];
+    let qs = &block[8..136];
+
+    let mut out = [0.0f32; QK_K];
+    for ib in 0..8 {
+        let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
+            | ((((scales_h >> (2 * ib)) & 0x03) as i32) << 4);
+        let dl = d * ((ls - 32) as f32);
+        let q = &qs[ib * 16..(ib + 1) * 16];
+        let base = ib * 32;
+        for j in 0..16 {
+            out[base + j] = dl * f32::from(KVALUES_IQ4NL[(q[j] & 0x0f) as usize]);
+            out[base + 16 + j] = dl * f32::from(KVALUES_IQ4NL[(q[j] >> 4) as usize]);
+        }
+    }
+    out
 }
 
 /// The 6-bit scale and min of Q4_K sub-block `j`, filtered from the 12 packed
@@ -340,6 +449,147 @@ pub fn dequantize_q6_k(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
     Ok(out)
 }
 
+/// Dequantize a Q8_0 payload to `blocks * 32` floats.
+pub fn dequantize_q8_0(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
+    check_block_length(bytes.len(), Q8_0_BLOCK_BYTES)?;
+    let mut out = Vec::with_capacity((bytes.len() / Q8_0_BLOCK_BYTES) * QK_32);
+    for block in bytes.as_chunks::<Q8_0_BLOCK_BYTES>().0 {
+        out.extend_from_slice(&decode_q8_0_block(block));
+    }
+    Ok(out)
+}
+
+/// Dequantize a Q5_K payload to `blocks * 256` floats.
+pub fn dequantize_q5_k(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
+    check_block_length(bytes.len(), Q5_K_BLOCK_BYTES)?;
+    let mut out = Vec::with_capacity((bytes.len() / Q5_K_BLOCK_BYTES) * QK_K);
+    for block in bytes.as_chunks::<Q5_K_BLOCK_BYTES>().0 {
+        out.extend_from_slice(&decode_q5_k_block(block));
+    }
+    Ok(out)
+}
+
+/// Dequantize an IQ4_NL payload to `blocks * 32` floats.
+pub fn dequantize_iq4_nl(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
+    check_block_length(bytes.len(), IQ4_NL_BLOCK_BYTES)?;
+    let mut out = Vec::with_capacity((bytes.len() / IQ4_NL_BLOCK_BYTES) * QK_32);
+    for block in bytes.as_chunks::<IQ4_NL_BLOCK_BYTES>().0 {
+        out.extend_from_slice(&decode_iq4_nl_block(block));
+    }
+    Ok(out)
+}
+
+/// Dequantize an IQ4_XS payload to `blocks * 256` floats.
+pub fn dequantize_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
+    check_block_length(bytes.len(), IQ4_XS_BLOCK_BYTES)?;
+    let mut out = Vec::with_capacity((bytes.len() / IQ4_XS_BLOCK_BYTES) * QK_K);
+    for block in bytes.as_chunks::<IQ4_XS_BLOCK_BYTES>().0 {
+        out.extend_from_slice(&decode_iq4_xs_block(block));
+    }
+    Ok(out)
+}
+
+/// Dequantize one row of `ty` directly into `out` (`out.len()` must be a multiple of `ty.block_size()`).
+pub fn dequantize_row_into(
+    ty: GgmlType,
+    bytes: &[u8],
+    out: &mut [f32],
+) -> Result<(), DequantError> {
+    let block = ty.block_size() as usize;
+    if !out.len().is_multiple_of(block) {
+        return Err(DequantError::NotBlockAligned {
+            elements: out.len() as u64,
+            block: block as u64,
+        });
+    }
+    let expected = (out.len() / block) * ty.block_bytes() as usize;
+    if bytes.len() != expected {
+        return Err(DequantError::LengthMismatch {
+            expected: expected as u64,
+            actual: bytes.len() as u64,
+        });
+    }
+    match ty {
+        GgmlType::F32 => {
+            for (dst, c) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        GgmlType::F16 => {
+            for (dst, c) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *dst = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+        GgmlType::Bf16 => {
+            for (dst, c) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *dst = bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+        GgmlType::Q8_0 => {
+            for (dst, blk) in out
+                .as_chunks_mut::<QK_32>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q8_0_BLOCK_BYTES>().0)
+            {
+                dst.copy_from_slice(&decode_q8_0_block(blk));
+            }
+        }
+        GgmlType::Iq4Nl => {
+            for (dst, blk) in out
+                .as_chunks_mut::<QK_32>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<IQ4_NL_BLOCK_BYTES>().0)
+            {
+                dst.copy_from_slice(&decode_iq4_nl_block(blk));
+            }
+        }
+        GgmlType::Q4K => {
+            for (dst, blk) in out
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q4_K_BLOCK_BYTES>().0)
+            {
+                dst.copy_from_slice(&decode_q4_k_block(blk));
+            }
+        }
+        GgmlType::Q5K => {
+            for (dst, blk) in out
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q5_K_BLOCK_BYTES>().0)
+            {
+                dst.copy_from_slice(&decode_q5_k_block(blk));
+            }
+        }
+        GgmlType::Q6K => {
+            for (dst, blk) in out
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q6_K_BLOCK_BYTES>().0)
+            {
+                dst.copy_from_slice(&decode_q6_k_block(blk));
+            }
+        }
+        GgmlType::Iq4Xs => {
+            for (dst, blk) in out
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<IQ4_XS_BLOCK_BYTES>().0)
+            {
+                dst.copy_from_slice(&decode_iq4_xs_block(blk));
+            }
+        }
+        other => return Err(DequantError::UnsupportedType(other)),
+    }
+    Ok(())
+}
+
 /// Element count of a tensor shape, rejecting zero rank, zero dims and
 /// overflow.
 fn tensor_elements(dims: &[u64]) -> Result<u64, DequantError> {
@@ -370,7 +620,15 @@ pub fn dequantize_tensor(
     bytes: &[u8],
 ) -> Result<Vec<f32>, DequantError> {
     match ty {
-        GgmlType::Q4K | GgmlType::Q6K => {}
+        GgmlType::F32
+        | GgmlType::F16
+        | GgmlType::Bf16
+        | GgmlType::Q8_0
+        | GgmlType::Iq4Nl
+        | GgmlType::Q4K
+        | GgmlType::Q5K
+        | GgmlType::Q6K
+        | GgmlType::Iq4Xs => {}
         other => return Err(DequantError::UnsupportedType(other)),
     }
     let elements = tensor_elements(dims)?;
@@ -390,9 +648,7 @@ pub fn dequantize_tensor(
     if actual != expected {
         return Err(DequantError::LengthMismatch { expected, actual });
     }
-    match ty {
-        GgmlType::Q4K => dequantize_q4_k(bytes),
-        GgmlType::Q6K => dequantize_q6_k(bytes),
-        other => Err(DequantError::UnsupportedType(other)),
-    }
+    let mut out = vec![0.0f32; elements as usize];
+    dequantize_row_into(ty, bytes, &mut out)?;
+    Ok(out)
 }

@@ -2232,6 +2232,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tachyon-core",
+ "tachyon-formats",
  "tachyon-io",
  "tachyon-mlx",
  "tokenizers",
@@ -2241,12 +2242,14 @@ dependencies = [
 name = "tachyon-portable"
 version = "0.0.1"
 dependencies = [
+ "cc",
  "libc",
  "memmap2",
  "rayon",
  "serde_json",
  "tachyon-core",
  "tachyon-engine",
+ "tachyon-formats",
  "tachyon-mesh",
  "tachyon-model",
 ]

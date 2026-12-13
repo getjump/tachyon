@@ -17,6 +17,8 @@ mod qwen3_5;
 pub mod reference;
 #[cfg(feature = "mesh")]
 pub mod stage;
+#[cfg(feature = "vulkan")]
+mod vulkan;
 pub mod weights;
 
 use std::path::Path;
@@ -169,31 +171,41 @@ impl PortableGraph {
         mut dev: D,
     ) -> Result<Self, Error> {
         let dir = dir.as_ref();
-        let root = tachyon_core::config::read_checkpoint(dir)?;
-        let family = architecture::require(
-            &root,
-            &architecture::serving(architecture::Backend::Portable),
-        )
-        .map_err(Error::InvalidConfig)?;
         let checkpoint = Checkpoint::open(dir)?;
-        let run: Box<dyn Run> = match family {
-            Architecture::Qwen35 => {
-                let cfg = Qwen35Config::from_value(&root)?;
-                let model = Qwen35::load(&checkpoint, cfg, &mut dev)?;
-                Box::new(Runner {
-                    dev,
-                    model,
-                    state: None,
-                })
-            }
-            _ => {
-                let cfg = Qwen4Config::from_dir(dir)?;
-                let model = Model::load(&checkpoint, cfg, &mut dev)?;
-                Box::new(Runner {
-                    dev,
-                    model,
-                    state: None,
-                })
+        let gguf = checkpoint.qwen4_config()?;
+        let run: Box<dyn Run> = if let Some(cfg) = gguf {
+            let model = Model::load(&checkpoint, cfg, &mut dev)?;
+            Box::new(Runner {
+                dev,
+                model,
+                state: None,
+            })
+        } else {
+            let root = tachyon_core::config::read_checkpoint(dir)?;
+            let family = architecture::require(
+                &root,
+                &architecture::serving(architecture::Backend::Portable),
+            )
+            .map_err(Error::InvalidConfig)?;
+            match family {
+                Architecture::Qwen35 => {
+                    let cfg = Qwen35Config::from_value(&root)?;
+                    let model = Qwen35::load(&checkpoint, cfg, &mut dev)?;
+                    Box::new(Runner {
+                        dev,
+                        model,
+                        state: None,
+                    })
+                }
+                _ => {
+                    let cfg = Qwen4Config::from_dir(dir)?;
+                    let model = Model::load(&checkpoint, cfg, &mut dev)?;
+                    Box::new(Runner {
+                        dev,
+                        model,
+                        state: None,
+                    })
+                }
             }
         };
         let chunk = std::env::var("TACHYON_PORTABLE_CHUNK")
@@ -215,6 +227,10 @@ impl PortableGraph {
 
     pub fn shape(&self) -> Shape {
         self.run.shape()
+    }
+
+    pub fn gguf_tokenizer(&self) -> Result<Option<tachyon_model::tokenizer::Tokenizer>, Error> {
+        self.checkpoint.gguf_tokenizer()
     }
 
     /// The backend name, as `--backend` takes it.

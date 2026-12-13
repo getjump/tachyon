@@ -8,7 +8,16 @@
 use std::path::Path;
 
 use tachyon_core::Error;
+use tachyon_formats::{GgufFile, GgufValue};
+use tokenizers::AddedToken;
+use tokenizers::SplitDelimiterBehavior;
 use tokenizers::Tokenizer as Inner;
+use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
+use tokenizers::models::bpe::{BPE, Merges, Vocab};
+use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+use tokenizers::pre_tokenizers::byte_level::ByteLevel as ByteLevelPre;
+use tokenizers::pre_tokenizers::sequence::Sequence;
+use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 
 /// Default reasoning effort baked into the chat template.
 pub const DEFAULT_REASONING_EFFORT: &str = "high";
@@ -29,6 +38,90 @@ impl Tokenizer {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Inner::from_file(path)))
                 .map_err(|_| Error::Io("tokenizer: constructor panicked on malformed JSON".into()))?
                 .map_err(|e| Error::Io(format!("tokenizer: {e}")))?;
+        Ok(Self { inner })
+    }
+
+    /// Build the tokenizer directly from GGUF metadata (`tokenizer.ggml.*`).
+    pub fn from_gguf(gguf: &GgufFile<'_>) -> Result<Self, Error> {
+        let model_kind = gguf
+            .get_metadata("tokenizer.ggml.model")
+            .and_then(GgufValue::as_str)
+            .unwrap_or("gpt2");
+        if model_kind != "gpt2" {
+            return Err(Error::InvalidConfig(format!(
+                "gguf: unsupported tokenizer.ggml.model {model_kind:?}"
+            )));
+        }
+
+        let raw_tokens = gguf
+            .get_metadata("tokenizer.ggml.tokens")
+            .and_then(GgufValue::as_array)
+            .ok_or_else(|| Error::InvalidConfig("gguf: missing tokenizer.ggml.tokens".into()))?;
+        let raw_types = gguf
+            .get_metadata("tokenizer.ggml.token_type")
+            .and_then(GgufValue::as_array);
+        let raw_merges = gguf
+            .get_metadata("tokenizer.ggml.merges")
+            .and_then(GgufValue::as_array)
+            .ok_or_else(|| Error::InvalidConfig("gguf: missing tokenizer.ggml.merges".into()))?;
+
+        let mut vocab = Vocab::with_capacity(raw_tokens.len());
+        let mut special_tokens = Vec::new();
+        for (idx, val) in raw_tokens.iter().enumerate() {
+            let tok = val.as_str().ok_or_else(|| {
+                Error::InvalidConfig(format!("gguf: token {idx} is not a string"))
+            })?;
+            let id = u32::try_from(idx)
+                .map_err(|_| Error::InvalidConfig("gguf: vocab exceeds u32".into()))?;
+            vocab.insert(tok.to_owned(), id);
+            let ty = raw_types
+                .and_then(|t| t.get(idx))
+                .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
+                .unwrap_or(1);
+            // GGUF LLAMA_TOKEN_TYPE_CONTROL = 3 (special tokens like <|im_start|>, <think>).
+            if ty == 3 {
+                special_tokens.push(AddedToken::from(tok.to_owned(), true));
+            }
+        }
+
+        let mut merges: Merges = Vec::with_capacity(raw_merges.len());
+        for (idx, val) in raw_merges.iter().enumerate() {
+            let line = val.as_str().ok_or_else(|| {
+                Error::InvalidConfig(format!("gguf: merge {idx} is not a string"))
+            })?;
+            let (left, right) = line.split_once(' ').ok_or_else(|| {
+                Error::InvalidConfig(format!("gguf: malformed merge {idx}: {line:?}"))
+            })?;
+            merges.push((left.to_owned(), right.to_owned()));
+        }
+
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .build()
+            .map_err(|e| Error::InvalidConfig(format!("gguf: bpe init: {e}")))?;
+        let mut inner = Inner::new(bpe);
+
+        // Qwen4 / Qwen3.5 byte-level BPE regex from HF tokenizer.json / llama-vocab.cpp.
+        let pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        let split = Split::new(
+            SplitPattern::Regex(pattern.into()),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .map_err(|e| Error::InvalidConfig(format!("gguf: split pretokenizer: {e}")))?;
+        let byte_pre = ByteLevelPre::new(false, true, false);
+        let pre = Sequence::new(vec![
+            PreTokenizerWrapper::Split(split),
+            PreTokenizerWrapper::ByteLevel(byte_pre),
+        ]);
+        inner.with_pre_tokenizer(Some(pre));
+        inner.with_decoder(Some(ByteLevelDecoder::new(false, true, false)));
+        if !special_tokens.is_empty() {
+            inner
+                .add_special_tokens(special_tokens)
+                .map_err(|e| Error::InvalidConfig(format!("gguf: special tokens: {e}")))?;
+        }
+
         Ok(Self { inner })
     }
 

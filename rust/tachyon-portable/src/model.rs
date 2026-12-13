@@ -15,6 +15,7 @@ use tachyon_core::config::{LayerType, LinearAttnConfig};
 use tachyon_model::qwen4::config::{OutputGate, PleConfig, Qwen4Config};
 
 use crate::device::{Act, AttnShape, ConvShape, Device, ExpertBank, GdnShape};
+use crate::kernels::ProjectionKind;
 use crate::kernels::{Linear, QuantWeights, Weights};
 use crate::prefetch;
 use crate::weights::{Access, advise};
@@ -23,7 +24,7 @@ use crate::weights::{Access, advise};
 /// tables): it never reaches a device or kernel set.
 const HOST_ONLY: usize = usize::MAX;
 use crate::reference::dequant_row;
-use crate::weights::{Checkpoint, Tensor};
+use crate::weights::{Checkpoint, GgufTensor, Tensor};
 
 /// A device weight with its shape.
 pub(crate) struct Lin<W> {
@@ -41,18 +42,47 @@ struct GatedRes<D: Device> {
 
 pub(crate) struct Attn<D: Device> {
     q: Lin<D::Weight>,
-    k: Lin<D::Weight>,
-    v: Lin<D::Weight>,
+    kv: Pair<D::Weight>,
     o: Lin<D::Weight>,
     q_norm: D::Buf,
     k_norm: D::Buf,
 }
 
+enum Pair<W> {
+    Separate { first: Lin<W>, second: Lin<W> },
+    Fused { linear: Lin<W>, widths: [usize; 2] },
+}
+
+impl<W> Pair<W> {
+    fn forward<D: Device<Weight = W>>(
+        &self,
+        dev: &D,
+        x: &D::Buf,
+        rows: usize,
+    ) -> Result<[D::Buf; 2], Error> {
+        match self {
+            Self::Separate { first, second } => Ok([
+                dev.linear(&first.w, x, rows)?,
+                dev.linear(&second.w, x, rows)?,
+            ]),
+            Self::Fused { linear, widths } => {
+                parts(dev.split(&dev.linear(&linear.w, x, rows)?, rows, widths)?)
+            }
+        }
+    }
+
+    fn prefetch<'a>(&'a self, weights: &mut Vec<&'a W>) {
+        match self {
+            Self::Separate { first, second } => weights.extend([&first.w, &second.w]),
+            Self::Fused { linear, .. } => weights.push(&linear.w),
+        }
+    }
+}
+
 pub(crate) struct DeltaNet<D: Device> {
-    qkv: Lin<D::Weight>,
-    z: Lin<D::Weight>,
-    b: Lin<D::Weight>,
-    a: Lin<D::Weight>,
+    cyclic_heads: bool,
+    qkv_z: Pair<D::Weight>,
+    ba: Pair<D::Weight>,
     out: Lin<D::Weight>,
     conv: D::Buf,
     a_log: D::Buf,
@@ -67,8 +97,7 @@ pub(crate) enum Mixer<D: Device> {
 
 struct Moe<D: Device> {
     experts: D::Experts,
-    sh_gate: Lin<D::Weight>,
-    sh_up: Lin<D::Weight>,
+    sh_gate_up: Pair<D::Weight>,
     sh_down: Lin<D::Weight>,
     sh_g: Lin<D::Weight>,
 }
@@ -155,6 +184,144 @@ pub(crate) struct Loader<'a, D: Device> {
     next_id: usize,
     /// Copy the linears every step reads into process memory.
     resident: bool,
+}
+
+impl<D: Device> Loader<'_, D> {
+    fn gguf_linear_from(&mut self, t: &GgufTensor) -> Result<Linear, Error> {
+        let (rows, cols, weights) = t.into_weights()?;
+        Ok(self.describe(rows, cols, weights))
+    }
+
+    fn gguf_host(&mut self, name: &str) -> Result<Linear, Error> {
+        let t = self.ck.get_gguf(name)?;
+        self.gguf_linear_from(&t)
+    }
+
+    fn gguf_prepare(&mut self, mut l: Linear, name: &str) -> Result<Lin<D::Weight>, Error> {
+        if self.resident {
+            l = l
+                .resident()
+                .map_err(|e| Error::Io(format!("{name}: copy into memory: {e}")))?;
+        }
+        self.prepare(l)
+    }
+
+    fn gguf_linear(&mut self, name: &str) -> Result<Lin<D::Weight>, Error> {
+        let l = self.gguf_host(name)?;
+        self.gguf_prepare(l, name)
+    }
+
+    fn gguf_pair(&mut self, first: &str, second: &str) -> Result<Pair<D::Weight>, Error> {
+        if self.dev.pack_projections() {
+            let a = self.ck.get_gguf(first)?;
+            let b = self.ck.get_gguf(second)?;
+            if let Some(stacked) = a.stack_rows(&b, self.resident)? {
+                let linear = self.gguf_linear_from(&stacked)?;
+                return Ok(Pair::Fused {
+                    linear: self.prepare(linear)?,
+                    widths: [a.matrix_dims()?.0, b.matrix_dims()?.0],
+                });
+            }
+        }
+        Ok(Pair::Separate {
+            first: self.gguf_linear(first)?,
+            second: self.gguf_linear(second)?,
+        })
+    }
+
+    fn gguf_experts(&mut self, name: &str, n: usize) -> Result<Vec<Linear>, Error> {
+        let t = self.ck.get_gguf(name)?;
+        if t.dims.get(2).copied() != Some(n) {
+            return Err(Error::InvalidConfig(format!(
+                "{}: dims {:?} for {n} experts",
+                t.name, t.dims
+            )));
+        }
+        (0..n)
+            .map(|e| self.gguf_linear_from(&t.select_expert(e)?))
+            .collect()
+    }
+
+    fn gguf_vector(&mut self, name: &str) -> Result<D::Buf, Error> {
+        let v = self.ck.get_gguf(name)?.to_f32()?;
+        self.dev.upload(&v)
+    }
+
+    fn gguf_conv(&mut self, name: &str, channels: usize, taps: usize) -> Result<D::Buf, Error> {
+        let t = self.ck.get_gguf(name)?;
+        if t.numel() != channels * taps || t.dims.as_slice() != [taps, channels] {
+            return Err(Error::InvalidConfig(format!(
+                "{name}: dims {:?}, expected [{taps}, {channels}]",
+                t.dims
+            )));
+        }
+        self.dev.upload(&t.to_f32()?)
+    }
+
+    fn gguf_gated(
+        &mut self,
+        norm_name: &str,
+        down_name: &str,
+        up_name: &str,
+        combine: bool,
+        c: &Qwen4Config,
+    ) -> Result<GatedRes<D>, Error> {
+        let g = GatedRes {
+            norm: self.gguf_vector(norm_name)?,
+            down: self.gguf_linear(down_name)?,
+            up: self.gguf_linear(up_name)?,
+            combine,
+        };
+        let want = c.lowrank + if combine { c.hc } else { 0 };
+        if g.down.rows != want || g.up.cols != c.lowrank || g.up.rows != c.hc * c.hidden {
+            return Err(Error::InvalidConfig(format!(
+                "{down_name}: mix weights [{}, {}] and [{}, {}] do not match lowrank {} hc {} hidden {}",
+                g.down.rows, g.down.cols, g.up.rows, g.up.cols, c.lowrank, c.hc, c.hidden
+            )));
+        }
+        Ok(g)
+    }
+
+    fn gguf_moe(&mut self, layer: usize, c: &Qwen4Config) -> Result<Moe<D>, Error> {
+        let p = format!("blk.{layer}");
+        let router = self
+            .ck
+            .get_gguf(&format!("{p}.ffn_gate_inp.weight"))?
+            .to_f32()?;
+        if router.len() != c.n_experts * c.hidden {
+            return Err(Error::InvalidConfig(format!(
+                "{p}.ffn_gate_inp.weight: {} values for {} experts x {}",
+                router.len(),
+                c.n_experts,
+                c.hidden
+            )));
+        }
+        let mut bank = ExpertBank {
+            layer,
+            router,
+            gate: self.gguf_experts(&format!("{p}.ffn_gate_exps.weight"), c.n_experts)?,
+            up: self.gguf_experts(&format!("{p}.ffn_up_exps.weight"), c.n_experts)?,
+            down: self.gguf_experts(&format!("{p}.ffn_down_exps.weight"), c.n_experts)?,
+            top_k: c.top_k,
+        };
+        for w in bank
+            .gate
+            .iter_mut()
+            .chain(&mut bank.up)
+            .chain(&mut bank.down)
+        {
+            w.id = self.next_id();
+        }
+        Ok(Moe {
+            experts: self.dev.experts(bank)?,
+            sh_gate_up: self.gguf_pair(
+                &format!("{p}.ffn_gate_shexp.weight"),
+                &format!("{p}.ffn_up_shexp.weight"),
+            )?,
+            sh_down: self.gguf_linear(&format!("{p}.ffn_down_shexp.weight"))?,
+            sh_g: self.gguf_linear(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
+        })
+    }
 }
 
 impl<'a, D: Device> Loader<'a, D> {
@@ -354,8 +521,10 @@ impl<'a, D: Device> Loader<'a, D> {
         }
         Ok(Moe {
             experts: self.dev.experts(bank)?,
-            sh_gate: self.linear(&format!("{m}.shared_expert.gate_proj"))?,
-            sh_up: self.linear(&format!("{m}.shared_expert.up_proj"))?,
+            sh_gate_up: Pair::Separate {
+                first: self.linear(&format!("{m}.shared_expert.gate_proj"))?,
+                second: self.linear(&format!("{m}.shared_expert.up_proj"))?,
+            },
             sh_down: self.linear(&format!("{m}.shared_expert.down_proj"))?,
             sh_g: self.linear(&format!("{m}.shared_expert_gate"))?,
         })
@@ -407,11 +576,14 @@ impl<D: Device> Model<D> {
             )));
         }
         let (first, last) = (span.start == 0, span.end == c.n_layers);
-        if c.quant.mode != "affine" {
+        if c.quant.mode != "affine" && c.quant.mode != "gguf" {
             return Err(Error::InvalidConfig(format!(
-                "the portable backend reads affine-quantized checkpoints, got {:?}",
+                "the portable backend reads affine-quantized or GGUF checkpoints, got {:?}",
                 c.quant.mode
             )));
+        }
+        if ck.is_gguf() {
+            return Self::load_span_gguf(ck, cfg, dev, span);
         }
         if !c.n_heads.is_multiple_of(c.n_kv_heads)
             || !c
@@ -468,6 +640,162 @@ impl<D: Device> Model<D> {
         }
 
         let inv_freq = ld.dev.upload(&inv_freq(c.rope_theta, c.rope_dim))?;
+        let linears = ld.next_id;
+        let resident = ld.resident;
+        Ok(Self {
+            cfg,
+            embed,
+            lm_head,
+            mixer,
+            layers,
+            span,
+            inv_freq,
+            linears,
+            resident,
+        })
+    }
+
+    fn load_span_gguf(
+        ck: &Checkpoint,
+        cfg: Qwen4Config,
+        dev: &mut D,
+        span: Range<usize>,
+    ) -> Result<Self, Error> {
+        let c = &cfg;
+        if !c.n_heads.is_multiple_of(c.n_kv_heads)
+            || !c
+                .linear
+                .num_value_heads
+                .is_multiple_of(c.linear.num_key_heads)
+        {
+            return Err(Error::InvalidConfig("head counts do not divide".into()));
+        }
+        let (first, last) = (span.start == 0, span.end == c.n_layers);
+        let mut ld = Loader {
+            ck,
+            dev,
+            group: c.quant.group_size,
+            next_id: 0,
+            resident: prefetch::resident(),
+        };
+
+        let own_head = ck.has("output.weight");
+        let embed = if first || (last && !own_head) {
+            Some(ld.gguf_host("token_embd.weight")?)
+        } else {
+            None
+        };
+        let lm_head = match (&embed, last) {
+            (_, false) => None,
+            _ if own_head => Some(ld.gguf_linear("output.weight")?),
+            (Some(e), true) if c.tie_word_embeddings => Some(ld.prepare(e.clone())?),
+            _ => {
+                return Err(Error::InvalidConfig(
+                    "gguf checkpoint has no output.weight".into(),
+                ));
+            }
+        };
+        let embed = if first { embed } else { None };
+        if own_head
+            && prefetch::enabled()
+            && let Some(e) = &embed
+        {
+            advise(&e.ranges(), Access::Random);
+        }
+        let mixer = if last {
+            Some(ld.gguf_gated(
+                "output_hc_norm.weight",
+                "output_hc_down.weight",
+                "output_hc_up.weight",
+                false,
+                c,
+            )?)
+        } else {
+            None
+        };
+
+        let lin = &c.linear;
+        let qkv_dim =
+            2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim;
+        let z_dim = lin.num_value_heads * lin.value_head_dim;
+        let nv = lin.num_value_heads;
+        let mut layers = Vec::with_capacity(span.len());
+        for i in span.clone() {
+            let p = format!("blk.{i}");
+            let mixer = match c.layer_types[i] {
+                LayerType::FullAttention => Mixer::Attn(Attn {
+                    q: ld.gguf_linear(&format!("{p}.attn_q.weight"))?,
+                    kv: ld
+                        .gguf_pair(&format!("{p}.attn_k.weight"), &format!("{p}.attn_v.weight"))?,
+                    o: ld.gguf_linear(&format!("{p}.attn_output.weight"))?,
+                    q_norm: ld.gguf_vector(&format!("{p}.attn_q_norm.weight"))?,
+                    k_norm: ld.gguf_vector(&format!("{p}.attn_k_norm.weight"))?,
+                }),
+                LayerType::LinearAttention => {
+                    let qkv_z = ck.get_gguf(&format!("{p}.attn_qkv_gate.weight"))?;
+                    let qkv_z = ld.gguf_linear_from(&qkv_z.row_slice(0, qkv_dim + z_dim)?)?;
+                    let ba = ck.get_gguf(&format!("{p}.ssm_beta_alpha.weight"))?;
+                    let ba = ld.gguf_linear_from(&ba.row_slice(0, 2 * nv)?)?;
+
+                    // GGUF stores precomputed `-exp(A_log)`; recover `A_log = ln(-ssm_a)`.
+                    let ssm_a = ck.get_gguf(&format!("{p}.ssm_a"))?.to_f32()?;
+                    let a_log: Vec<f32> =
+                        ssm_a.into_iter().map(|v| (-v.min(-1e-30)).ln()).collect();
+                    let a_log = ld.dev.upload(&a_log)?;
+
+                    Mixer::DeltaNet(DeltaNet {
+                        cyclic_heads: true,
+                        qkv_z: Pair::Fused {
+                            linear: ld.gguf_prepare(qkv_z, &format!("{p}.attn_qkv_gate"))?,
+                            widths: [qkv_dim, z_dim],
+                        },
+                        ba: Pair::Fused {
+                            linear: ld.gguf_prepare(ba, &format!("{p}.ssm_beta_alpha"))?,
+                            widths: [nv, nv],
+                        },
+                        out: ld.gguf_linear(&format!("{p}.ssm_out.weight"))?,
+                        conv: ld.gguf_conv(
+                            &format!("{p}.ssm_conv1d.weight"),
+                            qkv_dim,
+                            lin.conv_kernel_dim,
+                        )?,
+                        a_log,
+                        dt_bias: ld.gguf_vector(&format!("{p}.ssm_dt.bias"))?,
+                        norm: ld.gguf_vector(&format!("{p}.ssm_norm.weight"))?,
+                    })
+                }
+            };
+            let moe = ld.gguf_moe(i, c)?;
+            let ple = match c.ple.iter().find(|s| s.layer == i) {
+                Some(site) => Some(load_ple_gguf(&mut ld, &p, site, c)?),
+                None => None,
+            };
+            layers.push(Layer {
+                mixer,
+                moe,
+                attn_hc: ld.gguf_gated(
+                    &format!("{p}.hc_attn_norm.weight"),
+                    &format!("{p}.hc_attn_down_inject.weight"),
+                    &format!("{p}.hc_attn_up.weight"),
+                    true,
+                    c,
+                )?,
+                mlp_hc: ld.gguf_gated(
+                    &format!("{p}.hc_ffn_norm.weight"),
+                    &format!("{p}.hc_ffn_down_inject.weight"),
+                    &format!("{p}.hc_ffn_up.weight"),
+                    true,
+                    c,
+                )?,
+                ple,
+            });
+        }
+
+        let half = c.rope_dim / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| (c.rope_theta as f64).powf(-2.0 * i as f64 / c.rope_dim as f64) as f32)
+            .collect();
+        let inv_freq = ld.dev.upload(&inv_freq)?;
         let linears = ld.next_id;
         let resident = ld.resident;
         Ok(Self {
@@ -593,7 +921,8 @@ impl<D: Device> Model<D> {
             w.extend(l.mixer.weights());
             w.extend([&l.mlp_hc.down.w, &l.mlp_hc.up.w]);
             let m = &l.moe;
-            w.extend([&m.sh_gate.w, &m.sh_up.w, &m.sh_down.w, &m.sh_g.w]);
+            m.sh_gate_up.prefetch(&mut w);
+            w.extend([&m.sh_down.w, &m.sh_g.w]);
             dev.prefetch(&w);
         } else if stage == n
             && head
@@ -647,6 +976,15 @@ impl<D: Device> Model<D> {
     ) -> Result<(D::Buf, Option<D::Buf>), Error> {
         let c = &self.cfg;
         let normed = dev.rms_norm(hyper, &g.norm, c.hidden, c.eps)?;
+        if rows == 1
+            && g.combine
+            && g.up.cols == c.lowrank
+            && g.up.rows == c.hidden * c.hc
+            && let Some((mixed, inject)) =
+                dev.projection_pair(&g.down.w, &g.up.w, &normed, ProjectionKind::Hyper(c.hc))?
+        {
+            return Ok((mixed, Some(inject)));
+        }
         let down = dev.linear(&g.down.w, &normed, rows)?;
         let (low, inject) = dev.hc_gates(&down, rows, c.lowrank, c.hc, g.combine)?;
         let up = dev.linear(&g.up.w, &low, rows)?;
@@ -706,10 +1044,18 @@ impl<D: Device> Model<D> {
 
     fn moe(&self, dev: &D, m: &Moe<D>, x: &D::Buf, rows: usize) -> Result<D::Buf, Error> {
         let mut acc = dev.moe(&m.experts, x, rows)?;
-        let sg = dev.linear(&m.sh_gate.w, x, rows)?;
-        let mut mid = dev.linear(&m.sh_up.w, x, rows)?;
-        dev.mul_act(&mut mid, &sg, Act::Silu)?;
-        let shared = dev.linear(&m.sh_down.w, &mid, rows)?;
+        let shared = if rows == 1
+            && let Pair::Fused { linear, widths } = &m.sh_gate_up
+            && widths[0] == widths[1]
+            && let Some((shared, _)) =
+                dev.projection_pair(&linear.w, &m.sh_down.w, x, ProjectionKind::SharedExpert)?
+        {
+            shared
+        } else {
+            let [sg, mut mid] = m.sh_gate_up.forward(dev, x, rows)?;
+            dev.mul_act(&mut mid, &sg, Act::Silu)?;
+            dev.linear(&m.sh_down.w, &mid, rows)?
+        };
         let gate = dev.linear(&m.sh_g.w, x, rows)?;
         dev.gated_add(&mut acc, &shared, &gate, rows, self.cfg.hidden)?;
         Ok(acc)
@@ -749,8 +1095,8 @@ impl<D: Device> Model<D> {
                 };
             }
             let mut mixed = toks[0].wrapping_mul(ng.multipliers[0]);
-            for s in 1..n {
-                mixed ^= toks[s].wrapping_mul(ng.multipliers[s]);
+            for (s, token) in toks.iter().enumerate().take(n).skip(1) {
+                mixed ^= token.wrapping_mul(ng.multipliers[s]);
                 for j in 0..hpn {
                     let head = (s - 1) * hpn + j;
                     let row = mixed.rem_euclid(ng.vocab_sizes[head] as i64) as usize;
@@ -836,8 +1182,10 @@ pub(crate) fn load_mixer<D: Device>(
             let a = format!("{p}.self_attn");
             Mixer::Attn(Attn {
                 q: ld.linear(&format!("{a}.q_proj"))?,
-                k: ld.linear(&format!("{a}.k_proj"))?,
-                v: ld.linear(&format!("{a}.v_proj"))?,
+                kv: Pair::Separate {
+                    first: ld.linear(&format!("{a}.k_proj"))?,
+                    second: ld.linear(&format!("{a}.v_proj"))?,
+                },
                 o: ld.linear(&format!("{a}.o_proj"))?,
                 q_norm: ld.vector(&format!("{a}.q_norm.weight"))?,
                 k_norm: ld.vector(&format!("{a}.k_norm.weight"))?,
@@ -846,10 +1194,15 @@ pub(crate) fn load_mixer<D: Device>(
         LayerType::LinearAttention => {
             let a = format!("{p}.linear_attn");
             Mixer::DeltaNet(DeltaNet {
-                qkv: ld.linear(&format!("{a}.in_proj_qkv"))?,
-                z: ld.linear(&format!("{a}.in_proj_z"))?,
-                b: ld.linear(&format!("{a}.in_proj_b"))?,
-                a: ld.linear(&format!("{a}.in_proj_a"))?,
+                cyclic_heads: false,
+                qkv_z: Pair::Separate {
+                    first: ld.linear(&format!("{a}.in_proj_qkv"))?,
+                    second: ld.linear(&format!("{a}.in_proj_z"))?,
+                },
+                ba: Pair::Separate {
+                    first: ld.linear(&format!("{a}.in_proj_b"))?,
+                    second: ld.linear(&format!("{a}.in_proj_a"))?,
+                },
                 out: ld.linear(&format!("{a}.out_proj"))?,
                 conv: ld.conv(
                     &format!("{a}.conv1d.weight"),
@@ -890,10 +1243,20 @@ impl<D: Device> Mixer<D> {
 
     /// The weights a step reads, for [`Device::prefetch`].
     pub(crate) fn weights(&self) -> Vec<&D::Weight> {
+        let mut w = Vec::with_capacity(5);
         match self {
-            Mixer::Attn(a) => vec![&a.q.w, &a.k.w, &a.v.w, &a.o.w],
-            Mixer::DeltaNet(g) => vec![&g.qkv.w, &g.z.w, &g.b.w, &g.a.w, &g.out.w],
+            Mixer::Attn(a) => {
+                w.push(&a.q.w);
+                a.kv.prefetch(&mut w);
+                w.push(&a.o.w);
+            }
+            Mixer::DeltaNet(g) => {
+                g.qkv_z.prefetch(&mut w);
+                g.ba.prefetch(&mut w);
+                w.push(&g.out.w);
+            }
         }
+        w
     }
 }
 
@@ -922,7 +1285,16 @@ pub(crate) fn attention<D: Device>(
     offset: usize,
 ) -> Result<D::Buf, Error> {
     let (heads, kvh, hd) = (g.heads, g.kv_heads, g.head_dim);
-    let q = dev.linear(&a.q.w, x, rows)?;
+    let (q, [k, v]) = if rows == 1
+        && let Pair::Fused { linear, widths } = &a.kv
+        && let Some((qg, kv)) =
+            dev.projection_pair(&a.q.w, &linear.w, x, ProjectionKind::Parallel)?
+    {
+        (qg, parts(dev.split(&kv, 1, widths)?)?)
+    } else {
+        (dev.linear(&a.q.w, x, rows)?, a.kv.forward(dev, x, rows)?)
+    };
+
     let (q, gate) = if g.gated {
         let [q, gate] = parts(dev.split(&q, rows * heads, &[hd, hd])?)?;
         (q, Some(gate))
@@ -930,9 +1302,7 @@ pub(crate) fn attention<D: Device>(
         (q, None)
     };
     let mut q = dev.rms_norm(&q, &a.q_norm, hd, g.eps)?;
-    let k = dev.linear(&a.k.w, x, rows)?;
     let mut k = dev.rms_norm(&k, &a.k_norm, hd, g.eps)?;
-    let v = dev.linear(&a.v.w, x, rows)?;
     dev.rope(&mut q, inv_freq, rows, heads, hd, offset)?;
     dev.rope(&mut k, inv_freq, rows, kvh, hd, offset)?;
     dev.append(k_cache, &k)?;
@@ -973,10 +1343,24 @@ pub(crate) fn delta_net<D: Device>(
         lin.value_head_dim,
     );
     let (key_dim, value_dim) = (nk * dk, nv * dv);
-    let mixed = dev.linear(&g.qkv.w, x, rows)?;
-    let z = dev.linear(&g.z.w, x, rows)?;
-    let b = dev.linear(&g.b.w, x, rows)?;
-    let a = dev.linear(&g.a.w, x, rows)?;
+    let ([mixed, z], [b, a]) = if rows == 1
+        && let Pair::Fused {
+            linear: qkv,
+            widths: qs,
+        } = &g.qkv_z
+        && let Pair::Fused {
+            linear: ba,
+            widths: bs,
+        } = &g.ba
+        && let Some((m, gates)) = dev.projection_pair(&qkv.w, &ba.w, x, ProjectionKind::Parallel)?
+    {
+        (
+            parts(dev.split(&m, 1, qs)?)?,
+            parts(dev.split(&gates, 1, bs)?)?,
+        )
+    } else {
+        (g.qkv_z.forward(dev, x, rows)?, g.ba.forward(dev, x, rows)?)
+    };
     let shape = ConvShape {
         rows,
         channels: 2 * key_dim + value_dim,
@@ -991,6 +1375,7 @@ pub(crate) fn delta_net<D: Device>(
     let shape = GdnShape {
         tokens: rows,
         k_heads: nk,
+        cyclic_heads: g.cyclic_heads,
         v_heads: nv,
         k_dim: dk,
         v_dim: dv,
@@ -1047,4 +1432,141 @@ fn load_ple<D: Device>(
         norm_conv: ld.vector(&format!("{base}.norm_conv.weight"))?,
         conv: ld.conv(&format!("{base}.conv1d.weight"), width, site.conv_kernel)?,
     })
+}
+
+fn load_ple_gguf<D: Device>(
+    ld: &mut Loader<'_, D>,
+    p: &str,
+    site: &PleConfig,
+    c: &Qwen4Config,
+) -> Result<Ple<D>, Error> {
+    let ng = &site.ngram;
+    let heads = (ng.size - 1) * ng.heads_per_ngram;
+    if ng.size < 2
+        || ng.multipliers.len() != ng.size
+        || ng.vocab_sizes.len() != heads
+        || ng.offsets.len() != heads
+        || site.state_len != (site.conv_kernel - 1) * ng.size
+    {
+        return Err(Error::InvalidConfig(format!(
+            "inconsistent GGUF n-gram config on layer {}",
+            site.layer
+        )));
+    }
+    let merged = ld.ck.get_gguf("per_layer_token_embd.weight")?;
+    let mut tables = Vec::with_capacity(heads);
+    for h in 0..heads {
+        let slice = merged.row_slice(ng.offsets[h], ng.vocab_sizes[h])?;
+        let t = ld.gguf_linear_from(&slice)?;
+        if t.rows != ng.vocab_sizes[h] || t.cols != ng.head_dim {
+            return Err(Error::InvalidConfig(format!(
+                "per_layer_token_embd head {h}: [{}, {}], expected [{}, {}]",
+                t.rows, t.cols, ng.vocab_sizes[h], ng.head_dim
+            )));
+        }
+        tables.push(t);
+    }
+    if prefetch::enabled() {
+        let ranges: Vec<_> = tables.iter().flat_map(Linear::ranges).collect();
+        advise(&ranges, Access::Random);
+    }
+    let width = c.hc * c.hidden;
+    Ok(Ple {
+        cfg: site.clone(),
+        tables,
+        key: ld.gguf_linear(&format!("{p}.ple_key.weight"))?,
+        value: ld.gguf_linear(&format!("{p}.ple_value.weight"))?,
+        norm_key: ld.gguf_vector(&format!("{p}.ple_norm_key.weight"))?,
+        norm_query: ld.gguf_vector(&format!("{p}.ple_norm_query.weight"))?,
+        norm_conv: ld.gguf_vector(&format!("{p}.ple_norm_conv.weight"))?,
+        conv: ld.gguf_conv(&format!("{p}.ple_conv1d.weight"), width, site.conv_kernel)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Host;
+    use crate::kernels::Cpu;
+    use crate::weights::Bytes;
+    use tachyon_formats::GgmlType;
+
+    fn matrix(values: &[f32]) -> GgufTensor {
+        GgufTensor {
+            name: "projection".into(),
+            dims: vec![2, values.len() / 2],
+            ty: GgmlType::F32,
+            bytes: Bytes::from_slice(
+                &values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+
+    fn lin(t: &GgufTensor) -> Lin<Linear> {
+        let (rows, cols, weights) = t.into_weights().unwrap();
+        Lin {
+            rows,
+            cols,
+            w: Linear {
+                id: HOST_ONLY,
+                rows,
+                cols,
+                weights,
+            },
+        }
+    }
+
+    #[test]
+    fn stack_preserves_projection_order_and_requires_compatible_formats() {
+        let first = matrix(&[1., 2., 3., 4.]);
+        let mut second = matrix(&[5., 6.]);
+        let packed = first.stack_rows(&second, false).unwrap().unwrap();
+        assert_eq!(packed.to_f32().unwrap(), [1., 2., 3., 4., 5., 6.]);
+        let left = packed.row_slice(0, 2).unwrap();
+        let right = packed.row_slice(2, 1).unwrap();
+        let view = left.stack_rows(&right, false).unwrap().unwrap();
+        assert_eq!(
+            view.bytes.as_slice().as_ptr(),
+            packed.bytes.as_slice().as_ptr()
+        );
+        let copy = left.stack_rows(&right, true).unwrap().unwrap();
+        assert_ne!(
+            copy.bytes.as_slice().as_ptr(),
+            packed.bytes.as_slice().as_ptr()
+        );
+        assert_eq!(copy.bytes.as_slice(), packed.bytes.as_slice());
+        second.dims = vec![1, 2];
+        assert!(first.stack_rows(&second, false).unwrap().is_none());
+        second.dims = vec![2, 1];
+        second.ty = GgmlType::F16;
+        assert!(first.stack_rows(&second, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn paired_projections_split_each_input_row() {
+        let dev = Host::new(Box::new(Cpu));
+        let packed = matrix(&[1., 2., 3., 4., 5., 6.]);
+        let fused = Pair::Fused {
+            linear: lin(&packed),
+            widths: [2, 1],
+        };
+        let separate = Pair::Separate {
+            first: lin(&packed.row_slice(0, 2).unwrap()),
+            second: lin(&packed.row_slice(2, 1).unwrap()),
+        };
+        for rows in [1, 3] {
+            let x = [1., 0., 0., 1., 1., -1.][..rows * 2].to_vec();
+            let expected = separate.forward(&dev, &x, rows).unwrap();
+            assert_eq!(fused.forward(&dev, &x, rows).unwrap(), expected);
+            assert_eq!(expected[1], [5., 6., -1.][..rows]);
+        }
+        let mut hints = Vec::new();
+        fused.prefetch(&mut hints);
+        assert_eq!(hints.len(), 1);
+        separate.prefetch(&mut hints);
+        assert_eq!(hints.len(), 3);
+    }
 }

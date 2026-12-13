@@ -7,9 +7,28 @@
 //! Shapes are row-major and written as `[a, b]`; "row" means one token.
 
 use tachyon_core::Error;
+use tachyon_formats::GgmlType;
 
 use crate::reference;
 use crate::weights::{Bytes, Floats};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionKind {
+    Parallel,
+    SharedExpert,
+    Hyper(usize),
+}
+
+/// Two projections, or a combined output and any injection values.
+pub type PairOutput<B> = Result<Option<(B, B)>, Error>;
+
+/// Pre-quantized GGUF weights: row-major `[rows, cols]` blocks with
+/// `cols % ty.block_size() == 0`.
+#[derive(Clone)]
+pub struct GgufWeights {
+    pub ty: GgmlType,
+    pub bytes: Bytes,
+}
 
 /// Affine-quantized weights as the checkpoint stores them: `w = q * scale +
 /// bias` per `group` consecutive inputs. Value `j` of an output row sits at
@@ -31,6 +50,7 @@ pub enum Weights {
     Quantized(QuantWeights),
     /// `[rows, cols]`.
     Dense(Floats),
+    Gguf(GgufWeights),
 }
 
 /// A linear layer `y = x W^T` with `W: [rows, cols]`, borrowed from the
@@ -57,6 +77,7 @@ impl Linear {
                 q.biases.bytes.clone(),
             ],
             Weights::Dense(f) => vec![f.bytes.clone()],
+            Weights::Gguf(g) => vec![g.bytes.clone()],
         }
     }
 
@@ -72,6 +93,10 @@ impl Linear {
                 biases: q.biases.resident()?,
             }),
             Weights::Dense(f) => Weights::Dense(f.resident()?),
+            Weights::Gguf(g) => Weights::Gguf(GgufWeights {
+                ty: g.ty,
+                bytes: g.bytes.resident()?,
+            }),
         };
         Ok(Linear {
             weights,
@@ -106,7 +131,7 @@ pub struct Attention<'a> {
 }
 
 /// The gated delta rule over `tokens` steps. Per value head `h` with key head
-/// `h / (v_heads / k_heads)`, the state `S: [v_dim, k_dim]` evolves as
+/// `h % k_heads` (cyclic) or `h / (v_heads / k_heads)` (grouped), the state `S: [v_dim, k_dim]` evolves as
 /// `S <- decay * S`, `S <- S + beta * (v - S k) k^T`, and emits `y = S q`.
 pub struct Gdn<'a> {
     /// `[v_heads, v_dim, k_dim]`, updated in place.
@@ -123,6 +148,8 @@ pub struct Gdn<'a> {
     pub out: &'a mut [f32],
     pub tokens: usize,
     pub k_heads: usize,
+    /// GGUF cycles through all key heads before reusing one.
+    pub cyclic_heads: bool,
     pub v_heads: usize,
     pub k_dim: usize,
     pub v_dim: usize,
@@ -131,6 +158,22 @@ pub struct Gdn<'a> {
 pub trait Kernels: Send + Sync {
     /// The kernel set's name, as `--backend` takes it.
     fn name(&self) -> &str;
+
+    /// Run two projections in one submission if supported.
+    fn projection_pair(
+        &self,
+        _first: &Linear,
+        _second: &Linear,
+        _input: &[f32],
+        _kind: ProjectionKind,
+    ) -> PairOutput<Vec<f32>> {
+        Ok(None)
+    }
+
+    /// Pack compatible GGUF projections at load to save a dispatch per step.
+    fn pack_projections(&self) -> bool {
+        false
+    }
 
     /// What it runs on, for logs and the MCP `runtime_stats` tool.
     fn device(&self) -> String {
@@ -141,6 +184,29 @@ pub trait Kernels: Send + Sync {
     /// repack the weights here.
     fn prepare(&mut self, _w: &Linear) -> Result<(), Error> {
         Ok(())
+    }
+
+    /// Prepare a routed layer, preserving the per-matrix hook for CPU kernels.
+    fn prepare_experts(&mut self, bank: &crate::device::ExpertBank) -> Result<(), Error> {
+        for w in bank.gate.iter().chain(&bank.up).chain(&bank.down) {
+            self.prepare(w)?;
+        }
+        Ok(())
+    }
+
+    /// Optionally run a complete single-token expert pass on the device.
+    fn routed_token(
+        &self,
+        _bank: &crate::device::ExpertBank,
+        _x: &[f32],
+        _groups: &[Vec<(usize, f32)>],
+    ) -> Result<Option<Vec<f32>>, Error> {
+        Ok(None)
+    }
+
+    /// True when routed products can use a device copy without reading the mapping.
+    fn expert_resident(&self, _id: usize) -> bool {
+        false
     }
 
     /// `y[r] = W x[r]` for `rows` rows: `x: [rows, w.cols]`, `y: [rows, w.rows]`.
@@ -182,6 +248,8 @@ impl Kernels for Cpu {
 pub fn available() -> Vec<&'static str> {
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut sets = vec!["cpu"];
+    #[cfg(feature = "vulkan")]
+    sets.extend(["vulkan", "vulkan-resident"]);
     #[cfg(target_arch = "aarch64")]
     if crate::neon::supported() {
         sets.push("neon-i8");
@@ -192,6 +260,10 @@ pub fn available() -> Vec<&'static str> {
 pub fn create(name: &str) -> Result<Box<dyn Kernels>, Error> {
     match name {
         "cpu" => Ok(Box::new(Cpu)),
+        #[cfg(feature = "vulkan")]
+        "vulkan" => Ok(Box::new(crate::vulkan::Vulkan::new()?)),
+        #[cfg(feature = "vulkan")]
+        "vulkan-resident" => Ok(Box::new(crate::vulkan::Vulkan::resident()?)),
         #[cfg(target_arch = "aarch64")]
         "neon-i8" => Ok(Box::new(crate::neon::NeonI8::new()?)),
         other => Err(Error::InvalidConfig(format!(

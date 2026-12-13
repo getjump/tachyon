@@ -56,6 +56,14 @@ pub fn dequant_row(w: &Linear, r: usize, out: &mut [f32]) {
                 *o = load_f32(f.dtype, raw, r * k + j);
             }
         }
+        Weights::Gguf(g) => {
+            let bs = g.ty.block_size() as usize;
+            let bb = g.ty.block_bytes() as usize;
+            let row_bytes = (k / bs) * bb;
+            let raw = &g.bytes.as_slice()[r * row_bytes..(r + 1) * row_bytes];
+            tachyon_formats::dequantize_row_into(g.ty, raw, out)
+                .expect("GGUF weight dimensions were validated at load");
+        }
     }
 }
 
@@ -227,6 +235,37 @@ pub fn attention(a: &Attention<'_>, out: &mut [f32]) {
     }
 }
 
+// Match dot's eight independent sums. Each pass consumes the updated
+// values immediately instead of streaming the recurrent state twice.
+#[inline]
+fn gdn_row(
+    row: &mut [f32; 128],
+    key: &[f32; 128],
+    query: &[f32; 128],
+    v: f32,
+    decay: f32,
+    beta: f32,
+) -> f32 {
+    let mut acc = [0.; 8];
+    for base in 0..16 {
+        for (j, total) in acc.iter_mut().enumerate() {
+            let i = base * 8 + j;
+            row[i] *= decay;
+            *total += row[i] * key[i];
+        }
+    }
+    let delta = (v - acc.iter().sum::<f32>()) * beta;
+    let mut out = [0.; 8];
+    for base in 0..16 {
+        for (j, total) in out.iter_mut().enumerate() {
+            let i = base * 8 + j;
+            row[i] += delta * key[i];
+            *total += row[i] * query[i];
+        }
+    }
+    out.iter().sum()
+}
+
 pub fn gdn(g: Gdn<'_>) {
     let Gdn {
         state,
@@ -238,6 +277,7 @@ pub fn gdn(g: Gdn<'_>) {
         out,
         tokens,
         k_heads,
+        cyclic_heads,
         v_heads,
         k_dim,
         v_dim,
@@ -253,11 +293,19 @@ pub fn gdn(g: Gdn<'_>) {
         let vt = &v[t * v_heads * v_dim..(t + 1) * v_heads * v_dim];
         let ot = &mut out[t * v_heads * v_dim..(t + 1) * v_heads * v_dim];
         let run = |(h, (s, o)): (usize, (&mut [f32], &mut [f32]))| {
-            let kh = h / rep;
+            let kh = if cyclic_heads { h % k_heads } else { h / rep };
             let kv = &kt[kh * k_dim..(kh + 1) * k_dim];
             let qv = &qt[kh * k_dim..(kh + 1) * k_dim];
             let gt = decay[t * v_heads + h];
             let bt = beta[t * v_heads + h];
+            if k_dim == 128 {
+                let key = kv.try_into().unwrap();
+                let query = qv.try_into().unwrap();
+                for (i, row) in s.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                    o[i] = gdn_row(row, key, query, vt[h * v_dim + i], gt, bt);
+                }
+                return;
+            }
             for (i, row) in s.chunks_exact_mut(k_dim).enumerate() {
                 for x in row.iter_mut() {
                     *x *= gt;
@@ -599,14 +647,38 @@ pub fn route(bank: &ExpertBank, x: &[f32], rows: usize) -> Vec<Vec<(usize, f32)>
     let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
     let mut order: Vec<usize> = (0..ne).collect();
     for (r, logits) in logits.chunks_exact(ne).enumerate() {
-        order.sort_by(|&i, &j| logits[j].total_cmp(&logits[i]).then(i.cmp(&j)));
-        let max = logits[order[0]];
-        let sum: f32 = order[..top].iter().map(|&e| (logits[e] - max).exp()).sum();
-        for &e in &order[..top] {
+        let selected = top_experts(logits, &mut order, top);
+        let max = logits[selected[0]];
+        let sum: f32 = selected.iter().map(|&e| (logits[e] - max).exp()).sum();
+        for &e in selected {
             groups[e].push((r, (logits[e] - max).exp() / sum));
         }
     }
     groups
+}
+
+fn top_experts<'a>(logits: &[f32], order: &'a mut [usize], top: usize) -> &'a [usize] {
+    let rank = |&i: &usize, &j: &usize| logits[j].total_cmp(&logits[i]).then(i.cmp(&j));
+    if top < order.len() {
+        order.select_nth_unstable_by(top, rank);
+    }
+    order[..top].sort_unstable_by(rank);
+    &order[..top]
+}
+
+#[test]
+fn partial_router_ranking_matches_full_sort_across_rows_and_ties() {
+    let mut order: Vec<_> = (0..256).collect();
+    for top in [1, 8, 14, 255, 256] {
+        for row in 0..8 {
+            let logits: Vec<_> = (0..256)
+                .map(|i| ((i * row * 17) % 37) as f32 - 3.)
+                .collect();
+            let mut expected = order.clone();
+            expected.sort_by(|&i, &j| logits[j].total_cmp(&logits[i]).then(i.cmp(&j)));
+            assert_eq!(top_experts(&logits, &mut order, top), &expected[..top]);
+        }
+    }
 }
 
 /// [`moe`] over a routing from [`route`].
@@ -691,4 +763,59 @@ pub fn moe_routed(
         }
     }
     Ok(acc)
+}
+
+#[cfg(test)]
+mod gdn_tests {
+    use super::*;
+
+    #[test]
+    fn fused_row_matches_repeated_decay_update_and_dot() {
+        let values = |seed: usize| {
+            std::array::from_fn::<f32, 128, _>(|i| ((i * seed) % 139) as f32 / 301. - 0.21)
+        };
+        let mut expected = values(31);
+        let mut actual = expected;
+        for t in 1..=32 {
+            let key = values(7 * t);
+            let query = values(13 * t);
+            let v = t as f32 / 53.;
+            for x in &mut expected {
+                *x *= 0.98;
+            }
+            let delta = (v - dot(&expected, &key)) * 0.35;
+            for (x, k) in expected.iter_mut().zip(key) {
+                *x += delta * k;
+            }
+            let y = gdn_row(&mut actual, &key, &query, v, 0.98, 0.35);
+            assert_eq!(actual, expected);
+            assert_eq!(y, dot(&expected, &query));
+        }
+    }
+
+    #[test]
+    fn value_head_order_survives_recurrent_updates() {
+        for (cyclic_heads, expected) in [
+            (true, [1., 2., 1., 2., 1., 2., 1., 2.]),
+            (false, [1., 1., 2., 2., 1., 1., 2., 2.]),
+        ] {
+            let mut out = [0.; 8];
+            gdn(Gdn {
+                state: &mut [0.; 4],
+                q: &[1., 2., 1., 2.],
+                k: &[1.; 4],
+                v: &[1.; 8],
+                decay: &[1.; 8],
+                beta: &[1., 1., 1., 1., 0., 0., 0., 0.],
+                out: &mut out,
+                tokens: 2,
+                k_heads: 2,
+                cyclic_heads,
+                v_heads: 4,
+                k_dim: 1,
+                v_dim: 1,
+            });
+            assert_eq!(out, expected);
+        }
+    }
 }

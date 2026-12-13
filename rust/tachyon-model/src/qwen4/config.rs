@@ -10,6 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 use tachyon_core::config::{LayerType, LinearAttnConfig, ModelConfig};
 use tachyon_core::{Error, QuantSpec, architecture};
+use tachyon_formats::{GgufFile, GgufValue};
 
 /// splitmix64 and n-gram hash constants, as in the reference.
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -238,6 +239,277 @@ impl Qwen4Config {
             output_gate,
             tie_word_embeddings: base.tie_word_embeddings,
             quant,
+            ple,
+            indexer_budget,
+            indexer_n_heads,
+            indexer_head_dim,
+            indexer_kv_heads,
+            indexer_compress_ratio,
+            eos,
+        })
+    }
+
+    /// Parse a Qwen4 config directly from GGUF file metadata and tensor layout.
+    pub fn from_gguf(gguf: &GgufFile<'_>) -> Result<Self, Error> {
+        let arch = gguf
+            .get_metadata("general.architecture")
+            .and_then(GgufValue::as_str)
+            .ok_or_else(|| Error::InvalidConfig("gguf: missing general.architecture".into()))?;
+        if arch != "qwen4exp" {
+            return Err(Error::InvalidConfig(format!(
+                "gguf: unsupported architecture {arch:?}, expected \"qwen4exp\""
+            )));
+        }
+
+        let int_u64 = |v: &GgufValue<'_>| -> Option<u64> {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok()))
+        };
+        let u64_meta = |key: &str| -> Result<usize, Error> {
+            gguf.get_metadata(key)
+                .and_then(int_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| Error::InvalidConfig(format!("gguf: missing or invalid {key}")))
+        };
+        let f64_meta = |key: &str| -> Result<f64, Error> {
+            gguf.get_metadata(key)
+                .and_then(GgufValue::as_f64)
+                .ok_or_else(|| Error::InvalidConfig(format!("gguf: missing or invalid {key}")))
+        };
+
+        let block_count = u64_meta("qwen4exp.block_count")?;
+        let nextn_layers = gguf
+            .get_metadata("qwen4exp.nextn_predict_layers")
+            .and_then(GgufValue::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let n_layers = block_count
+            .checked_sub(nextn_layers)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "gguf: invalid block_count={block_count} / nextn_predict_layers={nextn_layers}"
+                ))
+            })?;
+
+        let hidden = u64_meta("qwen4exp.embedding_length")?;
+        let n_heads = u64_meta("qwen4exp.attention.head_count")?;
+        let n_kv_heads = u64_meta("qwen4exp.attention.head_count_kv")?;
+        let head_dim = u64_meta("qwen4exp.attention.key_length")?;
+        let vocab = gguf
+            .get_metadata("tokenizer.ggml.tokens")
+            .and_then(GgufValue::as_array)
+            .map(|a| a.len())
+            .ok_or_else(|| Error::InvalidConfig("gguf: missing tokenizer.ggml.tokens".into()))?;
+        let eps = f64_meta("qwen4exp.attention.layer_norm_rms_epsilon")? as f32;
+        let n_experts = u64_meta("qwen4exp.expert_count")?;
+        let top_k = u64_meta("qwen4exp.expert_used_count")?;
+        let moe_hidden = u64_meta("qwen4exp.expert_feed_forward_length")?;
+        let shared_hidden = u64_meta("qwen4exp.expert_shared_feed_forward_length")?;
+        let hc = u64_meta("qwen4exp.hyper_connection.count")?;
+        let lowrank = u64_meta("qwen4exp.hyper_connection.low_rank")?;
+        let ple_head_dim_raw = u64_meta("qwen4exp.embedding_length_per_layer_input")?;
+
+        let recurrent = gguf
+            .get_metadata("qwen4exp.attention.recurrent_layers")
+            .and_then(GgufValue::as_array)
+            .ok_or_else(|| {
+                Error::InvalidConfig("gguf: missing qwen4exp.attention.recurrent_layers".into())
+            })?;
+        if recurrent.len() < n_layers {
+            return Err(Error::InvalidConfig(format!(
+                "gguf: recurrent_layers len {} < n_layers {n_layers}",
+                recurrent.len()
+            )));
+        }
+        let mut layer_types = Vec::with_capacity(n_layers);
+        for v in recurrent.iter().take(n_layers) {
+            let is_rec = v
+                .as_bool()
+                .ok_or_else(|| Error::InvalidConfig("gguf: non-bool in recurrent_layers".into()))?;
+            layer_types.push(if is_rec {
+                LayerType::LinearAttention
+            } else {
+                LayerType::FullAttention
+            });
+        }
+
+        let rope_theta = f64_meta("qwen4exp.rope.freq_base")? as f32;
+        let rope_dim = u64_meta("qwen4exp.rope.dimension_count")?;
+
+        let ssm_group_count = u64_meta("qwen4exp.ssm.group_count")?;
+        let ssm_time_step_rank = u64_meta("qwen4exp.ssm.time_step_rank")?;
+        let ssm_state_size = u64_meta("qwen4exp.ssm.state_size")?;
+        let ssm_inner_size = u64_meta("qwen4exp.ssm.inner_size")?;
+        let ssm_conv_kernel = u64_meta("qwen4exp.ssm.conv_kernel")?;
+        if ssm_time_step_rank == 0 || !ssm_inner_size.is_multiple_of(ssm_time_step_rank) {
+            return Err(Error::InvalidConfig(format!(
+                "gguf: ssm.inner_size {ssm_inner_size} not divisible by time_step_rank {ssm_time_step_rank}"
+            )));
+        }
+        let linear = LinearAttnConfig {
+            num_key_heads: ssm_group_count,
+            num_value_heads: ssm_time_step_rank,
+            key_head_dim: ssm_state_size,
+            value_head_dim: ssm_inner_size / ssm_time_step_rank,
+            conv_kernel_dim: ssm_conv_kernel,
+        };
+
+        let output_gate = match gguf
+            .get_metadata("qwen4exp.output_gate_type")
+            .and_then(GgufValue::as_str)
+        {
+            Some("silu") => OutputGate::Silu,
+            _ => OutputGate::Sigmoid,
+        };
+        let tie_word_embeddings = gguf.tensor("output.weight").is_none();
+
+        let indexer_budget = u64_meta("qwen4exp.attention.indexer.top_k")?;
+        let indexer_n_heads = u64_meta("qwen4exp.attention.indexer.head_count")?;
+        let indexer_head_dim = u64_meta("qwen4exp.attention.indexer.key_length")?;
+        let indexer_kv_heads = 1;
+        let indexer_compress_ratio = gguf
+            .get_metadata("qwen4exp.attention.compress_ratios")
+            .and_then(GgufValue::as_array)
+            .and_then(|arr| arr.iter().filter_map(int_u64).find(|&v| v > 0))
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(4);
+        if indexer_compress_ratio == 0 || indexer_budget < indexer_compress_ratio {
+            return Err(Error::InvalidConfig(format!(
+                "gguf: invalid indexer budget {indexer_budget} / compress ratio {indexer_compress_ratio}"
+            )));
+        }
+
+        let eos_u64 = gguf
+            .get_metadata("qwen4exp.ple.eos_token_id")
+            .or_else(|| gguf.get_metadata("tokenizer.ggml.padding_token_id"))
+            .or_else(|| gguf.get_metadata("tokenizer.ggml.eos_token_id"))
+            .and_then(GgufValue::as_u64)
+            .ok_or_else(|| Error::InvalidConfig("gguf: missing eos token id".into()))?;
+        let eos = u32::try_from(eos_u64)
+            .map_err(|_| Error::InvalidConfig("gguf: eos token id out of range".into()))?;
+
+        let ple_layers = gguf
+            .get_metadata("qwen4exp.ple.layers")
+            .and_then(GgufValue::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(int_u64)
+                    .map(|v| v as usize)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let mut ple_dim = ple_head_dim_raw;
+        let mut ple = Vec::with_capacity(ple_layers.len());
+        if !ple_layers.is_empty() {
+            let ngram_size = u64_meta("qwen4exp.ple.ngram_size")?;
+            let heads_per_ngram = u64_meta("qwen4exp.ple.heads_per_ngram")?;
+            let conv_kernel = u64_meta("qwen4exp.ple.conv_kernel")?;
+            if ngram_size < 2 || conv_kernel == 0 {
+                return Err(Error::InvalidConfig(format!(
+                    "gguf: invalid ple ngram_size={ngram_size} conv_kernel={conv_kernel}"
+                )));
+            }
+            let heads = (ngram_size - 1) * heads_per_ngram;
+            if heads == 0 || ple_head_dim_raw == 0 {
+                return Err(Error::InvalidConfig(format!(
+                    "gguf: invalid ple heads={heads} head_dim={ple_head_dim_raw}"
+                )));
+            }
+            let ple_head_dim = ple_head_dim_raw;
+            ple_dim = heads * ple_head_dim;
+
+            let mults: Vec<i64> = gguf
+                .get_metadata("qwen4exp.ple.layer_multipliers")
+                .and_then(GgufValue::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let head_offsets: Vec<usize> = gguf
+                .get_metadata("qwen4exp.ple.head_offsets")
+                .and_then(GgufValue::as_array)
+                .map(|a| a.iter().filter_map(int_u64).map(|v| v as usize).collect())
+                .unwrap_or_default();
+            let head_vocab_sizes: Vec<usize> = gguf
+                .get_metadata("qwen4exp.ple.head_vocab_sizes")
+                .and_then(GgufValue::as_array)
+                .map(|a| a.iter().filter_map(int_u64).map(|v| v as usize).collect())
+                .unwrap_or_default();
+
+            for (ple_index, &layer) in ple_layers.iter().enumerate() {
+                if layer >= n_layers {
+                    return Err(Error::InvalidConfig(format!(
+                        "gguf: ple layer {layer} out of range ({n_layers} layers)"
+                    )));
+                }
+                let ngram = if mults.len() >= (ple_index + 1) * ngram_size
+                    && head_offsets.len() >= (ple_index + 1) * heads
+                    && head_vocab_sizes.len() >= (ple_index + 1) * heads
+                {
+                    NgramConfig {
+                        size: ngram_size,
+                        heads_per_ngram,
+                        heads,
+                        head_dim: ple_head_dim,
+                        vocab_sizes: head_vocab_sizes[ple_index * heads..(ple_index + 1) * heads]
+                            .to_vec(),
+                        offsets: head_offsets[ple_index * heads..(ple_index + 1) * heads].to_vec(),
+                        multipliers: mults[ple_index * ngram_size..(ple_index + 1) * ngram_size]
+                            .to_vec(),
+                        eos,
+                    }
+                } else {
+                    let mut n = NgramConfig::build(
+                        vocab,
+                        ngram_size,
+                        heads_per_ngram,
+                        10_000_000,
+                        1234,
+                        ple_index,
+                        eos,
+                    );
+                    n.head_dim = ple_head_dim;
+                    n
+                };
+                ple.push(PleConfig {
+                    layer,
+                    conv_kernel,
+                    state_len: (conv_kernel - 1) * ngram_size,
+                    ngram,
+                });
+            }
+        }
+
+        Ok(Self {
+            hidden,
+            n_layers,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            vocab,
+            eps,
+            n_experts,
+            top_k,
+            moe_hidden,
+            shared_hidden,
+            hc,
+            lowrank,
+            ple_dim,
+            layer_types,
+            rope_theta,
+            rope_dim,
+            linear,
+            output_gate,
+            tie_word_embeddings,
+            quant: QuantSpec {
+                group_size: 32,
+                bits: 4,
+                mode: "gguf".into(),
+            },
             ple,
             indexer_budget,
             indexer_n_heads,

@@ -27,5 +27,6 @@ libc = "0.2"
 default = ["mlx", "portable", "mesh"]
 mlx = ["dep:tachyon-mlx", "tachyon-model/mlx", "tachyon-serve/mlx"]
 portable = ["dep:tachyon-portable", "tachyon-serve/portable"]
+vulkan = ["portable", "tachyon-portable/vulkan"]
 mesh = ["mlx", "dep:tachyon-mesh", "tachyon-mesh/mlx", "tachyon-serve/mesh"]
 torch = ["dep:tachyon-torch", "tachyon-serve/torch"]

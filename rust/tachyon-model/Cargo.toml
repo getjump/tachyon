@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 tachyon-core.workspace = true
+tachyon-formats.workspace = true
 tachyon-mlx = { workspace = true, optional = true }
 tachyon-io = { workspace = true, optional = true }
 safetensors = { version = "0.8", optional = true }

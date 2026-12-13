@@ -23,6 +23,7 @@ use std::sync::Mutex;
 
 use tachyon_core::Error;
 
+use crate::kernels::ProjectionKind;
 use crate::kernels::{Attention, Gdn, Kernels, Linear};
 use crate::prefetch::{self, Prefetcher, Priority};
 use crate::reference;
@@ -79,6 +80,8 @@ pub struct AttnShape {
 pub struct GdnShape {
     pub tokens: usize,
     pub k_heads: usize,
+    /// GGUF cycles through all key heads before reusing one.
+    pub cyclic_heads: bool,
     pub v_heads: usize,
     pub k_dim: usize,
     pub v_dim: usize,
@@ -113,6 +116,22 @@ pub trait Device: Send {
 
     /// The backend name, as `--backend` takes it.
     fn name(&self) -> &str;
+
+    /// Run two projections in one submission if supported.
+    fn projection_pair(
+        &self,
+        _first: &Self::Weight,
+        _second: &Self::Weight,
+        _input: &Self::Buf,
+        _kind: ProjectionKind,
+    ) -> crate::kernels::PairOutput<Self::Buf> {
+        Ok(None)
+    }
+
+    /// Pack compatible GGUF projections at load to save a dispatch per step.
+    fn pack_projections(&self) -> bool {
+        false
+    }
 
     /// What it runs on, for logs and the MCP `runtime_stats` tool.
     fn device(&self) -> String;
@@ -371,6 +390,7 @@ pub trait Device: Send {
             out: &mut out,
             tokens: s.tokens,
             k_heads: s.k_heads,
+            cyclic_heads: s.cyclic_heads,
             v_heads: s.v_heads,
             k_dim: s.k_dim,
             v_dim: s.v_dim,
@@ -503,6 +523,20 @@ fn open_trace() -> Option<Mutex<BufWriter<File>>> {
 }
 
 impl Device for Host {
+    fn projection_pair(
+        &self,
+        first: &Linear,
+        second: &Linear,
+        input: &Vec<f32>,
+        kind: ProjectionKind,
+    ) -> crate::kernels::PairOutput<Vec<f32>> {
+        self.kernels.projection_pair(first, second, input, kind)
+    }
+
+    fn pack_projections(&self) -> bool {
+        self.kernels.pack_projections()
+    }
+
     type Buf = Vec<f32>;
     type Weight = Linear;
     type Experts = ExpertBank;
@@ -534,13 +568,14 @@ impl Device for Host {
 
     fn experts(&mut self, bank: ExpertBank) -> Result<ExpertBank, Error> {
         let all = || bank.gate.iter().chain(&bank.up).chain(&bank.down);
-        for w in all() {
-            self.kernels.prepare(w)?;
-        }
+        self.kernels.prepare_experts(&bank)?;
         if self.prefetch.is_some() {
             // A step reads a few experts of 256, each prefetched whole: a
             // fault should not also read the neighbouring experts around it.
-            let ranges: Vec<_> = all().flat_map(Linear::ranges).collect();
+            let ranges: Vec<_> = all()
+                .filter(|w| !self.kernels.expert_resident(w.id))
+                .flat_map(Linear::ranges)
+                .collect();
             weights::advise(&ranges, Access::Random);
         }
         Ok(bank)
@@ -564,14 +599,22 @@ impl Device for Host {
         if let Some(p) = &self.prefetch {
             // In compute order, so the first expert's pages come first; the
             // step waits for them, so they go before anything read ahead.
-            let ranges = (0..groups.len())
+            let ranges: Vec<_> = (0..groups.len())
                 .filter(|&i| !groups[i].is_empty())
                 .flat_map(|i| [&e.gate[i], &e.up[i], &e.down[i]])
+                .filter(|w| !self.kernels.expert_resident(w.id))
                 .flat_map(Linear::ranges)
                 .collect();
-            p.request(ranges, Priority::Now);
+            if !ranges.is_empty() {
+                p.request(ranges, Priority::Now);
+            }
         }
         self.record(e.layer, rows, &groups);
+        if rows == 1
+            && let Some(y) = self.kernels.routed_token(e, x, &groups)?
+        {
+            return Ok(y);
+        }
         reference::moe_routed(e, x, rows, &groups, |jobs| self.kernels.linears(jobs))
     }
 
@@ -718,6 +761,7 @@ impl Device for Host {
             out: &mut out,
             tokens: s.tokens,
             k_heads: s.k_heads,
+            cyclic_heads: s.cyclic_heads,
             v_heads: s.v_heads,
             k_dim: s.k_dim,
             v_dim: s.v_dim,
