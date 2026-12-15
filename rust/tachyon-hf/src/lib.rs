@@ -781,19 +781,17 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 #[cfg(windows)]
 fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => matches!(
-            (
-                ma.volume_serial_number(),
-                ma.file_index(),
-                mb.volume_serial_number(),
-                mb.file_index(),
-            ),
-            (Some(va), Some(ia), Some(vb), Some(ib)) if va == vb && ia == ib
-        ),
-        _ => false,
-    }
+    // `GetFinalPathNameByHandleW` behind `canonicalize` resolves links and
+    // normalizes the path; compare case-insensitively like the filesystem.
+    let normalize = |p: &Path| {
+        std::fs::canonicalize(p)
+            .ok()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+    };
+    matches!(
+        (normalize(a), normalize(b)),
+        (Some(a), Some(b)) if a == b
+    )
 }
 
 #[cfg(not(any(unix, windows)))]
