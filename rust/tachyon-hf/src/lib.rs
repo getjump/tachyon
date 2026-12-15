@@ -789,6 +789,136 @@ pub fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
+fn is_model_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".part") || lower == MANIFEST || lower == format!("{MANIFEST}.tmp") {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "config.json"
+            | "tokenizer.json"
+            | "tokenizer_config.json"
+            | "generation_config.json"
+            | "model.safetensors.index.json"
+            | "pytorch_model.bin.index.json"
+    ) {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some(
+            "safetensors"
+                | "gguf"
+                | "bin"
+                | "pt"
+                | "pth"
+                | "ckpt"
+                | "onnx"
+                | "npz"
+                | "h5"
+                | "msgpack"
+                | "ggml"
+                | "mlmodel"
+                | "tflite"
+        )
+    )
+}
+
+fn collect_model_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if kind.is_dir() {
+            collect_model_files(root, &path, out)?;
+        } else if kind.is_file() && is_model_file(&path) {
+            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            out.push((rel.to_string_lossy().replace('\\', "/"), path));
+        }
+    }
+    Ok(())
+}
+
+fn unmanaged_error(dest: &Path, why: &str) -> String {
+    format!(
+        "{} is not empty and has no {} manifest, and it {why}; move its files aside or use an empty directory",
+        dest.display(),
+        MANIFEST
+    )
+}
+
+/// A directory without a manifest may be a desktop resume or an interrupted
+/// download. Adopt model files that match the repository exactly; refuse any
+/// that do not, and ignore harmless files such as `.DS_Store` or `.part`.
+async fn adopt_existing(
+    dest: &Path,
+    files: &[RemoteFile],
+) -> Result<BTreeMap<String, FileRecord>, String> {
+    let mut found = Vec::new();
+    collect_model_files(dest, dest, &mut found)?;
+    let by_path: BTreeMap<&str, &RemoteFile> = files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut adopted = BTreeMap::new();
+    for (rel, path) in found {
+        let Some(f) = by_path.get(rel.as_str()) else {
+            return Err(unmanaged_error(
+                dest,
+                &format!("has {rel}, which is not in the repository"),
+            ));
+        };
+        let len = file_len(&path);
+        if len != f.size {
+            return Err(unmanaged_error(
+                dest,
+                &format!("has {rel} with {len} bytes, expected {}", f.size),
+            ));
+        }
+        let hash = match (&f.sha256, &f.git_oid) {
+            (Some(expected), _) => Some((expected.as_str(), true)),
+            (None, Some(expected)) => Some((expected.as_str(), false)),
+            (None, None) => None,
+        };
+        if let Some((expected, lfs)) = hash {
+            let p = path.clone();
+            let got = tokio::task::spawn_blocking(move || {
+                if lfs {
+                    sha256_file(&p)
+                } else {
+                    git_blob_oid(&p)
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if !got.eq_ignore_ascii_case(expected) {
+                return Err(unmanaged_error(
+                    dest,
+                    &format!("has {rel} with different content"),
+                ));
+            }
+        }
+        adopted.insert(
+            rel,
+            FileRecord {
+                size: f.size,
+                sha256: f.sha256.clone(),
+                git_oid: f.git_oid.clone(),
+            },
+        );
+    }
+    Ok(adopted)
+}
+
 async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
     let files: Vec<RemoteFile> = hub
         .list(&job.repo, &job.revision)
@@ -799,8 +929,6 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
     if let Some(bad) = files.iter().find(|f| !safe_relative(&f.path)) {
         return Err(format!("refusing unsafe file path {:?}", bad.path));
     }
-    std::fs::create_dir_all(&job.dest)
-        .map_err(|e| format!("cannot create {}: {e}", job.dest.display()))?;
     let mut manifest = match load_manifest(&job.dest) {
         Some(m) if m.repo != job.repo => {
             return Err(format!(
@@ -811,45 +939,20 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
         }
         Some(m) => m,
         None => {
-            let non_empty = std::fs::read_dir(&job.dest)
-                .map_err(|e| format!("cannot read {}: {e}", job.dest.display()))?
-                .next()
-                .is_some();
-            if non_empty {
-                return Err(format!(
-                    "{} is not empty and has no {} manifest; move its files aside or use an empty directory",
-                    job.dest.display(),
-                    MANIFEST
-                ));
-            }
+            let adopted = if job.dest.exists() {
+                adopt_existing(&job.dest, &files).await?
+            } else {
+                BTreeMap::new()
+            };
             Manifest {
                 repo: job.repo.clone(),
                 revision: job.revision.clone(),
+                files: adopted,
                 ..Default::default()
             }
         }
     };
     let same_revision = manifest.revision == job.revision;
-    manifest.complete = false;
-    manifest.revision = job.revision.clone();
-    // Files the new revision no longer lists are not part of this model
-    // anymore: remove them and forget them in the manifest.
-    let current: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let stale: Vec<String> = manifest
-        .files
-        .keys()
-        .filter(|path| !current.contains(path.as_str()))
-        .cloned()
-        .collect();
-    for path in stale {
-        if safe_relative(&path) {
-            let target = job.dest.join(&path);
-            let _ = std::fs::remove_file(&target);
-            let _ = std::fs::remove_file(part_path(&target));
-        }
-        manifest.files.remove(&path);
-    }
-    save_manifest(&job.dest, &manifest)?;
     let total: u64 = files.iter().map(|f| f.size).sum();
     job.total.store(total, Ordering::Relaxed);
     job.files_total.store(files.len() as u64, Ordering::Relaxed);
@@ -893,6 +996,11 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
             gb(free)
         ));
     }
+    std::fs::create_dir_all(&job.dest)
+        .map_err(|e| format!("cannot create {}: {e}", job.dest.display()))?;
+    manifest.complete = false;
+    manifest.revision = job.revision.clone();
+    save_manifest(&job.dest, &manifest)?;
     job.set_phase(Phase::Downloading);
 
     let manifest = Arc::new(Mutex::new(manifest));
@@ -922,6 +1030,29 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
         return Err(e);
     }
     let mut m = manifest.lock().unwrap();
+    let current: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let stale: Vec<String> = m
+        .files
+        .keys()
+        .filter(|path| !current.contains(path.as_str()))
+        .cloned()
+        .collect();
+    for path in stale {
+        if safe_relative(&path) {
+            let target = job.dest.join(&path);
+            let part = part_path(&target);
+            for p in [&target, &part] {
+                match std::fs::remove_file(p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("cannot remove stale {}: {e}", p.display()));
+                    }
+                }
+            }
+        }
+        m.files.remove(&path);
+    }
     m.complete = true;
     save_manifest(&job.dest, &m)
 }

@@ -421,3 +421,132 @@ fn pull_updates_changed_files_and_removes_stale_ones_on_revision_change() {
     assert!(manifest["files"]["old.safetensors"].is_null());
     assert!(manifest["files"]["config.json"].is_object());
 }
+
+#[test]
+fn pull_allows_harmless_files_and_adopts_matching_model_files() {
+    let dir = temp_dir("adopt");
+    std::fs::write(dir.0.join(".DS_Store"), b"finder").unwrap();
+    std::fs::write(dir.0.join("config.json"), CONFIG).unwrap();
+    std::fs::write(dir.0.join("model.safetensors"), MODEL).unwrap();
+    let tree = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": CONFIG.len(), "oid": CONFIG_OID},
+        {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+    ]))
+    .unwrap();
+    let config = CONFIG.to_vec();
+    let server = Server::start(move |target, _| {
+        if target.ends_with("/resolve/main/config.json") {
+            return (200, Vec::new(), config.clone());
+        }
+        if target.contains("/api/models/org/one/tree/main") {
+            return (200, Vec::new(), tree.clone());
+        }
+        (404, Vec::new(), b"not found".to_vec())
+    });
+    let out = pull(&dir.0, &server.url(), &["pull", "org/one"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(dir.0.join("config.json")).unwrap(), CONFIG);
+    assert_eq!(
+        std::fs::read(dir.0.join("model.safetensors")).unwrap(),
+        MODEL
+    );
+    assert_eq!(std::fs::read(dir.0.join(".DS_Store")).unwrap(), b"finder");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.0.join(".tachyon-download.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["complete"], true);
+    assert!(manifest["files"]["config.json"].is_object());
+    assert!(manifest["files"]["model.safetensors"].is_object());
+    let log = server.log.lock().unwrap().clone();
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("/resolve/main/model.safetensors")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn pull_refuses_for_space_without_touching_the_installed_model() {
+    let dir = temp_dir("space");
+    let v1 = br#"{"architectures":["Qwen4MoeForConditionalGeneration"],"v":1}"#.to_vec();
+    let v2 = br#"{"architectures":["Qwen4MoeForConditionalGeneration"],"v":2}"#.to_vec();
+    let old = b"old!".to_vec();
+    let huge = 1u64 << 60;
+    let tree_v1 = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": v1.len(),
+         "oid": "66bdd401dd080cdb9bd5f3b776ea14e36604b05e"},
+        {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+        {"type": "file", "path": "old.safetensors", "size": old.len(),
+         "oid": "cd24905630f816d4e508e02afcc54b39f6b38386"},
+    ]))
+    .unwrap();
+    let tree_v2 = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": v2.len(),
+         "oid": "6b9b107e34cd35ad13e94e3ad68bac101d995caf"},
+        {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+        {"type": "file", "path": "huge.bin", "size": huge},
+    ]))
+    .unwrap();
+    let v1_for_server = v1.clone();
+    let v2_for_server = v2.clone();
+    let old_for_server = old.clone();
+    let server = Server::start(move |target, _| {
+        if target.ends_with("/resolve/main/config.json") {
+            return (200, Vec::new(), v1_for_server.clone());
+        }
+        if target.ends_with("/resolve/v2/config.json") {
+            return (200, Vec::new(), v2_for_server.clone());
+        }
+        if target.contains("/api/models/org/one/tree/main") {
+            return (200, Vec::new(), tree_v1.clone());
+        }
+        if target.contains("/api/models/org/one/tree/v2") {
+            return (200, Vec::new(), tree_v2.clone());
+        }
+        if target.ends_with("/resolve/main/model.safetensors")
+            || target.ends_with("/resolve/v2/model.safetensors")
+        {
+            return (200, Vec::new(), MODEL.to_vec());
+        }
+        if target.ends_with("/resolve/main/old.safetensors") {
+            return (200, Vec::new(), old_for_server.clone());
+        }
+        (404, Vec::new(), b"not found".to_vec())
+    });
+    let first = pull(&dir.0, &server.url(), &["pull", "org/one"], None);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let manifest_path = dir.0.join(".tachyon-download.json");
+    let manifest_before = std::fs::read(&manifest_path).unwrap();
+    let second = pull(&dir.0, &server.url(), &["pull", "org/one:v2"], None);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(!second.status.success());
+    assert!(
+        stderr.contains("needs") && stderr.contains("free"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(dir.0.join("config.json")).unwrap(), v1);
+    assert_eq!(std::fs::read(dir.0.join("old.safetensors")).unwrap(), old);
+    assert_eq!(
+        std::fs::read(dir.0.join("model.safetensors")).unwrap(),
+        MODEL
+    );
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before);
+    assert!(!dir.0.join("huge.bin").exists());
+    assert!(!dir.0.join("huge.bin.part").exists());
+    let log = server.log.lock().unwrap().clone();
+    assert!(
+        !log.iter().any(|l| l.contains("/resolve/v2/huge.bin")),
+        "{log:?}"
+    );
+}
