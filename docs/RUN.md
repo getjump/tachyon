@@ -20,8 +20,11 @@ tachyon-cli pull mlx-community/Qwen4-35B-A3B-4bit
 `pull OWNER/REPO[:REVISION]` downloads into `TACHYON_QWEN4_DIR` or
 `~/.cache/qwen4-35b`, resumes partial files, checks free disk space first, and
 verifies every file (size always, SHA-256 against the LFS object id for LFS
-files). It reads `config.json` and refuses a repository whose architecture this
-binary does not serve before fetching any weights. For gated repositories set
+files, git blob oid for the rest). It removes files the manifest lists that the
+new revision no longer has, and refuses a non-empty directory with no
+`.tachyon-download.json` manifest; move an `hf download` copy aside first. It
+reads `config.json` and refuses a repository whose architecture this binary
+does not serve before fetching any weights. For gated repositories set
 `HF_TOKEN`; the token is sent to Hugging Face and never printed or logged.
 `HF_ENDPOINT` points `pull` at a mirror (default `https://huggingface.co`).
 

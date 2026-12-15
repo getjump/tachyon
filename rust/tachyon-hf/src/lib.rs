@@ -1,7 +1,7 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,10 @@ const FREE_SPACE_MARGIN: u64 = 1 << 30;
 pub struct RemoteFile {
     pub path: String,
     pub size: u64,
+    /// SHA-256 of an LFS file's content (the LFS object id).
     pub sha256: Option<String>,
+    /// Git blob SHA-1 of a regular file's content, from the tree API `oid`.
+    pub git_oid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +34,8 @@ struct TreeItem {
     path: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    oid: String,
     lfs: Option<Lfs>,
 }
 
@@ -62,7 +67,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(endpoint: String, token: Option<String>) -> Self {
         let client = reqwest::Client::builder()
-            .user_agent(concat!("tachyon-desktop/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("tachyon/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(60))
             .build()
@@ -118,14 +123,15 @@ impl Hub {
                 .await
                 .map_err(|e| format!("{repo}: unexpected file list: {e}"))?;
             for it in items.into_iter().filter(|i| i.kind == "file") {
-                let (size, sha256) = match it.lfs {
-                    Some(l) => (if l.size > 0 { l.size } else { it.size }, Some(l.oid)),
-                    None => (it.size, None),
+                let (size, sha256, git_oid) = match it.lfs {
+                    Some(l) => (if l.size > 0 { l.size } else { it.size }, Some(l.oid), None),
+                    None => (it.size, None, (!it.oid.is_empty()).then_some(it.oid)),
                 };
                 out.push(RemoteFile {
                     path: it.path,
                     size,
                     sha256,
+                    git_oid,
                 });
             }
             match next {
@@ -601,6 +607,8 @@ struct Manifest {
 struct FileRecord {
     size: u64,
     sha256: Option<String>,
+    #[serde(default)]
+    git_oid: Option<String>,
 }
 
 struct Rate {
@@ -802,12 +810,46 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
             ));
         }
         Some(m) => m,
-        None => Manifest {
-            repo: job.repo.clone(),
-            revision: job.revision.clone(),
-            ..Default::default()
-        },
+        None => {
+            let non_empty = std::fs::read_dir(&job.dest)
+                .map_err(|e| format!("cannot read {}: {e}", job.dest.display()))?
+                .next()
+                .is_some();
+            if non_empty {
+                return Err(format!(
+                    "{} is not empty and has no {} manifest; move its files aside or use an empty directory",
+                    job.dest.display(),
+                    MANIFEST
+                ));
+            }
+            Manifest {
+                repo: job.repo.clone(),
+                revision: job.revision.clone(),
+                ..Default::default()
+            }
+        }
     };
+    let same_revision = manifest.revision == job.revision;
+    manifest.complete = false;
+    manifest.revision = job.revision.clone();
+    // Files the new revision no longer lists are not part of this model
+    // anymore: remove them and forget them in the manifest.
+    let current: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let stale: Vec<String> = manifest
+        .files
+        .keys()
+        .filter(|path| !current.contains(path.as_str()))
+        .cloned()
+        .collect();
+    for path in stale {
+        if safe_relative(&path) {
+            let target = job.dest.join(&path);
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::remove_file(part_path(&target));
+        }
+        manifest.files.remove(&path);
+    }
+    save_manifest(&job.dest, &manifest)?;
     let total: u64 = files.iter().map(|f| f.size).sum();
     job.total.store(total, Ordering::Relaxed);
     job.files_total.store(files.len() as u64, Ordering::Relaxed);
@@ -819,8 +861,13 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
         let record = FileRecord {
             size: f.size,
             sha256: f.sha256.clone(),
+            git_oid: f.git_oid.clone(),
         };
-        if manifest.files.get(&f.path) == Some(&record) && file_len(&target) == f.size {
+        let verified = f.sha256.is_some() || f.git_oid.is_some();
+        if manifest.files.get(&f.path) == Some(&record)
+            && file_len(&target) == f.size
+            && (verified || same_revision)
+        {
             done += f.size;
             job.files_done.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -846,9 +893,6 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
             gb(free)
         ));
     }
-    manifest.complete = false;
-    manifest.revision = job.revision.clone();
-    save_manifest(&job.dest, &manifest)?;
     job.set_phase(Phase::Downloading);
 
     let manifest = Arc::new(Mutex::new(manifest));
@@ -926,12 +970,23 @@ async fn download_file(job: &Job, hub: &Hub, f: &RemoteFile) -> Result<FileRecor
             }
             continue;
         }
-        if let Some(expected) = &f.sha256 {
+        let hash = match (&f.sha256, &f.git_oid) {
+            (Some(expected), _) => Some((expected.as_str(), true)),
+            (None, Some(expected)) => Some((expected.as_str(), false)),
+            (None, None) => None,
+        };
+        if let Some((expected, lfs)) = hash {
             *job.current.lock().unwrap() = format!("checking {}", f.path);
             let p = part.clone();
-            let got = tokio::task::spawn_blocking(move || sha256_file(&p))
-                .await
-                .map_err(|e| e.to_string())??;
+            let got = tokio::task::spawn_blocking(move || {
+                if lfs {
+                    sha256_file(&p)
+                } else {
+                    git_blob_oid(&p)
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             if !got.eq_ignore_ascii_case(expected) {
                 let _ = tokio::fs::remove_file(&part).await;
                 job.done.fetch_sub(f.size, Ordering::Relaxed);
@@ -948,6 +1003,7 @@ async fn download_file(job: &Job, hub: &Hub, f: &RemoteFile) -> Result<FileRecor
         return Ok(FileRecord {
             size: f.size,
             sha256: f.sha256.clone(),
+            git_oid: f.git_oid.clone(),
         });
     }
 }
@@ -1036,6 +1092,29 @@ fn sha256_file(p: &Path) -> Result<String, String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Git blob SHA-1 of a file, matching the `oid` the Hugging Face tree API
+/// reports for files that are not stored as LFS objects.
+fn git_blob_oid(p: &Path) -> Result<String, String> {
+    use sha1::{Digest as Sha1Digest, Sha1};
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut h = Sha1::new();
+    Sha1Digest::update(&mut h, format!("blob {len}\0").as_bytes());
+    let mut buf = vec![0u8; 4 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        Sha1Digest::update(&mut h, &buf[..n]);
+    }
+    Ok(Sha1Digest::finalize(h)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// Removes a model this app downloaded: only the files its manifest lists,
@@ -1130,6 +1209,7 @@ mod tests {
                 FileRecord {
                     size: s,
                     sha256: None,
+                    git_oid: None,
                 },
             );
         }
@@ -1149,6 +1229,17 @@ mod tests {
         assert_eq!(
             sha256_file(&p).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn git_blob_oid_matches_git() {
+        let p = std::env::temp_dir().join(format!("tachyon-hf-oid-{}", std::process::id()));
+        std::fs::write(&p, "abc").unwrap();
+        assert_eq!(
+            git_blob_oid(&p).unwrap(),
+            "f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f"
         );
         let _ = std::fs::remove_file(p);
     }
@@ -1299,6 +1390,7 @@ mod tests {
             path: path.into(),
             size,
             sha256: None,
+            git_oid: None,
         };
         let files = [
             file("Qwen3-8B-Q8_0.gguf", 8_700_000_000),

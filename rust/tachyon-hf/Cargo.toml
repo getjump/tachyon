@@ -14,4 +14,5 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt", "fs", "io-util", "time", "sync"] }
 sha2 = "0.11"
+sha1 = "0.10"
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }

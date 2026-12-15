@@ -7,7 +7,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tachyon_core::architecture::{self, Architecture, Backend};
+#[cfg(any(
+    feature = "mlx",
+    feature = "torch",
+    feature = "portable",
+    feature = "mesh"
+))]
+use tachyon_core::architecture::Backend;
+use tachyon_core::architecture::{self, Architecture};
 use tachyon_hf::{Hub, Job, Phase};
 
 const ENDPOINT: &str = "https://huggingface.co";
@@ -46,6 +53,12 @@ pub fn parse_spec(spec: &str) -> Result<(String, String), String> {
     Ok((repo.to_string(), revision.to_string()))
 }
 
+#[cfg(any(
+    feature = "mlx",
+    feature = "torch",
+    feature = "portable",
+    feature = "mesh"
+))]
 fn extend_supported(out: &mut Vec<Architecture>, backend: Backend) {
     for family in architecture::serving(backend) {
         if !out.contains(&family) {
@@ -55,6 +68,15 @@ fn extend_supported(out: &mut Vec<Architecture>, backend: Backend) {
 }
 
 /// Architectures a backend compiled into this binary can serve.
+#[cfg_attr(
+    not(any(
+        feature = "mlx",
+        feature = "torch",
+        feature = "portable",
+        feature = "mesh"
+    )),
+    allow(unused_mut)
+)]
 fn supported_architectures() -> Vec<Architecture> {
     let mut out = Vec::new();
     #[cfg(feature = "mlx")]
@@ -201,6 +223,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(any(
+            feature = "mlx",
+            feature = "torch",
+            feature = "portable",
+            feature = "mesh"
+        )),
+        allow(unused_variables)
+    )]
     fn supported_architectures_cover_compiled_backends() {
         let supported = supported_architectures();
         #[cfg(feature = "mlx")]
@@ -209,6 +240,12 @@ mod tests {
         assert!(supported.contains(&Architecture::Zaya));
         #[cfg(feature = "portable")]
         assert!(supported.contains(&Architecture::Qwen35));
+        #[cfg(any(
+            feature = "mlx",
+            feature = "torch",
+            feature = "portable",
+            feature = "mesh"
+        ))]
         assert!(!supported.is_empty());
     }
 }

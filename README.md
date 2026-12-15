@@ -219,7 +219,7 @@ rust/
   tachyon-model/     Qwen4 loader, graph, tokenizer, sampler
   tachyon-engine/    decode loop, prefill, prefix store, speculation
   tachyon-serve/     HTTP/SSE server, API adapters, MCP
-  tachyon-cli/       probe, serve, worker, mcp bridge, ablation sidecar tools
+  tachyon-cli/       probe, serve, pull, worker, mcp bridge, ablation sidecar tools
   tachyon-mesh/      layer split across machines: protocol, worker, pipeline
   tachyon-bench/     interleaved benchmark harness and probes
   tachyon-testkit/   unit, property, differential and chaos tests
@@ -227,6 +227,7 @@ rust/
   tachyon-portable/  portable backend: plain-Rust forward pass, kernel interface
   tachyon-torch/     libtorch backend (experimental)
   tachyon-io/        file and SSD I/O helpers
+  tachyon-hf/        Hugging Face client and resumable, verified model downloader
   tachyon-desktop/   tray app: downloads, runs and configures the server (own workspace)
   tachyon-ggml/      llama.cpp for the Android app's on-device mode (own workspace)
 bench/               mlx-lm comparison and agent-session replay scripts
