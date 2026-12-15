@@ -136,6 +136,26 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<(String, String)>
     Some((format!("{method} {path}"), headers))
 }
 
+#[cfg(unix)]
+fn symlink_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(src, dst)
+}
+
+#[cfg(windows)]
+fn symlink_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(src, dst)
+}
+
+#[cfg(unix)]
+fn symlink_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(src, dst)
+}
+
+#[cfg(windows)]
+fn symlink_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(src, dst)
+}
+
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
@@ -549,4 +569,173 @@ fn pull_refuses_for_space_without_touching_the_installed_model() {
         !log.iter().any(|l| l.contains("/resolve/v2/huge.bin")),
         "{log:?}"
     );
+}
+
+#[test]
+fn pull_adopts_matching_symlinked_model_files() {
+    let base = temp_dir("symlink");
+    let dest = base.0.join("snapshot");
+    let blobs = base.0.join("blobs");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join("config"), CONFIG).unwrap();
+    std::fs::write(blobs.join("model"), MODEL).unwrap();
+    symlink_file(
+        std::path::Path::new("../blobs/config"),
+        &dest.join("config.json"),
+    )
+    .unwrap();
+    symlink_file(
+        std::path::Path::new("../blobs/model"),
+        &dest.join("model.safetensors"),
+    )
+    .unwrap();
+    symlink_dir(std::path::Path::new("."), &dest.join("loop")).unwrap();
+    let tree = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": CONFIG.len(), "oid": CONFIG_OID},
+        {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+    ]))
+    .unwrap();
+    let config = CONFIG.to_vec();
+    let server = Server::start(move |target, _| {
+        if target.ends_with("/resolve/main/config.json") {
+            return (200, Vec::new(), config.clone());
+        }
+        if target.contains("/api/models/org/one/tree/main") {
+            return (200, Vec::new(), tree.clone());
+        }
+        (404, Vec::new(), b"not found".to_vec())
+    });
+    let out = pull(&dest, &server.url(), &["pull", "org/one"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dest.join(".tachyon-download.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["complete"], true);
+    assert!(manifest["files"]["config.json"].is_object());
+    assert!(manifest["files"]["model.safetensors"].is_object());
+    assert!(
+        std::fs::symlink_metadata(dest.join("model.safetensors"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let log = server.log.lock().unwrap().clone();
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("/resolve/main/model.safetensors")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn pull_refuses_mismatched_symlinked_model_files() {
+    let base = temp_dir("symlink-bad");
+    let dest = base.0.join("snapshot");
+    let blobs = base.0.join("blobs");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join("config"), CONFIG).unwrap();
+    let wrong = vec![b'x'; MODEL.len()];
+    std::fs::write(blobs.join("model"), &wrong).unwrap();
+    symlink_file(
+        std::path::Path::new("../blobs/config"),
+        &dest.join("config.json"),
+    )
+    .unwrap();
+    symlink_file(
+        std::path::Path::new("../blobs/model"),
+        &dest.join("model.safetensors"),
+    )
+    .unwrap();
+    let tree = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": CONFIG.len(), "oid": CONFIG_OID},
+        {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+    ]))
+    .unwrap();
+    let config = CONFIG.to_vec();
+    let server = Server::start(move |target, _| {
+        if target.ends_with("/resolve/main/config.json") {
+            return (200, Vec::new(), config.clone());
+        }
+        if target.contains("/api/models/org/one/tree/main") {
+            return (200, Vec::new(), tree.clone());
+        }
+        (404, Vec::new(), b"not found".to_vec())
+    });
+    let out = pull(&dest, &server.url(), &["pull", "org/one"], None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("not empty") && stderr.contains("manifest"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(blobs.join("model")).unwrap(), wrong);
+    assert!(!dest.join(".tachyon-download.json").exists());
+}
+
+#[test]
+fn pull_keeps_case_renamed_file_on_case_insensitive_filesystems() {
+    let dir = temp_dir("case");
+    let v1 = br#"{"architectures":["Qwen4MoeForConditionalGeneration"],"v":1}"#.to_vec();
+    let v2 = br#"{"architectures":["Qwen4MoeForConditionalGeneration"],"v":2}"#.to_vec();
+    let tree_v1 = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "Config.json", "size": v1.len(),
+         "oid": "66bdd401dd080cdb9bd5f3b776ea14e36604b05e"},
+    ]))
+    .unwrap();
+    let tree_v2 = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": v2.len(),
+         "oid": "6b9b107e34cd35ad13e94e3ad68bac101d995caf"},
+    ]))
+    .unwrap();
+    let v1_for_server = v1.clone();
+    let v2_for_server = v2.clone();
+    let server = Server::start(move |target, _| {
+        if target.ends_with("/resolve/main/config.json")
+            || target.ends_with("/resolve/main/Config.json")
+        {
+            return (200, Vec::new(), v1_for_server.clone());
+        }
+        if target.ends_with("/resolve/v2/config.json") {
+            return (200, Vec::new(), v2_for_server.clone());
+        }
+        if target.contains("/api/models/org/one/tree/main") {
+            return (200, Vec::new(), tree_v1.clone());
+        }
+        if target.contains("/api/models/org/one/tree/v2") {
+            return (200, Vec::new(), tree_v2.clone());
+        }
+        (404, Vec::new(), b"not found".to_vec())
+    });
+    let first = pull(&dir.0, &server.url(), &["pull", "org/one"], None);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(std::fs::read(dir.0.join("Config.json")).unwrap(), v1);
+    let second = pull(&dir.0, &server.url(), &["pull", "org/one:v2"], None);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(std::fs::read(dir.0.join("config.json")).unwrap(), v2);
+    // On a case-insensitive filesystem the old name is the same directory
+    // entry; on a case-sensitive one it must have been removed.
+    if dir.0.join("Config.json").exists() {
+        assert_eq!(std::fs::read(dir.0.join("Config.json")).unwrap(), v2);
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.0.join(".tachyon-download.json")).unwrap())
+            .unwrap();
+    assert!(manifest["files"]["config.json"].is_object());
+    assert!(manifest["files"]["Config.json"].is_null());
 }

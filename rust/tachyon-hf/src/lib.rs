@@ -770,17 +770,89 @@ fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => matches!(
+            (
+                ma.volume_serial_number(),
+                ma.file_index(),
+                mb.volume_serial_number(),
+                mb.file_index(),
+            ),
+            (Some(va), Some(ia), Some(vb), Some(ib)) if va == vb && ia == ib
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn plain_path(path: &Path) -> PathBuf {
+    PathBuf::from(strip_verbatim_prefix(&path.to_string_lossy()))
+}
+
+#[cfg(not(windows))]
+fn plain_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn path_is_under(path: &Path, base: &Path) -> bool {
+    let p = plain_path(path).to_string_lossy().to_ascii_lowercase();
+    let b = plain_path(base)
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    !b.is_empty() && (p == b || p.starts_with(&format!("{b}\\")) || p.starts_with(&format!("{b}/")))
+}
+
+#[cfg(not(windows))]
+fn path_is_under(path: &Path, base: &Path) -> bool {
+    path.starts_with(base)
+}
+
 pub fn free_space(path: &Path) -> Option<u64> {
     let mut probe = path.to_path_buf();
     while !probe.exists() {
         probe = probe.parent()?.to_path_buf();
     }
-    let probe = probe.canonicalize().ok()?;
+    // Windows canonicalize returns a verbatim path (`\\?\C:\...`); sysinfo
+    // reports plain mount points (`C:\`), so normalize both sides.
+    let probe = plain_path(&probe.canonicalize().ok()?);
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .list()
         .iter()
-        .filter(|d| probe.starts_with(d.mount_point()))
+        .filter(|d| path_is_under(&probe, d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
         .map(|d| d.available_space())
 }
@@ -831,19 +903,31 @@ fn is_model_file(path: &Path) -> bool {
 fn collect_model_files(
     root: &Path,
     dir: &Path,
+    visited: &mut BTreeSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
+    let canonical =
+        std::fs::canonicalize(dir).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         let path = entry.path();
-        let kind = entry
-            .file_type()
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if kind.is_dir() {
-            collect_model_files(root, &path, out)?;
-        } else if kind.is_file() && is_model_file(&path) {
+        // Follow symlinks (Hugging Face cache snapshots are all links) and
+        // stop at a directory already visited.
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_model_file(&path) => {
+                continue;
+            }
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        if meta.is_dir() {
+            collect_model_files(root, &path, visited, out)?;
+        } else if meta.is_file() && is_model_file(&path) {
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
             out.push((rel.to_string_lossy().replace('\\', "/"), path));
         }
@@ -867,7 +951,8 @@ async fn adopt_existing(
     files: &[RemoteFile],
 ) -> Result<BTreeMap<String, FileRecord>, String> {
     let mut found = Vec::new();
-    collect_model_files(dest, dest, &mut found)?;
+    let mut visited = BTreeSet::new();
+    collect_model_files(dest, dest, &mut visited, &mut found)?;
     let by_path: BTreeMap<&str, &RemoteFile> = files.iter().map(|f| (f.path.as_str(), f)).collect();
     let mut adopted = BTreeMap::new();
     for (rel, path) in found {
@@ -1037,9 +1122,19 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
         .filter(|path| !current.contains(path.as_str()))
         .cloned()
         .collect();
+    let current_targets: Vec<PathBuf> = files.iter().map(|f| job.dest.join(&f.path)).collect();
     for path in stale {
         if safe_relative(&path) {
             let target = job.dest.join(&path);
+            if current_targets
+                .iter()
+                .any(|current| same_file(&target, current))
+            {
+                // On a case-insensitive filesystem a file renamed only by
+                // letter case resolves to the same file as its new name.
+                m.files.remove(&path);
+                continue;
+            }
             let part = part_path(&target);
             for p in [&target, &part] {
                 match std::fs::remove_file(p) {
@@ -1373,6 +1468,16 @@ mod tests {
             "f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f"
         );
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn windows_verbatim_prefixes_become_plain_paths() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\models"), r"C:\models");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\models"),
+            r"\\server\share\models"
+        );
+        assert_eq!(strip_verbatim_prefix("/models"), "/models");
     }
 
     /// One entry of `models?filter=base_model:quantized:<repo>` with tags,
