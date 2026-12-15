@@ -191,6 +191,7 @@ pub fn hash_tokens(tokens: &[u32]) -> u64 {
 pub struct Cand<'a> {
     pub tokens: &'a [u32],
     pub splits: &'a [usize],
+    pub chunk: usize,
 }
 
 /// The store's answer for one prompt.
@@ -242,7 +243,7 @@ pub fn classify(
         candidates += 1;
         if !plan.is_boundary(len) {
             note(len, MissReason::OffGrid);
-        } else if plan.splits_below(len) != s.splits {
+        } else if plan.splits_below(len) != s.splits || s.chunk != plan.chunk() {
             note(len, MissReason::KeyMismatch);
         }
     }
@@ -351,6 +352,7 @@ mod tests {
         Cand {
             tokens: t,
             splits: s,
+            chunk: 4,
         }
     }
 
@@ -376,6 +378,21 @@ mod tests {
         assert_eq!(
             verdict(&s, &Tombs::default(), &t, 20),
             (MissReason::None, 0, 1)
+        );
+    }
+
+    #[test]
+    fn a_snapshot_from_another_chunk_is_a_key_mismatch() {
+        let t = ids(26);
+        let s = [Cand {
+            tokens: &t[..20],
+            splits: &[8],
+            chunk: 8,
+        }];
+        assert_eq!(
+            verdict(&s, &Tombs::default(), &t, 0),
+            (MissReason::KeyMismatch, 20, 1),
+            "on the 4-grid at a split boundary, but computed in 8-chunks"
         );
     }
 

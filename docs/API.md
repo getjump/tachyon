@@ -237,14 +237,17 @@ command-buffer timeout seen in prefill
 (`kIOGPUCommandBufferCallbackErrorTimeout`, reached when other applications
 hold the GPU), including the ones that fail the request.
 `tachyon_gpu_timeout_retries_total` counts how many of them were retried:
-the failed attempt ends (its half-prefilled state and stored prefix
-snapshots are dropped), the same prompt is prefilled again from scratch
-with half the chunk, halving again on each further timeout until the chunk
-is one token, where the timeout fails the request. Each retry logs the new
-chunk size. The configured chunk (`TACHYON_PREFILL_CHUNK` or the memory
-plan) is restored after the request, so a burst of contention does not
-slow later prefills; snapshots record the chunk they were computed in and
-are reused only under a plan with the same chunk.
+the failed attempt ends (its half-prefilled state is dropped and the
+whole RAM prefix store is cleared, every session's snapshots included:
+later requests miss until the store repopulates, and the tombstones say
+why; on-disk snapshots are untouched), the same prompt is prefilled again
+from scratch with half the chunk, halving again on each further timeout
+until the chunk is one token, where the timeout fails the request. Each
+retry logs the new chunk size. The configured chunk
+(`TACHYON_PREFILL_CHUNK` or the memory plan) is restored after the
+request, so a burst of contention does not slow later prefills; snapshots
+record the chunk they were computed in, are reused only under a plan with
+the same chunk, and persist to disk under that chunk's identity.
 
 ## Ollama
 

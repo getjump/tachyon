@@ -427,6 +427,47 @@ fn the_store_finds_the_longest_aligned_prefix_and_restores_it() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A snapshot computed in a halved chunk (8) while the configured chunk
+/// is 16 persists under its own chunk's identity: `persist_one` and the
+/// `shed` contains check key by `snap.chunk`, so the configured chunk's
+/// restore and shed never mistake it for theirs.
+#[test]
+fn a_snapshot_persists_under_its_own_chunk_identity() {
+    let _g = map_guard();
+    let cfg = cfg();
+    let dir = temp_dir("ownchunk");
+    let mut disk = PrefixDisk::open(dir.clone(), 1073741824, 42, Duration::from_secs(0)).unwrap();
+    disk.set_reserve(0);
+    let snap_ident = disk.identity(false, true, 8, 8);
+    let configured = disk.identity(false, true, 8, 16);
+    let snap = tokens(64);
+    let cache = synthetic_cache(&cfg, 64, 2, 8);
+    let (key, poll) = disk.poll(snap_ident, &snap, &[], NEED, false);
+    assert_eq!(poll, Poll::Write, "zero idle delay writes at once");
+    disk.submit(key, snap_ident, &snap, &[], cache.to_image().unwrap(), true)
+        .unwrap();
+    disk.flush();
+    assert!(disk.contains(snap_ident, &snap, &[]));
+    assert!(
+        !disk.contains(configured, &snap, &[]),
+        "shed keys by the snapshot chunk, not the configured one"
+    );
+    let mut prompt = snap.clone();
+    prompt.extend(tokens(30).iter().map(|t| t + 1));
+    let head = prompt.len() - 1;
+    assert_eq!(
+        disk.best(configured, &prompt, &ChunkPlan::new(head, 16, &[]), 0),
+        None,
+        "the configured plan must not restore the shrunk chunk's rows"
+    );
+    assert_eq!(
+        disk.best(snap_ident, &prompt, &ChunkPlan::new(head, 8, &[]), 0)
+            .map(|b| b.0),
+        Some(64),
+        "its own chunk plan does"
+    );
+}
+
 #[test]
 fn the_idle_delay_restarts_when_the_longest_snapshot_changes() {
     let dir = temp_dir("idle");

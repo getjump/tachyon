@@ -490,6 +490,7 @@ mod tests {
         resident: bool,
         discarded: usize,
         prefill_calls: usize,
+        events: Vec<&'static str>,
     }
 
     impl TimeoutFake {
@@ -501,6 +502,7 @@ mod tests {
                 resident: false,
                 discarded: 0,
                 prefill_calls: 0,
+                events: Vec::new(),
             }
         }
     }
@@ -508,6 +510,7 @@ mod tests {
     impl DecodeGraph for TimeoutFake {
         fn prefill(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, Error> {
             self.prefill_calls += 1;
+            self.events.push("prefill");
             self.resident = true;
             if self.chunk > self.fails_above {
                 return Err(Error::CommandBufferTimeout(
@@ -524,6 +527,7 @@ mod tests {
         }
 
         fn shrink_prefill_chunk(&mut self) -> bool {
+            self.events.push("shrink");
             if self.chunk > 1 {
                 self.chunk = self.chunk.div_ceil(2);
                 true
@@ -533,6 +537,7 @@ mod tests {
         }
 
         fn discard_prefill_state(&mut self) {
+            self.events.push("discard");
             self.resident = false;
             self.discarded += 1;
         }
@@ -542,6 +547,7 @@ mod tests {
         }
 
         fn restore_prefill_chunk(&mut self) {
+            self.events.push("restore");
             self.chunk = self.configured;
         }
     }
@@ -557,6 +563,23 @@ mod tests {
         assert_eq!(w.graph().prefill_calls, 3);
         assert_eq!(w.graph().discarded, 2);
         assert!(w.graph().resident, "the successful attempt stays resident");
+    }
+
+    #[test]
+    fn a_retried_prefill_shrinks_discards_and_restores_in_order() {
+        let mut fake = TimeoutFake::new(4, 1);
+        let mut counts = PrefillTimeoutCounts::default();
+        let out = prefill_with_timeout_retry(&mut fake, &mut counts, |g| g.prefill(&[1, 2, 3]));
+        assert!(out.is_ok());
+        assert_eq!(
+            fake.events,
+            [
+                "prefill", "shrink", "discard", "prefill", "shrink", "discard", "prefill",
+                "restore"
+            ]
+        );
+        assert_eq!((counts.timeouts, counts.retries), (2, 2));
+        assert_eq!(fake.chunk, 4, "restored after the request");
     }
 
     #[test]

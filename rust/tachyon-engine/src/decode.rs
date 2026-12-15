@@ -1181,7 +1181,20 @@ impl ModelGraph {
     /// decodes from half a prompt. Snapshots already stored are untouched.
     fn abort_prefill(&mut self, pending: Option<MlxArray>) -> Result<MlxArray, Error> {
         if let Some(prev) = pending {
-            let _ = prev.eval();
+            match prev.eval() {
+                Err(e) if e.is_command_buffer_timeout() => {
+                    // The cancelled chunk timed out while in flight: its
+                    // snapshot may hold the dead command buffer's rows, so
+                    // clear the store like a retry discard, and surface the
+                    // timeout instead of swallowing it as a plain cancel.
+                    eprintln!(
+                        "tachyon: GPU command-buffer timeout in a cancelled prefill; clearing the prefix store"
+                    );
+                    self.discard_prefill_state();
+                    return Err(e);
+                }
+                _ => {}
+            }
         }
         self.cache = self.model.new_cache();
         self.tokens.clear();
@@ -1190,7 +1203,7 @@ impl ModelGraph {
 
     /// The checkpoint identity under the current runtime state, or `None`
     /// when snapshots must not touch the disk (no store, interventions on).
-    fn disk_identity(&self) -> Option<u64> {
+    fn disk_identity(&self, chunk: usize) -> Option<u64> {
         let disk = self.prefix_disk.as_ref()?;
         if !tachyon_model::probe::edits().is_empty() {
             return None;
@@ -1199,7 +1212,7 @@ impl ModelGraph {
             self.ablation_on,
             self.model.fused(),
             self.model.cfg.top_k,
-            self.prefill_chunk,
+            chunk,
         ))
     }
 
@@ -1213,7 +1226,7 @@ impl ModelGraph {
         plan: &ChunkPlan,
         longer_than: usize,
     ) -> Option<usize> {
-        let ident = self.disk_identity()?;
+        let ident = self.disk_identity(plan.chunk())?;
         let disk = self.prefix_disk.as_mut()?;
         let (len, key) = disk.best(ident, tokens, plan, longer_than)?;
         let below = plan.splits_below(len);
@@ -1337,6 +1350,7 @@ impl ModelGraph {
                 .map(|s| Cand {
                     tokens: &s.tokens,
                     splits: &s.splits,
+                    chunk: s.chunk,
                 })
                 .collect();
             let verdict = classify(
@@ -1507,18 +1521,21 @@ fn drop_extended_tips<C>(store: &mut Vec<PrefixSnapshot<C>>, ablated: bool, toke
     });
 }
 
-/// Drop every stored snapshot, tombstones aside. A command-buffer timeout
-/// retry starts from an empty store, not from the store as the failed
-/// attempt found it: that attempt stored snapshots while its chunks were
-/// still running (`remember_prefix` follows `async_eval`), and a length
-/// slice cannot tell them apart from older ones, because a `Main` turn
-/// replaces the tip it extends and a full store evicts to make room, so
-/// the length need not grow. A surviving snapshot could hold buffers of
-/// the command buffer that timed out and sit on a boundary of the retry's
-/// halved plan. Clearing loses reuse for one prompt; the retry re-stores
-/// what it recomputes, in the chunk it actually ran.
-fn clear_prefix_store<C>(store: &mut Vec<PrefixSnapshot<C>>) {
-    store.clear();
+/// Drop every stored snapshot and tombstone each one. A command-buffer
+/// timeout retry starts from an empty store, not from the store as the
+/// failed attempt found it: that attempt stored snapshots while its
+/// chunks were still running (`remember_prefix` follows `async_eval`),
+/// and a length slice cannot tell them apart from older ones, because a
+/// `Main` turn replaces the tip it extends and a full store evicts to
+/// make room, so the length need not grow. A surviving snapshot could
+/// hold buffers of the command buffer that timed out and sit on a
+/// boundary of the retry's halved plan. The cost is every session's RAM
+/// reuse: later requests miss until the store repopulates (the tombstones
+/// say why); the retry re-stores what it recomputes, in its own chunk.
+fn clear_prefix_store<C>(store: &mut Vec<PrefixSnapshot<C>>, tombs: &mut [Tombs; 2]) {
+    for s in store.drain(..) {
+        tombs[s.ablated as usize].push(&s.tokens, &s.splits, Cause::Cleared);
+    }
 }
 /// [`store_snapshot`] as `usage` allows: a read-only request stores nothing, a
 /// main turn's tip replaces the tip it extended.
@@ -1781,7 +1798,7 @@ impl DecodeGraph for ModelGraph {
             rounds.inner.stop();
             rounds.clear();
         }
-        clear_prefix_store(&mut self.prefix);
+        clear_prefix_store(&mut self.prefix, &mut self.tombs);
         self.cache = self.model.new_cache();
         self.tokens.clear();
         self.prefix_hit = 0;
@@ -2352,9 +2369,9 @@ impl ModelGraph {
     /// happened to the longest, or to the head once the longest is on disk.
     /// Call between requests, on the inference thread.
     pub fn persist_prefix(&mut self, now: bool) -> PrefixPersist {
-        let Some(ident) = self.disk_identity() else {
+        if self.disk_identity(self.prefill_chunk).is_none() {
             return PrefixPersist::Off;
-        };
+        }
         let mode = self.ablation_on;
         let Some(longest) = (0..self.prefix.len())
             .filter(|&i| self.prefix[i].ablated == mode)
@@ -2365,12 +2382,12 @@ impl ModelGraph {
         let head = (0..self.prefix.len())
             .filter(|&i| i != longest && self.prefix[i].ablated == mode && self.prefix[i].anchor)
             .max_by_key(|&i| self.prefix[i].tokens.len());
-        let mut out = self.persist_one(longest, ident, now);
+        let mut out = self.persist_one(longest, now);
         if let Some(head) = head {
             if out == PrefixPersist::OnDisk {
-                out = self.persist_one(head, ident, now);
+                out = self.persist_one(head, now);
             } else if now {
-                let _ = self.persist_one(head, ident, now);
+                let _ = self.persist_one(head, now);
             }
         }
         if now && let Some(disk) = self.prefix_disk.as_ref() {
@@ -2379,7 +2396,13 @@ impl ModelGraph {
         out
     }
 
-    fn persist_one(&mut self, i: usize, ident: u64, now: bool) -> PrefixPersist {
+    fn persist_one(&mut self, i: usize, now: bool) -> PrefixPersist {
+        // Keyed by the chunk the snapshot was computed in, not the graph's
+        // current (possibly restored) chunk: a halved retry's snapshots
+        // persist under the halved identity and only restore under it.
+        let Some(ident) = self.disk_identity(self.prefix[i].chunk) else {
+            return PrefixPersist::Off;
+        };
         let Some(disk) = self.prefix_disk.as_mut() else {
             return PrefixPersist::Off;
         };
@@ -2427,12 +2450,12 @@ impl ModelGraph {
     pub fn shed(&mut self, deep: bool) -> (i64, usize, usize) {
         let before = crate::nice::footprint();
         tachyon_mlx::memory_clear_cache();
-        let ident = self.disk_identity();
         let snaps = std::mem::take(&mut self.prefix);
         let newest = snaps.len().saturating_sub(1);
         let mut dropped = 0;
         for (i, s) in snaps.into_iter().enumerate() {
-            let on_disk = match (ident, self.prefix_disk.as_ref()) {
+            // On disk under the identity of the chunk that computed it.
+            let on_disk = match (self.disk_identity(s.chunk), self.prefix_disk.as_ref()) {
                 (Some(id), Some(disk)) => disk.contains(id, &s.tokens, &s.splits),
                 _ => false,
             };
@@ -2837,8 +2860,14 @@ mod tests {
             2048,
             "the timed-out attempt's snapshot"
         );
-        clear_prefix_store(&mut store);
+        clear_prefix_store(&mut store, &mut tombs);
         assert!(store.is_empty());
+        assert!(
+            tombs[0]
+                .iter()
+                .any(|t| t.len == 2048 && t.cause == Cause::Cleared),
+            "the cleared attempt is tombstoned, not silently gone"
+        );
         // A full store evicts rather than grows; clearing still empties it.
         for len in [8, 16, 24, 32, 40, 48, 56, 64] {
             store_for_request(
@@ -2860,7 +2889,7 @@ mod tests {
             PrefixUse::Auto,
         );
         assert_eq!(store.len(), 8, "eviction kept the length at the slot limit");
-        clear_prefix_store(&mut store);
+        clear_prefix_store(&mut store, &mut tombs);
         assert!(store.is_empty());
         let snaps: Vec<SnapMeta> = store.iter().map(PrefixSnapshot::meta).collect();
         assert_eq!(
@@ -3024,6 +3053,7 @@ mod tests {
                 .map(|s| Cand {
                     tokens: &s.tokens,
                     splits: &s.splits,
+                    chunk: s.chunk,
                 })
                 .collect();
             let verdict = classify(true, &cands, &self.tombs[0], tokens, &plan, hit);
