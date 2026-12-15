@@ -1181,19 +1181,12 @@ impl ModelGraph {
     /// decodes from half a prompt. Snapshots already stored are untouched.
     fn abort_prefill(&mut self, pending: Option<MlxArray>) -> Result<MlxArray, Error> {
         if let Some(prev) = pending {
-            match prev.eval() {
-                Err(e) if e.is_command_buffer_timeout() => {
-                    // The cancelled chunk timed out while in flight: its
-                    // snapshot may hold the dead command buffer's rows, so
-                    // clear the store like a retry discard, and surface the
-                    // timeout instead of swallowing it as a plain cancel.
-                    eprintln!(
-                        "tachyon: GPU command-buffer timeout in a cancelled prefill; clearing the prefix store"
-                    );
-                    self.discard_prefill_state();
-                    return Err(e);
-                }
-                _ => {}
+            // A timeout of the in-flight chunk clears the store and
+            // surfaces (see settle_aborted_prefill); other eval errors
+            // are swallowed into the cancel below.
+            if let Err(e) = settle_aborted_prefill(&mut self.prefix, &mut self.tombs, prev.eval()) {
+                self.discard_prefill_state();
+                return Err(e);
             }
         }
         self.cache = self.model.new_cache();
@@ -1535,6 +1528,67 @@ fn drop_extended_tips<C>(store: &mut Vec<PrefixSnapshot<C>>, ablated: bool, toke
 fn clear_prefix_store<C>(store: &mut Vec<PrefixSnapshot<C>>, tombs: &mut [Tombs; 2]) {
     for s in store.drain(..) {
         tombs[s.ablated as usize].push(&s.tokens, &s.splits, Cause::Cleared);
+    }
+}
+
+/// The disk identity a snapshot persists under, or `None` when it must not
+/// persist: only snapshots computed in the configured chunk persist. A
+/// shrunk retry's rows are readable only by another retry at that size,
+/// and their files would spend the disk budget evicting usable ones.
+fn snapshot_disk_identity(
+    disk: &PrefixDisk,
+    ablated: bool,
+    fused: bool,
+    top_k: usize,
+    configured: usize,
+    snap_chunk: usize,
+) -> Option<u64> {
+    if snap_chunk != configured {
+        return None;
+    }
+    Some(disk.identity(ablated, fused, top_k, snap_chunk))
+}
+
+/// The persist candidate: the longest snapshot of mode `ablated` computed
+/// in the configured chunk (the anchor head when `anchor_only`), skipping
+/// index `skip`.
+fn persist_candidate(
+    snaps: &[SnapMeta],
+    ablated: bool,
+    configured: usize,
+    anchor_only: bool,
+    skip: Option<usize>,
+) -> Option<usize> {
+    snaps
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            s.ablated == ablated
+                && s.chunk == configured
+                && (!anchor_only || s.anchor)
+                && Some(*i) != skip
+        })
+        .max_by_key(|(_, s)| s.tokens.len())
+        .map(|(i, _)| i)
+}
+
+/// Settle a cancelled prefill's in-flight chunk: a command-buffer timeout
+/// clears the store (its snapshots may hold the dead buffer's rows) and
+/// surfaces; any other outcome is swallowed into the cancel.
+fn settle_aborted_prefill<C>(
+    store: &mut Vec<PrefixSnapshot<C>>,
+    tombs: &mut [Tombs; 2],
+    eval: Result<(), Error>,
+) -> Result<(), Error> {
+    match eval {
+        Err(e) if e.is_command_buffer_timeout() => {
+            eprintln!(
+                "tachyon: GPU command-buffer timeout in a cancelled prefill; clearing the prefix store"
+            );
+            clear_prefix_store(store, tombs);
+            Err(e)
+        }
+        _ => Ok(()),
     }
 }
 /// [`store_snapshot`] as `usage` allows: a read-only request stores nothing, a
@@ -2369,19 +2423,16 @@ impl ModelGraph {
     /// happened to the longest, or to the head once the longest is on disk.
     /// Call between requests, on the inference thread.
     pub fn persist_prefix(&mut self, now: bool) -> PrefixPersist {
-        if self.disk_identity(self.prefill_chunk).is_none() {
+        if self.disk_identity(self.prefill_chunk_configured).is_none() {
             return PrefixPersist::Off;
         }
         let mode = self.ablation_on;
-        let Some(longest) = (0..self.prefix.len())
-            .filter(|&i| self.prefix[i].ablated == mode)
-            .max_by_key(|&i| self.prefix[i].tokens.len())
-        else {
+        let snaps: Vec<SnapMeta> = self.prefix.iter().map(PrefixSnapshot::meta).collect();
+        let configured = self.prefill_chunk_configured;
+        let Some(longest) = persist_candidate(&snaps, mode, configured, false, None) else {
             return PrefixPersist::NoSnapshot;
         };
-        let head = (0..self.prefix.len())
-            .filter(|&i| i != longest && self.prefix[i].ablated == mode && self.prefix[i].anchor)
-            .max_by_key(|&i| self.prefix[i].tokens.len());
+        let head = persist_candidate(&snaps, mode, configured, true, Some(longest));
         let mut out = self.persist_one(longest, now);
         if let Some(head) = head {
             if out == PrefixPersist::OnDisk {
@@ -2397,10 +2448,25 @@ impl ModelGraph {
     }
 
     fn persist_one(&mut self, i: usize, now: bool) -> PrefixPersist {
-        // Keyed by the chunk the snapshot was computed in, not the graph's
-        // current (possibly restored) chunk: a halved retry's snapshots
-        // persist under the halved identity and only restore under it.
-        let Some(ident) = self.disk_identity(self.prefix[i].chunk) else {
+        // Only snapshots computed in the configured chunk persist, under
+        // that chunk's identity (see snapshot_disk_identity).
+        if !tachyon_model::probe::edits().is_empty() {
+            return PrefixPersist::Off;
+        }
+        let (chunk, ablated) = {
+            let s = &self.prefix[i];
+            (s.chunk, s.ablated)
+        };
+        let Some(ident) = self.prefix_disk.as_ref().and_then(|disk| {
+            snapshot_disk_identity(
+                disk,
+                ablated,
+                self.model.fused(),
+                self.model.cfg.top_k,
+                self.prefill_chunk_configured,
+                chunk,
+            )
+        }) else {
             return PrefixPersist::Off;
         };
         let Some(disk) = self.prefix_disk.as_mut() else {
@@ -2454,10 +2520,23 @@ impl ModelGraph {
         let newest = snaps.len().saturating_sub(1);
         let mut dropped = 0;
         for (i, s) in snaps.into_iter().enumerate() {
-            // On disk under the identity of the chunk that computed it.
-            let on_disk = match (self.disk_identity(s.chunk), self.prefix_disk.as_ref()) {
-                (Some(id), Some(disk)) => disk.contains(id, &s.tokens, &s.splits),
-                _ => false,
+            // On disk only when its chunk is the configured one and its
+            // file is there (see snapshot_disk_identity).
+            let on_disk = if tachyon_model::probe::edits().is_empty() {
+                let configured = self.prefill_chunk_configured;
+                self.prefix_disk.as_ref().is_some_and(|disk| {
+                    snapshot_disk_identity(
+                        disk,
+                        s.ablated,
+                        self.model.fused(),
+                        self.model.cfg.top_k,
+                        configured,
+                        s.chunk,
+                    )
+                    .is_some_and(|id| disk.contains(id, &s.tokens, &s.splits))
+                })
+            } else {
+                false
             };
             if on_disk || (deep && i != newest) {
                 self.tombs[s.ablated as usize].push(&s.tokens, &s.splits, Cause::Budget);
@@ -2912,6 +2991,71 @@ mod tests {
             prefix_hit(&[meta(&prompt[..2048], &[], 512)], &prompt, &plan),
             Some(0)
         );
+    }
+
+    #[test]
+    fn persist_candidate_skips_shrunk_chunk_snapshots() {
+        let a: Vec<u32> = (0..3000).collect();
+        let snaps = [
+            meta(&a[..2048], &[], 512),
+            meta(&a[..1024], &[], 1024),
+            anchor(&a[..512], 1024),
+        ];
+        assert_eq!(
+            persist_candidate(&snaps, false, 1024, false, None),
+            Some(1),
+            "the configured chunk's snapshot, not the longer shrunk one"
+        );
+        assert_eq!(persist_candidate(&snaps, false, 512, false, None), Some(0));
+        assert_eq!(
+            persist_candidate(&snaps, false, 1024, true, Some(1)),
+            Some(2),
+            "the anchor head of the configured chunk"
+        );
+    }
+
+    #[test]
+    fn snapshot_disk_identity_only_for_the_configured_chunk() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-persist-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk =
+            PrefixDisk::open(dir, 1073741824, 42, std::time::Duration::from_secs(0)).unwrap();
+        assert_eq!(
+            snapshot_disk_identity(&disk, false, true, 8, 16, 8),
+            None,
+            "a shrunk snapshot does not persist under any identity"
+        );
+        assert_eq!(
+            snapshot_disk_identity(&disk, false, true, 8, 16, 16),
+            Some(disk.identity(false, true, 8, 16))
+        );
+    }
+
+    #[test]
+    fn a_timeout_in_a_cancelled_prefill_clears_the_store() {
+        let a: Vec<u32> = (0..300).collect();
+        let mut tombs: [Tombs; 2] = Default::default();
+        let mut store = vec![snap(&a[..128], &[], false)];
+        let err = settle_aborted_prefill(
+            &mut store,
+            &mut tombs,
+            Err(Error::CommandBufferTimeout(
+                "kIOGPUCommandBufferCallbackErrorTimeout".into(),
+            )),
+        )
+        .unwrap_err();
+        assert!(err.is_command_buffer_timeout(), "{err}");
+        assert!(store.is_empty(), "the timed-out chunk's snapshot goes");
+        assert!(tombs[0].iter().any(|t| t.cause == Cause::Cleared));
+        // A non-timeout eval error is swallowed into the cancel, store kept.
+        store.push(snap(&a[..128], &[], false));
+        assert!(
+            settle_aborted_prefill(&mut store, &mut tombs, Err(Error::Mlx("oom".into()))).is_ok()
+        );
+        assert_eq!(store.len(), 1);
+        assert!(settle_aborted_prefill(&mut store, &mut tombs, Ok(())).is_ok());
     }
 
     #[test]

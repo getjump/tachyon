@@ -656,7 +656,10 @@ impl PipelineGraph {
     fn best_snap(&self, tokens: &[u32], plan: &ChunkPlan) -> Option<u64> {
         self.snaps
             .iter()
-            .filter(|s| tokens.starts_with(&s.tokens) && plan.continues(s.tokens.len(), &s.splits))
+            .filter(|s| {
+                tokens.starts_with(&s.tokens)
+                    && plan.continues(s.tokens.len(), &s.splits, self.chunk)
+            })
             .max_by_key(|s| s.tokens.len())
             .map(|s| s.id)
     }
