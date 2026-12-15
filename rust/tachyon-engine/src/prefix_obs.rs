@@ -250,7 +250,11 @@ pub fn classify(
         if t.len >= tokens.len() || t.len <= hit {
             continue;
         }
-        if hash_tokens(&tokens[..t.len]) != t.hash || !plan.continues(t.len, &t.splits) {
+        // Tombstones record no chunk (diagnostics only): judged against
+        // this plan's chunk, a tomb from another chunk size is not noted.
+        if hash_tokens(&tokens[..t.len]) != t.hash
+            || !plan.continues(t.len, &t.splits, plan.chunk())
+        {
             continue;
         }
         let reason = match t.cause {

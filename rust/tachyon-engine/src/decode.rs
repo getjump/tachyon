@@ -320,6 +320,12 @@ struct PrefixSnapshot<C = Cache> {
     /// The split points below the end of `tokens` in the plan that computed
     /// the cache: a prompt continues from it only with the same ones.
     splits: Vec<usize>,
+    /// The prefill chunk size the cache was computed in: a prompt continues
+    /// from it only under a plan with the same chunk, because a row's bits
+    /// depend on its chunk's extent. Recorded so a chunk shrunk for a
+    /// command-buffer timeout retry cannot silently reuse snapshots of the
+    /// old grid (and vice versa once the configured chunk is restored).
+    chunk: usize,
     /// Taken at a plan's first split point (a chat prompt's system prefix,
     /// shared by every session that uses it): evicted after the middles.
     anchor: bool,
@@ -343,6 +349,7 @@ impl<C> PrefixSnapshot<C> {
         SnapMeta {
             tokens: &self.tokens,
             splits: &self.splits,
+            chunk: self.chunk,
             anchor: self.anchor,
             tip: self.tip,
             ablated: self.ablated,
@@ -365,6 +372,7 @@ impl<C> PrefixSnapshot<C> {
 struct SnapMeta<'a> {
     tokens: &'a [u32],
     splits: &'a [usize],
+    chunk: usize,
     anchor: bool,
     tip: bool,
     ablated: bool,
@@ -409,10 +417,10 @@ pub struct ModelGraph {
     /// chunks a cold run takes and every row keeps the bits it was computed
     /// with.
     prefill_chunk: usize,
-    /// Prefix-store length when the current prefill started; a retry after
-    /// a command-buffer timeout drops the snapshots this prefill stored,
-    /// whose chunks may never have completed on the GPU.
-    prefill_prefix_floor: usize,
+    /// The chunk from load, the env or the memory plan, restored after a
+    /// command-buffer timeout retry shrinks `prefill_chunk` for one
+    /// request: the smaller chunk never becomes the standing setting.
+    prefill_chunk_configured: usize,
     /// Inside one prefill a snapshot is taken at the first boundary past
     /// every `prefix_every` tokens (rounded up to a multiple of the chunk),
     /// at the first and last split point and at the plan's tail grid. Each
@@ -491,7 +499,7 @@ impl ModelGraph {
                 && std::env::var("TACHYON_PREFIX_LIVE").is_ok_and(|v| v.trim() == "1"),
             prefix_slots,
             prefill_chunk,
-            prefill_prefix_floor: 0,
+            prefill_chunk_configured: prefill_chunk,
             prefix_every,
             prefix_budget,
 
@@ -727,6 +735,7 @@ impl ModelGraph {
                 Some(plan.prefill_chunk),
             );
             graph.prefix_every = prefix_every_for(graph.prefill_chunk);
+            graph.prefill_chunk_configured = graph.prefill_chunk;
         }
         // The model load skipped its expert warm-up for the drafter's refit.
         if drafter {
@@ -1106,6 +1115,7 @@ impl ModelGraph {
             PrefixSnapshot {
                 tokens: tokens.to_vec(),
                 splits: splits.to_vec(),
+                chunk: self.prefill_chunk,
                 anchor: kind == SnapKind::Anchor,
                 tip: kind == SnapKind::Tip,
                 ablated: self.ablation_on,
@@ -1232,7 +1242,6 @@ impl ModelGraph {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
-        self.prefill_prefix_floor = self.prefix.len();
         let reuse = hidden.is_none();
         let live = match reuse {
             true => self.live_prefix(tokens, capture)?,
@@ -1498,6 +1507,19 @@ fn drop_extended_tips<C>(store: &mut Vec<PrefixSnapshot<C>>, ablated: bool, toke
     });
 }
 
+/// Drop every stored snapshot, tombstones aside. A command-buffer timeout
+/// retry starts from an empty store, not from the store as the failed
+/// attempt found it: that attempt stored snapshots while its chunks were
+/// still running (`remember_prefix` follows `async_eval`), and a length
+/// slice cannot tell them apart from older ones, because a `Main` turn
+/// replaces the tip it extends and a full store evicts to make room, so
+/// the length need not grow. A surviving snapshot could hold buffers of
+/// the command buffer that timed out and sit on a boundary of the retry's
+/// halved plan. Clearing loses reuse for one prompt; the retry re-stores
+/// what it recomputes, in the chunk it actually ran.
+fn clear_prefix_store<C>(store: &mut Vec<PrefixSnapshot<C>>) {
+    store.clear();
+}
 /// [`store_snapshot`] as `usage` allows: a read-only request stores nothing, a
 /// main turn's tip replaces the tip it extended.
 fn store_for_request<C>(
@@ -1585,7 +1607,7 @@ fn prefix_hit(snaps: &[SnapMeta], tokens: &[u32], plan: &ChunkPlan) -> Option<us
     for (i, snap) in snaps.iter().enumerate() {
         let len = snap.tokens.len();
         if len < tokens.len()
-            && plan.continues(len, snap.splits)
+            && plan.continues(len, snap.splits, snap.chunk)
             && tokens.starts_with(snap.tokens)
             && best.is_none_or(|b| len > snaps[b].tokens.len())
         {
@@ -1759,11 +1781,18 @@ impl DecodeGraph for ModelGraph {
             rounds.inner.stop();
             rounds.clear();
         }
-        self.prefix
-            .truncate(self.prefill_prefix_floor.min(self.prefix.len()));
+        clear_prefix_store(&mut self.prefix);
         self.cache = self.model.new_cache();
         self.tokens.clear();
         self.prefix_hit = 0;
+    }
+
+    fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    fn restore_prefill_chunk(&mut self) {
+        self.prefill_chunk = self.prefill_chunk_configured;
     }
 
     fn device_sampling_supported(&self) -> bool {
@@ -2551,30 +2580,33 @@ mod tests {
         assert_eq!(worker.graph().seen, vec![1, 2, 3, 4, 0]);
     }
 
-    fn meta<'a>(tokens: &'a [u32], splits: &'a [usize]) -> SnapMeta<'a> {
+    fn meta<'a>(tokens: &'a [u32], splits: &'a [usize], chunk: usize) -> SnapMeta<'a> {
         SnapMeta {
             tokens,
             splits,
+            chunk,
             anchor: false,
             tip: false,
             ablated: false,
         }
     }
 
-    fn tip<'a>(tokens: &'a [u32], splits: &'a [usize]) -> SnapMeta<'a> {
+    fn tip<'a>(tokens: &'a [u32], splits: &'a [usize], chunk: usize) -> SnapMeta<'a> {
         SnapMeta {
             tokens,
             splits,
+            chunk,
             anchor: false,
             tip: true,
             ablated: false,
         }
     }
 
-    fn anchor<'a>(tokens: &'a [u32]) -> SnapMeta<'a> {
+    fn anchor<'a>(tokens: &'a [u32], chunk: usize) -> SnapMeta<'a> {
         SnapMeta {
             tokens,
             splits: &[],
+            chunk,
             anchor: true,
             tip: false,
             ablated: false,
@@ -2585,8 +2617,8 @@ mod tests {
     fn prefix_hit_continues_only_on_a_plan_boundary() {
         let prompt: Vec<u32> = (0..10).collect();
         let plan = ChunkPlan::new(9, 4, &[]);
-        let grid = meta(&prompt[..8], &[]);
-        let tail = meta(&prompt[..7], &[]);
+        let grid = meta(&prompt[..8], &[], 4);
+        let tail = meta(&prompt[..7], &[], 4);
         // The tail is longer, but a hit from it changes the chunk grid.
         assert_eq!(prefix_hit(&[grid, tail], &prompt, &plan), Some(0));
         // The same prompt again: its head (the split before the last token)
@@ -2594,12 +2626,15 @@ mod tests {
         let again: Vec<u32> = (0..8).collect();
         let again_plan = ChunkPlan::new(7, 4, &[]);
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..4], &[]), tail], &again, &again_plan),
+            prefix_hit(&[meta(&prompt[..4], &[], 4), tail], &again, &again_plan),
             Some(1)
         );
         // A snapshot of a different prompt never matches.
         let other: Vec<u32> = (100..110).collect();
-        assert_eq!(prefix_hit(&[meta(&other[..8], &[])], &prompt, &plan), None);
+        assert_eq!(
+            prefix_hit(&[meta(&other[..8], &[], 4)], &prompt, &plan),
+            None
+        );
         assert_eq!(
             prefix_hit(&[grid], &prompt[..8], &ChunkPlan::new(7, 4, &[])),
             None
@@ -2613,26 +2648,26 @@ mod tests {
         let plan = ChunkPlan::new(39, 8, &[6, 21]);
         // Computed under split 6 only (the previous turn ended at 21).
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..21], &[6])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..21], &[6], 8)], &prompt, &plan),
             Some(0)
         );
         // Computed on the plain grid: rows 0..21 were chunked differently.
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..21], &[])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..21], &[], 8)], &prompt, &plan),
             None
         );
         // On the segment grid of 6: 14 is a boundary (6 + 8).
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..14], &[6])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..14], &[6], 8)], &prompt, &plan),
             Some(0)
         );
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..16], &[6])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..16], &[6], 8)], &prompt, &plan),
             None
         );
         // Below the first split the plan is the plain grid.
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..6], &[])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..6], &[], 8)], &prompt, &plan),
             Some(0)
         );
     }
@@ -2665,7 +2700,7 @@ mod tests {
             let mut stored: Vec<(Vec<u32>, Vec<usize>)> = Vec::new();
             for (n, (prompt, splits)) in prompts.iter().enumerate() {
                 let plan = ChunkPlan::new(prompt.len() - 1, chunk, splits);
-                let snaps: Vec<SnapMeta> = stored.iter().map(|(t, s)| meta(t, s)).collect();
+                let snaps: Vec<SnapMeta> = stored.iter().map(|(t, s)| meta(t, s, chunk)).collect();
                 let hit = prefix_hit(&snaps, prompt, &plan).map_or(0, |i| snaps[i].tokens.len());
                 if n > 0 {
                     let previous = prompts[n - 1].0.len() - 1;
@@ -2695,29 +2730,33 @@ mod tests {
         let a: Vec<u32> = (0..20).collect();
         // Middles at 4, 8, 12 extended by the tail at 16, then 19.
         let snaps = [
-            meta(&a[..4], &[]),
-            meta(&a[..8], &[]),
-            meta(&a[..12], &[]),
-            meta(&a[..16], &[]),
-            meta(&a[..19], &[]),
+            meta(&a[..4], &[], 4),
+            meta(&a[..8], &[], 4),
+            meta(&a[..12], &[], 4),
+            meta(&a[..16], &[], 4),
+            meta(&a[..19], &[], 4),
         ];
         assert_eq!(prefix_budget_victim(&snaps), 3);
         // The newest is kept: with only it and one middle, the middle goes.
         assert_eq!(
-            prefix_budget_victim(&[meta(&a[..16], &[]), meta(&a[..19], &[])]),
+            prefix_budget_victim(&[meta(&a[..16], &[], 4), meta(&a[..19], &[], 4)]),
             0
         );
         // Two sessions' tails, nothing extended: the oldest.
         let b: Vec<u32> = (100..120).collect();
         assert_eq!(
-            prefix_budget_victim(&[meta(&a[..16], &[]), meta(&b[..16], &[])]),
+            prefix_budget_victim(&[meta(&a[..16], &[], 4), meta(&b[..16], &[], 4)]),
             0
         );
         // An anchor is not a middle: the session's own middle goes first.
-        let snaps = [anchor(&a[..4]), meta(&a[..12], &[4]), meta(&a[..19], &[4])];
+        let snaps = [
+            anchor(&a[..4], 4),
+            meta(&a[..12], &[4], 4),
+            meta(&a[..19], &[4], 4),
+        ];
         assert_eq!(prefix_budget_victim(&snaps), 1);
         assert_eq!(
-            prefix_budget_victim(&[anchor(&a[..4]), meta(&a[..19], &[4])]),
+            prefix_budget_victim(&[anchor(&a[..4], 4), meta(&a[..19], &[4], 4)]),
             0
         );
     }
@@ -2726,6 +2765,7 @@ mod tests {
         PrefixSnapshot {
             tokens: tokens.to_vec(),
             splits: splits.to_vec(),
+            chunk: 4,
             anchor: false,
             tip: true,
             ablated,
@@ -2762,11 +2802,94 @@ mod tests {
         assert_eq!(prefix_hit_in_mode(&snaps[1..], false, &a, &plan), None);
     }
 
+    /// The review repro for the timeout discard: a Main turn replaces the
+    /// tip it extends and a full store evicts instead of growing, so a
+    /// length-based undo keeps the failed attempt's snapshot. Clearing the
+    /// store (what `discard_prefill_state` now does) leaves nothing for the
+    /// retry to continue from, in the chunk it actually runs.
+    #[test]
+    fn clearing_the_store_drops_a_timed_out_attempts_snapshots() {
+        let a: Vec<u32> = (0..3000).collect();
+        let mut tombs: [Tombs; 2] = Default::default();
+        let mut store = Vec::new();
+        store_for_request(
+            &mut store,
+            &mut tombs,
+            snap(&a[..1024], &[], false),
+            100_000,
+            8,
+            PrefixUse::Main,
+        );
+        assert_eq!(store.len(), 1);
+        // The failed Main attempt stores its tip: the 1024 tip it extends
+        // is dropped and replaced, so the length never grows past 1.
+        store_for_request(
+            &mut store,
+            &mut tombs,
+            snap(&a[..2048], &[], false),
+            100_000,
+            8,
+            PrefixUse::Main,
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            store[0].tokens.len(),
+            2048,
+            "the timed-out attempt's snapshot"
+        );
+        clear_prefix_store(&mut store);
+        assert!(store.is_empty());
+        // A full store evicts rather than grows; clearing still empties it.
+        for len in [8, 16, 24, 32, 40, 48, 56, 64] {
+            store_for_request(
+                &mut store,
+                &mut tombs,
+                snap(&a[..len], &[], false),
+                100_000,
+                8,
+                PrefixUse::Auto,
+            );
+        }
+        assert_eq!(store.len(), 8);
+        store_for_request(
+            &mut store,
+            &mut tombs,
+            snap(&a[..72], &[], false),
+            100_000,
+            8,
+            PrefixUse::Auto,
+        );
+        assert_eq!(store.len(), 8, "eviction kept the length at the slot limit");
+        clear_prefix_store(&mut store);
+        assert!(store.is_empty());
+        let snaps: Vec<SnapMeta> = store.iter().map(PrefixSnapshot::meta).collect();
+        assert_eq!(
+            prefix_hit(&snaps, &a, &ChunkPlan::new(2999, 512, &[])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_snapshot_from_another_chunk_size_never_hits() {
+        let prompt: Vec<u32> = (0..3000).collect();
+        let plan = ChunkPlan::new(2999, 512, &[]);
+        // 2048 is a boundary of the 512 grid, but computed in 1024 chunks:
+        // its rows keep that extent's bits, so it must not continue.
+        assert_eq!(
+            prefix_hit(&[meta(&prompt[..2048], &[], 1024)], &prompt, &plan),
+            None
+        );
+        assert_eq!(
+            prefix_hit(&[meta(&prompt[..2048], &[], 512)], &prompt, &plan),
+            Some(0)
+        );
+    }
+
     #[test]
     fn a_longer_snapshot_of_the_other_mode_does_not_make_a_middle() {
         let a: Vec<u32> = (0..20).collect();
-        let mut short = meta(&a[..8], &[]);
-        let mut long = meta(&a[..16], &[]);
+        let mut short = meta(&a[..8], &[], 4);
+        let mut long = meta(&a[..16], &[], 4);
         assert!(extended(&[short, long], 0));
         long.ablated = true;
         assert!(!extended(&[short, long], 0));
@@ -2790,10 +2913,10 @@ mod tests {
         let b: Vec<u32> = (100..112).collect();
         // LRU order: session a's 4, 8 and tail 10, then b's 8.
         let snaps = [
-            meta(&a[..4], &[]),
-            meta(&a[..8], &[]),
-            meta(&a[..10], &[]),
-            meta(&b[..8], &[]),
+            meta(&a[..4], &[], 4),
+            meta(&a[..8], &[], 4),
+            meta(&a[..10], &[], 4),
+            meta(&b[..8], &[], 4),
         ];
         // a[..4] is a middle (a[..8] extends it).
         assert_eq!(prefix_victim(&snaps), 0);
@@ -2801,7 +2924,11 @@ mod tests {
         // Only tails left: the oldest goes.
         assert_eq!(prefix_victim(&snaps[2..]), 0);
         // The system-prefix anchor outlives the middles after it.
-        let snaps = [anchor(&a[..4]), meta(&a[..8], &[4]), meta(&a[..10], &[4])];
+        let snaps = [
+            anchor(&a[..4], 4),
+            meta(&a[..8], &[4], 4),
+            meta(&a[..10], &[4], 4),
+        ];
         assert_eq!(prefix_victim(&snaps), 1);
     }
 
@@ -2917,6 +3044,7 @@ mod tests {
                     let snap = PrefixSnapshot {
                         tokens: tokens[..chunk.end].to_vec(),
                         splits: plan.splits_below(chunk.end).to_vec(),
+                        chunk: plan.chunk(),
                         anchor: kind == SnapKind::Anchor,
                         tip: kind == SnapKind::Tip,
                         ablated: false,
@@ -3031,11 +3159,11 @@ mod tests {
         // extends a[..20]'s tokens only up to 20), newest a's tip 36.
         let side: Vec<u32> = a[..20].iter().chain(&b[..10]).copied().collect();
         let snaps = [
-            anchor(&a[..4]),
-            meta(&a[..8], &[4]),
-            tip(&a[..20], &[4]),
-            tip(&side, &[4, 20]),
-            tip(&a[..36], &[4, 20]),
+            anchor(&a[..4], 4),
+            meta(&a[..8], &[4], 4),
+            tip(&a[..20], &[4], 4),
+            tip(&side, &[4, 20], 4),
+            tip(&a[..36], &[4, 20], 4),
         ];
         // The crossing first, whatever else a longer snapshot extends.
         assert_eq!(prefix_victim(&snaps), 1);
@@ -3238,14 +3366,14 @@ mod tests {
         let a: Vec<u32> = (0..40).collect();
         let b: Vec<u32> = (100..140).collect();
         let snaps = [
-            anchor(&a[..4]),
-            tip(&a[..20], &[4]),
-            tip(&b[..30], &[4]),
-            tip(&a[..36], &[4, 20]),
+            anchor(&a[..4], 4),
+            tip(&a[..20], &[4], 4),
+            tip(&b[..30], &[4], 4),
+            tip(&a[..36], &[4, 20], 4),
         ];
         assert_eq!(prefix_victim(&snaps), 1);
         assert_eq!(prefix_budget_victim(&snaps), 1);
-        let snaps = [anchor(&a[..4]), tip(&a[..36], &[4])];
+        let snaps = [anchor(&a[..4], 4), tip(&a[..36], &[4], 4)];
         assert_eq!(prefix_budget_victim(&snaps), 0, "only the newest is spared");
     }
 

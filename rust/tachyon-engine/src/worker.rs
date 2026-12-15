@@ -55,11 +55,24 @@ pub trait DecodeGraph {
         false
     }
 
+    /// The current prefill chunk in tokens, for logging; 0 when the graph
+    /// has no chunk to shrink.
+    fn prefill_chunk(&self) -> usize {
+        0
+    }
+
+    /// Put the chunk back to its configured value after a prefill that
+    /// shrank it for a timeout retry: the smaller chunk lasts one request,
+    /// it does not become the process-wide setting.
+    fn restore_prefill_chunk(&mut self) {}
+
     /// Drop the state a failed prefill left behind, so the same prompt can
-    /// be prefilled again from scratch. Called only after
-    /// [`Self::shrink_prefill_chunk`] returned `true`; the caller re-sets
-    /// its per-request prefill state (splits, prefix use, cancel flag)
-    /// before every attempt.
+    /// be prefilled again from scratch. Called before every retry, and
+    /// once more when a timeout is propagated (chunk already one token,
+    /// or nothing to shrink): snapshots the failed attempt stored may
+    /// hold buffers of the command buffer that timed out, so they must
+    /// not survive either way. The caller re-sets its per-request prefill
+    /// state (splits, prefix use, cancel flag) before every attempt.
     fn discard_prefill_state(&mut self) {}
 
     /// Whether [`Self::prefill_token_sampled`] works: the graph can draw a
@@ -189,21 +202,34 @@ pub(crate) fn preview_steps(
     Ok(())
 }
 
+/// What a run of [`prefill_with_timeout_retry`] cost: every command-buffer
+/// timeout seen, and how many of them were retried with a smaller chunk.
+/// A timeout at the smallest chunk counts in `timeouts` only, so the
+/// failures that reach the caller stay visible in the metric.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefillTimeoutCounts {
+    pub timeouts: u64,
+    pub retries: u64,
+}
+
 /// Run one prefill attempt, retrying it with a smaller chunk when it dies
 /// on a GPU command-buffer timeout (#58).
 ///
 /// A timeout fails only the current attempt: the graph's chunk is halved
 /// ([`DecodeGraph::shrink_prefill_chunk`]), its half-prefilled state is
 /// dropped ([`DecodeGraph::discard_prefill_state`]), and `run` starts the
-/// same prefill over. `retries` counts the retries taken. The chunk
-/// reaches one token after finitely many halvings, and `shrink` returning
-/// `false` (already one, or nothing to shrink) propagates the timeout
-/// unchanged; the attempt cap only guards a graph whose `shrink` lies.
-/// `run` must re-set the graph's per-request prefill state on every call,
-/// because a retry may have discarded the first attempt's.
+/// same prefill over. The chunk reaches one token after finitely many
+/// halvings; `shrink` returning `false` (already one, or nothing to
+/// shrink) discards the failed attempt's state and propagates the timeout
+/// unchanged. The attempt cap only guards a graph whose `shrink` lies.
+/// Whatever the outcome, the configured chunk is restored
+/// ([`DecodeGraph::restore_prefill_chunk`]) before returning, so a smaller
+/// chunk lasts one request. `run` must re-set the graph's per-request
+/// prefill state on every call, because a retry may have discarded the
+/// first attempt's.
 pub fn prefill_with_timeout_retry<G, T>(
     graph: &mut G,
-    retries: &mut u64,
+    counts: &mut PrefillTimeoutCounts,
     mut run: impl FnMut(&mut G) -> Result<T, Error>,
 ) -> Result<T, Error>
 where
@@ -211,18 +237,34 @@ where
 {
     // 8192 tokens halved to 1 is 13 retries; 32 leaves room for a larger
     // configured chunk without looping on a shrink that never lands.
+    let mut result = Err(Error::CommandBufferTimeout(
+        "prefill still timing out at the smallest chunk".into(),
+    ));
     for _ in 0..32 {
         match run(graph) {
-            Err(e) if e.is_command_buffer_timeout() && graph.shrink_prefill_chunk() => {
-                *retries += 1;
+            Err(e) if e.is_command_buffer_timeout() => {
+                counts.timeouts += 1;
+                if graph.shrink_prefill_chunk() {
+                    counts.retries += 1;
+                    eprintln!(
+                        "tachyon: GPU command-buffer timeout in prefill; retrying with a {}-token chunk",
+                        graph.prefill_chunk()
+                    );
+                    graph.discard_prefill_state();
+                    continue;
+                }
                 graph.discard_prefill_state();
+                result = Err(e);
+                break;
             }
-            other => return other,
+            other => {
+                result = other;
+                break;
+            }
         }
     }
-    Err(Error::CommandBufferTimeout(
-        "prefill still timing out at the smallest chunk".into(),
-    ))
+    graph.restore_prefill_chunk();
+    result
 }
 
 /// The token a parked request consumes in [`DecodeGraph::decode_parked`].
@@ -237,21 +279,26 @@ pub struct Feed {
 
 pub struct Worker<G> {
     graph: G,
-    /// Prefill retries taken after a GPU command-buffer timeout.
-    gpu_timeout_retries: u64,
+    /// Command-buffer timeouts seen in prefill, and the retries they took.
+    timeout_counts: PrefillTimeoutCounts,
 }
 
 impl<G: DecodeGraph> Worker<G> {
     pub fn new(graph: G) -> Self {
         Self {
             graph,
-            gpu_timeout_retries: 0,
+            timeout_counts: PrefillTimeoutCounts::default(),
         }
+    }
+
+    /// Command-buffer timeouts seen in prefill (retried or not).
+    pub fn gpu_timeouts(&self) -> u64 {
+        self.timeout_counts.timeouts
     }
 
     /// Prefill retries taken after a GPU command-buffer timeout.
     pub fn gpu_timeout_retries(&self) -> u64 {
-        self.gpu_timeout_retries
+        self.timeout_counts.retries
     }
 
     pub fn graph(&self) -> &G {
@@ -285,7 +332,7 @@ impl<G: DecodeGraph> Worker<G> {
             return Ok(Vec::new());
         }
         let mut logits =
-            prefill_with_timeout_retry(&mut self.graph, &mut self.gpu_timeout_retries, |graph| {
+            prefill_with_timeout_retry(&mut self.graph, &mut self.timeout_counts, |graph| {
                 graph.prefill(prompt)
             })?;
         let mut out = Vec::with_capacity(max_tokens);
@@ -438,6 +485,7 @@ mod tests {
     /// partial state behind; shrink halves the chunk, discard drops it.
     struct TimeoutFake {
         chunk: usize,
+        configured: usize,
         fails_above: usize,
         resident: bool,
         discarded: usize,
@@ -448,6 +496,7 @@ mod tests {
         fn new(chunk: usize, fails_above: usize) -> Self {
             Self {
                 chunk,
+                configured: chunk,
                 fails_above,
                 resident: false,
                 discarded: 0,
@@ -487,6 +536,14 @@ mod tests {
             self.resident = false;
             self.discarded += 1;
         }
+
+        fn prefill_chunk(&self) -> usize {
+            self.chunk
+        }
+
+        fn restore_prefill_chunk(&mut self) {
+            self.chunk = self.configured;
+        }
     }
 
     #[test]
@@ -494,8 +551,9 @@ mod tests {
         let mut w = Worker::new(TimeoutFake::new(4, 1));
         let out = w.generate_greedy(&[1, 2, 3], 2).unwrap();
         assert_eq!(out, vec![0, 1]);
+        assert_eq!(w.gpu_timeouts(), 2);
         assert_eq!(w.gpu_timeout_retries(), 2, "4 -> 2 -> 1 tokens");
-        assert_eq!(w.graph().chunk, 1);
+        assert_eq!(w.graph().chunk, 4, "the configured chunk is restored");
         assert_eq!(w.graph().prefill_calls, 3);
         assert_eq!(w.graph().discarded, 2);
         assert!(w.graph().resident, "the successful attempt stays resident");
@@ -507,6 +565,13 @@ mod tests {
         let err = w.generate_greedy(&[1], 1).unwrap_err();
         assert!(err.is_command_buffer_timeout(), "{err}");
         assert_eq!(w.gpu_timeout_retries(), 0);
+        assert_eq!(w.gpu_timeouts(), 1, "the unretried timeout still counts");
+        assert_eq!(
+            w.graph().discarded,
+            1,
+            "its state is dropped before propagating"
+        );
+        assert!(!w.graph().resident);
         assert_eq!(w.graph().prefill_calls, 1);
     }
 

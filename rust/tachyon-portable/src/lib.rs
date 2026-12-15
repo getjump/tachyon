@@ -141,6 +141,7 @@ pub struct PortableGraph {
     poisoned: bool,
     cancel: Option<Arc<AtomicBool>>,
     chunk: usize,
+    chunk_configured: usize,
 }
 
 impl PortableGraph {
@@ -210,6 +211,7 @@ impl PortableGraph {
             poisoned: false,
             cancel: None,
             chunk,
+            chunk_configured: chunk,
         })
     }
 
@@ -228,8 +230,11 @@ impl PortableGraph {
     }
 
     /// Prefill chunk in tokens (`TACHYON_PORTABLE_CHUNK` at load); 0 is 1.
+    /// This is the configured chunk a timeout retry shrinks temporarily
+    /// and restores after the request.
     pub fn set_prefill_chunk(&mut self, tokens: usize) {
         self.chunk = tokens.max(1);
+        self.chunk_configured = self.chunk;
     }
 
     /// Tokens resident in the sequence state.
@@ -336,6 +341,14 @@ impl DecodeGraph for PortableGraph {
 
     fn discard_prefill_state(&mut self) {
         self.reset();
+    }
+
+    fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+
+    fn restore_prefill_chunk(&mut self) {
+        self.chunk = self.chunk_configured;
     }
 
     fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {

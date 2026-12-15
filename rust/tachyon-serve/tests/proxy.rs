@@ -305,6 +305,7 @@ async fn metrics_render_backend_trait_values() {
         kv_occupancy: 0.25,
         prefix_hit_rate: 0.75,
         swap_bytes: 1024,
+        gpu_timeouts: 5,
         gpu_timeout_retries: 2,
     });
     let app = AppState::new(backend).router();

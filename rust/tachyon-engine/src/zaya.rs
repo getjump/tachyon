@@ -288,6 +288,14 @@ impl DecodeGraph for ZayaGraph {
         self.reset();
     }
 
+    fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+
+    fn restore_prefill_chunk(&mut self) {
+        self.chunk = PREFILL_CHUNK;
+    }
+
     fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
         let logits = self.step_logits(token)?;
         Self::host(&logits)

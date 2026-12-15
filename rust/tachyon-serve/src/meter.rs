@@ -207,6 +207,7 @@ impl Backend for Metered {
             prefix_hit_rate: or(own.prefix_hit_rate, recent.prefix_hit_rate),
             swap_bytes: own.swap_bytes.max(recent.swap_bytes),
             gpu_timeout_retries: own.gpu_timeout_retries,
+            gpu_timeouts: own.gpu_timeouts,
         }
     }
 

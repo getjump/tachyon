@@ -224,7 +224,6 @@ authenticates clients sets it. `GET /metrics` then carries, per client:
 | `tachyon_client_cached_tokens_total{client}` | prompt tokens served from the prefix cache |
 | `tachyon_client_output_tokens_total{client}` | generated tokens |
 | `tachyon_client_ttft_ms{client}` | mean time to first token, ms |
-| `tachyon_gpu_timeout_retries_total` | prefills retried with a halved chunk after a GPU command-buffer timeout |
 
 The prefix hit rate of a client is cached over prompt tokens. For a backend
 without its own instrumentation, `tachyon_ttft_ms`, `tachyon_itl_ms` and
@@ -232,12 +231,20 @@ without its own instrumentation, `tachyon_ttft_ms`, `tachyon_itl_ms` and
 server measured them. `tachyon_ttft_ms` is absent until a generation finishes
 and `tachyon_itl_ms` until one produces two tokens, instead of reading 0.
 
-`tachyon_gpu_timeout_retries_total` counts the prefills the engine retried
-with a smaller chunk after a GPU command-buffer timeout
+Two further series are global (no `client` label).
+`tachyon_gpu_command_buffer_timeouts_total` counts every GPU
+command-buffer timeout seen in prefill
 (`kIOGPUCommandBufferCallbackErrorTimeout`, reached when other applications
-hold the GPU): the failed attempt ends, its half-prefilled state is dropped,
-and the same prompt is prefilled again from scratch with half the chunk,
-halving again on each further timeout until the chunk is one token.
+hold the GPU), including the ones that fail the request.
+`tachyon_gpu_timeout_retries_total` counts how many of them were retried:
+the failed attempt ends (its half-prefilled state and stored prefix
+snapshots are dropped), the same prompt is prefilled again from scratch
+with half the chunk, halving again on each further timeout until the chunk
+is one token, where the timeout fails the request. Each retry logs the new
+chunk size. The configured chunk (`TACHYON_PREFILL_CHUNK` or the memory
+plan) is restored after the request, so a burst of contention does not
+slow later prefills; snapshots record the chunk they were computed in and
+are reused only under a plan with the same chunk.
 
 ## Ollama
 

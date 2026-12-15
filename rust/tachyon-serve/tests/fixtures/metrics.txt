@@ -16,6 +16,9 @@ tachyon_prefix_hit_ratio 0.75
 # HELP tachyon_swap_bytes Bytes swapped out of the KV cache.
 # TYPE tachyon_swap_bytes gauge
 tachyon_swap_bytes 1024
+# HELP tachyon_gpu_command_buffer_timeouts_total GPU command-buffer timeouts seen in prefill, retried or not.
+# TYPE tachyon_gpu_command_buffer_timeouts_total counter
+tachyon_gpu_command_buffer_timeouts_total 5
 # HELP tachyon_gpu_timeout_retries_total Prefill retries after a GPU command-buffer timeout.
 # TYPE tachyon_gpu_timeout_retries_total counter
 tachyon_gpu_timeout_retries_total 2

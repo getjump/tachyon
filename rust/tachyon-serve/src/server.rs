@@ -588,6 +588,12 @@ fn metrics_text(metrics: &Metrics) -> String {
     );
     counter(
         &mut out,
+        "tachyon_gpu_command_buffer_timeouts_total",
+        "GPU command-buffer timeouts seen in prefill, retried or not.",
+        metrics.gpu_timeouts as f64,
+    );
+    counter(
+        &mut out,
         "tachyon_gpu_timeout_retries_total",
         "Prefill retries after a GPU command-buffer timeout.",
         metrics.gpu_timeout_retries as f64,
@@ -762,9 +768,18 @@ mod metrics_tests {
     #[test]
     fn metrics_text_carries_the_timeout_retry_counter() {
         let body = metrics_text(&Metrics {
+            gpu_timeouts: 4,
             gpu_timeout_retries: 3,
             ..Metrics::default()
         });
+        assert!(
+            body.contains("# TYPE tachyon_gpu_command_buffer_timeouts_total counter"),
+            "{body}"
+        );
+        assert!(
+            body.contains("tachyon_gpu_command_buffer_timeouts_total 4"),
+            "{body}"
+        );
         assert!(
             body.contains("# TYPE tachyon_gpu_timeout_retries_total counter"),
             "{body}"
@@ -774,6 +789,10 @@ mod metrics_tests {
             "{body}"
         );
         let body = metrics_text(&Metrics::default());
+        assert!(
+            body.contains("tachyon_gpu_command_buffer_timeouts_total 0"),
+            "{body}"
+        );
         assert!(
             body.contains("tachyon_gpu_timeout_retries_total 0"),
             "{body}"
