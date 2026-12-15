@@ -246,8 +246,9 @@ until the chunk is one token, where the timeout fails the request. Each
 retry logs the new chunk size. The configured chunk
 (`TACHYON_PREFILL_CHUNK` or the memory plan) is restored after the
 request, so a burst of contention does not slow later prefills; snapshots
-record the chunk they were computed in, are reused only under a plan with
-the same chunk, and persist to disk under that chunk's identity.
+record the chunk they were computed in and are reused only under a plan
+with the same chunk. Only snapshots computed in the configured chunk are
+written to disk (a shrunk retry's are not), under that chunk's identity.
 
 ## Ollama
 

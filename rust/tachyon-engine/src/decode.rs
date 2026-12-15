@@ -1591,6 +1591,52 @@ fn settle_aborted_prefill<C>(
         _ => Ok(()),
     }
 }
+
+/// The persist choice: where `persist_prefix` writes and under what
+/// identity — the candidate of [`persist_candidate`] keyed by
+/// [`snapshot_disk_identity`], so selection and identity cannot drift.
+fn persist_choice(
+    snaps: &[SnapMeta],
+    disk: &PrefixDisk,
+    fused: bool,
+    top_k: usize,
+    configured: usize,
+    ablated: bool,
+    anchor_only: bool,
+    skip: Option<usize>,
+) -> Option<(usize, u64)> {
+    let i = persist_candidate(snaps, ablated, configured, anchor_only, skip)?;
+    let ident = snapshot_disk_identity(disk, ablated, fused, top_k, configured, snaps[i].chunk)?;
+    Some((i, ident))
+}
+
+/// Whether `snap`'s file is on disk. Only snapshots computed in the
+/// configured chunk are ever written there, so only they can be on disk;
+/// `shed` drops a RAM snapshot only when this holds.
+fn snapshot_on_disk(
+    disk: &PrefixDisk,
+    fused: bool,
+    top_k: usize,
+    configured: usize,
+    snap: &SnapMeta,
+) -> bool {
+    snapshot_disk_identity(disk, snap.ablated, fused, top_k, configured, snap.chunk)
+        .is_some_and(|id| disk.contains(id, snap.tokens, snap.splits))
+}
+
+/// The store and sequence reset of a discarded prefill: clear
+/// (tombstoning) every snapshot and forget the held sequence. The retry
+/// path's safety rests on this running on every discard.
+fn discard_prefill_scoped<C>(
+    store: &mut Vec<PrefixSnapshot<C>>,
+    tombs: &mut [Tombs; 2],
+    tokens: &mut Vec<u32>,
+    prefix_hit: &mut usize,
+) {
+    clear_prefix_store(store, tombs);
+    tokens.clear();
+    *prefix_hit = 0;
+}
 /// [`store_snapshot`] as `usage` allows: a read-only request stores nothing, a
 /// main turn's tip replaces the tip it extended.
 fn store_for_request<C>(
@@ -1852,10 +1898,13 @@ impl DecodeGraph for ModelGraph {
             rounds.inner.stop();
             rounds.clear();
         }
-        clear_prefix_store(&mut self.prefix, &mut self.tombs);
+        discard_prefill_scoped(
+            &mut self.prefix,
+            &mut self.tombs,
+            &mut self.tokens,
+            &mut self.prefix_hit,
+        );
         self.cache = self.model.new_cache();
-        self.tokens.clear();
-        self.prefix_hit = 0;
     }
 
     fn prefill_chunk(&self) -> usize {
@@ -2429,16 +2478,31 @@ impl ModelGraph {
         let mode = self.ablation_on;
         let snaps: Vec<SnapMeta> = self.prefix.iter().map(PrefixSnapshot::meta).collect();
         let configured = self.prefill_chunk_configured;
-        let Some(longest) = persist_candidate(&snaps, mode, configured, false, None) else {
+        let Some(disk) = self.prefix_disk.as_ref() else {
+            return PrefixPersist::Off;
+        };
+        let choice = |anchor_only: bool, skip: Option<usize>| {
+            persist_choice(
+                &snaps,
+                disk,
+                self.model.fused(),
+                self.model.cfg.top_k,
+                configured,
+                mode,
+                anchor_only,
+                skip,
+            )
+        };
+        let Some((longest, longest_ident)) = choice(false, None) else {
             return PrefixPersist::NoSnapshot;
         };
-        let head = persist_candidate(&snaps, mode, configured, true, Some(longest));
-        let mut out = self.persist_one(longest, now);
-        if let Some(head) = head {
+        let head = choice(true, Some(longest));
+        let mut out = self.persist_one(longest, longest_ident, now);
+        if let Some((head, head_ident)) = head {
             if out == PrefixPersist::OnDisk {
-                out = self.persist_one(head, now);
+                out = self.persist_one(head, head_ident, now);
             } else if now {
-                let _ = self.persist_one(head, now);
+                let _ = self.persist_one(head, head_ident, now);
             }
         }
         if now && let Some(disk) = self.prefix_disk.as_ref() {
@@ -2447,28 +2511,7 @@ impl ModelGraph {
         out
     }
 
-    fn persist_one(&mut self, i: usize, now: bool) -> PrefixPersist {
-        // Only snapshots computed in the configured chunk persist, under
-        // that chunk's identity (see snapshot_disk_identity).
-        if !tachyon_model::probe::edits().is_empty() {
-            return PrefixPersist::Off;
-        }
-        let (chunk, ablated) = {
-            let s = &self.prefix[i];
-            (s.chunk, s.ablated)
-        };
-        let Some(ident) = self.prefix_disk.as_ref().and_then(|disk| {
-            snapshot_disk_identity(
-                disk,
-                ablated,
-                self.model.fused(),
-                self.model.cfg.top_k,
-                self.prefill_chunk_configured,
-                chunk,
-            )
-        }) else {
-            return PrefixPersist::Off;
-        };
+    fn persist_one(&mut self, i: usize, ident: u64, now: bool) -> PrefixPersist {
         let Some(disk) = self.prefix_disk.as_mut() else {
             return PrefixPersist::Off;
         };
@@ -2521,19 +2564,17 @@ impl ModelGraph {
         let mut dropped = 0;
         for (i, s) in snaps.into_iter().enumerate() {
             // On disk only when its chunk is the configured one and its
-            // file is there (see snapshot_disk_identity).
+            // file is there (see snapshot_on_disk).
             let on_disk = if tachyon_model::probe::edits().is_empty() {
                 let configured = self.prefill_chunk_configured;
                 self.prefix_disk.as_ref().is_some_and(|disk| {
-                    snapshot_disk_identity(
+                    snapshot_on_disk(
                         disk,
-                        s.ablated,
                         self.model.fused(),
                         self.model.cfg.top_k,
                         configured,
-                        s.chunk,
+                        &s.meta(),
                     )
-                    .is_some_and(|id| disk.contains(id, &s.tokens, &s.splits))
                 })
             } else {
                 false
@@ -3031,6 +3072,77 @@ mod tests {
             snapshot_disk_identity(&disk, false, true, 8, 16, 16),
             Some(disk.identity(false, true, 8, 16))
         );
+    }
+
+    fn disk_in(name: &str) -> PrefixDisk {
+        let dir = std::env::temp_dir().join(format!("tachyon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        PrefixDisk::open(dir, 1073741824, 42, std::time::Duration::from_secs(0)).unwrap()
+    }
+
+    #[test]
+    fn persist_choice_skips_shrunk_and_keys_by_its_chunk() {
+        let a: Vec<u32> = (0..3000).collect();
+        let snaps = [
+            meta(&a[..2048], &[], 512),
+            meta(&a[..1024], &[], 1024),
+            anchor(&a[..512], 1024),
+        ];
+        let disk = disk_in("persist-choice");
+        assert_eq!(
+            persist_choice(&snaps, &disk, true, 8, 1024, false, false, None),
+            Some((1, disk.identity(false, true, 8, 1024))),
+            "the configured chunk's snapshot under its identity, not the shrunk longest"
+        );
+        assert_eq!(
+            persist_choice(&snaps, &disk, true, 8, 1024, false, true, Some(1)),
+            Some((2, disk.identity(false, true, 8, 1024)))
+        );
+        assert_eq!(
+            persist_choice(&snaps, &disk, true, 8, 512, false, false, None),
+            Some((0, disk.identity(false, true, 8, 512)))
+        );
+    }
+
+    #[test]
+    fn snapshot_on_disk_only_for_the_configured_chunk() {
+        let disk = disk_in("snap-on-disk");
+        let a: Vec<u32> = (0..300).collect();
+        // A file exists under the configured chunk's identity (the store's
+        // contains check is presence only).
+        let ident = disk.identity(false, true, 8, 16);
+        let key = crate::prefix_store::key_of(ident, &a[..128], &[]);
+        std::fs::write(disk.dir().join(format!("{key:016x}.pfx")), b"").unwrap();
+        assert!(snapshot_on_disk(
+            &disk,
+            true,
+            8,
+            16,
+            &meta(&a[..128], &[], 16)
+        ));
+        assert!(
+            !snapshot_on_disk(&disk, true, 8, 16, &meta(&a[..128], &[], 8)),
+            "a shrunk snapshot is never on disk, file or not"
+        );
+        assert!(
+            !snapshot_on_disk(&disk, true, 8, 16, &meta(&a[..64], &[], 16)),
+            "no file for this snapshot"
+        );
+    }
+
+    #[test]
+    fn discard_prefill_scoped_clears_store_tokens_and_hit() {
+        let a: Vec<u32> = (0..300).collect();
+        let mut tombs: [Tombs; 2] = Default::default();
+        let mut store = vec![snap(&a[..128], &[], false)];
+        let mut tokens = a.clone();
+        let mut hit = 128usize;
+        discard_prefill_scoped(&mut store, &mut tombs, &mut tokens, &mut hit);
+        assert!(store.is_empty());
+        assert!(tokens.is_empty());
+        assert_eq!(hit, 0);
+        assert!(tombs[0].iter().any(|t| t.cause == Cause::Cleared));
     }
 
     #[test]
