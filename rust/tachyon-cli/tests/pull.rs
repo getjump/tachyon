@@ -580,17 +580,9 @@ fn pull_adopts_matching_symlinked_model_files() {
     std::fs::create_dir_all(&blobs).unwrap();
     std::fs::write(blobs.join("config"), CONFIG).unwrap();
     std::fs::write(blobs.join("model"), MODEL).unwrap();
-    symlink_file(
-        std::path::Path::new("../blobs/config"),
-        &dest.join("config.json"),
-    )
-    .unwrap();
-    symlink_file(
-        std::path::Path::new("../blobs/model"),
-        &dest.join("model.safetensors"),
-    )
-    .unwrap();
-    symlink_dir(std::path::Path::new("."), &dest.join("loop")).unwrap();
+    symlink_file(&blobs.join("config"), &dest.join("config.json")).unwrap();
+    symlink_file(&blobs.join("model"), &dest.join("model.safetensors")).unwrap();
+    symlink_dir(&dest, &dest.join("loop")).unwrap();
     let tree = serde_json::to_vec(&serde_json::json!([
         {"type": "file", "path": "config.json", "size": CONFIG.len(), "oid": CONFIG_OID},
         {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
@@ -634,6 +626,70 @@ fn pull_adopts_matching_symlinked_model_files() {
 }
 
 #[test]
+fn pull_removes_a_stale_symlink_to_the_same_blob() {
+    let base = temp_dir("symlink-stale");
+    let dest = base.0.join("snapshot");
+    let blobs = base.0.join("blobs");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join("config"), CONFIG).unwrap();
+    std::fs::write(blobs.join("model"), MODEL).unwrap();
+    symlink_file(&blobs.join("config"), &dest.join("config.json")).unwrap();
+    symlink_file(&blobs.join("model"), &dest.join("model.safetensors")).unwrap();
+    symlink_file(&blobs.join("model"), &dest.join("old.safetensors")).unwrap();
+    let tree_v1 = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": CONFIG.len(), "oid": CONFIG_OID},
+        {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+        {"type": "file", "path": "old.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+    ]))
+    .unwrap();
+    let tree_v2 = serde_json::to_vec(&serde_json::json!([
+        {"type": "file", "path": "config.json", "size": CONFIG.len(), "oid": CONFIG_OID},
+        {"type": "file", "path": "model.safetensors", "size": MODEL.len(),
+         "lfs": {"oid": MODEL_SHA, "size": MODEL.len()}},
+    ]))
+    .unwrap();
+    let config = CONFIG.to_vec();
+    let server = Server::start(move |target, _| {
+        if target.ends_with("/resolve/main/config.json")
+            || target.ends_with("/resolve/v2/config.json")
+        {
+            return (200, Vec::new(), config.clone());
+        }
+        if target.contains("/api/models/org/one/tree/main") {
+            return (200, Vec::new(), tree_v1.clone());
+        }
+        if target.contains("/api/models/org/one/tree/v2") {
+            return (200, Vec::new(), tree_v2.clone());
+        }
+        (404, Vec::new(), b"not found".to_vec())
+    });
+    let first = pull(&dest, &server.url(), &["pull", "org/one"], None);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(dest.join("old.safetensors").exists());
+    let second = pull(&dest, &server.url(), &["pull", "org/one:v2"], None);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(!dest.join("old.safetensors").exists());
+    assert!(dest.join("model.safetensors").exists());
+    assert!(blobs.join("model").is_file());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dest.join(".tachyon-download.json")).unwrap())
+            .unwrap();
+    assert!(manifest["files"]["model.safetensors"].is_object());
+    assert!(manifest["files"]["old.safetensors"].is_null());
+}
+
+#[test]
 fn pull_refuses_mismatched_symlinked_model_files() {
     let base = temp_dir("symlink-bad");
     let dest = base.0.join("snapshot");
@@ -643,16 +699,8 @@ fn pull_refuses_mismatched_symlinked_model_files() {
     std::fs::write(blobs.join("config"), CONFIG).unwrap();
     let wrong = vec![b'x'; MODEL.len()];
     std::fs::write(blobs.join("model"), &wrong).unwrap();
-    symlink_file(
-        std::path::Path::new("../blobs/config"),
-        &dest.join("config.json"),
-    )
-    .unwrap();
-    symlink_file(
-        std::path::Path::new("../blobs/model"),
-        &dest.join("model.safetensors"),
-    )
-    .unwrap();
+    symlink_file(&blobs.join("config"), &dest.join("config.json")).unwrap();
+    symlink_file(&blobs.join("model"), &dest.join("model.safetensors")).unwrap();
     let tree = serde_json::to_vec(&serde_json::json!([
         {"type": "file", "path": "config.json", "size": CONFIG.len(), "oid": CONFIG_OID},
         {"type": "file", "path": "model.safetensors", "size": MODEL.len(),

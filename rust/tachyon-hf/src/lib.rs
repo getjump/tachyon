@@ -1120,14 +1120,15 @@ async fn run(job: &Arc<Job>, hub: &Hub) -> Result<(), String> {
         .filter(|path| !current.contains(path.as_str()))
         .cloned()
         .collect();
-    let current_targets: Vec<PathBuf> = files.iter().map(|f| job.dest.join(&f.path)).collect();
     for path in stale {
         if safe_relative(&path) {
             let target = job.dest.join(&path);
-            if current_targets
-                .iter()
-                .any(|current| same_file(&target, current))
-            {
+            let case_collision = files.iter().any(|f| {
+                f.path != path
+                    && f.path.to_lowercase() == path.to_lowercase()
+                    && same_file(&target, &job.dest.join(&f.path))
+            });
+            if case_collision {
                 // On a case-insensitive filesystem a file renamed only by
                 // letter case resolves to the same file as its new name.
                 m.files.remove(&path);
