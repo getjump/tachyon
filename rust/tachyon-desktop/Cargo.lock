@@ -4941,6 +4941,7 @@ dependencies = [
  "tachyon-core",
  "tachyon-engine",
  "tachyon-ggml",
+ "tachyon-hf",
  "tachyon-model",
  "tachyon-portable",
  "tar",
@@ -4971,6 +4972,19 @@ version = "0.0.1"
 dependencies = [
  "cc",
  "cmake",
+]
+
+[[package]]
+name = "tachyon-hf"
+version = "0.0.2"
+dependencies = [
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sysinfo",
+ "tokio",
 ]
 
 [[package]]

@@ -38,6 +38,7 @@ dirs = "6"
 mdns-sd = "0.22.1"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+tachyon-hf = { path = "../tachyon-hf" }
 tachyon-ggml = { path = "../tachyon-ggml", optional = true }
 tachyon-portable = { path = "../tachyon-portable", optional = true }
 tachyon-model = { path = "../tachyon-model", optional = true, default-features = false }
