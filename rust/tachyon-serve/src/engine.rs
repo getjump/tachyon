@@ -171,6 +171,10 @@ pub trait Engine: 'static {
     /// engines that serve a request alone only while nobody waits.
     fn watch_queue(&mut self, _pending: Arc<AtomicUsize>) {}
 
+    /// `retries`: the backend's count of prefill retries after a GPU
+    /// command-buffer timeout, read by `/metrics` while this engine runs.
+    fn watch_timeout_retries(&mut self, _retries: Arc<AtomicU64>) {}
+
     /// One decode step of every held request; finished ones leave.
     fn step(&mut self) {}
 
@@ -489,6 +493,8 @@ pub struct EngineBackend {
     pending: Arc<AtomicUsize>,
     /// Context length the engine reported at load; 0 until it has.
     context: Arc<AtomicUsize>,
+    /// Prefill retries taken after a GPU command-buffer timeout.
+    gpu_timeout_retries: Arc<AtomicU64>,
     queue_limit: usize,
     crash: Arc<CrashInfo>,
 }
@@ -570,6 +576,8 @@ impl EngineBackend {
         let thread_pending = Arc::clone(&pending);
         let context = Arc::new(AtomicUsize::new(0));
         let thread_context = Arc::clone(&context);
+        let gpu_timeout_retries = Arc::new(AtomicU64::new(0));
+        let thread_gpu_timeout_retries = Arc::clone(&gpu_timeout_retries);
         let crash = Arc::new(CrashInfo::new(backend, &models, DEFAULT_QUEUE_LIMIT));
         let thread_crash = Arc::clone(&crash);
 
@@ -596,6 +604,7 @@ impl EngineBackend {
                     let mut engine = match loaded {
                         Ok(mut engine) => {
                             engine.watch_queue(Arc::clone(&thread_pending));
+                            engine.watch_timeout_retries(Arc::clone(&thread_gpu_timeout_retries));
                             thread_context
                                 .store(engine.context_len().unwrap_or(0), Ordering::SeqCst);
                             if !failures.is_empty() {
@@ -664,6 +673,7 @@ impl EngineBackend {
             next_request: AtomicU64::new(1),
             pending,
             context,
+            gpu_timeout_retries,
             queue_limit: DEFAULT_QUEUE_LIMIT,
             crash,
         }
@@ -865,6 +875,7 @@ impl Backend for EngineBackend {
     fn metrics(&self) -> Metrics {
         Metrics {
             queue_depth: self.pending.load(Ordering::SeqCst) as u64,
+            gpu_timeout_retries: self.gpu_timeout_retries.load(Ordering::SeqCst),
             ..Metrics::default()
         }
     }
@@ -1155,6 +1166,7 @@ struct Counters {
     cached_tokens: u64,
     loop_closed: u64,
     loop_escalated: u64,
+    gpu_timeout_retries: u64,
 }
 
 /// A request's rendered prompt and its tokens.
@@ -1321,6 +1333,9 @@ pub struct GraphEngine<G> {
     waiting: Option<(String, Prepared)>,
     /// The worker's count of generations not started yet ([`Engine::watch_queue`]).
     queued: Option<Arc<AtomicUsize>>,
+    /// The backend's count of prefill retries after a GPU command-buffer
+    /// timeout ([`Engine::watch_timeout_retries`]).
+    timeout_retries_watch: Option<Arc<AtomicU64>>,
     /// Longest context the model can hold (prompt plus generated tokens), from
     /// the checkpoint's config; `None` when it was not read.
     context: Option<usize>,
@@ -1482,6 +1497,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             held: Vec::new(),
             waiting: None,
             queued: None,
+            timeout_retries_watch: None,
             context: None,
         }
     }
@@ -1905,18 +1921,38 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         if let Some(deep) = tachyon_engine::nice::shed_due() {
             self.graph.shed_memory(deep);
         }
-        self.graph.set_prefill_splits(prompt.len(), splits);
-        self.graph.set_prefix_use(req.prefix_use);
-        let prefilled = if sampled_fast {
-            self.graph.prefill_token_sampled(&prompt, &device_params)
-        } else if fast {
-            self.graph.prefill_token(&prompt)
-        } else {
-            self.graph.prefill(&prompt).map(|l| {
-                logits = l;
-                0
-            })
-        };
+        // A GPU command-buffer timeout fails only this prefill attempt:
+        // the helper halves the graph's chunk, drops its half-prefilled
+        // state and runs the same prefill again (#58). Splits and prefix
+        // use are re-set per attempt, because the graph consumes them.
+        let prefix_use = req.prefix_use;
+        let retries_before = self.counters.gpu_timeout_retries;
+        let prefilled = tachyon_engine::worker::prefill_with_timeout_retry(
+            &mut self.graph,
+            &mut self.counters.gpu_timeout_retries,
+            |graph| {
+                graph.set_prefill_splits(prompt.len(), splits.clone());
+                graph.set_prefix_use(prefix_use);
+                if sampled_fast {
+                    graph.prefill_token_sampled(&prompt, &device_params)
+                } else if fast {
+                    graph.prefill_token(&prompt)
+                } else {
+                    graph.prefill(&prompt).map(|l| {
+                        logits = l;
+                        0
+                    })
+                }
+            },
+        );
+        if self.counters.gpu_timeout_retries > retries_before
+            && let Some(watch) = &self.timeout_retries_watch
+        {
+            watch.fetch_add(
+                self.counters.gpu_timeout_retries - retries_before,
+                Ordering::SeqCst,
+            );
+        }
         self.graph.set_cancel(None);
         let next = match prefilled {
             Ok(t) if fast => t,
@@ -2353,6 +2389,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 "prompt_tokens": self.counters.prompt_tokens,
                 "output_tokens": self.counters.output_tokens,
                 "cached_prompt_tokens": self.counters.cached_tokens,
+                "gpu_timeout_retries": self.counters.gpu_timeout_retries,
                 "loop_guard": {
                     "config": self.loop_guard.json(),
                     "closed": self.counters.loop_closed,
@@ -2677,6 +2714,10 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
 
     fn watch_queue(&mut self, pending: Arc<AtomicUsize>) {
         self.queued = Some(pending);
+    }
+
+    fn watch_timeout_retries(&mut self, retries: Arc<AtomicU64>) {
+        self.timeout_retries_watch = Some(retries);
     }
 
     fn admit(&mut self, request: EngineRequest, sink: Sink) -> Admission {
@@ -3312,6 +3353,10 @@ mod tests {
         flag: Option<Arc<std::sync::atomic::AtomicBool>>,
         /// Length of the last prompt, for the scripted prefix report.
         prompt_len: usize,
+        /// Prefill attempts left that fail with a command-buffer timeout.
+        timeouts_left: usize,
+        chunk: usize,
+        discarded: usize,
     }
 
     impl DecodeGraph for Spy {
@@ -3324,6 +3369,12 @@ mod tests {
             self.prompt_len = tokens.len();
             if self.cancel_prefill {
                 return Err(tachyon_core::Error::Cancelled);
+            }
+            if self.timeouts_left > 0 {
+                self.timeouts_left -= 1;
+                return Err(tachyon_core::Error::CommandBufferTimeout(
+                    "kIOGPUCommandBufferCallbackErrorTimeout".into(),
+                ));
             }
             Ok(0)
         }
@@ -3348,6 +3399,19 @@ mod tests {
             self.log.push("prefill_token_sampled");
             self.sampled = Some(*params);
             Ok(0)
+        }
+
+        fn shrink_prefill_chunk(&mut self) -> bool {
+            if self.chunk > 1 {
+                self.chunk = self.chunk.div_ceil(2);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn discard_prefill_state(&mut self) {
+            self.discarded += 1;
         }
     }
     impl Introspect for Spy {
@@ -3430,6 +3494,37 @@ mod tests {
         let report = engine.graph.prefix_report();
         let (kind, miss, lost) = prefix_fields(report.as_ref(), 99, 1.0, 0.0, 0, "stop", "");
         assert_eq!((kind, miss, lost), ("none", "other", 0));
+    }
+
+    #[test]
+    fn a_prefill_timeout_is_retried_with_a_smaller_chunk() {
+        let Some(mut engine) = spy_engine(Spy {
+            chunk: 4,
+            timeouts_left: 1,
+            ..Default::default()
+        }) else {
+            eprintln!("qwen4 tokenizer absent, skipped");
+            return;
+        };
+        let watch = Arc::new(AtomicU64::new(0));
+        engine.watch_timeout_retries(Arc::clone(&watch));
+        run(&mut engine, Sampling::default(), CancelToken::default());
+        assert_eq!(engine.counters.gpu_timeout_retries, 1);
+        assert_eq!(watch.load(Ordering::SeqCst), 1, "the /metrics count");
+        assert_eq!(engine.graph.chunk, 2, "the chunk was halved");
+        assert_eq!(engine.graph.discarded, 1);
+        assert_eq!(
+            engine
+                .graph
+                .log
+                .iter()
+                .filter(|entry| **entry == "prefill_token")
+                .count(),
+            2,
+            "the failed attempt and the retry"
+        );
+        let stats = engine.handle("runtime_stats", &json!({})).unwrap();
+        assert_eq!(stats["gpu_timeout_retries"], 1);
     }
 
     #[test]

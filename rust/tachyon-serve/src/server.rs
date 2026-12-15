@@ -586,6 +586,12 @@ fn metrics_text(metrics: &Metrics) -> String {
         "Bytes swapped out of the KV cache.",
         metrics.swap_bytes as f64,
     );
+    counter(
+        &mut out,
+        "tachyon_gpu_timeout_retries_total",
+        "Prefill retries after a GPU command-buffer timeout.",
+        metrics.gpu_timeout_retries as f64,
+    );
     if let Some(n) = tachyon_engine::nice::status() {
         let m = &n.metrics;
         for (name, help, value) in [
@@ -699,6 +705,12 @@ fn gauge(out: &mut String, name: &str, help: &str, value: f64) {
     ));
 }
 
+fn counter(out: &mut String, name: &str, help: &str, value: f64) {
+    out.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+    ));
+}
+
 #[derive(Serialize)]
 struct ReadyBody {
     status: &'static str,
@@ -740,4 +752,31 @@ async fn ready(State(state): State<AppState>) -> Response {
 
 async fn not_found() -> ApiError {
     ApiError::not_found()
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::metrics_text;
+    use crate::backend::Metrics;
+
+    #[test]
+    fn metrics_text_carries_the_timeout_retry_counter() {
+        let body = metrics_text(&Metrics {
+            gpu_timeout_retries: 3,
+            ..Metrics::default()
+        });
+        assert!(
+            body.contains("# TYPE tachyon_gpu_timeout_retries_total counter"),
+            "{body}"
+        );
+        assert!(
+            body.contains("tachyon_gpu_timeout_retries_total 3"),
+            "{body}"
+        );
+        let body = metrics_text(&Metrics::default());
+        assert!(
+            body.contains("tachyon_gpu_timeout_retries_total 0"),
+            "{body}"
+        );
+    }
 }

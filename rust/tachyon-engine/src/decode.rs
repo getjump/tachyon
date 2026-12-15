@@ -409,6 +409,10 @@ pub struct ModelGraph {
     /// chunks a cold run takes and every row keeps the bits it was computed
     /// with.
     prefill_chunk: usize,
+    /// Prefix-store length when the current prefill started; a retry after
+    /// a command-buffer timeout drops the snapshots this prefill stored,
+    /// whose chunks may never have completed on the GPU.
+    prefill_prefix_floor: usize,
     /// Inside one prefill a snapshot is taken at the first boundary past
     /// every `prefix_every` tokens (rounded up to a multiple of the chunk),
     /// at the first and last split point and at the plan's tail grid. Each
@@ -487,6 +491,7 @@ impl ModelGraph {
                 && std::env::var("TACHYON_PREFIX_LIVE").is_ok_and(|v| v.trim() == "1"),
             prefix_slots,
             prefill_chunk,
+            prefill_prefix_floor: 0,
             prefix_every,
             prefix_budget,
 
@@ -1227,6 +1232,7 @@ impl ModelGraph {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
+        self.prefill_prefix_floor = self.prefix.len();
         let reuse = hidden.is_none();
         let live = match reuse {
             true => self.live_prefix(tokens, capture)?,
@@ -1732,6 +1738,32 @@ impl DecodeGraph for ModelGraph {
 
     fn set_prefix_use(&mut self, prefix_use: PrefixUse) {
         ModelGraph::set_prefix_use(self, prefix_use);
+    }
+
+    fn shrink_prefill_chunk(&mut self) -> bool {
+        if self.prefill_chunk > 1 {
+            self.prefill_chunk = self.prefill_chunk.div_ceil(2);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn discard_prefill_state(&mut self) {
+        self.ahead = None;
+        self.sampler = None;
+        if let Some(spec) = &mut self.spec {
+            spec.phase = Phase::Idle;
+        }
+        if let Some(rounds) = &mut self.rounds {
+            rounds.inner.stop();
+            rounds.clear();
+        }
+        self.prefix
+            .truncate(self.prefill_prefix_floor.min(self.prefix.len()));
+        self.cache = self.model.new_cache();
+        self.tokens.clear();
+        self.prefix_hit = 0;
     }
 
     fn device_sampling_supported(&self) -> bool {

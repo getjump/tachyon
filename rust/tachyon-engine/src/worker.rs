@@ -47,6 +47,21 @@ pub trait DecodeGraph {
     /// without a store ignore it.
     fn set_prefix_use(&mut self, _use: PrefixUse) {}
 
+    /// Halve the prefill chunk after a GPU command-buffer timeout, so the
+    /// caller can retry the prefill with a smaller chunk. Returns `false`
+    /// when the chunk is already one token, or the graph has no chunk to
+    /// shrink: the timeout then fails the request as before.
+    fn shrink_prefill_chunk(&mut self) -> bool {
+        false
+    }
+
+    /// Drop the state a failed prefill left behind, so the same prompt can
+    /// be prefilled again from scratch. Called only after
+    /// [`Self::shrink_prefill_chunk`] returned `true`; the caller re-sets
+    /// its per-request prefill state (splits, prefix use, cancel flag)
+    /// before every attempt.
+    fn discard_prefill_state(&mut self) {}
+
     /// Whether [`Self::prefill_token_sampled`] works: the graph can draw a
     /// sampled token on the device and keep decoding one step ahead.
     fn device_sampling_supported(&self) -> bool {
@@ -174,6 +189,42 @@ pub(crate) fn preview_steps(
     Ok(())
 }
 
+/// Run one prefill attempt, retrying it with a smaller chunk when it dies
+/// on a GPU command-buffer timeout (#58).
+///
+/// A timeout fails only the current attempt: the graph's chunk is halved
+/// ([`DecodeGraph::shrink_prefill_chunk`]), its half-prefilled state is
+/// dropped ([`DecodeGraph::discard_prefill_state`]), and `run` starts the
+/// same prefill over. `retries` counts the retries taken. The chunk
+/// reaches one token after finitely many halvings, and `shrink` returning
+/// `false` (already one, or nothing to shrink) propagates the timeout
+/// unchanged; the attempt cap only guards a graph whose `shrink` lies.
+/// `run` must re-set the graph's per-request prefill state on every call,
+/// because a retry may have discarded the first attempt's.
+pub fn prefill_with_timeout_retry<G, T>(
+    graph: &mut G,
+    retries: &mut u64,
+    mut run: impl FnMut(&mut G) -> Result<T, Error>,
+) -> Result<T, Error>
+where
+    G: DecodeGraph,
+{
+    // 8192 tokens halved to 1 is 13 retries; 32 leaves room for a larger
+    // configured chunk without looping on a shrink that never lands.
+    for _ in 0..32 {
+        match run(graph) {
+            Err(e) if e.is_command_buffer_timeout() && graph.shrink_prefill_chunk() => {
+                *retries += 1;
+                graph.discard_prefill_state();
+            }
+            other => return other,
+        }
+    }
+    Err(Error::CommandBufferTimeout(
+        "prefill still timing out at the smallest chunk".into(),
+    ))
+}
+
 /// The token a parked request consumes in [`DecodeGraph::decode_parked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Feed {
@@ -186,11 +237,21 @@ pub struct Feed {
 
 pub struct Worker<G> {
     graph: G,
+    /// Prefill retries taken after a GPU command-buffer timeout.
+    gpu_timeout_retries: u64,
 }
 
 impl<G: DecodeGraph> Worker<G> {
     pub fn new(graph: G) -> Self {
-        Self { graph }
+        Self {
+            graph,
+            gpu_timeout_retries: 0,
+        }
+    }
+
+    /// Prefill retries taken after a GPU command-buffer timeout.
+    pub fn gpu_timeout_retries(&self) -> u64 {
+        self.gpu_timeout_retries
     }
 
     pub fn graph(&self) -> &G {
@@ -223,7 +284,10 @@ impl<G: DecodeGraph> Worker<G> {
         if max_tokens == 0 {
             return Ok(Vec::new());
         }
-        let mut logits = self.graph.prefill(prompt)?;
+        let mut logits =
+            prefill_with_timeout_retry(&mut self.graph, &mut self.gpu_timeout_retries, |graph| {
+                graph.prefill(prompt)
+            })?;
         let mut out = Vec::with_capacity(max_tokens);
         for i in 0..max_tokens {
             let token = sample(&logits);
@@ -368,5 +432,100 @@ mod tests {
             2,
         );
         assert!(result.is_err());
+    }
+
+    /// Prefill times out while its chunk is above `fails_above`, leaving
+    /// partial state behind; shrink halves the chunk, discard drops it.
+    struct TimeoutFake {
+        chunk: usize,
+        fails_above: usize,
+        resident: bool,
+        discarded: usize,
+        prefill_calls: usize,
+    }
+
+    impl TimeoutFake {
+        fn new(chunk: usize, fails_above: usize) -> Self {
+            Self {
+                chunk,
+                fails_above,
+                resident: false,
+                discarded: 0,
+                prefill_calls: 0,
+            }
+        }
+    }
+
+    impl DecodeGraph for TimeoutFake {
+        fn prefill(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, Error> {
+            self.prefill_calls += 1;
+            self.resident = true;
+            if self.chunk > self.fails_above {
+                return Err(Error::CommandBufferTimeout(
+                    "kIOGPUCommandBufferCallbackErrorTimeout".into(),
+                ));
+            }
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+
+        fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
+            let mut v = vec![0.0; 3];
+            v[(token as usize + 1) % 3] = 1.0;
+            Ok(v)
+        }
+
+        fn shrink_prefill_chunk(&mut self) -> bool {
+            if self.chunk > 1 {
+                self.chunk = self.chunk.div_ceil(2);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn discard_prefill_state(&mut self) {
+            self.resident = false;
+            self.discarded += 1;
+        }
+    }
+
+    #[test]
+    fn a_timeout_retries_the_prefill_with_a_smaller_chunk() {
+        let mut w = Worker::new(TimeoutFake::new(4, 1));
+        let out = w.generate_greedy(&[1, 2, 3], 2).unwrap();
+        assert_eq!(out, vec![0, 1]);
+        assert_eq!(w.gpu_timeout_retries(), 2, "4 -> 2 -> 1 tokens");
+        assert_eq!(w.graph().chunk, 1);
+        assert_eq!(w.graph().prefill_calls, 3);
+        assert_eq!(w.graph().discarded, 2);
+        assert!(w.graph().resident, "the successful attempt stays resident");
+    }
+
+    #[test]
+    fn a_timeout_at_the_smallest_chunk_fails_the_request() {
+        let mut w = Worker::new(TimeoutFake::new(1, 0));
+        let err = w.generate_greedy(&[1], 1).unwrap_err();
+        assert!(err.is_command_buffer_timeout(), "{err}");
+        assert_eq!(w.gpu_timeout_retries(), 0);
+        assert_eq!(w.graph().prefill_calls, 1);
+    }
+
+    #[test]
+    fn a_non_timeout_error_is_not_retried() {
+        struct Boom;
+        impl DecodeGraph for Boom {
+            fn prefill(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, Error> {
+                Err(Error::Mlx("out of memory".into()))
+            }
+            fn decode(&mut self, _token: u32) -> Result<Vec<f32>, Error> {
+                unreachable!()
+            }
+            fn shrink_prefill_chunk(&mut self) -> bool {
+                panic!("non-timeout errors never reach shrink")
+            }
+        }
+        let mut w = Worker::new(Boom);
+        assert!(w.generate_greedy(&[1], 1).is_err());
+        assert_eq!(w.gpu_timeout_retries(), 0);
     }
 }

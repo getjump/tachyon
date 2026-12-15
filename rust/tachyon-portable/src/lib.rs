@@ -325,6 +325,19 @@ impl DecodeGraph for PortableGraph {
         self.cancel = flag;
     }
 
+    fn shrink_prefill_chunk(&mut self) -> bool {
+        if self.chunk > 1 {
+            self.chunk = self.chunk.div_ceil(2);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn discard_prefill_state(&mut self) {
+        self.reset();
+    }
+
     fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
         if self.poisoned {
             return Err(Error::InvalidConfig(

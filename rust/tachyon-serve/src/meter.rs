@@ -206,6 +206,7 @@ impl Backend for Metered {
             kv_occupancy: or(own.kv_occupancy, recent.kv_occupancy),
             prefix_hit_rate: or(own.prefix_hit_rate, recent.prefix_hit_rate),
             swap_bytes: own.swap_bytes.max(recent.swap_bytes),
+            gpu_timeout_retries: own.gpu_timeout_retries,
         }
     }
 
