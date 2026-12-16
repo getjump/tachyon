@@ -84,3 +84,26 @@ fn run_server_only_flag_is_refused_before_any_pull() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("pass --serve"), "{stderr}");
 }
+
+#[test]
+fn run_serve_flag_errors_are_refused_before_any_pull() {
+    for (args, needle) in [
+        (
+            vec!["run", "owner/repo", "--serve", "--reasoning", "bogus"],
+            "--reasoning must be inline, field or hidden",
+        ),
+        (
+            vec!["run", "owner/repo", "--serve", "--max-queue", "0"],
+            "--max-queue needs a positive integer",
+        ),
+        (
+            vec!["run", "owner/repo", "--serve", "--addr", "0.0.0.0:19555"],
+            "pass --api-token (or set TACHYON_API_TOKEN)",
+        ),
+    ] {
+        let out = run_chat(&args, "");
+        assert_eq!(out.status.code(), Some(2), "args {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "args {args:?}: {stderr}");
+    }
+}

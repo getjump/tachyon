@@ -211,11 +211,13 @@ const HELP: &str = "/exit or /quit leaves; Ctrl-C stops the current generation, 
 /// Ctrl-C. The first interrupt during a generation cancels it and drops
 /// that turn; an interrupt at the prompt or during the drain after a
 /// cancel ends the chat. Output goes to `out` as it is generated.
+#[allow(clippy::too_many_arguments)]
 async fn chat_loop(
     backend: Arc<dyn Backend>,
     model_id: &str,
     max_tokens: usize,
     hide_reasoning: bool,
+    color: bool,
     mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
     mut interrupts: tokio::sync::mpsc::UnboundedReceiver<()>,
     out: &mut impl Write,
@@ -256,6 +258,7 @@ async fn chat_loop(
             model_id,
             max_tokens,
             hide_reasoning,
+            color,
             &history,
             &mut interrupts,
             out,
@@ -293,11 +296,13 @@ enum Turn {
 /// One streamed generation, printed as its deltas arrive. On interrupt:
 /// cancel, note it, then drain what the backend still sends (a backend
 /// that ignores cancellation drains until a second interrupt exits).
+#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     backend: &Arc<dyn Backend>,
     model_id: &str,
     max_tokens: usize,
     hide_reasoning: bool,
+    color: bool,
     history: &[Message],
     interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
     out: &mut impl Write,
@@ -323,23 +328,33 @@ async fn run_turn(
     let mut parser = OutputParser::new(Vec::new(), 0);
     let mut content = String::new();
     let mut reasoning = String::new();
+    let mut dimmed = false;
     loop {
         tokio::select! {
             delta = stream.next() => match delta {
                 Some(Ok(Delta::Text(text))) => {
-                    apply_events(parser.push(&text), &mut content, &mut reasoning, hide_reasoning, out);
+                    apply_events(parser.push(&text), &mut content, &mut reasoning, hide_reasoning, color, &mut dimmed, out);
                 }
                 Some(Ok(Delta::Logprobs(_))) => {}
                 Some(Ok(Delta::Done { finish_reason, .. })) => {
-                    apply_events(parser.finish(), &mut content, &mut reasoning, hide_reasoning, out);
+                    apply_events(parser.finish(), &mut content, &mut reasoning, hide_reasoning, color, &mut dimmed, out);
+                    if dimmed {
+                        let _ = writeln!(out, "\u{1b}[0m");
+                    }
                     return finish_turn(finish_reason, content, reasoning, max_tokens, out);
                 }
                 Some(Err(e)) => {
+                    if dimmed {
+                        let _ = write!(out, "\u{1b}[0m");
+                    }
                     let _ = writeln!(out, "\n[{e}]");
                     return Turn::Failed;
                 }
                 None => {
-                    apply_events(parser.finish(), &mut content, &mut reasoning, hide_reasoning, out);
+                    apply_events(parser.finish(), &mut content, &mut reasoning, hide_reasoning, color, &mut dimmed, out);
+                    if dimmed {
+                        let _ = writeln!(out, "\u{1b}[0m");
+                    }
                     return finish_turn(FinishReason::Stop, content, reasoning, max_tokens, out);
                 }
             },
@@ -350,6 +365,9 @@ async fn run_turn(
                     continue;
                 }
                 cancel.cancel();
+                if dimmed {
+                    let _ = write!(out, "\u{1b}[0m");
+                }
                 let _ = writeln!(out, "\n[stopped]");
                 loop {
                     tokio::select! {
@@ -373,14 +391,17 @@ async fn run_turn(
 }
 
 /// Fold one parser batch into the turn. Reasoning is always collected for
-/// the history; on screen it streams dimmed (or, with `--hide-reasoning`, a
-/// single `[thinking...]` notice stands in for it, so a long think still
-/// shows progress). Visible answer text prints as it arrives.
+/// the history; on screen it streams dimmed on a terminal (or, with
+/// `--hide-reasoning`, a single `[thinking...]` notice stands in for it, so
+/// a long think still shows progress). `dimmed` tracks the open dim escape
+/// so every turn exit can reset it. Visible answer text prints as it arrives.
 fn apply_events(
     events: Vec<OutEvent>,
     content: &mut String,
     reasoning: &mut String,
     hide_reasoning: bool,
+    color: bool,
+    dimmed: &mut bool,
     out: &mut impl Write,
 ) {
     for event in events {
@@ -388,9 +409,10 @@ fn apply_events(
             OutEvent::ReasoningStart => {
                 if hide_reasoning {
                     let _ = writeln!(out, "\n[thinking...]");
-                } else {
+                } else if color {
                     let _ = write!(out, "\n\u{1b}[2m");
                     let _ = out.flush();
+                    *dimmed = true;
                 }
             }
             OutEvent::Reasoning(text) => {
@@ -401,9 +423,10 @@ fn apply_events(
                 }
             }
             OutEvent::ReasoningEnd => {
-                if !hide_reasoning {
+                if *dimmed {
                     let _ = writeln!(out, "\u{1b}[0m");
                     let _ = out.flush();
+                    *dimmed = false;
                 }
             }
             OutEvent::Content(text) => {
@@ -481,33 +504,9 @@ pub fn run() {
         std::process::exit(2);
     }
     if args.serve_only {
-        // serve's own argument checks, before resolving or pulling anything.
-        let addr_raw = args.addr.as_deref().unwrap_or(crate::DEFAULT_ADDR);
-        let addr: std::net::SocketAddr = addr_raw.parse().unwrap_or_else(|_| {
-            eprintln!("tachyon run: invalid --addr {addr_raw:?}");
-            std::process::exit(2);
-        });
-        if args.api_token.as_deref() == Some("") {
-            eprintln!("tachyon run: --api-token must not be empty");
-            std::process::exit(2);
-        }
-        let token = args.api_token.clone().or_else(|| {
-            std::env::var("TACHYON_API_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty())
-        });
-        if token.is_none() && !addr.ip().is_loopback() {
-            eprintln!(
-                "tachyon run: {addr} is reachable from other machines: pass --api-token \
-                 (or set TACHYON_API_TOKEN), or listen on 127.0.0.1"
-            );
-            std::process::exit(2);
-        }
-        if args.forward.iter().any(|f| f == "--mesh") && backend_kind != "mlx" {
-            eprintln!("tachyon run: --mesh runs on --backend mlx");
-            std::process::exit(2);
-        }
-        crate::check_ablation(&args.ablation, args.ablation_default, "tachyon run");
+        // serve's own parse/validate (shared, not a copy), before resolving
+        // or pulling anything; serve_with parses again when it starts.
+        crate::parse_serve_args(args.forward.clone());
     } else {
         // Chat-only refusals and load validation come before any download.
         for flag in &args.forward {
@@ -573,11 +572,13 @@ pub fn run() {
             }
         });
         let mut stdout = std::io::stdout().lock();
+        let color = std::io::IsTerminal::is_terminal(&stdout);
         chat_loop(
             backend,
             &model_id,
             args.max_tokens,
             args.hide_reasoning,
+            color,
             lines,
             interrupts,
             &mut stdout,
@@ -760,6 +761,7 @@ mod tests {
                 "test-model",
                 64,
                 false,
+                false,
                 lines,
                 interrupts,
                 &mut out,
@@ -804,6 +806,7 @@ mod tests {
                     backend,
                     "test-model",
                     64,
+                    false,
                     false,
                     lines,
                     interrupts,
@@ -856,6 +859,7 @@ mod tests {
                 "test-model",
                 64,
                 false,
+                false,
                 lines,
                 interrupts,
                 &mut out,
@@ -891,6 +895,7 @@ mod tests {
                     backend,
                     "test-model",
                     64,
+                    false,
                     false,
                     lines,
                     interrupts,
@@ -943,7 +948,10 @@ mod tests {
             let out = SharedOut(buf.clone());
             let task = tokio::spawn(async move {
                 let mut out = out;
-                chat_loop(backend, "stub", 64, false, lines, interrupts, &mut out).await;
+                chat_loop(
+                    backend, "stub", 64, false, false, lines, interrupts, &mut out,
+                )
+                .await;
             });
             lines_tx.send("hi".to_string()).unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -990,6 +998,7 @@ mod tests {
                 "test-model",
                 64,
                 false,
+                false,
                 lines,
                 interrupts,
                 &mut out,
@@ -1022,6 +1031,7 @@ mod tests {
                 "test-model",
                 64,
                 false,
+                false,
                 lines,
                 interrupts,
                 &mut out,
@@ -1033,6 +1043,59 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("still thinking"), "{text}");
+        });
+    }
+
+    #[test]
+    fn chat_interrupt_mid_think_resets_the_dim_escape() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use tachyon_serve::{MockBackend, Script};
+            let mock = MockBackend::new()
+                .with_models(["test-model"])
+                .with_script(Script::new(vec![
+                    "<think>pondering",
+                    " still",
+                    " more",
+                    " end</think>answer",
+                ]))
+                .with_delay(Duration::from_millis(80));
+            let backend: Arc<dyn Backend> = Arc::new(mock);
+            let (lines_tx, lines) = tokio::sync::mpsc::unbounded_channel();
+            let (int_tx, interrupts) = tokio::sync::mpsc::unbounded_channel();
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let out = SharedOut(buf.clone());
+            let task = tokio::spawn(async move {
+                let mut out = out;
+                chat_loop(
+                    backend,
+                    "test-model",
+                    64,
+                    false,
+                    true,
+                    lines,
+                    interrupts,
+                    &mut out,
+                )
+                .await;
+            });
+            lines_tx.send("think hard".to_string()).unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            int_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            lines_tx.send("/exit".to_string()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("chat ends on /exit")
+                .expect("chat task");
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            // Dim opened for the reasoning, and reset before [stopped] so
+            // the prompt and the shell are not left dim.
+            assert!(text.contains("\u{1b}[2m"), "{text:?}");
+            assert!(text.contains("\u{1b}[0m\n[stopped]"), "{text:?}");
         });
     }
 }

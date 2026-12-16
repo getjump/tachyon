@@ -193,7 +193,7 @@ fn usage() {
          \x20      tachyon-cli plan [--model DIR] [--json]\n\
          \x20      tachyon-cli doctor [--json] [--model DIR]\n\
          \x20      tachyon-cli pull OWNER/REPO[:REVISION]\n\
-         \x20      tachyon-cli run OWNER/REPO[:REVISION] | DIR [--serve] [--backend BACKEND] [--model-id ID] [--max-tokens N] [--force-load]\n\
+         \x20      tachyon-cli run OWNER/REPO[:REVISION] | DIR [--serve] [--backend BACKEND] [--model-id ID] [--max-tokens N] [--hide-reasoning] [--force-load]\n\
          \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
          \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
          \x20                        [--sustain SECS] [--no-profile] [--sample-ms MS]\n\
@@ -314,144 +314,32 @@ fn serve_with(argv: Vec<String>) {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let mut model_dir = model_dir();
-    let mut tokenizer = None;
-    let mut model_id = DEFAULT_MODEL_ID.to_string();
-    let mut addr: SocketAddr = DEFAULT_ADDR.parse().expect("default address");
-    let mut ablation = None;
-    let mut ablation_default: Option<bool> = None;
-    let mut backend_kind =
-        std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| backends()[0].to_string());
+    let parsed = parse_serve_args(argv);
+    let model_dir = parsed.model_dir;
+    let tokenizer = parsed.tokenizer;
+    let model_id = parsed.model_id;
+    let addr = parsed.addr;
+    let ablation = parsed.ablation;
+    let ablation_default = parsed.ablation_default;
+    let backend_kind = parsed.backend_kind;
     #[cfg(feature = "mesh")]
-    let mut mesh_args = mesh::HeadArgs {
-        peers: Vec::new(),
-        split: None,
-        mem_gb: None,
-        balance: None,
-    };
-    let mut reasoning = ReasoningOutput::default();
-    let mut nice = false;
-    let mut force_load = false;
-    let mut api_token = std::env::var("TACHYON_API_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty());
-    let mut access = AccessConfig::default();
-    let mut max_queue = DEFAULT_QUEUE_LIMIT;
-    let mut max_tokens_limit = DEFAULT_MAX_TOKENS_LIMIT;
-    let mut max_body_bytes = DEFAULT_MAX_BODY_BYTES;
-    let mut mcp = McpConfig {
-        token: std::env::var("TACHYON_MCP_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty()),
-        ..McpConfig::default()
-    };
-
-    let mut args = argv.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--model" => model_dir = PathBuf::from(next_arg(&mut args, "--model")),
-            "--tokenizer" => tokenizer = Some(PathBuf::from(next_arg(&mut args, "--tokenizer"))),
-            "--model-id" => model_id = next_arg(&mut args, "--model-id"),
-            "--ablation" => ablation = Some(PathBuf::from(next_arg(&mut args, "--ablation"))),
-            "--ablation-default" => {
-                let raw = next_arg(&mut args, "--ablation-default");
-                ablation_default = Some(match raw.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => fail(format!("--ablation-default must be on or off, got {raw:?}")),
-                });
-            }
-            "--addr" => {
-                let raw = next_arg(&mut args, "--addr");
-                addr = raw
-                    .parse()
-                    .unwrap_or_else(|_| fail(format!("invalid --addr {raw:?}")));
-            }
-            "--backend" => backend_kind = next_arg(&mut args, "--backend"),
-            "--reasoning" => {
-                let raw = next_arg(&mut args, "--reasoning");
-                reasoning = ReasoningOutput::parse(&raw).unwrap_or_else(|| {
-                    fail(format!(
-                        "--reasoning must be inline, field or hidden, got {raw:?}"
-                    ))
-                });
-            }
-            "--api-token" => api_token = Some(next_arg(&mut args, "--api-token")),
-            "--mcp" => mcp.enabled = true,
-            "--mcp-token" => mcp.token = Some(next_arg(&mut args, "--mcp-token")),
-            "--mcp-control" => {
-                mcp.enabled = true;
-                mcp.allow_control = true;
-            }
-            "--mcp-host" | "--allow-host" => {
-                let host = next_arg(&mut args, &arg);
-                mcp.allowed_hosts.push(host.clone());
-                access.allowed_hosts.push(host);
-            }
-            "--allow-origin" => access
-                .allowed_origins
-                .push(next_arg(&mut args, "--allow-origin")),
-            "--max-queue" => {
-                max_queue = positive(&next_arg(&mut args, "--max-queue"), "--max-queue")
-            }
-            "--max-tokens-limit" => {
-                max_tokens_limit = positive(
-                    &next_arg(&mut args, "--max-tokens-limit"),
-                    "--max-tokens-limit",
-                )
-            }
-            "--max-body-mb" => {
-                max_body_bytes = positive(&next_arg(&mut args, "--max-body-mb"), "--max-body-mb")
-                    .saturating_mul(1024 * 1024)
-            }
-            "--nice" => nice = true,
-            "--force-load" => force_load = true,
-            #[cfg(feature = "mesh")]
-            "--mesh" => mesh_args.peers.extend(
-                next_arg(&mut args, "--mesh")
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(String::from),
-            ),
-            #[cfg(feature = "mesh")]
-            "--mesh-split" => mesh_args.split = Some(next_arg(&mut args, "--mesh-split")),
-            #[cfg(feature = "mesh")]
-            "--mesh-mem-gb" => {
-                let raw = next_arg(&mut args, "--mesh-mem-gb");
-                mesh_args.mem_gb = Some(mesh::HeadArgs::parse_mem(&raw));
-            }
-            #[cfg(feature = "mesh")]
-            "--mesh-balance" => {
-                let raw = next_arg(&mut args, "--mesh-balance");
-                mesh_args.balance = Some(mesh::HeadArgs::parse_balance(&raw));
-            }
-            "--help" | "-h" => {
-                usage();
-                return;
-            }
-            other => {
-                eprintln!("tachyon serve: unknown argument {other:?}");
-                usage();
-                std::process::exit(2);
-            }
-        }
-    }
-    if api_token.as_deref() == Some("") {
-        fail("--api-token must not be empty");
-    }
-    if api_token.is_none() && !addr.ip().is_loopback() {
-        fail(format!(
-            "{addr} is reachable from other machines: pass --api-token (or set TACHYON_API_TOKEN), \
-             or listen on 127.0.0.1"
-        ));
-    }
+    let mesh_args = parsed.mesh_args;
+    let reasoning = parsed.reasoning;
+    let nice = parsed.nice;
+    let force_load = parsed.force_load;
+    let api_token = parsed.api_token;
+    let access = parsed.access;
+    let max_queue = parsed.max_queue;
+    let max_tokens_limit = parsed.max_tokens_limit;
+    let max_body_bytes = parsed.max_body_bytes;
+    let mut mcp = parsed.mcp;
+    start_nice_mode(nice, "tachyon serve");
+    #[cfg(feature = "mesh")]
+    let mesh_on = !mesh_args.peers.is_empty();
+    #[cfg(not(feature = "mesh"))]
+    let mesh_on = false;
     #[cfg(not(feature = "mlx"))]
     let _ = force_load;
-    if !mcp.allowed_hosts.is_empty() {
-        mcp.allowed_hosts
-            .extend(["localhost", "127.0.0.1", "::1"].map(String::from));
-    }
 
     let config = |mcp: McpConfig| ServerConfig {
         reasoning,
@@ -466,15 +354,6 @@ fn serve_with(argv: Vec<String>) {
     // Backend selection point: any `DecodeGraph + Introspect` graph plugs in
     // through `EngineBackend::spawn_graph`; sampling, structured output, tools
     // and MCP above the graph are shared.
-    check_ablation(&ablation, ablation_default, "tachyon serve");
-    start_nice_mode(nice, "tachyon serve");
-    #[cfg(feature = "mesh")]
-    let mesh_on = !mesh_args.peers.is_empty();
-    #[cfg(not(feature = "mesh"))]
-    let mesh_on = false;
-    if mesh_on && backend_kind != "mlx" {
-        fail("--mesh runs on --backend mlx");
-    }
 
     // The plan comes from the checkpoint headers and this machine: no shard is
     // read before an over-budget plan has stopped the process.
@@ -661,6 +540,197 @@ fn start_nice_mode(nice: bool, label: &str) {
             eprintln!("{label}: nice mode: {e}");
             std::process::exit(2);
         }
+    }
+}
+
+/// Arguments `serve` parsed and validated, before anything loads.
+/// `parse_serve_args` exits the process on a bad flag set, exactly as
+/// `serve_with` always did; `run --serve` calls it before resolving a
+/// model so flag errors surface before any download.
+struct ServeArgs {
+    model_dir: PathBuf,
+    tokenizer: Option<PathBuf>,
+    model_id: String,
+    addr: SocketAddr,
+    ablation: Option<PathBuf>,
+    ablation_default: Option<bool>,
+    backend_kind: String,
+    #[cfg(feature = "mesh")]
+    mesh_args: mesh::HeadArgs,
+    reasoning: ReasoningOutput,
+    nice: bool,
+    force_load: bool,
+    api_token: Option<String>,
+    access: AccessConfig,
+    max_queue: usize,
+    max_tokens_limit: usize,
+    max_body_bytes: usize,
+    mcp: McpConfig,
+}
+
+fn parse_serve_args(argv: Vec<String>) -> ServeArgs {
+    let mut model_dir = model_dir();
+    let mut tokenizer = None;
+    let mut model_id = DEFAULT_MODEL_ID.to_string();
+    let mut addr: SocketAddr = DEFAULT_ADDR.parse().expect("default address");
+    let mut ablation = None;
+    let mut ablation_default: Option<bool> = None;
+    let mut backend_kind =
+        std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| backends()[0].to_string());
+    #[cfg(feature = "mesh")]
+    let mut mesh_args = mesh::HeadArgs {
+        peers: Vec::new(),
+        split: None,
+        mem_gb: None,
+        balance: None,
+    };
+    let mut reasoning = ReasoningOutput::default();
+    let mut nice = false;
+    let mut force_load = false;
+    let mut api_token = std::env::var("TACHYON_API_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+    let mut access = AccessConfig::default();
+    let mut max_queue = DEFAULT_QUEUE_LIMIT;
+    let mut max_tokens_limit = DEFAULT_MAX_TOKENS_LIMIT;
+    let mut max_body_bytes = DEFAULT_MAX_BODY_BYTES;
+    let mut mcp = McpConfig {
+        token: std::env::var("TACHYON_MCP_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty()),
+        ..McpConfig::default()
+    };
+
+    let mut args = argv.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model" => model_dir = PathBuf::from(next_arg(&mut args, "--model")),
+            "--tokenizer" => tokenizer = Some(PathBuf::from(next_arg(&mut args, "--tokenizer"))),
+            "--model-id" => model_id = next_arg(&mut args, "--model-id"),
+            "--ablation" => ablation = Some(PathBuf::from(next_arg(&mut args, "--ablation"))),
+            "--ablation-default" => {
+                let raw = next_arg(&mut args, "--ablation-default");
+                ablation_default = Some(match raw.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => fail(format!("--ablation-default must be on or off, got {raw:?}")),
+                });
+            }
+            "--addr" => {
+                let raw = next_arg(&mut args, "--addr");
+                addr = raw
+                    .parse()
+                    .unwrap_or_else(|_| fail(format!("invalid --addr {raw:?}")));
+            }
+            "--backend" => backend_kind = next_arg(&mut args, "--backend"),
+            "--reasoning" => {
+                let raw = next_arg(&mut args, "--reasoning");
+                reasoning = ReasoningOutput::parse(&raw).unwrap_or_else(|| {
+                    fail(format!(
+                        "--reasoning must be inline, field or hidden, got {raw:?}"
+                    ))
+                });
+            }
+            "--api-token" => api_token = Some(next_arg(&mut args, "--api-token")),
+            "--mcp" => mcp.enabled = true,
+            "--mcp-token" => mcp.token = Some(next_arg(&mut args, "--mcp-token")),
+            "--mcp-control" => {
+                mcp.enabled = true;
+                mcp.allow_control = true;
+            }
+            "--mcp-host" | "--allow-host" => {
+                let host = next_arg(&mut args, &arg);
+                mcp.allowed_hosts.push(host.clone());
+                access.allowed_hosts.push(host);
+            }
+            "--allow-origin" => access
+                .allowed_origins
+                .push(next_arg(&mut args, "--allow-origin")),
+            "--max-queue" => {
+                max_queue = positive(&next_arg(&mut args, "--max-queue"), "--max-queue")
+            }
+            "--max-tokens-limit" => {
+                max_tokens_limit = positive(
+                    &next_arg(&mut args, "--max-tokens-limit"),
+                    "--max-tokens-limit",
+                )
+            }
+            "--max-body-mb" => {
+                max_body_bytes = positive(&next_arg(&mut args, "--max-body-mb"), "--max-body-mb")
+                    .saturating_mul(1024 * 1024)
+            }
+            "--nice" => nice = true,
+            "--force-load" => force_load = true,
+            #[cfg(feature = "mesh")]
+            "--mesh" => mesh_args.peers.extend(
+                next_arg(&mut args, "--mesh")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(String::from),
+            ),
+            #[cfg(feature = "mesh")]
+            "--mesh-split" => mesh_args.split = Some(next_arg(&mut args, "--mesh-split")),
+            #[cfg(feature = "mesh")]
+            "--mesh-mem-gb" => {
+                let raw = next_arg(&mut args, "--mesh-mem-gb");
+                mesh_args.mem_gb = Some(mesh::HeadArgs::parse_mem(&raw));
+            }
+            #[cfg(feature = "mesh")]
+            "--mesh-balance" => {
+                let raw = next_arg(&mut args, "--mesh-balance");
+                mesh_args.balance = Some(mesh::HeadArgs::parse_balance(&raw));
+            }
+            "--help" | "-h" => {
+                usage();
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("tachyon serve: unknown argument {other:?}");
+                usage();
+                std::process::exit(2);
+            }
+        }
+    }
+    if api_token.as_deref() == Some("") {
+        fail("--api-token must not be empty");
+    }
+    if api_token.is_none() && !addr.ip().is_loopback() {
+        fail(format!(
+            "{addr} is reachable from other machines: pass --api-token (or set TACHYON_API_TOKEN), \
+             or listen on 127.0.0.1"
+        ));
+    }
+    #[cfg(not(feature = "mlx"))]
+    let _ = force_load;
+    if !mcp.allowed_hosts.is_empty() {
+        mcp.allowed_hosts
+            .extend(["localhost", "127.0.0.1", "::1"].map(String::from));
+    }
+    check_ablation(&ablation, ablation_default, "tachyon serve");
+    #[cfg(feature = "mesh")]
+    if !mesh_args.peers.is_empty() && backend_kind != "mlx" {
+        fail("--mesh runs on --backend mlx");
+    }
+    ServeArgs {
+        model_dir,
+        tokenizer,
+        model_id,
+        addr,
+        ablation,
+        ablation_default,
+        backend_kind,
+        #[cfg(feature = "mesh")]
+        mesh_args,
+        reasoning,
+        nice,
+        force_load,
+        api_token,
+        access,
+        max_queue,
+        max_tokens_limit,
+        max_body_bytes,
+        mcp,
     }
 }
 
