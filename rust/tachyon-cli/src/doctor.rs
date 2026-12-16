@@ -591,7 +591,15 @@ mod tests {
         assert_eq!(check(Some(48 * GIB), Some(4 * GIB)).level, Level::Warn);
         // 12 GiB free on a 16 GiB machine: enough now, but the checkpoint reads from disk.
         assert_eq!(check(Some(16 * GIB), Some(12 * GIB)).level, Level::Warn);
-        assert_eq!(check(None, None).level, Level::Warn);
+        // Without a memory probe the check is skipped, not warned; Windows has none.
+        assert_eq!(
+            check(None, None).level,
+            if MEMORY_PROBE {
+                Level::Warn
+            } else {
+                Level::Skip
+            }
+        );
     }
 
     #[test]

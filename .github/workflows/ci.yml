@@ -54,11 +54,11 @@ jobs:
           desktop=true android=true desktop_cross=true
           if [ "$EVENT" = pull_request ]; then
             files=$(git diff --name-only "$BASE_SHA...HEAD")
-            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/|tools/release/(check-macos-bundle|sherpa)|\.github/workflows/ci\.yml)' <<< "$files" || desktop=false
-            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/(src/|gen/android/|capabilities/|Cargo\.|build\.rs|tauri)|rust/tachyon-ggml/|\.github/workflows/ci\.yml)' <<< "$files" || android=false
-            # The whole desktop crate, the pinned toolchain, and the sherpa
+            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/|rust/tachyon-hf/|tools/release/(check-macos-bundle|sherpa)|\.github/workflows/ci\.yml)' <<< "$files" || desktop=false
+            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/(src/|gen/android/|capabilities/|Cargo\.|build\.rs|tauri)|rust/tachyon-hf/|rust/tachyon-ggml/|\.github/workflows/ci\.yml)' <<< "$files" || android=false
+            # The whole desktop crate, the shared Hugging Face crate, the pinned toolchain, and the sherpa
             # archive the cross job unpacks.
-            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/|tools/release/sherpa|\.github/workflows/ci\.yml)' <<< "$files" || desktop_cross=false
+            grep -Eq '^(rust/rust-toolchain\.toml|rust/tachyon-desktop/|rust/tachyon-hf/|tools/release/sherpa|\.github/workflows/ci\.yml)' <<< "$files" || desktop_cross=false
           fi
           {
             echo "desktop=$desktop"
@@ -129,6 +129,10 @@ jobs:
             | grep -E '^tachyon-(mlx|kernels|io) '
       - name: portable backend parity on the tiny fixture
         run: cargo test --locked -p tachyon-portable -p tachyon-core
+      - name: shared Hugging Face downloader tests
+        run: cargo test --locked -p tachyon-hf
+      - name: CLI tests without MLX (including pull)
+        run: cargo test --locked -p tachyon-cli --no-default-features --features portable
       - name: portable backend with the mesh transport
         run: cargo test --locked -p tachyon-portable --features mesh
       - name: format decoders (GGUF, safetensors, quant dequantizers)

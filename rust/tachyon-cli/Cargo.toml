@@ -16,6 +16,7 @@ tachyon-torch = { workspace = true, optional = true }
 tachyon-model.workspace = true
 tachyon-core.workspace = true
 tachyon-serve.workspace = true
+tachyon-hf.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }
 serde_json = "1"
 futures-util = "0.3"

@@ -245,6 +245,98 @@ async fn trajectory_search_is_acknowledged_and_changes_the_http_answer() {
     assert_eq!(text, "BZ");
 }
 
+/// Prefill times out while its chunk is above 1, then answers token A.
+struct TimeoutGraph {
+    chunk: usize,
+}
+
+impl TimeoutGraph {
+    fn new() -> Self {
+        Self { chunk: 4 }
+    }
+}
+
+impl Introspect for TimeoutGraph {}
+
+impl DecodeGraph for TimeoutGraph {
+    fn prefill(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, Error> {
+        if self.chunk > 1 {
+            return Err(Error::CommandBufferTimeout(
+                "kIOGPUCommandBufferCallbackErrorTimeout".into(),
+            ));
+        }
+        let mut logits = vec![-10.0; VOCAB];
+        logits[65] = 10.0;
+        Ok(logits)
+    }
+
+    fn decode(&mut self, _token: u32) -> Result<Vec<f32>, Error> {
+        let mut logits = vec![-10.0; VOCAB];
+        logits[IM_END as usize] = 10.0;
+        Ok(logits)
+    }
+
+    fn shrink_prefill_chunk(&mut self) -> bool {
+        if self.chunk > 1 {
+            self.chunk = self.chunk.div_ceil(2);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+
+    fn restore_prefill_chunk(&mut self) {
+        self.chunk = 4;
+    }
+}
+
+/// The injected-timeout path through the real serve wiring, on the
+/// synthetic tokenizer (no checkpoint): the request survives, and both
+/// counters reach `/metrics`.
+#[tokio::test]
+async fn a_prefill_timeout_retries_and_counts_in_metrics() {
+    use tachyon_serve::{AppState, Backend, EngineBackend, Health};
+    let backend = EngineBackend::spawn(
+        || Ok(GraphEngine::new(TimeoutGraph::new(), tokenizer())),
+        vec!["test".into()],
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while backend.health() != Health::Ready {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let app = AppState::new(backend).router();
+    let body = json!({
+        "model":"test", "messages":[{"role":"user","content":"hi"}],
+        "max_tokens":1, "reasoning_effort":"none"
+    });
+    let sent = common::post(&app, "/v1/chat/completions", &body.to_string()).await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert_eq!(sent.json()["choices"][0]["message"]["content"], "A");
+    let metrics = common::get(&app, "/metrics").await;
+    assert_eq!(metrics.status, 200);
+    assert!(
+        metrics
+            .body
+            .contains("tachyon_gpu_command_buffer_timeouts_total 2\n"),
+        "{}",
+        metrics.body
+    );
+    assert!(
+        metrics
+            .body
+            .contains("tachyon_gpu_timeout_retries_total 2\n"),
+        "{}",
+        metrics.body
+    );
+}
+
 impl DecodeGraph for ForkGraph {
     fn prefill(&mut self, _: &[u32]) -> Result<Vec<f32>, Error> {
         self.seen.clear();

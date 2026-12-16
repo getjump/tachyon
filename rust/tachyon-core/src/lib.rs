@@ -84,6 +84,11 @@ pub enum Error {
     /// The caller asked to stop (client gone, request aborted) and the work
     /// ended at a safe point.
     Cancelled,
+    /// A GPU command buffer exceeded the system's time limit
+    /// (`kIOGPUCommandBufferCallbackErrorTimeout`) while other work held
+    /// the device. Only the step that ran it failed; a caller that runs
+    /// chunked work may retry it with a smaller chunk.
+    CommandBufferTimeout(String),
     /// A libtorch backend failure (the `tachyon-torch` crate).
     Torch(String),
 }
@@ -98,9 +103,68 @@ impl std::fmt::Display for Error {
             Error::Io(s) => write!(f, "io: {s}"),
             Error::InvalidConfig(s) => write!(f, "invalid config: {s}"),
             Error::Cancelled => write!(f, "cancelled"),
+            Error::CommandBufferTimeout(s) => write!(f, "gpu command-buffer timeout: {s}"),
             Error::Torch(s) => write!(f, "torch: {s}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// Whether this error is a GPU command-buffer timeout: a typed
+    /// [`Error::CommandBufferTimeout`], or a backend message naming one
+    /// (the MLX bridge loses the error code, so its text is all there is
+    /// to classify on the way up).
+    pub fn is_command_buffer_timeout(&self) -> bool {
+        match self {
+            Error::CommandBufferTimeout(_) => true,
+            Error::Mlx(s) | Error::Torch(s) => command_buffer_timeout_message(s),
+            _ => false,
+        }
+    }
+}
+
+/// Whether a backend error message reports a command-buffer timeout: it
+/// names the command buffer (or IOGPU) and a timeout.
+pub fn command_buffer_timeout_message(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    (m.contains("commandbuffer")
+        || m.contains("command buffer")
+        || m.contains("command-buffer")
+        || m.contains("iogpu"))
+        && (m.contains("timeout") || m.contains("timed out"))
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::{Error, command_buffer_timeout_message};
+
+    #[test]
+    fn command_buffer_timeout_is_typed_and_classified_from_messages() {
+        assert!(
+            Error::CommandBufferTimeout("kIOGPUCommandBufferCallbackErrorTimeout".into())
+                .is_command_buffer_timeout()
+        );
+        for message in [
+            "kIOGPUCommandBufferCallbackErrorTimeout",
+            "command buffer timed out after 10s",
+            "GPU Command-Buffer TIMEOUT",
+        ] {
+            assert!(command_buffer_timeout_message(message), "{message}");
+            assert!(
+                Error::Mlx(message.into()).is_command_buffer_timeout(),
+                "{message}"
+            );
+        }
+        for message in [
+            "out of memory",
+            "command buffer completed with error",
+            "fence_wait timed out",
+        ] {
+            assert!(!command_buffer_timeout_message(message), "{message}");
+        }
+        assert!(!Error::Cancelled.is_command_buffer_timeout());
+        assert!(!Error::Mlx("boom".into()).is_command_buffer_timeout());
+    }
+}
