@@ -300,7 +300,7 @@ recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
 | `TACHYON_PREFIX_DISK_GB` | `16` | on-disk snapshot budget |
 | `TACHYON_PREFIX_DISK_RESERVE_GB` | `8` | stop writing snapshots while less than this much plus the file would remain free on the volume |
 | `TACHYON_PREFIX_DISK_IDLE_S` | `30`, `0` in nice mode | seconds without requests before RAM snapshots are written to disk |
-| `TACHYON_PREFILL_CHUNK` | from the plan | prefill chunk length in tokens |
+| `TACHYON_PREFILL_CHUNK` | from the plan | prefill chunk length in tokens; after a GPU command-buffer timeout the retry for that request halves it (see the timeout counters in `API.md`) and the configured value is restored afterwards |
 
 A snapshot is keyed by the checkpoint, the ablation sidecar and the switches
 that change numerics, so a restart with different settings never restores a

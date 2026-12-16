@@ -1828,7 +1828,7 @@ mod split_tests {
             let hit = stored
                 .iter()
                 .filter(|(t, s, _)| {
-                    t.len() < ids.len() && plan.continues(t.len(), s) && ids.starts_with(t)
+                    t.len() < ids.len() && plan.continues(t.len(), s, chunk) && ids.starts_with(t)
                 })
                 .max_by_key(|(t, _, _)| t.len());
             let at = hit.map_or(0, |(t, _, _)| t.len());

@@ -137,10 +137,19 @@ impl ChunkPlan {
     }
 
     /// Whether a cache state over the first `p` tokens, computed by a prompt
-    /// whose split points below `p` were `below`, continues this plan with
-    /// the chunks a cold run takes. `p` must leave the last token to the step.
-    pub fn continues(&self, p: usize, below: &[usize]) -> bool {
-        p > 0 && p <= self.head && self.is_boundary(p) && self.splits_below(p) == below
+    /// whose split points below `p` were `below` in chunks of `chunk`,
+    /// continues this plan with the chunks a cold run takes. `p` must leave
+    /// the last token to the step, and the chunk extent must match: a row
+    /// computed in a chunk of another size has other bits (MoE switches at
+    /// 128 rows, QSA order follows the chunk end), so a state from a
+    /// different chunk size never continues, even on a boundary of this
+    /// plan's grid.
+    pub fn continues(&self, p: usize, below: &[usize], chunk: usize) -> bool {
+        p > 0
+            && chunk == self.chunk
+            && p <= self.head
+            && self.is_boundary(p)
+            && self.splits_below(p) == below
     }
 
     /// Whether a prefill keeps a snapshot after `chunk`: at the first split
@@ -236,19 +245,30 @@ mod chunk_plan_tests {
     #[test]
     fn a_state_continues_only_on_a_boundary_with_the_same_splits_below() {
         let plan = ChunkPlan::new(30, 4, &[5, 13, 29]);
-        assert!(plan.continues(13, &[5]));
-        assert!(plan.continues(9, &[5]));
-        assert!(plan.continues(29, &[5, 13]));
-        assert!(plan.continues(30, &[5, 13, 29]), "the head itself");
-        assert!(!plan.continues(31, &[5, 13, 29]), "past the head");
-        assert!(!plan.continues(0, &[]));
-        assert!(!plan.continues(10, &[5]), "off the segment grid");
-        assert!(!plan.continues(13, &[]), "computed without the split at 5");
-        assert!(!plan.continues(13, &[5, 8]), "computed with another split");
-        assert!(plan.continues(4, &[]));
+        assert!(plan.continues(13, &[5], 4));
+        assert!(plan.continues(9, &[5], 4));
+        assert!(plan.continues(29, &[5, 13], 4));
+        assert!(plan.continues(30, &[5, 13, 29], 4), "the head itself");
+        assert!(!plan.continues(31, &[5, 13, 29], 4), "past the head");
+        assert!(!plan.continues(0, &[], 4));
+        assert!(!plan.continues(10, &[5], 4), "off the segment grid");
+        assert!(
+            !plan.continues(13, &[], 4),
+            "computed without the split at 5"
+        );
+        assert!(
+            !plan.continues(13, &[5, 8], 4),
+            "computed with another split"
+        );
+        assert!(plan.continues(4, &[], 4));
         // A state computed on the plain grid continues a prompt that splits
         // only past it.
-        assert!(plan.continues(4, ChunkPlan::new(8, 4, &[]).splits_below(4)));
+        assert!(plan.continues(4, ChunkPlan::new(8, 4, &[]).splits_below(4), 4));
+        // A state computed in another chunk size never continues, even where
+        // its end is a boundary of this plan (1024 sits on a 512 grid), as
+        // after a command-buffer timeout halves the chunk.
+        assert!(!plan.continues(8, &[], 8), "another chunk extent");
+        assert!(!plan.continues(13, &[5], 2), "another chunk extent");
     }
 
     #[test]
