@@ -163,7 +163,7 @@ the engine archives (MLX on Apple Silicon, the CPU backend elsewhere), the
 desktop installers (`.dmg`, `.msi`, `-setup.exe`, `.deb`, `.rpm`,
 `.AppImage`), `SHA256SUMS`, minisign signatures and build provenance.
 [docs/INSTALL.md](docs/INSTALL.md) has the table per platform and the install
-script's options. To build from source instead:
+script's options.
 
 ## Quick start
 
@@ -174,9 +174,10 @@ tachyon-cli run mlx-community/Qwen4-35B-A3B-4bit
 ```
 
 It pulls the model into the default checkpoint directory when it is
-missing, prints the memory plan, loads the engine and opens an
-interactive chat in the terminal. Ctrl-C stops the current generation
-first and exits on the second press; `/exit` leaves the chat.
+missing, prints the memory plan where the build's planner covers the
+checkpoint, loads the engine and opens an interactive chat in the
+terminal. Ctrl-C stops the current generation first and exits on the
+second press; `/exit` leaves the chat.
 `tachyon-cli run --serve mlx-community/Qwen4-35B-A3B-4bit` only serves,
 like `serve`, and a local directory works as the argument too
 (`tachyon-cli run ~/.cache/qwen4-35b`).

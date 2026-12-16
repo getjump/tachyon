@@ -128,16 +128,12 @@ pub fn run() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     });
-    let token = std::env::var("HF_TOKEN")
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
     let dest = crate::model_dir();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    match runtime.block_on(pull(&endpoint(), &repo, &revision, dest, token)) {
+    match runtime.block_on(pull_repo(&repo, &revision, dest)) {
         Ok(message) => println!("tachyon pull: {message}"),
         Err(e) => {
             eprintln!("tachyon pull: {e}");

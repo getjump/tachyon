@@ -13,13 +13,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use tachyon_serve::{Backend, Delta, GenerateRequest, Message, Role};
+use tachyon_serve::output::{OutEvent, OutputParser};
+use tachyon_serve::{Backend, Delta, FinishReason, GenerateRequest, Message, Role};
 
 use crate::pull;
 
 pub const USAGE: &str = "usage: tachyon-cli run OWNER/REPO[:REVISION] | DIR [--serve] [--backend BACKEND] [--model-id ID] [--tokenizer FILE] [--max-tokens N] [--force-load] [--addr HOST:PORT with --serve]";
 
-const DEFAULT_MAX_TOKENS: usize = 1024;
+const DEFAULT_MAX_TOKENS: usize = 4096;
 
 /// Serve flags `run` forwards to `serve` in `--serve` mode, with values.
 const VALUE_FLAGS: &[&str] = &[
@@ -52,6 +53,7 @@ const CHAT_ALLOWED: &[&str] = &[
     "--model-id",
     "--tokenizer",
     "--force-load",
+    "--nice",
     "--ablation",
     "--ablation-default",
 ];
@@ -86,23 +88,22 @@ fn expand(spec: &str) -> PathBuf {
     PathBuf::from(spec)
 }
 
-/// Whether `dest` already holds repo at revision, so `run` need not pull:
-/// a complete download manifest naming this repo and revision, or a
-/// checkpoint with no manifest (downloaded by hand or with `hf`). A
-/// manifest for another repo or revision, or an incomplete one, pulls.
-fn hf_present(dest: &Path, repo: &str, revision: &str) -> bool {
+/// Whether `dest` verifiably holds repo at revision: a complete download
+/// manifest naming both. Anything else (no manifest, another repo, an
+/// incomplete download) goes through `pull`, which verifies or adopts the
+/// files against the repository — a directory merely containing a
+/// `config.json` is never taken to be the requested repo.
+fn verified_present(dest: &Path, repo: &str, revision: &str) -> bool {
     let manifest = dest.join(tachyon_hf::MANIFEST);
-    match std::fs::read(&manifest) {
-        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(v) => {
-                v.get("complete").and_then(|c| c.as_bool()) == Some(true)
-                    && v.get("repo").and_then(|r| r.as_str()) == Some(repo)
-                    && v.get("revision").and_then(|r| r.as_str()) == Some(revision)
-            }
-            Err(_) => dest.join("config.json").is_file(),
-        },
-        Err(_) => dest.join("config.json").is_file(),
-    }
+    let Ok(bytes) = std::fs::read(&manifest) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    v.get("complete").and_then(|c| c.as_bool()) == Some(true)
+        && v.get("repo").and_then(|r| r.as_str()) == Some(repo)
+        && v.get("revision").and_then(|r| r.as_str()) == Some(revision)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -115,6 +116,7 @@ struct RunArgs {
     ablation: Option<PathBuf>,
     ablation_default: Option<bool>,
     force_load: bool,
+    nice: bool,
     max_tokens: usize,
     max_tokens_set: bool,
     help: bool,
@@ -133,6 +135,10 @@ fn parse_args(args: Vec<String>) -> Result<RunArgs, String> {
         match arg.as_str() {
             "--help" | "-h" => out.help = true,
             "--serve" => out.serve_only = true,
+            "--nice" => {
+                out.nice = true;
+                out.forward.push(arg);
+            }
             "--max-tokens" => {
                 let raw = it
                     .next()
@@ -247,11 +253,12 @@ async fn chat_loop(
         )
         .await
         {
-            Turn::Done(assistant) => history.push(Message::new(Role::Assistant, assistant)),
-            Turn::Stopped => {
-                history.pop();
+            Turn::Done { content, reasoning } => {
+                let mut assistant = Message::new(Role::Assistant, content);
+                assistant.reasoning = reasoning;
+                history.push(assistant);
             }
-            Turn::Failed => {
+            Turn::Stopped | Turn::Failed | Turn::CutOff => {
                 history.pop();
             }
             Turn::Exit => return,
@@ -260,11 +267,16 @@ async fn chat_loop(
 }
 
 enum Turn {
-    Done(String),
+    Done {
+        content: String,
+        reasoning: Option<String>,
+    },
     /// Interrupted: partial output discarded, turn dropped.
     Stopped,
     /// The backend errored; turn dropped, chat continues.
     Failed,
+    /// Hit max_tokens: printed, but not stored as a complete answer.
+    CutOff,
     /// Second interrupt: leave the chat.
     Exit,
 }
@@ -295,27 +307,30 @@ async fn run_turn(
             return Turn::Failed;
         }
     };
-    let mut assistant = String::new();
+    // The engine streams reasoning inline; the serve output parser splits
+    // it out, so history keeps reasoning and answer in their own fields
+    // (raw think markup stored as content would malform the next prompt).
+    let mut parser = OutputParser::new(Vec::new(), 0);
+    let mut content = String::new();
+    let mut reasoning = String::new();
     loop {
         tokio::select! {
             delta = stream.next() => match delta {
                 Some(Ok(Delta::Text(text))) => {
-                    assistant.push_str(&text);
-                    let _ = write!(out, "{text}");
-                    let _ = out.flush();
+                    apply_events(parser.push(&text), &mut content, &mut reasoning, out);
                 }
                 Some(Ok(Delta::Logprobs(_))) => {}
-                Some(Ok(Delta::Done { .. })) => {
-                    let _ = writeln!(out);
-                    return Turn::Done(assistant);
+                Some(Ok(Delta::Done { finish_reason, .. })) => {
+                    apply_events(parser.finish(), &mut content, &mut reasoning, out);
+                    return finish_turn(finish_reason, content, reasoning, max_tokens, out);
                 }
                 Some(Err(e)) => {
                     let _ = writeln!(out, "\n[{e}]");
                     return Turn::Failed;
                 }
                 None => {
-                    let _ = writeln!(out);
-                    return Turn::Done(assistant);
+                    apply_events(parser.finish(), &mut content, &mut reasoning, out);
+                    return finish_turn(FinishReason::Stop, content, reasoning, max_tokens, out);
                 }
             },
             hit = interrupts.recv() => {
@@ -347,6 +362,48 @@ async fn run_turn(
     }
 }
 
+/// Fold one parser batch into the turn: reasoning is collected silently,
+/// visible answer text is printed as it arrives.
+fn apply_events(
+    events: Vec<OutEvent>,
+    content: &mut String,
+    reasoning: &mut String,
+    out: &mut impl Write,
+) {
+    for event in events {
+        match event {
+            OutEvent::Reasoning(text) => reasoning.push_str(&text),
+            OutEvent::Content(text) => {
+                content.push_str(&text);
+                let _ = write!(out, "{text}");
+                let _ = out.flush();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn finish_turn(
+    finish_reason: FinishReason,
+    content: String,
+    reasoning: String,
+    max_tokens: usize,
+    out: &mut impl Write,
+) -> Turn {
+    if matches!(finish_reason, FinishReason::Length) {
+        let _ = writeln!(
+            out,
+            "\n[cut off at {max_tokens} tokens; raise --max-tokens to keep the whole answer]"
+        );
+        return Turn::CutOff;
+    }
+    let _ = writeln!(out);
+    Turn::Done {
+        content,
+        reasoning: (!reasoning.is_empty()).then_some(reasoning),
+    }
+}
+
 pub fn run() {
     let args = std::env::args().skip(2).collect();
     let args = parse_args(args).unwrap_or_else(|e| {
@@ -368,6 +425,18 @@ pub fn run() {
         eprintln!("tachyon run: --max-tokens is chat-only; drop it or drop --serve");
         std::process::exit(2);
     }
+    if !args.serve_only {
+        // Chat-only refusals and load validation come before any download.
+        for flag in &args.forward {
+            let known = VALUE_FLAGS.contains(&flag.as_str()) || BOOL_FLAGS.contains(&flag.as_str());
+            if known && !CHAT_ALLOWED.contains(&flag.as_str()) {
+                eprintln!("tachyon run: {flag} shapes the server; pass --serve to only serve");
+                std::process::exit(2);
+            }
+        }
+        crate::check_ablation(&args.ablation, args.ablation_default, "tachyon run");
+        crate::start_nice_mode(args.nice, "tachyon run");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -381,13 +450,6 @@ pub fn run() {
         forward.extend(args.forward);
         crate::serve_with(forward);
         return;
-    }
-    for flag in &args.forward {
-        let known = VALUE_FLAGS.contains(&flag.as_str()) || BOOL_FLAGS.contains(&flag.as_str());
-        if known && !CHAT_ALLOWED.contains(&flag.as_str()) {
-            eprintln!("tachyon run: {flag} shapes the server; pass --serve to only serve");
-            std::process::exit(2);
-        }
     }
     let backend_kind = args.backend.clone().unwrap_or_else(|| {
         std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| crate::backends()[0].to_string())
@@ -468,12 +530,20 @@ fn resolve_dir(args: &RunArgs, runtime: &tokio::runtime::Runtime) -> Result<Path
     };
     let (repo, revision) = spec;
     let dest = crate::model_dir();
-    if hf_present(&dest, &repo, &revision) {
+    if verified_present(&dest, &repo, &revision) {
         eprintln!("tachyon run: {repo} already in {}", dest.display());
         return Ok(dest);
     }
     eprintln!("tachyon run: pulling {repo} into {} ...", dest.display());
-    let message = runtime.block_on(pull::pull_repo(&repo, &revision, dest.clone()))?;
+    let message = runtime
+        .block_on(pull::pull_repo(&repo, &revision, dest.clone()))
+        .map_err(|e| {
+            format!(
+                "{e}; the checkpoint directory is {} (TACHYON_QWEN4_DIR) — point it at an \
+                 empty or matching directory, or pass a local DIR",
+                dest.display()
+            )
+        })?;
     eprintln!("tachyon run: {message}");
     Ok(dest)
 }
@@ -511,27 +581,26 @@ mod tests {
     }
 
     #[test]
-    fn hf_present_reads_the_manifest() {
+    fn verified_present_reads_the_manifest() {
         let dir = std::env::temp_dir().join(format!("tachyon-run-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // No manifest, no config: missing.
-        assert!(!hf_present(&dir, "o/r", "main"));
-        // Hand-downloaded checkpoint: present.
+        // No manifest: not verified, whatever else sits there.
+        assert!(!verified_present(&dir, "o/r", "main"));
         std::fs::write(dir.join("config.json"), "{}").unwrap();
-        assert!(hf_present(&dir, "o/r", "main"));
-        // Complete manifest for this repo: present; another repo: pull.
+        assert!(!verified_present(&dir, "o/r", "main"));
+        // Complete manifest for this repo: verified; another repo: not.
         let manifest =
             serde_json::json!({"repo": "o/r", "revision": "main", "complete": true, "files": {}});
         std::fs::write(dir.join(tachyon_hf::MANIFEST), manifest.to_string()).unwrap();
-        assert!(hf_present(&dir, "o/r", "main"));
-        assert!(!hf_present(&dir, "o/other", "main"));
-        assert!(!hf_present(&dir, "o/r", "v1"));
-        // Incomplete manifest: pull (resume).
+        assert!(verified_present(&dir, "o/r", "main"));
+        assert!(!verified_present(&dir, "o/other", "main"));
+        assert!(!verified_present(&dir, "o/r", "v1"));
+        // Incomplete manifest: not verified (pull resumes it).
         let manifest =
             serde_json::json!({"repo": "o/r", "revision": "main", "complete": false, "files": {}});
         std::fs::write(dir.join(tachyon_hf::MANIFEST), manifest.to_string()).unwrap();
-        assert!(!hf_present(&dir, "o/r", "main"));
+        assert!(!verified_present(&dir, "o/r", "main"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -589,8 +658,8 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             use tachyon_serve::MockBackend;
-            let backend: Arc<dyn Backend> =
-                Arc::new(MockBackend::new().with_models(["test-model"]));
+            let mock = MockBackend::new().with_models(["test-model"]);
+            let backend: Arc<dyn Backend> = Arc::new(mock.clone());
             let (lines_tx, lines) = tokio::sync::mpsc::unbounded_channel();
             let (_int_tx, interrupts) = tokio::sync::mpsc::unbounded_channel();
             let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -602,6 +671,15 @@ mod tests {
             let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert!(text.contains("hello there"), "{text}");
             assert!(text.contains("second question"), "{text}");
+            // The second request carries the first turn: user, assistant, user.
+            let last = mock.last_request().expect("a request ran");
+            assert_eq!(last.messages.len(), 3);
+            assert!(matches!(last.messages[0].role, Role::User));
+            assert_eq!(last.messages[0].content, "hello there");
+            assert!(matches!(last.messages[1].role, Role::Assistant));
+            assert_eq!(last.messages[1].content, "hello there");
+            assert!(matches!(last.messages[2].role, Role::User));
+            assert_eq!(last.messages[2].content, "second question");
         });
     }
 
@@ -645,6 +723,115 @@ mod tests {
             let last = seen.last_request().expect("a request ran");
             assert_eq!(last.messages.len(), 1, "{text}");
             assert_eq!(last.messages[0].content, "second question");
+        });
+    }
+
+    #[test]
+    fn chat_history_stores_reasoning_separately_from_the_answer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use tachyon_serve::{MockBackend, Script};
+            let mock = MockBackend::new()
+                .with_models(["test-model"])
+                .with_script(Script::new(vec!["<think>hmm", "ing</think>the answer"]));
+            let backend: Arc<dyn Backend> = Arc::new(mock.clone());
+            let (lines_tx, lines) = tokio::sync::mpsc::unbounded_channel();
+            let (_int_tx, interrupts) = tokio::sync::mpsc::unbounded_channel();
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut out = SharedOut(buf.clone());
+            lines_tx.send("q1".to_string()).unwrap();
+            lines_tx.send("q2".to_string()).unwrap();
+            lines_tx.send("/exit".to_string()).unwrap();
+            chat_loop(backend, "test-model", 64, lines, interrupts, &mut out).await;
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert!(text.contains("the answer"), "{text}");
+            assert!(!text.contains("hmming"), "{text}");
+            let last = mock.last_request().expect("a request ran");
+            assert_eq!(last.messages.len(), 3);
+            assert_eq!(last.messages[1].content, "the answer");
+            assert_eq!(last.messages[1].reasoning.as_deref(), Some("hmming"));
+        });
+    }
+
+    #[test]
+    fn chat_interrupt_at_the_prompt_exits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use tachyon_serve::MockBackend;
+            let backend: Arc<dyn Backend> =
+                Arc::new(MockBackend::new().with_models(["test-model"]));
+            let (_lines_tx, lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (int_tx, interrupts) = tokio::sync::mpsc::unbounded_channel();
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let out = SharedOut(buf.clone());
+            let task = tokio::spawn(async move {
+                let mut out = out;
+                chat_loop(backend, "test-model", 64, lines, interrupts, &mut out).await;
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            int_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("prompt interrupt exits")
+                .expect("chat task");
+        });
+    }
+
+    /// A backend that never ends and ignores cancellation, so the drain
+    /// after a first Ctrl-C still has a live stream for the second press.
+    struct StubBackend;
+    impl Backend for StubBackend {
+        fn models(&self) -> Vec<String> {
+            vec!["stub".to_string()]
+        }
+        fn health(&self) -> tachyon_serve::Health {
+            tachyon_serve::Health::Ready
+        }
+        fn stream(
+            &self,
+            _req: GenerateRequest,
+        ) -> Result<tachyon_serve::backend::BoxStream, tachyon_serve::BackendError> {
+            let stream = futures_util::stream::unfold((), |state| async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Some((Ok(Delta::Text("x".to_string())), state))
+            });
+            Ok(Box::pin(stream))
+        }
+    }
+
+    #[test]
+    fn chat_second_ctrl_c_during_drain_exits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let backend: Arc<dyn Backend> = Arc::new(StubBackend);
+            let (lines_tx, lines) = tokio::sync::mpsc::unbounded_channel();
+            let (int_tx, interrupts) = tokio::sync::mpsc::unbounded_channel();
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let out = SharedOut(buf.clone());
+            let task = tokio::spawn(async move {
+                let mut out = out;
+                chat_loop(backend, "stub", 64, lines, interrupts, &mut out).await;
+            });
+            lines_tx.send("hi".to_string()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            int_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            int_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("second press exits")
+                .expect("chat task");
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert!(text.contains("[stopped]"), "{text}");
         });
     }
 }

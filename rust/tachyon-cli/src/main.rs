@@ -246,11 +246,13 @@ fn usage() {
          verifying each file; an unsupported architecture is refused before weights\n\
          are fetched.\n\
          \n\
-         run pulls OWNER/REPO into the default checkpoint directory when it is missing\n\
-         (a complete .tachyon-download.json for that repo and revision, or a hand-downloaded\n\
-         checkpoint, is used as-is), prints the memory plan, loads the model and opens an\n\
-         interactive chat; --serve only serves, with the serve flags forwarded. Ctrl-C stops\n\
-         the current generation first and exits on the second press; /exit leaves the chat.\n\
+         run pulls OWNER/REPO into the default checkpoint directory unless a complete\n\
+         .tachyon-download.json there names that repo and revision; anything else goes\n\
+         through pull, which verifies files or adopts ones that match exactly (another\n\
+         repo's manifest is refused). It prints the memory plan where the planner covers\n\
+         the checkpoint, loads the model and opens an interactive chat; --serve only\n\
+         serves, with the serve flags forwarded. Ctrl-C stops the current generation\n\
+         first and exits on the second press; /exit leaves the chat.\n\
          \n\
          doctor checks this machine with the probe `report` uses and loads no model:\n\
          OS, chip, total and free memory, swap, free disk in the checkpoint directory\n\
@@ -464,23 +466,8 @@ fn serve_with(argv: Vec<String>) {
     // Backend selection point: any `DecodeGraph + Introspect` graph plugs in
     // through `EngineBackend::spawn_graph`; sampling, structured output, tools
     // and MCP above the graph are shared.
-    if let Some(path) = &ablation
-        && !path.is_file()
-    {
-        fail(format!(
-            "ablation sidecar absent at {} (pass --ablation)",
-            path.display()
-        ));
-    }
-    if ablation_default.is_some() && ablation.is_none() {
-        fail("--ablation-default needs --ablation FILE");
-    }
-
-    match tachyon_engine::nice::start_from_env(nice) {
-        Ok(Some(summary)) => eprintln!("tachyon serve: nice mode: {summary}"),
-        Ok(None) => {}
-        Err(e) => fail(format!("nice mode: {e}")),
-    }
+    check_ablation(&ablation, ablation_default, "tachyon serve");
+    start_nice_mode(nice, "tachyon serve");
     #[cfg(feature = "mesh")]
     let mesh_on = !mesh_args.peers.is_empty();
     #[cfg(not(feature = "mesh"))]
@@ -645,6 +632,36 @@ fn gate_memory_plan(
     _force_load: bool,
     _label: &str,
 ) {
+}
+
+/// The ablation sidecar checks `serve` runs before loading; `run`'s chat
+/// shares them so a bad sidecar stops it before any download or load.
+fn check_ablation(ablation: &Option<PathBuf>, ablation_default: Option<bool>, label: &str) {
+    if let Some(path) = ablation
+        && !path.is_file()
+    {
+        eprintln!(
+            "{label}: ablation sidecar absent at {} (pass --ablation)",
+            path.display()
+        );
+        std::process::exit(2);
+    }
+    if ablation_default.is_some() && ablation.is_none() {
+        eprintln!("{label}: --ablation-default needs --ablation FILE");
+        std::process::exit(2);
+    }
+}
+
+/// Nice mode for a load: `--nice` or `TACHYON_NICE`, as `serve` starts it.
+fn start_nice_mode(nice: bool, label: &str) {
+    match tachyon_engine::nice::start_from_env(nice) {
+        Ok(Some(summary)) => eprintln!("{label}: nice mode: {summary}"),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{label}: nice mode: {e}");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// The model one `serve` or `report` process runs on this machine.

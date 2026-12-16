@@ -89,8 +89,8 @@ current generation first and exits on the second press; `/exit` leaves.
 | flag | default | meaning |
 |---|---|---|
 | `--serve` | off | only serve, like `serve`; every `serve` flag is forwarded |
-| `--max-tokens N` | `1024` | tokens per chat answer (chat mode only) |
-| `--backend`, `--model-id`, `--tokenizer`, `--ablation`, `--ablation-default`, `--force-load` | as `serve` | load shaping, in both modes |
+| `--max-tokens N` | `4096` | tokens per chat answer, reasoning included (chat mode only) |
+| `--backend`, `--model-id`, `--tokenizer`, `--ablation`, `--ablation-default`, `--nice`, `--force-load` | as `serve` | load shaping, in both modes |
 
 ## `report` flags
 
