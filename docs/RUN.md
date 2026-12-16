@@ -30,6 +30,20 @@ weights. For gated repositories set
 `HF_TOKEN`; the token is sent to Hugging Face and never printed or logged.
 `HF_ENDPOINT` points `pull` at a mirror (default `https://huggingface.co`).
 
+Another directory works too: pass `serve --model DIR` (or `run DIR`) or point `TACHYON_QWEN4_DIR`
+at it. Before reading weights, tachyon checks `architectures` in the root
+`config.json`. Qwen4 checkpoints declare `Qwen4MoeForConditionalGeneration`
+or `Qwen4MoeForCausalLM`. Single-machine MLX and torch also serve
+`ZayaForCausalLM` from bf16 weights; portable and mesh serve Qwen4 only. A
+missing or unrecognized architecture is an error, not a fallback to Qwen4.
+
+It needs ~28.5 GB resident (`tachyon-cli plan` prints the figure for your
+settings), so a 48 GB Mac is the practical minimum without a memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
+keeps hot experts in RAM and reads the rest from disk, slower but without
+swapping (`docs/CONFIG.md`). When the budget holds every expert, the load
+reads them all before the server reports ready, so the first request runs at
+full speed; otherwise the load prints a warning with the budget that would.
+
 ## Chat in the terminal
 
 ```bash
@@ -53,22 +67,10 @@ as the argument (`tachyon-cli run ~/.cache/qwen4-35b`); a missing one is
 an error. `--serve` only serves, forwarding the `serve` flags (`--addr`,
 `--mcp`, `--mesh`, ...); `--backend`, `--model-id`, `--tokenizer`,
 `--ablation`, `--ablation-default`, `--nice` and `--force-load` work in
-both modes, and `--max-tokens N` (default 4096) caps one chat answer.
-Server-only flags without `--serve` are refused before any download.
-
-Another directory works too: pass `--model DIR` or point `TACHYON_QWEN4_DIR`
-at it. Before reading weights, tachyon checks `architectures` in the root
-`config.json`. Qwen4 checkpoints declare `Qwen4MoeForConditionalGeneration`
-or `Qwen4MoeForCausalLM`. Single-machine MLX and torch also serve
-`ZayaForCausalLM` from bf16 weights; portable and mesh serve Qwen4 only. A
-missing or unrecognized architecture is an error, not a fallback to Qwen4.
-
-It needs ~28.5 GB resident (`tachyon-cli plan` prints the figure for your
-settings), so a 48 GB Mac is the practical minimum without a memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
-keeps hot experts in RAM and reads the rest from disk, slower but without
-swapping (`docs/CONFIG.md`). When the budget holds every expert, the load
-reads them all before the server reports ready, so the first request runs at
-full speed; otherwise the load prints a warning with the budget that would.
+both modes, and `--max-tokens N` (default 4096) caps one chat answer
+(reasoning included). Reasoning streams dimmed by default;
+`--hide-reasoning` replaces it with a `[thinking...]` notice. Server-only
+flags without `--serve` are refused before any download.
 
 ## Build
 

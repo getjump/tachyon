@@ -18,7 +18,7 @@ use tachyon_serve::{Backend, Delta, FinishReason, GenerateRequest, Message, Role
 
 use crate::pull;
 
-pub const USAGE: &str = "usage: tachyon-cli run OWNER/REPO[:REVISION] | DIR [--serve] [--backend BACKEND] [--model-id ID] [--tokenizer FILE] [--max-tokens N] [--force-load] [--addr HOST:PORT with --serve]";
+pub const USAGE: &str = "usage: tachyon-cli run OWNER/REPO[:REVISION] | DIR [--serve] [--backend BACKEND] [--model-id ID] [--tokenizer FILE] [--max-tokens N] [--force-load] [--hide-reasoning] [--addr HOST:PORT with --serve]";
 
 const DEFAULT_MAX_TOKENS: usize = 4096;
 
@@ -117,6 +117,9 @@ struct RunArgs {
     ablation_default: Option<bool>,
     force_load: bool,
     nice: bool,
+    hide_reasoning: bool,
+    addr: Option<String>,
+    api_token: Option<String>,
     max_tokens: usize,
     max_tokens_set: bool,
     help: bool,
@@ -135,6 +138,7 @@ fn parse_args(args: Vec<String>) -> Result<RunArgs, String> {
         match arg.as_str() {
             "--help" | "-h" => out.help = true,
             "--serve" => out.serve_only = true,
+            "--hide-reasoning" => out.hide_reasoning = true,
             "--nice" => {
                 out.nice = true;
                 out.forward.push(arg);
@@ -154,13 +158,16 @@ fn parse_args(args: Vec<String>) -> Result<RunArgs, String> {
                 out.force_load = true;
                 out.forward.push(arg);
             }
-            "--backend" | "--model-id" | "--tokenizer" | "--ablation" | "--ablation-default" => {
+            "--backend" | "--model-id" | "--tokenizer" | "--ablation" | "--ablation-default"
+            | "--addr" | "--api-token" => {
                 let v = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 match arg.as_str() {
                     "--backend" => out.backend = Some(v.clone()),
                     "--model-id" => out.model_id = Some(v.clone()),
                     "--tokenizer" => out.tokenizer = Some(PathBuf::from(&v)),
                     "--ablation" => out.ablation = Some(PathBuf::from(&v)),
+                    "--addr" => out.addr = Some(v.clone()),
+                    "--api-token" => out.api_token = Some(v.clone()),
                     _ => {
                         out.ablation_default = Some(match v.as_str() {
                             "on" => true,
@@ -208,6 +215,7 @@ async fn chat_loop(
     backend: Arc<dyn Backend>,
     model_id: &str,
     max_tokens: usize,
+    hide_reasoning: bool,
     mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
     mut interrupts: tokio::sync::mpsc::UnboundedReceiver<()>,
     out: &mut impl Write,
@@ -247,6 +255,7 @@ async fn chat_loop(
             &backend,
             model_id,
             max_tokens,
+            hide_reasoning,
             &history,
             &mut interrupts,
             out,
@@ -288,6 +297,7 @@ async fn run_turn(
     backend: &Arc<dyn Backend>,
     model_id: &str,
     max_tokens: usize,
+    hide_reasoning: bool,
     history: &[Message],
     interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
     out: &mut impl Write,
@@ -317,11 +327,11 @@ async fn run_turn(
         tokio::select! {
             delta = stream.next() => match delta {
                 Some(Ok(Delta::Text(text))) => {
-                    apply_events(parser.push(&text), &mut content, &mut reasoning, out);
+                    apply_events(parser.push(&text), &mut content, &mut reasoning, hide_reasoning, out);
                 }
                 Some(Ok(Delta::Logprobs(_))) => {}
                 Some(Ok(Delta::Done { finish_reason, .. })) => {
-                    apply_events(parser.finish(), &mut content, &mut reasoning, out);
+                    apply_events(parser.finish(), &mut content, &mut reasoning, hide_reasoning, out);
                     return finish_turn(finish_reason, content, reasoning, max_tokens, out);
                 }
                 Some(Err(e)) => {
@@ -329,7 +339,7 @@ async fn run_turn(
                     return Turn::Failed;
                 }
                 None => {
-                    apply_events(parser.finish(), &mut content, &mut reasoning, out);
+                    apply_events(parser.finish(), &mut content, &mut reasoning, hide_reasoning, out);
                     return finish_turn(FinishReason::Stop, content, reasoning, max_tokens, out);
                 }
             },
@@ -362,17 +372,40 @@ async fn run_turn(
     }
 }
 
-/// Fold one parser batch into the turn: reasoning is collected silently,
-/// visible answer text is printed as it arrives.
+/// Fold one parser batch into the turn. Reasoning is always collected for
+/// the history; on screen it streams dimmed (or, with `--hide-reasoning`, a
+/// single `[thinking...]` notice stands in for it, so a long think still
+/// shows progress). Visible answer text prints as it arrives.
 fn apply_events(
     events: Vec<OutEvent>,
     content: &mut String,
     reasoning: &mut String,
+    hide_reasoning: bool,
     out: &mut impl Write,
 ) {
     for event in events {
         match event {
-            OutEvent::Reasoning(text) => reasoning.push_str(&text),
+            OutEvent::ReasoningStart => {
+                if hide_reasoning {
+                    let _ = writeln!(out, "\n[thinking...]");
+                } else {
+                    let _ = write!(out, "\n\u{1b}[2m");
+                    let _ = out.flush();
+                }
+            }
+            OutEvent::Reasoning(text) => {
+                reasoning.push_str(&text);
+                if !hide_reasoning {
+                    let _ = write!(out, "{text}");
+                    let _ = out.flush();
+                }
+            }
+            OutEvent::ReasoningEnd => {
+                if !hide_reasoning {
+                    let _ = writeln!(out, "\u{1b}[0m");
+                    let _ = out.flush();
+                }
+            }
             OutEvent::Content(text) => {
                 content.push_str(&text);
                 let _ = write!(out, "{text}");
@@ -391,10 +424,17 @@ fn finish_turn(
     out: &mut impl Write,
 ) -> Turn {
     if matches!(finish_reason, FinishReason::Length) {
-        let _ = writeln!(
-            out,
-            "\n[cut off at {max_tokens} tokens; raise --max-tokens to keep the whole answer]"
-        );
+        if content.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n[cut off at {max_tokens} tokens while thinking; no answer was reached - raise --max-tokens]"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "\n[cut off at {max_tokens} tokens; raise --max-tokens to keep the whole answer]"
+            );
+        }
         return Turn::CutOff;
     }
     let _ = writeln!(out);
@@ -425,7 +465,50 @@ pub fn run() {
         eprintln!("tachyon run: --max-tokens is chat-only; drop it or drop --serve");
         std::process::exit(2);
     }
-    if !args.serve_only {
+    if args.serve_only && args.hide_reasoning {
+        eprintln!("tachyon run: --hide-reasoning is chat-only; drop it or drop --serve");
+        std::process::exit(2);
+    }
+    // The backend name is checked before any download, in both modes.
+    let backend_kind = args.backend.clone().unwrap_or_else(|| {
+        std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| crate::backends()[0].to_string())
+    });
+    if !crate::backends().contains(&backend_kind.as_str()) {
+        eprintln!(
+            "tachyon run: unknown backend {backend_kind:?} (this build has: {})",
+            crate::backends().join(", ")
+        );
+        std::process::exit(2);
+    }
+    if args.serve_only {
+        // serve's own argument checks, before resolving or pulling anything.
+        let addr_raw = args.addr.as_deref().unwrap_or(crate::DEFAULT_ADDR);
+        let addr: std::net::SocketAddr = addr_raw.parse().unwrap_or_else(|_| {
+            eprintln!("tachyon run: invalid --addr {addr_raw:?}");
+            std::process::exit(2);
+        });
+        if args.api_token.as_deref() == Some("") {
+            eprintln!("tachyon run: --api-token must not be empty");
+            std::process::exit(2);
+        }
+        let token = args.api_token.clone().or_else(|| {
+            std::env::var("TACHYON_API_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+        });
+        if token.is_none() && !addr.ip().is_loopback() {
+            eprintln!(
+                "tachyon run: {addr} is reachable from other machines: pass --api-token \
+                 (or set TACHYON_API_TOKEN), or listen on 127.0.0.1"
+            );
+            std::process::exit(2);
+        }
+        if args.forward.iter().any(|f| f == "--mesh") && backend_kind != "mlx" {
+            eprintln!("tachyon run: --mesh runs on --backend mlx");
+            std::process::exit(2);
+        }
+        crate::check_ablation(&args.ablation, args.ablation_default, "tachyon run");
+    } else {
         // Chat-only refusals and load validation come before any download.
         for flag in &args.forward {
             let known = VALUE_FLAGS.contains(&flag.as_str()) || BOOL_FLAGS.contains(&flag.as_str());
@@ -451,9 +534,6 @@ pub fn run() {
         crate::serve_with(forward);
         return;
     }
-    let backend_kind = args.backend.clone().unwrap_or_else(|| {
-        std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| crate::backends()[0].to_string())
-    });
     let model_id = args
         .model_id
         .clone()
@@ -497,6 +577,7 @@ pub fn run() {
             backend,
             &model_id,
             args.max_tokens,
+            args.hide_reasoning,
             lines,
             interrupts,
             &mut stdout,
@@ -538,11 +619,18 @@ fn resolve_dir(args: &RunArgs, runtime: &tokio::runtime::Runtime) -> Result<Path
     let message = runtime
         .block_on(pull::pull_repo(&repo, &revision, dest.clone()))
         .map_err(|e| {
-            format!(
-                "{e}; the checkpoint directory is {} (TACHYON_QWEN4_DIR) — point it at an \
-                 empty or matching directory, or pass a local DIR",
-                dest.display()
-            )
+            // Directory advice only for directory conflicts; a 404, auth or
+            // network failure is not about the checkpoint directory.
+            let conflict = e.contains("already holds") || e.contains("is not empty and has no");
+            if conflict {
+                format!(
+                    "{e}; the checkpoint directory is {} (TACHYON_QWEN4_DIR) — point it at an \
+                     empty or matching directory, or pass a local DIR",
+                    dest.display()
+                )
+            } else {
+                e
+            }
         })?;
     eprintln!("tachyon run: {message}");
     Ok(dest)
@@ -667,7 +755,16 @@ mod tests {
             lines_tx.send("hello there".to_string()).unwrap();
             lines_tx.send("second question".to_string()).unwrap();
             lines_tx.send("/exit".to_string()).unwrap();
-            chat_loop(backend, "test-model", 64, lines, interrupts, &mut out).await;
+            chat_loop(
+                backend,
+                "test-model",
+                64,
+                false,
+                lines,
+                interrupts,
+                &mut out,
+            )
+            .await;
             let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert!(text.contains("hello there"), "{text}");
             assert!(text.contains("second question"), "{text}");
@@ -703,7 +800,16 @@ mod tests {
             let out = SharedOut(buf.clone());
             let task = tokio::spawn(async move {
                 let mut out = out;
-                chat_loop(backend, "test-model", 64, lines, interrupts, &mut out).await;
+                chat_loop(
+                    backend,
+                    "test-model",
+                    64,
+                    false,
+                    lines,
+                    interrupts,
+                    &mut out,
+                )
+                .await;
             });
             lines_tx.send("first question".to_string()).unwrap();
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -745,10 +851,19 @@ mod tests {
             lines_tx.send("q1".to_string()).unwrap();
             lines_tx.send("q2".to_string()).unwrap();
             lines_tx.send("/exit".to_string()).unwrap();
-            chat_loop(backend, "test-model", 64, lines, interrupts, &mut out).await;
+            chat_loop(
+                backend,
+                "test-model",
+                64,
+                false,
+                lines,
+                interrupts,
+                &mut out,
+            )
+            .await;
             let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert!(text.contains("the answer"), "{text}");
-            assert!(!text.contains("hmming"), "{text}");
+            assert!(text.contains("hmming"), "{text}"); // reasoning streams dimmed, stored separately
             let last = mock.last_request().expect("a request ran");
             assert_eq!(last.messages.len(), 3);
             assert_eq!(last.messages[1].content, "the answer");
@@ -772,7 +887,16 @@ mod tests {
             let out = SharedOut(buf.clone());
             let task = tokio::spawn(async move {
                 let mut out = out;
-                chat_loop(backend, "test-model", 64, lines, interrupts, &mut out).await;
+                chat_loop(
+                    backend,
+                    "test-model",
+                    64,
+                    false,
+                    lines,
+                    interrupts,
+                    &mut out,
+                )
+                .await;
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
             int_tx.send(()).unwrap();
@@ -819,7 +943,7 @@ mod tests {
             let out = SharedOut(buf.clone());
             let task = tokio::spawn(async move {
                 let mut out = out;
-                chat_loop(backend, "stub", 64, lines, interrupts, &mut out).await;
+                chat_loop(backend, "stub", 64, false, lines, interrupts, &mut out).await;
             });
             lines_tx.send("hi".to_string()).unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -832,6 +956,83 @@ mod tests {
                 .expect("chat task");
             let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert!(text.contains("[stopped]"), "{text}");
+        });
+    }
+
+    #[test]
+    fn chat_length_cutoff_is_reported_and_the_turn_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use tachyon_serve::{MockBackend, Script};
+            // An answer cut at max_tokens: reported, and the next request
+            // carries no trace of the cut turn.
+            let mock = MockBackend::new()
+                .with_models(["test-model"])
+                .with_script(Script {
+                    chunks: vec!["partial answer".to_string()],
+                    finish_reason: FinishReason::Length,
+                    usage: None,
+                    error_after: None,
+                });
+            let backend: Arc<dyn Backend> = Arc::new(mock.clone());
+            let (lines_tx, lines) = tokio::sync::mpsc::unbounded_channel();
+            let (_int_tx, interrupts) = tokio::sync::mpsc::unbounded_channel();
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut out = SharedOut(buf.clone());
+            lines_tx.send("q1".to_string()).unwrap();
+            lines_tx.send("q2".to_string()).unwrap();
+            lines_tx.send("/exit".to_string()).unwrap();
+            chat_loop(
+                backend,
+                "test-model",
+                64,
+                false,
+                lines,
+                interrupts,
+                &mut out,
+            )
+            .await;
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert!(text.contains("[cut off at 64 tokens"), "{text}");
+            let last = mock.last_request().expect("a request ran");
+            assert_eq!(last.messages.len(), 1, "{text}");
+            assert_eq!(last.messages[0].content, "q2");
+
+            // Cut while still thinking: the notice says no answer was reached.
+            let mock = MockBackend::new()
+                .with_models(["test-model"])
+                .with_script(Script {
+                    chunks: vec!["<think>still thinking".to_string()],
+                    finish_reason: FinishReason::Length,
+                    usage: None,
+                    error_after: None,
+                });
+            let backend: Arc<dyn Backend> = Arc::new(mock);
+            let (lines_tx, lines) = tokio::sync::mpsc::unbounded_channel();
+            let (_int_tx, interrupts) = tokio::sync::mpsc::unbounded_channel();
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut out = SharedOut(buf.clone());
+            lines_tx.send("q".to_string()).unwrap();
+            lines_tx.send("/exit".to_string()).unwrap();
+            chat_loop(
+                backend,
+                "test-model",
+                64,
+                false,
+                lines,
+                interrupts,
+                &mut out,
+            )
+            .await;
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert!(
+                text.contains("while thinking; no answer was reached"),
+                "{text}"
+            );
+            assert!(text.contains("still thinking"), "{text}");
         });
     }
 }

@@ -68,3 +68,19 @@ fn run_help_prints_usage() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("tachyon-cli run"), "{stdout}");
 }
+
+#[test]
+fn run_bogus_backend_is_refused_before_any_pull() {
+    let out = run_chat(&["run", "owner/repo", "--backend", "bogus"], "");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown backend"), "{stderr}");
+}
+
+#[test]
+fn run_server_only_flag_is_refused_before_any_pull() {
+    let out = run_chat(&["run", "owner/repo", "--addr", "127.0.0.1:9000"], "");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("pass --serve"), "{stderr}");
+}
