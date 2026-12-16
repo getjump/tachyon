@@ -123,8 +123,9 @@ for every problem; it exits 1 when a check fails.
   kernels (`TACHYON_TORCH_TK`) also need nvcc or hipcc at build time
   (`docs/BACKENDS.md`).
 - The 4-bit MLX checkpoint `mlx-community/Qwen4-35B-A3B-4bit` (affine, group
-  64) in `~/.cache/qwen4-35b` or the directory named by `TACHYON_QWEN4_DIR`
-  (`docs/RUN.md`).
+  64): `tachyon-cli run mlx-community/Qwen4-35B-A3B-4bit` downloads it into
+  `~/.cache/qwen4-35b` (or the directory named by `TACHYON_QWEN4_DIR`) when
+  it is missing (`docs/RUN.md`).
 
 ## Install
 
@@ -163,6 +164,22 @@ desktop installers (`.dmg`, `.msi`, `-setup.exe`, `.deb`, `.rpm`,
 `.AppImage`), `SHA256SUMS`, minisign signatures and build provenance.
 [docs/INSTALL.md](docs/INSTALL.md) has the table per platform and the install
 script's options. To build from source instead:
+
+## Quick start
+
+One command from a model name to a first token:
+
+```bash
+tachyon-cli run mlx-community/Qwen4-35B-A3B-4bit
+```
+
+It pulls the model into the default checkpoint directory when it is
+missing, prints the memory plan, loads the engine and opens an
+interactive chat in the terminal. Ctrl-C stops the current generation
+first and exits on the second press; `/exit` leaves the chat.
+`tachyon-cli run --serve mlx-community/Qwen4-35B-A3B-4bit` only serves,
+like `serve`, and a local directory works as the argument too
+(`tachyon-cli run ~/.cache/qwen4-35b`).
 
 ## Build and run
 
@@ -219,7 +236,7 @@ rust/
   tachyon-model/     Qwen4 loader, graph, tokenizer, sampler
   tachyon-engine/    decode loop, prefill, prefix store, speculation
   tachyon-serve/     HTTP/SSE server, API adapters, MCP
-  tachyon-cli/       probe, serve, pull, worker, mcp bridge, ablation sidecar tools
+  tachyon-cli/       probe, serve, run, pull, worker, mcp bridge, ablation sidecar tools
   tachyon-mesh/      layer split across machines: protocol, worker, pipeline
   tachyon-bench/     interleaved benchmark harness and probes
   tachyon-testkit/   unit, property, differential and chaos tests

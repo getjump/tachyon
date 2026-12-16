@@ -30,6 +30,28 @@ weights. For gated repositories set
 `HF_TOKEN`; the token is sent to Hugging Face and never printed or logged.
 `HF_ENDPOINT` points `pull` at a mirror (default `https://huggingface.co`).
 
+## Chat in the terminal
+
+```bash
+tachyon-cli run mlx-community/Qwen4-35B-A3B-4bit
+```
+
+`run OWNER/REPO[:REVISION]` pulls the model into the default checkpoint
+directory when it is missing (a complete `.tachyon-download.json` for that
+repo and revision, or a hand-downloaded checkpoint, is used as-is; a
+manifest for another repo or revision pulls again), prints the memory
+plan, loads the engine and opens an interactive chat: one line of input is
+one turn, answers stream token by token with the conversation kept as
+history. Ctrl-C stops the current generation first (that turn is dropped)
+and exits on the second press; Ctrl-C at the prompt exits too. `/exit` or
+`/quit` leaves, `/help` repeats this. A local directory works as the
+argument (`tachyon-cli run ~/.cache/qwen4-35b`); a missing one is an error.
+`--serve` only serves, forwarding the `serve` flags (`--addr`, `--mcp`,
+`--mesh`, ...); `--backend`, `--model-id`, `--tokenizer`, `--ablation`,
+`--ablation-default` and `--force-load` work in both modes, and
+`--max-tokens N` (default 1024) caps one chat answer. Server-only flags
+without `--serve` are refused.
+
 Another directory works too: pass `--model DIR` or point `TACHYON_QWEN4_DIR`
 at it. Before reading weights, tachyon checks `architectures` in the root
 `config.json`. Qwen4 checkpoints declare `Qwen4MoeForConditionalGeneration`

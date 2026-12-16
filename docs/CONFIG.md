@@ -78,6 +78,20 @@ weights. It reads `HF_TOKEN` for gated repositories (sent as bearer auth and
 never printed) and `HF_ENDPOINT` for a mirror. It does not read `HF_HOME`: a
 token saved by `hf auth login` works in the desktop app but not in `pull`.
 
+## `run`
+
+`tachyon-cli run OWNER/REPO[:REVISION]` or `tachyon-cli run DIR` pulls the
+model when it is missing (see `pull` above), prints the memory plan, loads
+the engine and opens an interactive terminal chat (`docs/RUN.md`). With no
+argument it uses the default checkpoint directory. Ctrl-C stops the
+current generation first and exits on the second press; `/exit` leaves.
+
+| flag | default | meaning |
+|---|---|---|
+| `--serve` | off | only serve, like `serve`; every `serve` flag is forwarded |
+| `--max-tokens N` | `1024` | tokens per chat answer (chat mode only) |
+| `--backend`, `--model-id`, `--tokenizer`, `--ablation`, `--ablation-default`, `--force-load` | as `serve` | load shaping, in both modes |
+
 ## `report` flags
 
 `tachyon-cli report` runs a fixed workload and writes a device report

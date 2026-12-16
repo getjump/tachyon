@@ -1,0 +1,70 @@
+//! `tachyon-cli run` end to end on the mock backend: a local directory
+//! loads, the chat streams answers to piped lines and `/exit` leaves; a
+//! missing local directory is refused before any load.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn run_chat(args: &[&str], input: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tachyon-cli"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tachyon-cli");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("tachyon-cli run")
+}
+
+#[test]
+fn run_mock_chat_echoes_and_exits() {
+    let dir = std::env::temp_dir().join(format!("tachyon-run-it-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let out = run_chat(
+        &["run", dir.to_str().unwrap(), "--backend", "mock"],
+        "hello tachyon\n/exit\n",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("> "), "{stdout}");
+    assert!(stdout.contains("hello tachyon"), "{stdout}");
+}
+
+#[test]
+fn run_missing_local_dir_is_refused() {
+    let out = run_chat(
+        &[
+            "run",
+            "/definitely/not/a/checkpoint-dir",
+            "--backend",
+            "mock",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no such directory"), "{stderr}");
+}
+
+#[test]
+fn run_help_prints_usage() {
+    let out = run_chat(&["run", "--help"], "");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("tachyon-cli run"), "{stdout}");
+}

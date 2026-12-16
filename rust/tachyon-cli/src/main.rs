@@ -24,6 +24,7 @@ mod mesh;
 mod plan;
 mod pull;
 mod report;
+mod run;
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
 const DEFAULT_ADDR: &str = "127.0.0.1:9000";
@@ -37,7 +38,7 @@ fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
     if matches!(
         cmd.as_str(),
-        "probe" | "serve" | "plan" | "ablate" | "worker" | "report"
+        "probe" | "serve" | "run" | "plan" | "ablate" | "worker" | "report"
     ) {
         for problem in tachyon_core::knobs::problems(std::env::vars()) {
             eprintln!("tachyon: {problem}");
@@ -51,6 +52,7 @@ fn main() {
         "report" => report::run(),
         "doctor" => doctor::run(),
         "pull" => pull::run(),
+        "run" => run::run(),
         #[cfg(feature = "mlx")]
         "ablate" => ablate(),
         #[cfg(feature = "mesh")]
@@ -62,7 +64,7 @@ fn main() {
         "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!(
-                "usage: tachyon-cli [probe|serve|plan|doctor|pull|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
+                "usage: tachyon-cli [probe|serve|run|plan|doctor|pull|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
             );
             std::process::exit(2);
         }
@@ -191,6 +193,7 @@ fn usage() {
          \x20      tachyon-cli plan [--model DIR] [--json]\n\
          \x20      tachyon-cli doctor [--json] [--model DIR]\n\
          \x20      tachyon-cli pull OWNER/REPO[:REVISION]\n\
+         \x20      tachyon-cli run OWNER/REPO[:REVISION] | DIR [--serve] [--backend BACKEND] [--model-id ID] [--max-tokens N] [--force-load]\n\
          \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
          \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
          \x20                        [--sustain SECS] [--no-profile] [--sample-ms MS]\n\
@@ -243,6 +246,12 @@ fn usage() {
          verifying each file; an unsupported architecture is refused before weights\n\
          are fetched.\n\
          \n\
+         run pulls OWNER/REPO into the default checkpoint directory when it is missing\n\
+         (a complete .tachyon-download.json for that repo and revision, or a hand-downloaded\n\
+         checkpoint, is used as-is), prints the memory plan, loads the model and opens an\n\
+         interactive chat; --serve only serves, with the serve flags forwarded. Ctrl-C stops\n\
+         the current generation first and exits on the second press; /exit leaves the chat.\n\
+         \n\
          doctor checks this machine with the probe `report` uses and loads no model:\n\
          OS, chip, total and free memory, swap, free disk in the checkpoint directory\n\
          (--model DIR, as serve) and in the prefix-snapshot directory, portable CPU\n\
@@ -285,11 +294,15 @@ fn model_dir() -> PathBuf {
     tachyon_model::default_checkpoint_dir()
 }
 
+fn serve() {
+    serve_with(std::env::args().skip(2).collect());
+}
+
 #[cfg_attr(
     not(any(feature = "mlx", feature = "portable", feature = "torch")),
     allow(unused_variables, unused_assignments, unused_mut)
 )]
-fn serve() {
+fn serve_with(argv: Vec<String>) {
     #[cfg(feature = "mlx")]
     eprintln!(
         "mlx buffer caps: {}",
@@ -331,7 +344,7 @@ fn serve() {
         ..McpConfig::default()
     };
 
-    let mut args = std::env::args().skip(2);
+    let mut args = argv.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => model_dir = PathBuf::from(next_arg(&mut args, "--model")),
@@ -478,45 +491,13 @@ fn serve() {
 
     // The plan comes from the checkpoint headers and this machine: no shard is
     // read before an over-budget plan has stopped the process.
-    #[cfg(feature = "mlx")]
-    if backend_kind == "mlx"
-        && !mesh_on
-        // The planner reads Qwen4 headers; any other family loads unplanned.
-        && tachyon_core::config::read_checkpoint(&model_dir).is_ok_and(|config| {
-            tachyon_core::architecture::require(
-                &config,
-                &tachyon_core::architecture::serving(tachyon_core::architecture::Backend::Mlx),
-            )
-            .is_ok_and(|family| family.memory_plan())
-        })
-        && model_dir.join("model.safetensors.index.json").is_file()
-    {
-        let described = plan::resolve(&model_dir);
-        if let Ok(plan) = &described {
-            eprintln!("tachyon serve: {}", plan.summary());
-            for warning in &plan.warnings {
-                eprintln!("tachyon serve: memory plan warning: {warning}");
-            }
-            if let Some(advice) = &plan.advice {
-                eprintln!("tachyon serve: memory plan: {advice}");
-            }
-        }
-        match plan::decide(&described, force_load) {
-            plan::Decision::Load => {}
-            plan::Decision::Override(why) => {
-                eprintln!("tachyon serve: --force-load: ignoring the memory plan: {why}");
-            }
-            // The planner could not read this checkpoint: that is its gap, so
-            // serve loads and lets the loader judge the files.
-            plan::Decision::Unplanned(why) => {
-                eprintln!("tachyon serve: memory plan unavailable ({why}); loading without it");
-            }
-            plan::Decision::Refuse { why, code } => {
-                eprintln!("tachyon serve: {why}");
-                std::process::exit(code);
-            }
-        }
-    }
+    gate_memory_plan(
+        &model_dir,
+        &backend_kind,
+        mesh_on,
+        force_load,
+        "tachyon serve",
+    );
     let state = match backend_kind.as_str() {
         #[cfg(feature = "mesh")]
         "mlx" if mesh_on => {
@@ -603,6 +584,67 @@ fn serve() {
         eprintln!("tachyon serve: {err}");
         std::process::exit(1);
     }
+}
+
+/// Print the memory plan for `model_dir` and refuse an over-budget one
+/// before any weight byte is read, as `serve` always did; `run` shares it.
+/// The planner reads Qwen4 headers; any other family loads unplanned.
+#[cfg(feature = "mlx")]
+fn gate_memory_plan(
+    model_dir: &Path,
+    backend_kind: &str,
+    mesh_on: bool,
+    force_load: bool,
+    label: &str,
+) {
+    if backend_kind != "mlx" || mesh_on {
+        return;
+    }
+    let planned = tachyon_core::config::read_checkpoint(model_dir).is_ok_and(|config| {
+        tachyon_core::architecture::require(
+            &config,
+            &tachyon_core::architecture::serving(tachyon_core::architecture::Backend::Mlx),
+        )
+        .is_ok_and(|family| family.memory_plan())
+    }) && model_dir.join("model.safetensors.index.json").is_file();
+    if !planned {
+        return;
+    }
+    let described = plan::resolve(model_dir);
+    if let Ok(plan) = &described {
+        eprintln!("{label}: {}", plan.summary());
+        for warning in &plan.warnings {
+            eprintln!("{label}: memory plan warning: {warning}");
+        }
+        if let Some(advice) = &plan.advice {
+            eprintln!("{label}: memory plan: {advice}");
+        }
+    }
+    match plan::decide(&described, force_load) {
+        plan::Decision::Load => {}
+        plan::Decision::Override(why) => {
+            eprintln!("{label}: --force-load: ignoring the memory plan: {why}");
+        }
+        // The planner could not read this checkpoint: that is its gap, so
+        // the caller loads and lets the loader judge the files.
+        plan::Decision::Unplanned(why) => {
+            eprintln!("{label}: memory plan unavailable ({why}); loading without it");
+        }
+        plan::Decision::Refuse { why, code } => {
+            eprintln!("{label}: {why}");
+            std::process::exit(code);
+        }
+    }
+}
+
+#[cfg(not(feature = "mlx"))]
+fn gate_memory_plan(
+    _model_dir: &std::path::Path,
+    _backend_kind: &str,
+    _mesh_on: bool,
+    _force_load: bool,
+    _label: &str,
+) {
 }
 
 /// The model one `serve` or `report` process runs on this machine.
