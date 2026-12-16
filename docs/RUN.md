@@ -11,6 +11,25 @@ in 7 safetensors shards, plus `config.json`, `tokenizer.json` and
 hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir ~/.cache/qwen4-35b
 ```
 
+The CLI can download it into the default checkpoint directory instead:
+
+```bash
+tachyon-cli pull mlx-community/Qwen4-35B-A3B-4bit
+```
+
+`pull OWNER/REPO[:REVISION]` downloads into `TACHYON_QWEN4_DIR` or
+`~/.cache/qwen4-35b`, resumes partial files, checks free disk space first, and
+verifies every file (size always, SHA-256 against the LFS object id for LFS
+files, git blob oid for the rest). It removes files the manifest lists that the
+new revision no longer has. Without a `.tachyon-download.json` manifest it
+adopts model files that match the repository exactly, ignores harmless files
+such as `.DS_Store`, and refuses a directory with mismatched model files or
+model files the repository does not list. It reads `config.json` and refuses a
+repository whose architecture this binary does not serve before fetching any
+weights. For gated repositories set
+`HF_TOKEN`; the token is sent to Hugging Face and never printed or logged.
+`HF_ENDPOINT` points `pull` at a mirror (default `https://huggingface.co`).
+
 Another directory works too: pass `--model DIR` or point `TACHYON_QWEN4_DIR`
 at it. Before reading weights, tachyon checks `architectures` in the root
 `config.json`. Qwen4 checkpoints declare `Qwen4MoeForConditionalGeneration`

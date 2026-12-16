@@ -148,52 +148,7 @@ fn status_error(status: reqwest::StatusCode, repo: &str) -> String {
     }
 }
 
-/// The last path segment.
-pub fn base_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-/// A file the phone can run on its own: one GGUF file, not a shard of a
-/// split model and not the vision projector of a multimodal one.
-pub fn runnable(path: &str) -> bool {
-    let name = base_name(path).to_ascii_lowercase();
-    if !name.ends_with(".gguf") || name.contains("mmproj") {
-        return false;
-    }
-    // `model-00001-of-00003.gguf`
-    let stem = &name[..name.len() - 5];
-    !stem.rsplit_once("-of-").is_some_and(|(a, b)| {
-        b.bytes().all(|c| c.is_ascii_digit()) && a.ends_with(|c: char| c.is_ascii_digit())
-    })
-}
-
-const QUANTS: &[&str] = &[
-    "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M",
-    "IQ4_XS", "IQ4_NL", "Q2_K_XL", "Q2_K_L", "Q2_K_S", "Q2_K", "Q3_K_XL", "Q3_K_S", "Q3_K_M",
-    "Q3_K_L", "Q3_K", "Q4_K_XL", "Q4_K_S", "Q4_K_M", "Q4_K_L", "Q4_K", "Q4_0_4_4", "Q4_0_4_8",
-    "Q4_0_8_8", "Q4_0", "Q4_1", "Q5_K_XL", "Q5_K_S", "Q5_K_M", "Q5_K_L", "Q5_K", "Q5_0", "Q5_1",
-    "Q6_K_XL", "Q6_K_L", "Q6_K", "Q8_K_XL", "Q8_0", "MXFP4", "TQ1_0", "TQ2_0", "BF16", "F16",
-    "F32",
-];
-
-/// The quantization a file name states, such as `Q4_0` or `Q4_K_M`: the
-/// longest known one it contains, as a whole word.
-pub fn quant_of(path: &str) -> String {
-    let name = base_name(path).to_ascii_uppercase();
-    let name = name.strip_suffix(".GGUF").unwrap_or(&name);
-    let word = |at: usize, len: usize| {
-        let before = name[..at].chars().next_back();
-        let after = name[at + len..].chars().next();
-        before.is_none_or(|c| !c.is_ascii_alphanumeric())
-            && after.is_none_or(|c| !c.is_ascii_alphanumeric())
-    };
-    QUANTS
-        .iter()
-        .filter(|q| name.match_indices(*q).any(|(at, _)| word(at, q.len())))
-        .max_by_key(|q| q.len())
-        .map(|q| q.to_string())
-        .unwrap_or_default()
-}
+pub use tachyon_hf::{base_name, quant_of, runnable};
 
 pub async fn search(http: &reqwest::Client, query: &str) -> Res<Vec<Found>> {
     let resp = http

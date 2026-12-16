@@ -272,12 +272,7 @@ pub fn metrics() -> Vec<Metric> {
 }
 
 /// Lowercase letters and digits only: the join key for display names.
-pub fn norm(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
+pub use tachyon_hf::norm;
 
 /// Drops a reasoning-effort or mode suffix: `_xhigh`, ` (Max)`, ` (thinking)`.
 fn base_name(s: &str) -> &str {

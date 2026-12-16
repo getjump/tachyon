@@ -140,7 +140,7 @@ pub enum Status {
     Ready,
 }
 
-pub const MANIFEST: &str = ".tachyon-download.json";
+pub const MANIFEST: &str = tachyon_hf::MANIFEST;
 
 pub fn status(kind: Kind, dir: &Path) -> Status {
     if !dir.is_dir() {
