@@ -569,6 +569,9 @@ mod tests {
         assert_eq!(r["error"]["code"], -32602);
     }
 
+    // `acp_server` exists only on macOS: the screen control it names is the
+    // Mac's.
+    #[cfg(target_os = "macos")]
     #[test]
     fn acp_entry_names_the_subcommand() {
         let e = acp_server(std::path::Path::new("/conf"));

@@ -320,6 +320,12 @@ struct PrefixSnapshot<C = Cache> {
     /// The split points below the end of `tokens` in the plan that computed
     /// the cache: a prompt continues from it only with the same ones.
     splits: Vec<usize>,
+    /// The prefill chunk size the cache was computed in: a prompt continues
+    /// from it only under a plan with the same chunk, because a row's bits
+    /// depend on its chunk's extent. Recorded so a chunk shrunk for a
+    /// command-buffer timeout retry cannot silently reuse snapshots of the
+    /// old grid (and vice versa once the configured chunk is restored).
+    chunk: usize,
     /// Taken at a plan's first split point (a chat prompt's system prefix,
     /// shared by every session that uses it): evicted after the middles.
     anchor: bool,
@@ -343,6 +349,7 @@ impl<C> PrefixSnapshot<C> {
         SnapMeta {
             tokens: &self.tokens,
             splits: &self.splits,
+            chunk: self.chunk,
             anchor: self.anchor,
             tip: self.tip,
             ablated: self.ablated,
@@ -365,6 +372,7 @@ impl<C> PrefixSnapshot<C> {
 struct SnapMeta<'a> {
     tokens: &'a [u32],
     splits: &'a [usize],
+    chunk: usize,
     anchor: bool,
     tip: bool,
     ablated: bool,
@@ -409,6 +417,10 @@ pub struct ModelGraph {
     /// chunks a cold run takes and every row keeps the bits it was computed
     /// with.
     prefill_chunk: usize,
+    /// The chunk from load, the env or the memory plan, restored after a
+    /// command-buffer timeout retry shrinks `prefill_chunk` for one
+    /// request: the smaller chunk never becomes the standing setting.
+    prefill_chunk_configured: usize,
     /// Inside one prefill a snapshot is taken at the first boundary past
     /// every `prefix_every` tokens (rounded up to a multiple of the chunk),
     /// at the first and last split point and at the plan's tail grid. Each
@@ -487,6 +499,7 @@ impl ModelGraph {
                 && std::env::var("TACHYON_PREFIX_LIVE").is_ok_and(|v| v.trim() == "1"),
             prefix_slots,
             prefill_chunk,
+            prefill_chunk_configured: prefill_chunk,
             prefix_every,
             prefix_budget,
 
@@ -722,6 +735,7 @@ impl ModelGraph {
                 Some(plan.prefill_chunk),
             );
             graph.prefix_every = prefix_every_for(graph.prefill_chunk);
+            graph.prefill_chunk_configured = graph.prefill_chunk;
         }
         // The model load skipped its expert warm-up for the drafter's refit.
         if drafter {
@@ -1101,6 +1115,7 @@ impl ModelGraph {
             PrefixSnapshot {
                 tokens: tokens.to_vec(),
                 splits: splits.to_vec(),
+                chunk: self.prefill_chunk,
                 anchor: kind == SnapKind::Anchor,
                 tip: kind == SnapKind::Tip,
                 ablated: self.ablation_on,
@@ -1166,7 +1181,13 @@ impl ModelGraph {
     /// decodes from half a prompt. Snapshots already stored are untouched.
     fn abort_prefill(&mut self, pending: Option<MlxArray>) -> Result<MlxArray, Error> {
         if let Some(prev) = pending {
-            let _ = prev.eval();
+            // A timeout of the in-flight chunk clears the store and
+            // surfaces (see settle_aborted_prefill); other eval errors
+            // are swallowed into the cancel below.
+            if let Err(e) = settle_aborted_prefill(&mut self.prefix, &mut self.tombs, prev.eval()) {
+                self.discard_prefill_state();
+                return Err(e);
+            }
         }
         self.cache = self.model.new_cache();
         self.tokens.clear();
@@ -1175,7 +1196,7 @@ impl ModelGraph {
 
     /// The checkpoint identity under the current runtime state, or `None`
     /// when snapshots must not touch the disk (no store, interventions on).
-    fn disk_identity(&self) -> Option<u64> {
+    fn disk_identity(&self, chunk: usize) -> Option<u64> {
         let disk = self.prefix_disk.as_ref()?;
         if !tachyon_model::probe::edits().is_empty() {
             return None;
@@ -1184,7 +1205,7 @@ impl ModelGraph {
             self.ablation_on,
             self.model.fused(),
             self.model.cfg.top_k,
-            self.prefill_chunk,
+            chunk,
         ))
     }
 
@@ -1198,7 +1219,7 @@ impl ModelGraph {
         plan: &ChunkPlan,
         longer_than: usize,
     ) -> Option<usize> {
-        let ident = self.disk_identity()?;
+        let ident = self.disk_identity(plan.chunk())?;
         let disk = self.prefix_disk.as_mut()?;
         let (len, key) = disk.best(ident, tokens, plan, longer_than)?;
         let below = plan.splits_below(len);
@@ -1322,6 +1343,7 @@ impl ModelGraph {
                 .map(|s| Cand {
                     tokens: &s.tokens,
                     splits: &s.splits,
+                    chunk: s.chunk,
                 })
                 .collect();
             let verdict = classify(
@@ -1492,6 +1514,129 @@ fn drop_extended_tips<C>(store: &mut Vec<PrefixSnapshot<C>>, ablated: bool, toke
     });
 }
 
+/// Drop every stored snapshot and tombstone each one. A command-buffer
+/// timeout retry starts from an empty store, not from the store as the
+/// failed attempt found it: that attempt stored snapshots while its
+/// chunks were still running (`remember_prefix` follows `async_eval`),
+/// and a length slice cannot tell them apart from older ones, because a
+/// `Main` turn replaces the tip it extends and a full store evicts to
+/// make room, so the length need not grow. A surviving snapshot could
+/// hold buffers of the command buffer that timed out and sit on a
+/// boundary of the retry's halved plan. The cost is every session's RAM
+/// reuse: later requests miss until the store repopulates (the tombstones
+/// say why); the retry re-stores what it recomputes, in its own chunk.
+fn clear_prefix_store<C>(store: &mut Vec<PrefixSnapshot<C>>, tombs: &mut [Tombs; 2]) {
+    for s in store.drain(..) {
+        tombs[s.ablated as usize].push(&s.tokens, &s.splits, Cause::Cleared);
+    }
+}
+
+/// The disk identity a snapshot persists under, or `None` when it must not
+/// persist: only snapshots computed in the configured chunk persist. A
+/// shrunk retry's rows are readable only by another retry at that size,
+/// and their files would spend the disk budget evicting usable ones.
+fn snapshot_disk_identity(
+    disk: &PrefixDisk,
+    ablated: bool,
+    fused: bool,
+    top_k: usize,
+    configured: usize,
+    snap_chunk: usize,
+) -> Option<u64> {
+    if snap_chunk != configured {
+        return None;
+    }
+    Some(disk.identity(ablated, fused, top_k, snap_chunk))
+}
+
+/// The persist candidate: the longest snapshot of mode `ablated` computed
+/// in the configured chunk (the anchor head when `anchor_only`), skipping
+/// index `skip`.
+fn persist_candidate(
+    snaps: &[SnapMeta],
+    ablated: bool,
+    configured: usize,
+    anchor_only: bool,
+    skip: Option<usize>,
+) -> Option<usize> {
+    snaps
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            s.ablated == ablated
+                && s.chunk == configured
+                && (!anchor_only || s.anchor)
+                && Some(*i) != skip
+        })
+        .max_by_key(|(_, s)| s.tokens.len())
+        .map(|(i, _)| i)
+}
+
+/// Settle a cancelled prefill's in-flight chunk: a command-buffer timeout
+/// clears the store (its snapshots may hold the dead buffer's rows) and
+/// surfaces; any other outcome is swallowed into the cancel.
+fn settle_aborted_prefill<C>(
+    store: &mut Vec<PrefixSnapshot<C>>,
+    tombs: &mut [Tombs; 2],
+    eval: Result<(), Error>,
+) -> Result<(), Error> {
+    match eval {
+        Err(e) if e.is_command_buffer_timeout() => {
+            eprintln!(
+                "tachyon: GPU command-buffer timeout in a cancelled prefill; clearing the prefix store"
+            );
+            clear_prefix_store(store, tombs);
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The persist choice: where `persist_prefix` writes and under what
+/// identity — the candidate of [`persist_candidate`] keyed by
+/// [`snapshot_disk_identity`], so selection and identity cannot drift.
+fn persist_choice(
+    snaps: &[SnapMeta],
+    disk: &PrefixDisk,
+    fused: bool,
+    top_k: usize,
+    configured: usize,
+    ablated: bool,
+    anchor_only: bool,
+    skip: Option<usize>,
+) -> Option<(usize, u64)> {
+    let i = persist_candidate(snaps, ablated, configured, anchor_only, skip)?;
+    let ident = snapshot_disk_identity(disk, ablated, fused, top_k, configured, snaps[i].chunk)?;
+    Some((i, ident))
+}
+
+/// Whether `snap`'s file is on disk. Only snapshots computed in the
+/// configured chunk are ever written there, so only they can be on disk;
+/// `shed` drops a RAM snapshot only when this holds.
+fn snapshot_on_disk(
+    disk: &PrefixDisk,
+    fused: bool,
+    top_k: usize,
+    configured: usize,
+    snap: &SnapMeta,
+) -> bool {
+    snapshot_disk_identity(disk, snap.ablated, fused, top_k, configured, snap.chunk)
+        .is_some_and(|id| disk.contains(id, snap.tokens, snap.splits))
+}
+
+/// The store and sequence reset of a discarded prefill: clear
+/// (tombstoning) every snapshot and forget the held sequence. The retry
+/// path's safety rests on this running on every discard.
+fn discard_prefill_scoped<C>(
+    store: &mut Vec<PrefixSnapshot<C>>,
+    tombs: &mut [Tombs; 2],
+    tokens: &mut Vec<u32>,
+    prefix_hit: &mut usize,
+) {
+    clear_prefix_store(store, tombs);
+    tokens.clear();
+    *prefix_hit = 0;
+}
 /// [`store_snapshot`] as `usage` allows: a read-only request stores nothing, a
 /// main turn's tip replaces the tip it extended.
 fn store_for_request<C>(
@@ -1579,7 +1724,7 @@ fn prefix_hit(snaps: &[SnapMeta], tokens: &[u32], plan: &ChunkPlan) -> Option<us
     for (i, snap) in snaps.iter().enumerate() {
         let len = snap.tokens.len();
         if len < tokens.len()
-            && plan.continues(len, snap.splits)
+            && plan.continues(len, snap.splits, snap.chunk)
             && tokens.starts_with(snap.tokens)
             && best.is_none_or(|b| len > snaps[b].tokens.len())
         {
@@ -1732,6 +1877,42 @@ impl DecodeGraph for ModelGraph {
 
     fn set_prefix_use(&mut self, prefix_use: PrefixUse) {
         ModelGraph::set_prefix_use(self, prefix_use);
+    }
+
+    fn shrink_prefill_chunk(&mut self) -> bool {
+        if self.prefill_chunk > 1 {
+            self.prefill_chunk = self.prefill_chunk.div_ceil(2);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn discard_prefill_state(&mut self) {
+        self.ahead = None;
+        self.sampler = None;
+        if let Some(spec) = &mut self.spec {
+            spec.phase = Phase::Idle;
+        }
+        if let Some(rounds) = &mut self.rounds {
+            rounds.inner.stop();
+            rounds.clear();
+        }
+        discard_prefill_scoped(
+            &mut self.prefix,
+            &mut self.tombs,
+            &mut self.tokens,
+            &mut self.prefix_hit,
+        );
+        self.cache = self.model.new_cache();
+    }
+
+    fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    fn restore_prefill_chunk(&mut self) {
+        self.prefill_chunk = self.prefill_chunk_configured;
     }
 
     fn device_sampling_supported(&self) -> bool {
@@ -2291,25 +2472,37 @@ impl ModelGraph {
     /// happened to the longest, or to the head once the longest is on disk.
     /// Call between requests, on the inference thread.
     pub fn persist_prefix(&mut self, now: bool) -> PrefixPersist {
-        let Some(ident) = self.disk_identity() else {
+        if self.disk_identity(self.prefill_chunk_configured).is_none() {
+            return PrefixPersist::Off;
+        }
+        let mode = self.ablation_on;
+        let snaps: Vec<SnapMeta> = self.prefix.iter().map(PrefixSnapshot::meta).collect();
+        let configured = self.prefill_chunk_configured;
+        let Some(disk) = self.prefix_disk.as_ref() else {
             return PrefixPersist::Off;
         };
-        let mode = self.ablation_on;
-        let Some(longest) = (0..self.prefix.len())
-            .filter(|&i| self.prefix[i].ablated == mode)
-            .max_by_key(|&i| self.prefix[i].tokens.len())
-        else {
+        let choice = |anchor_only: bool, skip: Option<usize>| {
+            persist_choice(
+                &snaps,
+                disk,
+                self.model.fused(),
+                self.model.cfg.top_k,
+                configured,
+                mode,
+                anchor_only,
+                skip,
+            )
+        };
+        let Some((longest, longest_ident)) = choice(false, None) else {
             return PrefixPersist::NoSnapshot;
         };
-        let head = (0..self.prefix.len())
-            .filter(|&i| i != longest && self.prefix[i].ablated == mode && self.prefix[i].anchor)
-            .max_by_key(|&i| self.prefix[i].tokens.len());
-        let mut out = self.persist_one(longest, ident, now);
-        if let Some(head) = head {
+        let head = choice(true, Some(longest));
+        let mut out = self.persist_one(longest, longest_ident, now);
+        if let Some((head, head_ident)) = head {
             if out == PrefixPersist::OnDisk {
-                out = self.persist_one(head, ident, now);
+                out = self.persist_one(head, head_ident, now);
             } else if now {
-                let _ = self.persist_one(head, ident, now);
+                let _ = self.persist_one(head, head_ident, now);
             }
         }
         if now && let Some(disk) = self.prefix_disk.as_ref() {
@@ -2366,14 +2559,25 @@ impl ModelGraph {
     pub fn shed(&mut self, deep: bool) -> (i64, usize, usize) {
         let before = crate::nice::footprint();
         tachyon_mlx::memory_clear_cache();
-        let ident = self.disk_identity();
         let snaps = std::mem::take(&mut self.prefix);
         let newest = snaps.len().saturating_sub(1);
         let mut dropped = 0;
         for (i, s) in snaps.into_iter().enumerate() {
-            let on_disk = match (ident, self.prefix_disk.as_ref()) {
-                (Some(id), Some(disk)) => disk.contains(id, &s.tokens, &s.splits),
-                _ => false,
+            // On disk only when its chunk is the configured one and its
+            // file is there (see snapshot_on_disk).
+            let on_disk = if tachyon_model::probe::edits().is_empty() {
+                let configured = self.prefill_chunk_configured;
+                self.prefix_disk.as_ref().is_some_and(|disk| {
+                    snapshot_on_disk(
+                        disk,
+                        self.model.fused(),
+                        self.model.cfg.top_k,
+                        configured,
+                        &s.meta(),
+                    )
+                })
+            } else {
+                false
             };
             if on_disk || (deep && i != newest) {
                 self.tombs[s.ablated as usize].push(&s.tokens, &s.splits, Cause::Budget);
@@ -2519,30 +2723,33 @@ mod tests {
         assert_eq!(worker.graph().seen, vec![1, 2, 3, 4, 0]);
     }
 
-    fn meta<'a>(tokens: &'a [u32], splits: &'a [usize]) -> SnapMeta<'a> {
+    fn meta<'a>(tokens: &'a [u32], splits: &'a [usize], chunk: usize) -> SnapMeta<'a> {
         SnapMeta {
             tokens,
             splits,
+            chunk,
             anchor: false,
             tip: false,
             ablated: false,
         }
     }
 
-    fn tip<'a>(tokens: &'a [u32], splits: &'a [usize]) -> SnapMeta<'a> {
+    fn tip<'a>(tokens: &'a [u32], splits: &'a [usize], chunk: usize) -> SnapMeta<'a> {
         SnapMeta {
             tokens,
             splits,
+            chunk,
             anchor: false,
             tip: true,
             ablated: false,
         }
     }
 
-    fn anchor<'a>(tokens: &'a [u32]) -> SnapMeta<'a> {
+    fn anchor<'a>(tokens: &'a [u32], chunk: usize) -> SnapMeta<'a> {
         SnapMeta {
             tokens,
             splits: &[],
+            chunk,
             anchor: true,
             tip: false,
             ablated: false,
@@ -2553,8 +2760,8 @@ mod tests {
     fn prefix_hit_continues_only_on_a_plan_boundary() {
         let prompt: Vec<u32> = (0..10).collect();
         let plan = ChunkPlan::new(9, 4, &[]);
-        let grid = meta(&prompt[..8], &[]);
-        let tail = meta(&prompt[..7], &[]);
+        let grid = meta(&prompt[..8], &[], 4);
+        let tail = meta(&prompt[..7], &[], 4);
         // The tail is longer, but a hit from it changes the chunk grid.
         assert_eq!(prefix_hit(&[grid, tail], &prompt, &plan), Some(0));
         // The same prompt again: its head (the split before the last token)
@@ -2562,12 +2769,15 @@ mod tests {
         let again: Vec<u32> = (0..8).collect();
         let again_plan = ChunkPlan::new(7, 4, &[]);
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..4], &[]), tail], &again, &again_plan),
+            prefix_hit(&[meta(&prompt[..4], &[], 4), tail], &again, &again_plan),
             Some(1)
         );
         // A snapshot of a different prompt never matches.
         let other: Vec<u32> = (100..110).collect();
-        assert_eq!(prefix_hit(&[meta(&other[..8], &[])], &prompt, &plan), None);
+        assert_eq!(
+            prefix_hit(&[meta(&other[..8], &[], 4)], &prompt, &plan),
+            None
+        );
         assert_eq!(
             prefix_hit(&[grid], &prompt[..8], &ChunkPlan::new(7, 4, &[])),
             None
@@ -2581,26 +2791,26 @@ mod tests {
         let plan = ChunkPlan::new(39, 8, &[6, 21]);
         // Computed under split 6 only (the previous turn ended at 21).
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..21], &[6])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..21], &[6], 8)], &prompt, &plan),
             Some(0)
         );
         // Computed on the plain grid: rows 0..21 were chunked differently.
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..21], &[])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..21], &[], 8)], &prompt, &plan),
             None
         );
         // On the segment grid of 6: 14 is a boundary (6 + 8).
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..14], &[6])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..14], &[6], 8)], &prompt, &plan),
             Some(0)
         );
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..16], &[6])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..16], &[6], 8)], &prompt, &plan),
             None
         );
         // Below the first split the plan is the plain grid.
         assert_eq!(
-            prefix_hit(&[meta(&prompt[..6], &[])], &prompt, &plan),
+            prefix_hit(&[meta(&prompt[..6], &[], 8)], &prompt, &plan),
             Some(0)
         );
     }
@@ -2633,7 +2843,7 @@ mod tests {
             let mut stored: Vec<(Vec<u32>, Vec<usize>)> = Vec::new();
             for (n, (prompt, splits)) in prompts.iter().enumerate() {
                 let plan = ChunkPlan::new(prompt.len() - 1, chunk, splits);
-                let snaps: Vec<SnapMeta> = stored.iter().map(|(t, s)| meta(t, s)).collect();
+                let snaps: Vec<SnapMeta> = stored.iter().map(|(t, s)| meta(t, s, chunk)).collect();
                 let hit = prefix_hit(&snaps, prompt, &plan).map_or(0, |i| snaps[i].tokens.len());
                 if n > 0 {
                     let previous = prompts[n - 1].0.len() - 1;
@@ -2663,29 +2873,33 @@ mod tests {
         let a: Vec<u32> = (0..20).collect();
         // Middles at 4, 8, 12 extended by the tail at 16, then 19.
         let snaps = [
-            meta(&a[..4], &[]),
-            meta(&a[..8], &[]),
-            meta(&a[..12], &[]),
-            meta(&a[..16], &[]),
-            meta(&a[..19], &[]),
+            meta(&a[..4], &[], 4),
+            meta(&a[..8], &[], 4),
+            meta(&a[..12], &[], 4),
+            meta(&a[..16], &[], 4),
+            meta(&a[..19], &[], 4),
         ];
         assert_eq!(prefix_budget_victim(&snaps), 3);
         // The newest is kept: with only it and one middle, the middle goes.
         assert_eq!(
-            prefix_budget_victim(&[meta(&a[..16], &[]), meta(&a[..19], &[])]),
+            prefix_budget_victim(&[meta(&a[..16], &[], 4), meta(&a[..19], &[], 4)]),
             0
         );
         // Two sessions' tails, nothing extended: the oldest.
         let b: Vec<u32> = (100..120).collect();
         assert_eq!(
-            prefix_budget_victim(&[meta(&a[..16], &[]), meta(&b[..16], &[])]),
+            prefix_budget_victim(&[meta(&a[..16], &[], 4), meta(&b[..16], &[], 4)]),
             0
         );
         // An anchor is not a middle: the session's own middle goes first.
-        let snaps = [anchor(&a[..4]), meta(&a[..12], &[4]), meta(&a[..19], &[4])];
+        let snaps = [
+            anchor(&a[..4], 4),
+            meta(&a[..12], &[4], 4),
+            meta(&a[..19], &[4], 4),
+        ];
         assert_eq!(prefix_budget_victim(&snaps), 1);
         assert_eq!(
-            prefix_budget_victim(&[anchor(&a[..4]), meta(&a[..19], &[4])]),
+            prefix_budget_victim(&[anchor(&a[..4], 4), meta(&a[..19], &[4], 4)]),
             0
         );
     }
@@ -2694,6 +2908,7 @@ mod tests {
         PrefixSnapshot {
             tokens: tokens.to_vec(),
             splits: splits.to_vec(),
+            chunk: 4,
             anchor: false,
             tip: true,
             ablated,
@@ -2730,11 +2945,236 @@ mod tests {
         assert_eq!(prefix_hit_in_mode(&snaps[1..], false, &a, &plan), None);
     }
 
+    /// The review repro for the timeout discard: a Main turn replaces the
+    /// tip it extends and a full store evicts instead of growing, so a
+    /// length-based undo keeps the failed attempt's snapshot. Clearing the
+    /// store (what `discard_prefill_state` now does) leaves nothing for the
+    /// retry to continue from, in the chunk it actually runs.
+    #[test]
+    fn clearing_the_store_drops_a_timed_out_attempts_snapshots() {
+        let a: Vec<u32> = (0..3000).collect();
+        let mut tombs: [Tombs; 2] = Default::default();
+        let mut store = Vec::new();
+        store_for_request(
+            &mut store,
+            &mut tombs,
+            snap(&a[..1024], &[], false),
+            100_000,
+            8,
+            PrefixUse::Main,
+        );
+        assert_eq!(store.len(), 1);
+        // The failed Main attempt stores its tip: the 1024 tip it extends
+        // is dropped and replaced, so the length never grows past 1.
+        store_for_request(
+            &mut store,
+            &mut tombs,
+            snap(&a[..2048], &[], false),
+            100_000,
+            8,
+            PrefixUse::Main,
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            store[0].tokens.len(),
+            2048,
+            "the timed-out attempt's snapshot"
+        );
+        clear_prefix_store(&mut store, &mut tombs);
+        assert!(store.is_empty());
+        assert!(
+            tombs[0]
+                .iter()
+                .any(|t| t.len == 2048 && t.cause == Cause::Cleared),
+            "the cleared attempt is tombstoned, not silently gone"
+        );
+        // A full store evicts rather than grows; clearing still empties it.
+        for len in [8, 16, 24, 32, 40, 48, 56, 64] {
+            store_for_request(
+                &mut store,
+                &mut tombs,
+                snap(&a[..len], &[], false),
+                100_000,
+                8,
+                PrefixUse::Auto,
+            );
+        }
+        assert_eq!(store.len(), 8);
+        store_for_request(
+            &mut store,
+            &mut tombs,
+            snap(&a[..72], &[], false),
+            100_000,
+            8,
+            PrefixUse::Auto,
+        );
+        assert_eq!(store.len(), 8, "eviction kept the length at the slot limit");
+        clear_prefix_store(&mut store, &mut tombs);
+        assert!(store.is_empty());
+        let snaps: Vec<SnapMeta> = store.iter().map(PrefixSnapshot::meta).collect();
+        assert_eq!(
+            prefix_hit(&snaps, &a, &ChunkPlan::new(2999, 512, &[])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_snapshot_from_another_chunk_size_never_hits() {
+        let prompt: Vec<u32> = (0..3000).collect();
+        let plan = ChunkPlan::new(2999, 512, &[]);
+        // 2048 is a boundary of the 512 grid, but computed in 1024 chunks:
+        // its rows keep that extent's bits, so it must not continue.
+        assert_eq!(
+            prefix_hit(&[meta(&prompt[..2048], &[], 1024)], &prompt, &plan),
+            None
+        );
+        assert_eq!(
+            prefix_hit(&[meta(&prompt[..2048], &[], 512)], &prompt, &plan),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn persist_candidate_skips_shrunk_chunk_snapshots() {
+        let a: Vec<u32> = (0..3000).collect();
+        let snaps = [
+            meta(&a[..2048], &[], 512),
+            meta(&a[..1024], &[], 1024),
+            anchor(&a[..512], 1024),
+        ];
+        assert_eq!(
+            persist_candidate(&snaps, false, 1024, false, None),
+            Some(1),
+            "the configured chunk's snapshot, not the longer shrunk one"
+        );
+        assert_eq!(persist_candidate(&snaps, false, 512, false, None), Some(0));
+        assert_eq!(
+            persist_candidate(&snaps, false, 1024, true, Some(1)),
+            Some(2),
+            "the anchor head of the configured chunk"
+        );
+    }
+
+    #[test]
+    fn snapshot_disk_identity_only_for_the_configured_chunk() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-persist-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk =
+            PrefixDisk::open(dir, 1073741824, 42, std::time::Duration::from_secs(0)).unwrap();
+        assert_eq!(
+            snapshot_disk_identity(&disk, false, true, 8, 16, 8),
+            None,
+            "a shrunk snapshot does not persist under any identity"
+        );
+        assert_eq!(
+            snapshot_disk_identity(&disk, false, true, 8, 16, 16),
+            Some(disk.identity(false, true, 8, 16))
+        );
+    }
+
+    fn disk_in(name: &str) -> PrefixDisk {
+        let dir = std::env::temp_dir().join(format!("tachyon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        PrefixDisk::open(dir, 1073741824, 42, std::time::Duration::from_secs(0)).unwrap()
+    }
+
+    #[test]
+    fn persist_choice_skips_shrunk_and_keys_by_its_chunk() {
+        let a: Vec<u32> = (0..3000).collect();
+        let snaps = [
+            meta(&a[..2048], &[], 512),
+            meta(&a[..1024], &[], 1024),
+            anchor(&a[..512], 1024),
+        ];
+        let disk = disk_in("persist-choice");
+        assert_eq!(
+            persist_choice(&snaps, &disk, true, 8, 1024, false, false, None),
+            Some((1, disk.identity(false, true, 8, 1024))),
+            "the configured chunk's snapshot under its identity, not the shrunk longest"
+        );
+        assert_eq!(
+            persist_choice(&snaps, &disk, true, 8, 1024, false, true, Some(1)),
+            Some((2, disk.identity(false, true, 8, 1024)))
+        );
+        assert_eq!(
+            persist_choice(&snaps, &disk, true, 8, 512, false, false, None),
+            Some((0, disk.identity(false, true, 8, 512)))
+        );
+    }
+
+    #[test]
+    fn snapshot_on_disk_only_for_the_configured_chunk() {
+        let disk = disk_in("snap-on-disk");
+        let a: Vec<u32> = (0..300).collect();
+        // A file exists under the configured chunk's identity (the store's
+        // contains check is presence only).
+        let ident = disk.identity(false, true, 8, 16);
+        let key = crate::prefix_store::key_of(ident, &a[..128], &[]);
+        std::fs::write(disk.dir().join(format!("{key:016x}.pfx")), b"").unwrap();
+        assert!(snapshot_on_disk(
+            &disk,
+            true,
+            8,
+            16,
+            &meta(&a[..128], &[], 16)
+        ));
+        assert!(
+            !snapshot_on_disk(&disk, true, 8, 16, &meta(&a[..128], &[], 8)),
+            "a shrunk snapshot is never on disk, file or not"
+        );
+        assert!(
+            !snapshot_on_disk(&disk, true, 8, 16, &meta(&a[..64], &[], 16)),
+            "no file for this snapshot"
+        );
+    }
+
+    #[test]
+    fn discard_prefill_scoped_clears_store_tokens_and_hit() {
+        let a: Vec<u32> = (0..300).collect();
+        let mut tombs: [Tombs; 2] = Default::default();
+        let mut store = vec![snap(&a[..128], &[], false)];
+        let mut tokens = a.clone();
+        let mut hit = 128usize;
+        discard_prefill_scoped(&mut store, &mut tombs, &mut tokens, &mut hit);
+        assert!(store.is_empty());
+        assert!(tokens.is_empty());
+        assert_eq!(hit, 0);
+        assert!(tombs[0].iter().any(|t| t.cause == Cause::Cleared));
+    }
+
+    #[test]
+    fn a_timeout_in_a_cancelled_prefill_clears_the_store() {
+        let a: Vec<u32> = (0..300).collect();
+        let mut tombs: [Tombs; 2] = Default::default();
+        let mut store = vec![snap(&a[..128], &[], false)];
+        let err = settle_aborted_prefill(
+            &mut store,
+            &mut tombs,
+            Err(Error::CommandBufferTimeout(
+                "kIOGPUCommandBufferCallbackErrorTimeout".into(),
+            )),
+        )
+        .unwrap_err();
+        assert!(err.is_command_buffer_timeout(), "{err}");
+        assert!(store.is_empty(), "the timed-out chunk's snapshot goes");
+        assert!(tombs[0].iter().any(|t| t.cause == Cause::Cleared));
+        // A non-timeout eval error is swallowed into the cancel, store kept.
+        store.push(snap(&a[..128], &[], false));
+        assert!(
+            settle_aborted_prefill(&mut store, &mut tombs, Err(Error::Mlx("oom".into()))).is_ok()
+        );
+        assert_eq!(store.len(), 1);
+        assert!(settle_aborted_prefill(&mut store, &mut tombs, Ok(())).is_ok());
+    }
+
     #[test]
     fn a_longer_snapshot_of_the_other_mode_does_not_make_a_middle() {
         let a: Vec<u32> = (0..20).collect();
-        let mut short = meta(&a[..8], &[]);
-        let mut long = meta(&a[..16], &[]);
+        let mut short = meta(&a[..8], &[], 4);
+        let mut long = meta(&a[..16], &[], 4);
         assert!(extended(&[short, long], 0));
         long.ablated = true;
         assert!(!extended(&[short, long], 0));
@@ -2758,10 +3198,10 @@ mod tests {
         let b: Vec<u32> = (100..112).collect();
         // LRU order: session a's 4, 8 and tail 10, then b's 8.
         let snaps = [
-            meta(&a[..4], &[]),
-            meta(&a[..8], &[]),
-            meta(&a[..10], &[]),
-            meta(&b[..8], &[]),
+            meta(&a[..4], &[], 4),
+            meta(&a[..8], &[], 4),
+            meta(&a[..10], &[], 4),
+            meta(&b[..8], &[], 4),
         ];
         // a[..4] is a middle (a[..8] extends it).
         assert_eq!(prefix_victim(&snaps), 0);
@@ -2769,7 +3209,11 @@ mod tests {
         // Only tails left: the oldest goes.
         assert_eq!(prefix_victim(&snaps[2..]), 0);
         // The system-prefix anchor outlives the middles after it.
-        let snaps = [anchor(&a[..4]), meta(&a[..8], &[4]), meta(&a[..10], &[4])];
+        let snaps = [
+            anchor(&a[..4], 4),
+            meta(&a[..8], &[4], 4),
+            meta(&a[..10], &[4], 4),
+        ];
         assert_eq!(prefix_victim(&snaps), 1);
     }
 
@@ -2865,6 +3309,7 @@ mod tests {
                 .map(|s| Cand {
                     tokens: &s.tokens,
                     splits: &s.splits,
+                    chunk: s.chunk,
                 })
                 .collect();
             let verdict = classify(true, &cands, &self.tombs[0], tokens, &plan, hit);
@@ -2885,6 +3330,7 @@ mod tests {
                     let snap = PrefixSnapshot {
                         tokens: tokens[..chunk.end].to_vec(),
                         splits: plan.splits_below(chunk.end).to_vec(),
+                        chunk: plan.chunk(),
                         anchor: kind == SnapKind::Anchor,
                         tip: kind == SnapKind::Tip,
                         ablated: false,
@@ -2999,11 +3445,11 @@ mod tests {
         // extends a[..20]'s tokens only up to 20), newest a's tip 36.
         let side: Vec<u32> = a[..20].iter().chain(&b[..10]).copied().collect();
         let snaps = [
-            anchor(&a[..4]),
-            meta(&a[..8], &[4]),
-            tip(&a[..20], &[4]),
-            tip(&side, &[4, 20]),
-            tip(&a[..36], &[4, 20]),
+            anchor(&a[..4], 4),
+            meta(&a[..8], &[4], 4),
+            tip(&a[..20], &[4], 4),
+            tip(&side, &[4, 20], 4),
+            tip(&a[..36], &[4, 20], 4),
         ];
         // The crossing first, whatever else a longer snapshot extends.
         assert_eq!(prefix_victim(&snaps), 1);
@@ -3206,14 +3652,14 @@ mod tests {
         let a: Vec<u32> = (0..40).collect();
         let b: Vec<u32> = (100..140).collect();
         let snaps = [
-            anchor(&a[..4]),
-            tip(&a[..20], &[4]),
-            tip(&b[..30], &[4]),
-            tip(&a[..36], &[4, 20]),
+            anchor(&a[..4], 4),
+            tip(&a[..20], &[4], 4),
+            tip(&b[..30], &[4], 4),
+            tip(&a[..36], &[4, 20], 4),
         ];
         assert_eq!(prefix_victim(&snaps), 1);
         assert_eq!(prefix_budget_victim(&snaps), 1);
-        let snaps = [anchor(&a[..4]), tip(&a[..36], &[4])];
+        let snaps = [anchor(&a[..4], 4), tip(&a[..36], &[4], 4)];
         assert_eq!(prefix_budget_victim(&snaps), 0, "only the newest is spared");
     }
 

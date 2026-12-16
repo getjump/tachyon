@@ -465,6 +465,10 @@ pub struct Metrics {
     pub prefix_hit_rate: f64,
     /// Bytes swapped out of the KV cache.
     pub swap_bytes: u64,
+    /// Prefill retries taken after a GPU command-buffer timeout.
+    pub gpu_timeout_retries: u64,
+    /// GPU command-buffer timeouts seen in prefill, retried or not.
+    pub gpu_timeouts: u64,
 }
 
 impl Metrics {
@@ -477,6 +481,8 @@ impl Metrics {
             kv_occupancy: 0.375,
             prefix_hit_rate: 0.5,
             swap_bytes: 0,
+            gpu_timeout_retries: 0,
+            gpu_timeouts: 0,
         }
     }
 }

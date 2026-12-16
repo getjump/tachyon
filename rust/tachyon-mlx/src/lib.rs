@@ -856,7 +856,12 @@ fn check(status: ffi::Status) -> Result<()> {
     if status.code == 0 {
         Ok(())
     } else {
-        Err(Error::Mlx(status.message.to_string()))
+        let message = status.message.to_string();
+        Err(if tachyon_core::command_buffer_timeout_message(&message) {
+            Error::CommandBufferTimeout(message)
+        } else {
+            Error::Mlx(message)
+        })
     }
 }
 

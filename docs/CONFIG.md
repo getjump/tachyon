@@ -67,6 +67,17 @@ MLX); low free memory is only a warning, because a running `serve` holds its
 weights and the figure is low while it is up. Sizes are decimal GB. `--json` prints the checks for
 tools (`{"schema": 1, "status": ..., "checks": [...]}`).
 
+## `pull`
+
+`tachyon-cli pull OWNER/REPO[:REVISION]` downloads a model into the
+checkpoint directory (`TACHYON_QWEN4_DIR` or `~/.cache/qwen4-35b`), resumes
+partial files, verifies every file (size and SHA-256 against the LFS object id
+for LFS files, size and git blob oid for the rest), and refuses a repository
+whose `config.json` architecture the binary does not serve before fetching
+weights. It reads `HF_TOKEN` for gated repositories (sent as bearer auth and
+never printed) and `HF_ENDPOINT` for a mirror. It does not read `HF_HOME`: a
+token saved by `hf auth login` works in the desktop app but not in `pull`.
+
 ## `report` flags
 
 `tachyon-cli report` runs a fixed workload and writes a device report
@@ -289,7 +300,7 @@ recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
 | `TACHYON_PREFIX_DISK_GB` | `16` | on-disk snapshot budget |
 | `TACHYON_PREFIX_DISK_RESERVE_GB` | `8` | stop writing snapshots while less than this much plus the file would remain free on the volume |
 | `TACHYON_PREFIX_DISK_IDLE_S` | `30`, `0` in nice mode | seconds without requests before RAM snapshots are written to disk |
-| `TACHYON_PREFILL_CHUNK` | from the plan | prefill chunk length in tokens |
+| `TACHYON_PREFILL_CHUNK` | from the plan | prefill chunk length in tokens; after a GPU command-buffer timeout the retry for that request halves it (see the timeout counters in `API.md`) and the configured value is restored afterwards |
 
 A snapshot is keyed by the checkpoint, the ablation sidecar and the switches
 that change numerics, so a restart with different settings never restores a
@@ -373,7 +384,8 @@ width 4 from 0.73x to 0.84x; on short prompts it never fired.
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_CLI` | unset | path to `tachyon-cli`. The path set in Settings, Engine wins; without either the app looks next to its executable, in a `target/release` of a parent folder, then on `PATH` |
-| `HF_TOKEN`, `HF_HOME`, `HF_ENDPOINT` | Hugging Face defaults | token, token directory and mirror for model downloads |
+| `HF_TOKEN`, `HF_ENDPOINT` | Hugging Face defaults | token and mirror for model downloads; `tachyon-cli pull` reads these too |
+| `HF_HOME` | Hugging Face default | token directory for the desktop app; `tachyon-cli pull` does not read it |
 
 `tachyon-desktop --hidden` starts in the tray without opening the window.
 

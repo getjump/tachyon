@@ -115,6 +115,49 @@ pub fn omp_profile(dir: &Path, t: &Target) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Hides the providers of omp's built-in catalog in this profile. The agent
+/// answers with the model this server runs, and a provider without a key only
+/// fills the model picker (anthropic alone lists twenty Claude names, none of
+/// which works here). The list is read from omp's own catalog rather than
+/// copied here, and written once: a provider a later omp release adds stays
+/// visible until `disabledProviders` is cleared.
+pub fn hide_builtin_providers(dir: &Path) {
+    if std::fs::read_to_string(dir.join("config.yml"))
+        .is_ok_and(|s| s.contains("disabledProviders"))
+    {
+        return;
+    }
+    let run = |args: &[&str]| {
+        std::process::Command::new("omp")
+            .args(args)
+            .env("PI_CODING_AGENT_DIR", dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+    };
+    let Ok(out) = run(&["models", "--json"]) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return;
+    };
+    let Some(models) = v["models"].as_array() else {
+        return;
+    };
+    let mut others: Vec<String> = models
+        .iter()
+        .filter_map(|m| m["provider"].as_str())
+        .filter(|p| *p != "tachyon")
+        .map(str::to_string)
+        .collect();
+    others.sort();
+    others.dedup();
+    if others.is_empty() {
+        return;
+    }
+    let list = serde_json::to_string(&others).unwrap_or_default();
+    let _ = run(&["config", "set", "disabledProviders", &list]);
+}
+
 pub fn opencode_config(t: &Target) -> serde_json::Value {
     let mut cfg = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",

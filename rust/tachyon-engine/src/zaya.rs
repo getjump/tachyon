@@ -49,6 +49,8 @@ pub struct ZayaGraph {
     pub last_reused: usize,
     ahead: Option<Ahead>,
     lookahead: bool,
+    /// Prefill chunk in tokens; halved after a command-buffer timeout.
+    chunk: usize,
     /// The request's device sampler; `None` picks by argmax.
     sampler: Option<DeviceSampler>,
 }
@@ -66,6 +68,7 @@ impl ZayaGraph {
             last_reused: 0,
             ahead: None,
             lookahead: true,
+            chunk: PREFILL_CHUNK,
             sampler: None,
         };
         // Pay the Metal JIT at load, not on the first request.
@@ -118,7 +121,7 @@ impl ZayaGraph {
         let rest = &tokens[self.tokens.len()..];
         self.cache.reserve(tokens.len() + 4096);
         let mut logits = None;
-        for (i, chunk) in rest.chunks(PREFILL_CHUNK).enumerate() {
+        for (i, chunk) in rest.chunks(self.chunk).enumerate() {
             let cancelled = i > 0
                 && self
                     .cancel
@@ -270,6 +273,27 @@ impl DecodeGraph for ZayaGraph {
 
     fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.cancel = flag;
+    }
+
+    fn shrink_prefill_chunk(&mut self) -> bool {
+        if self.chunk > 1 {
+            self.chunk = self.chunk.div_ceil(2);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn discard_prefill_state(&mut self) {
+        self.reset();
+    }
+
+    fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+
+    fn restore_prefill_chunk(&mut self) {
+        self.chunk = PREFILL_CHUNK;
     }
 
     fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {

@@ -76,12 +76,13 @@ token.
 | `tachyon-model` | Qwen4 loader, graph, tokenizer, chat template, sampler |
 | `tachyon-engine` | decode loop, prefill chunks, prefix store, speculative rounds, nice mode |
 | `tachyon-serve` | HTTP/SSE server, adapters, output parser, MCP |
-| `tachyon-cli` | `probe`, `serve`, `worker`, `mesh-ping`, `mcp`, ablation sidecar tools |
+| `tachyon-cli` | `probe`, `serve`, `pull`, `worker`, `mesh-ping`, `mcp`, ablation sidecar tools |
 | `tachyon-mesh` | layer split across machines: wire protocol, authenticated links, worker, pipeline graph, memory planner |
 | `tachyon-bench` | benchmark harness and probes |
 | `tachyon-testkit` | unit, property, differential and chaos tests |
 | `tachyon-formats` | GGUF parser and reference dequantizers |
 | `tachyon-torch` | libtorch backend (experimental) |
 | `tachyon-io` | file and SSD read helpers |
+| `tachyon-hf` | Hugging Face client and resumable, verified model downloader shared by the CLI and the desktop app |
 | `tachyon-portable` | pure-Rust backend for any OS and CPU (`cpu`, `neon-i8`), with a kernel seam for accelerators (`docs/BACKENDS.md`) |
 | `tachyon-desktop` | Tauri tray app, a workspace of its own: downloads models, starts and stops `serve`, wires agents (macOS is the tested platform) |

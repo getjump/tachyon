@@ -30,7 +30,7 @@ cert_file=$root/tools/release/macos-cert.sha256
 config=$root/rust/tachyon-desktop/tauri.conf.json
 app=$root/rust/tachyon-desktop/target/release/bundle/macos/Tachyon.app
 # The released app to compare the designated requirement with; not required.
-released_app=${TACHYON_RELEASED_APP:-/Applications/Tachyon.app}
+released_app=${RELEASED_APP:-/Applications/Tachyon.app}
 
 adhoc=false
 case "${1:-}" in
@@ -80,7 +80,7 @@ compare_requirements() {
   local_req=$(requirement "$app")
   echo "build-macos-app: local    designated => $local_req"
   if [ ! -d "$released_app" ]; then
-    echo "build-macos-app: no released app at $released_app; set TACHYON_RELEASED_APP to compare with one"
+    echo "build-macos-app: no released app at $released_app; set RELEASED_APP to compare with one"
     return 0
   fi
   released_req=$(requirement "$released_app")

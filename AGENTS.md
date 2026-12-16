@@ -42,6 +42,12 @@ desktop app, the Python harness tests, cargo-deny and a secret scan. The
 Metal/checkpoint job is opt-in and commented out. Run the matching commands
 before you call a change done.
 
+## Agent gate
+
+`scripts/gate.sh` is the fast PR bar: rustfmt (workspace and desktop), portable clippy
+with `-D warnings`, and portable/core tests. The full MLX/workspace CI jobs stay in
+`.github/workflows/ci.yml`.
+
 ## Rules
 
 - **Exact output.** A change to the model graph, a kernel or the decode loop

@@ -22,6 +22,7 @@ mod doctor;
 #[cfg(feature = "mesh")]
 mod mesh;
 mod plan;
+mod pull;
 mod report;
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
@@ -49,6 +50,7 @@ fn main() {
         "plan" => plan::run(),
         "report" => report::run(),
         "doctor" => doctor::run(),
+        "pull" => pull::run(),
         #[cfg(feature = "mlx")]
         "ablate" => ablate(),
         #[cfg(feature = "mesh")]
@@ -60,7 +62,7 @@ fn main() {
         "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!(
-                "usage: tachyon-cli [probe|serve|plan|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
+                "usage: tachyon-cli [probe|serve|plan|doctor|pull|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
             );
             std::process::exit(2);
         }
@@ -188,6 +190,7 @@ fn usage() {
          \x20                       [--mesh-balance 0..1]\n\
          \x20      tachyon-cli plan [--model DIR] [--json]\n\
          \x20      tachyon-cli doctor [--json] [--model DIR]\n\
+         \x20      tachyon-cli pull OWNER/REPO[:REVISION]\n\
          \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
          \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
          \x20                        [--sustain SECS] [--no-profile] [--sample-ms MS]\n\
@@ -207,6 +210,7 @@ fn usage() {
          defaults: --model ~/.cache/qwen4-35b --model-id {DEFAULT_MODEL_ID} --addr {DEFAULT_ADDR}\n\
          \x20        --out {DEFAULT_ABLATION}\n\
          env: TACHYON_QWEN4_DIR (model dir), TACHYON_BACKEND (default for --backend),\n\
+         \x20    HF_TOKEN (Hugging Face token for `pull` and gated repositories; never printed),\n\
          \x20    TACHYON_API_TOKEN (token every serve request carries; required off loopback),\n\
          \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge; default: the API token),\n\
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
@@ -233,6 +237,11 @@ fn usage() {
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
          bridges MCP stdio to that endpoint; it never loads a model.\n\
+         \n\
+         pull downloads a Hugging Face repo into the default checkpoint directory\n\
+         (TACHYON_QWEN4_DIR or ~/.cache/qwen4-35b), resuming partial files and\n\
+         verifying each file; an unsupported architecture is refused before weights\n\
+         are fetched.\n\
          \n\
          doctor checks this machine with the probe `report` uses and loads no model:\n\
          OS, chip, total and free memory, swap, free disk in the checkpoint directory\n\
