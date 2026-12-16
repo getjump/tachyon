@@ -38,6 +38,36 @@ pub trait DecodeGraph {
     /// resident; prefix snapshots taken so far stay usable). `None` clears it.
     fn set_cancel(&mut self, _flag: Option<Arc<AtomicBool>>) {}
 
+    /// Whether [`Self::start_split_prefill`] works: a prefill the caller can
+    /// advance one budgeted slice at a time, decoding parked requests between
+    /// slices. The graph's chunk boundaries stay as they are, so splitting
+    /// changes no row's bits.
+    fn split_prefill_supported(&self) -> bool {
+        false
+    }
+
+    /// Start a split prefill for a batchable request: greedy when `params` is
+    /// `None`, drawn on the device when `Some`. Returns `false` when the graph
+    /// cannot split this prefill; the caller then uses [`Self::prefill_token`]
+    /// or [`Self::prefill_token_sampled`]. Per-request prefill state (splits,
+    /// prefix use, cancel flag) is set before this call, as for those.
+    fn start_split_prefill(
+        &mut self,
+        _tokens: &[u32],
+        _params: Option<&SampleParams>,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Advance the active split prefill by at most `budget` prompt tokens.
+    /// A chunk is never split (its extent decides the bits), so one chunk
+    /// always runs even when it is larger than `budget`.
+    fn step_split_prefill(&mut self, _budget: usize) -> Result<SplitPrefill, Error> {
+        Err(Error::InvalidConfig(
+            "split prefill is not supported by this graph".into(),
+        ))
+    }
+
     /// Structural split points for the next prefill of a `prompt_len`-token
     /// prompt (chat turn boundaries), used once. Graphs without a chunk plan
     /// ignore them.
@@ -243,17 +273,9 @@ where
     for _ in 0..32 {
         match run(graph) {
             Err(e) if e.is_command_buffer_timeout() => {
-                counts.timeouts += 1;
-                if graph.shrink_prefill_chunk() {
-                    counts.retries += 1;
-                    eprintln!(
-                        "tachyon: GPU command-buffer timeout in prefill; retrying with a {}-token chunk",
-                        graph.prefill_chunk()
-                    );
-                    graph.discard_prefill_state();
+                if retry_prefill_after_timeout(graph, counts) {
                     continue;
                 }
-                graph.discard_prefill_state();
                 result = Err(e);
                 break;
             }
@@ -265,6 +287,38 @@ where
     }
     graph.restore_prefill_chunk();
     result
+}
+
+/// Account for a prefill attempt that died on a GPU command-buffer timeout:
+/// count it, halve the graph's chunk, drop the failed state and report
+/// whether the caller should run the same prefill again. At the smallest
+/// chunk the state is dropped and `false` says to propagate the timeout.
+pub fn retry_prefill_after_timeout<G: DecodeGraph>(
+    graph: &mut G,
+    counts: &mut PrefillTimeoutCounts,
+) -> bool {
+    counts.timeouts += 1;
+    if graph.shrink_prefill_chunk() {
+        counts.retries += 1;
+        eprintln!(
+            "tachyon: GPU command-buffer timeout in prefill; retrying with a {}-token chunk",
+            graph.prefill_chunk()
+        );
+        graph.discard_prefill_state();
+        true
+    } else {
+        graph.discard_prefill_state();
+        false
+    }
+}
+
+/// What one [`DecodeGraph::step_split_prefill`] call did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitPrefill {
+    /// The budget ran out between chunks; call again to continue.
+    Pending,
+    /// The prompt is prefilled; the first token is ready.
+    Done(u32),
 }
 
 /// The token a parked request consumes in [`DecodeGraph::decode_parked`].

@@ -172,6 +172,11 @@ the requests being decoded finish. Requests wait in arrival order: a request
 that does not fit waits for room, and the requests behind it wait too. Waiting
 requests count toward `--max-queue`.
 
+While a request prefills in a batch, each scheduler step advances one prefill
+chunk (the step's token budget) and decodes the requests already running
+between chunks, so a long prompt does not stall them. A chunk is never split,
+so every request still gets the tokens it would get served alone.
+
 With four concurrent 256-token requests on an M4 Pro, batching took the
 aggregate decode from about 75 to about 130 tok/s and the worst time to first
 token from about 10 s to under 1 s; a single request decodes at the same

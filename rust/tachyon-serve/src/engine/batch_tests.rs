@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::backend::{CancelToken, Sampling};
+use tachyon_engine::worker::SplitPrefill;
 
 /// The words the tests' prompts and scripts use, one token each, with a
 /// leading space where they follow another word.
@@ -101,6 +102,14 @@ struct Script {
     limit: usize,
     /// Report speculative rounds ([`DecodeGraph::drafts`]).
     drafts: bool,
+    /// Split prefill chunk in tokens (0 turns split prefill off).
+    chunk: usize,
+    /// Prompt of the split prefill in progress and how many tokens it has
+    /// consumed.
+    split: Option<Vec<u32>>,
+    split_at: usize,
+    /// Interleaved prefill chunks and parked decode steps, in order.
+    events: Vec<String>,
 }
 
 impl Script {
@@ -113,6 +122,10 @@ impl Script {
             batches: Vec::new(),
             limit: usize::MAX,
             drafts: false,
+            chunk: 4,
+            split: None,
+            split_at: 0,
+            events: Vec::new(),
         }
     }
 
@@ -153,6 +166,48 @@ impl DecodeGraph for Script {
     fn batch_supported(&self) -> bool {
         true
     }
+    fn split_prefill_supported(&self) -> bool {
+        self.chunk > 0
+    }
+    fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+    fn start_split_prefill(
+        &mut self,
+        tokens: &[u32],
+        _params: Option<&SampleParams>,
+    ) -> Result<bool, tachyon_core::Error> {
+        if self.chunk == 0 {
+            return Ok(false);
+        }
+        self.split = Some(tokens.to_vec());
+        self.split_at = 0;
+        self.events.push(format!("prefill-start {}", tokens.len()));
+        Ok(true)
+    }
+    fn step_split_prefill(&mut self, budget: usize) -> Result<SplitPrefill, tachyon_core::Error> {
+        let tokens = self.split.as_ref().expect("split prefill in progress");
+        let head = tokens.len() - 1;
+        let mut spent = 0usize;
+        while self.split_at < head {
+            let end = (self.split_at + self.chunk).min(head);
+            let len = end - self.split_at;
+            if spent > 0 && spent + len > budget {
+                break;
+            }
+            self.events.push(format!("chunk {len}"));
+            self.split_at = end;
+            spent += len;
+        }
+        if self.split_at < head {
+            return Ok(SplitPrefill::Pending);
+        }
+        let tokens = self.split.take().expect("split prefill in progress");
+        self.split_at = 0;
+        self.live = tokens;
+        self.events.push("prefill-done".into());
+        Ok(SplitPrefill::Done(self.next(&self.live)))
+    }
     fn drafts(&self) -> bool {
         self.drafts
     }
@@ -179,6 +234,7 @@ impl DecodeGraph for Script {
             return Err(tachyon_core::Error::Mlx("past the length limit".into()));
         }
         self.batches.push(feeds.len());
+        self.events.push(format!("decode {}", feeds.len()));
         let mut out = Vec::new();
         for f in feeds {
             let mut seq = self.parked.remove(&f.id).expect("parked");
@@ -320,6 +376,74 @@ fn batched_requests_see_what_they_see_alone() {
     assert!(e.graph.parked.is_empty(), "finished requests released");
     let t = e.traces.back().unwrap();
     assert_eq!(t.path, "greedy-fast");
+}
+
+#[test]
+fn a_long_prefill_decodes_running_requests_between_chunks() {
+    let mut solo = engine(None);
+    let a = request("The quick brown fox", 12, &[]);
+    let long_prompt = ["Once upon a time"; 6].join(" ");
+    let b = request(&long_prompt, 8, &[]);
+    let want_a = alone(&mut solo, a.clone());
+    let want_b = alone(&mut solo, b.clone());
+    assert!(want_a.finish.is_some() && want_b.finish.is_some());
+
+    let mut e = engine(Some(BatchConfig::DEFAULT));
+    let (mut rx_a, taken) = admit(&mut e, a);
+    assert!(taken);
+    let (mut rx_b, taken) = admit(&mut e, b);
+    assert!(taken);
+    let mut seen_a = drain(&mut rx_a);
+    assert!(
+        !seen_a.text.is_empty(),
+        "the running request streams while the long prompt prefills"
+    );
+    let mid = {
+        let ev = &e.graph.events;
+        let start = ev
+            .iter()
+            .position(|s| s == "prefill-start 24")
+            .expect("split prefill started");
+        let end = ev
+            .iter()
+            .position(|s| s == "prefill-done")
+            .expect("split prefill finished");
+        ev[start + 1..end].to_vec()
+    };
+    assert!(
+        mid.iter().filter(|s| s.starts_with("chunk ")).count() > 1,
+        "{mid:?}"
+    );
+    assert!(
+        mid.iter().filter(|s| s.starts_with("decode ")).count() > 0,
+        "{mid:?}"
+    );
+    for pair in mid.windows(2) {
+        assert!(
+            !(pair[0].starts_with("chunk ") && pair[1].starts_with("chunk ")),
+            "a decode step runs between chunks: {mid:?}"
+        );
+    }
+    assert!(
+        mid.iter()
+            .filter_map(|s| s.strip_prefix("chunk "))
+            .all(|n| n.parse::<usize>().unwrap() <= 4),
+        "each step stays within the prefill token budget: {mid:?}"
+    );
+
+    let mut steps = 0;
+    while e.held() > 0 {
+        e.step();
+        steps += 1;
+        assert!(steps < 100);
+    }
+    let rest = drain(&mut rx_a);
+    seen_a.text.push_str(&rest.text);
+    seen_a.finish = seen_a.finish.or(rest.finish);
+    seen_a.output_tokens = seen_a.output_tokens.max(rest.output_tokens);
+    seen_a.error |= rest.error;
+    assert_eq!(seen_a, want_a);
+    assert_eq!(drain(&mut rx_b), want_b);
 }
 
 #[test]

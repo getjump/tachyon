@@ -26,7 +26,7 @@ use futures_util::StreamExt;
 use tachyon_engine::decode::ModelGraph;
 use tachyon_engine::prefix_obs::PrefixReport;
 use tachyon_engine::sample::SampleParams;
-use tachyon_engine::worker::{DecodeGraph, Feed};
+use tachyon_engine::worker::{DecodeGraph, Feed, SplitPrefill};
 use tachyon_model::chat_template::{
     ChatTemplate, Message as TemplateMessage, ReasoningEffort as TemplateEffort,
     Role as TemplateRole, TemplateFamily, ToolCall as TemplateCall, ToolSpec as TemplateTool,
@@ -1936,24 +1936,83 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         // use are re-set per attempt, because the graph consumes them.
         let prefix_use = req.prefix_use;
         let mut timeout_counts = tachyon_engine::worker::PrefillTimeoutCounts::default();
-        let prefilled = tachyon_engine::worker::prefill_with_timeout_retry(
-            &mut self.graph,
-            &mut timeout_counts,
-            |graph| {
-                graph.set_prefill_splits(prompt.len(), splits.clone());
-                graph.set_prefix_use(prefix_use);
-                if sampled_fast {
-                    graph.prefill_token_sampled(&prompt, &device_params)
-                } else if fast {
-                    graph.prefill_token(&prompt)
+        // While other requests are decoding, a fast prefill advances one
+        // chunk per scheduling step and decodes them between chunks, so a
+        // long prompt does not stall them (#46). The step's token budget is
+        // the prefill chunk: a chunk is never split, so its bits stay those
+        // of a solo run.
+        let interleave = fast && !self.held.is_empty() && self.graph.split_prefill_supported();
+        let prefilled = if interleave {
+            let mut result = Err(tachyon_core::Error::CommandBufferTimeout(
+                "prefill still timing out at the smallest chunk".into(),
+            ));
+            for _ in 0..32 {
+                let budget = self.graph.prefill_chunk().max(1);
+                self.graph.set_prefill_splits(prompt.len(), splits.clone());
+                self.graph.set_prefix_use(prefix_use);
+                let started = if sampled_fast {
+                    self.graph
+                        .start_split_prefill(&prompt, Some(&device_params))
                 } else {
-                    graph.prefill(&prompt).map(|l| {
-                        logits = l;
-                        0
-                    })
+                    self.graph.start_split_prefill(&prompt, None)
+                };
+                let outcome = match started {
+                    Ok(true) => loop {
+                        match self.graph.step_split_prefill(budget) {
+                            Ok(SplitPrefill::Pending) => {
+                                if !self.held.is_empty() {
+                                    self.step();
+                                }
+                            }
+                            Ok(SplitPrefill::Done(token)) => break Ok(token),
+                            Err(e) => break Err(e),
+                        }
+                    },
+                    Ok(false) if sampled_fast => {
+                        self.graph.prefill_token_sampled(&prompt, &device_params)
+                    }
+                    Ok(false) => self.graph.prefill_token(&prompt),
+                    Err(e) => Err(e),
+                };
+                match outcome {
+                    Err(e) if e.is_command_buffer_timeout() => {
+                        if tachyon_engine::worker::retry_prefill_after_timeout(
+                            &mut self.graph,
+                            &mut timeout_counts,
+                        ) {
+                            continue;
+                        }
+                        result = Err(e);
+                        break;
+                    }
+                    other => {
+                        result = other;
+                        break;
+                    }
                 }
-            },
-        );
+            }
+            self.graph.restore_prefill_chunk();
+            result
+        } else {
+            tachyon_engine::worker::prefill_with_timeout_retry(
+                &mut self.graph,
+                &mut timeout_counts,
+                |graph| {
+                    graph.set_prefill_splits(prompt.len(), splits.clone());
+                    graph.set_prefix_use(prefix_use);
+                    if sampled_fast {
+                        graph.prefill_token_sampled(&prompt, &device_params)
+                    } else if fast {
+                        graph.prefill_token(&prompt)
+                    } else {
+                        graph.prefill(&prompt).map(|l| {
+                            logits = l;
+                            0
+                        })
+                    }
+                },
+            )
+        };
         self.counters.gpu_timeouts += timeout_counts.timeouts;
         self.counters.gpu_timeout_retries += timeout_counts.retries;
         if let Some(watch) = &self.timeout_watch {

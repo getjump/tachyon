@@ -29,7 +29,7 @@ use crate::prefix_obs::{Cand, Cause, HitKind, PrefixReport, SnapKind, Tombs, cla
 use crate::prefix_store::{DiskStats, Poll, PrefixDisk};
 use crate::sample::{DeviceSampler, SampleParams};
 use crate::spec::{PositionStats, SpecConfig};
-use crate::worker::{DecodeGraph, Feed, PrefixUse};
+use crate::worker::{DecodeGraph, Feed, PrefixUse, SplitPrefill};
 
 /// Prefill chunk without `TACHYON_PREFILL_CHUNK`. Every chunk reads nearly
 /// all 256 experts, so fewer, larger chunks read the expert weights fewer
@@ -452,6 +452,38 @@ pub struct ModelGraph {
     /// Requests moved aside by [`DecodeGraph::park`], by id.
     parked: HashMap<u64, Parked>,
     next_parked: u64,
+    /// A prefill in progress between scheduling steps
+    /// ([`DecodeGraph::start_split_prefill`]).
+    split_prefill: Option<SplitPrefillJob>,
+}
+
+/// A prefill in progress between chunks: setup done, `at` prompt tokens
+/// consumed.
+struct PrefillRun {
+    tokens: Vec<u32>,
+    capture: bool,
+    plan: ChunkPlan,
+    head: usize,
+    at: usize,
+    usage: PrefixUse,
+    traced: bool,
+}
+
+/// How a split prefill turns its last-row logits into the first token.
+enum SplitFinish {
+    /// Greedy argmax, as [`DecodeGraph::prefill_token`].
+    Greedy,
+    /// Device sampling with the sampler created at start, as
+    /// [`DecodeGraph::prefill_token_sampled`].
+    Sampled(DeviceSampler),
+    /// DFlash rounds: finish the draft's prefill context, greedy (`None`) or
+    /// sampled (`Some`), as [`ModelGraph::prefill_dflash`].
+    Dflash(Option<SampleParams>),
+}
+
+struct SplitPrefillJob {
+    run: PrefillRun,
+    finish: SplitFinish,
 }
 
 impl ModelGraph {
@@ -512,6 +544,7 @@ impl ModelGraph {
             trace: PrefillTrace::from_value(std::env::var_os("TACHYON_PREFILL_TRACE")),
             parked: HashMap::new(),
             next_parked: 1,
+            split_prefill: None,
         }
     }
 
@@ -1245,10 +1278,22 @@ impl ModelGraph {
         capture: bool,
         hidden: &mut Option<&mut Vec<MlxArray>>,
     ) -> Result<MlxArray, Error> {
+        let mut run = self.prefill_begin(tokens, capture, hidden.is_none())?;
+        self.prefill_advance(&mut run, usize::MAX, hidden)?
+            .ok_or_else(|| Error::Mlx("unbounded prefill stopped between chunks".into()))
+    }
+
+    /// Prefix lookup, cache reservation and the trace header for a prefill of
+    /// `tokens`; returns the chunk grid and where to start it.
+    fn prefill_begin(
+        &mut self,
+        tokens: &[u32],
+        capture: bool,
+        reuse: bool,
+    ) -> Result<PrefillRun, Error> {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
-        let reuse = hidden.is_none();
         let live = match reuse {
             true => self.live_prefix(tokens, capture)?,
             false => None,
@@ -1263,7 +1308,8 @@ impl ModelGraph {
             rounds.clear();
         }
         let split = tokens.len() - 1;
-        let traced = self.trace.as_ref().map(|_| PrefillTrace::start());
+        let traced = self.trace.is_some();
+        let started = traced.then(PrefillTrace::start);
         let plan = ChunkPlan::new(
             split,
             self.prefill_chunk,
@@ -1388,36 +1434,63 @@ impl ModelGraph {
         // chunks from there, the ones a cold run takes. A reused row
         // therefore keeps the exact bits a cold run would give it (a suffix
         // prefill in different-sized chunks does not).
-        if let (Some(trace), Some(t0)) = (self.trace.as_mut(), traced) {
+        if let (Some(trace), Some(t0)) = (self.trace.as_mut(), started) {
             trace.begin(tokens.len(), &plan, prefix_len, source, t0);
         }
-        let logits = if head == 0 {
+        Ok(PrefillRun {
+            tokens: tokens.to_vec(),
+            capture,
+            plan,
+            head,
+            at: if done { prefix_len } else { 0 },
+            usage,
+            traced,
+        })
+    }
+
+    /// Advance `run` by at most `budget` prompt tokens (at least one chunk):
+    /// `None` while chunks remain (the graph is settled between chunks), the
+    /// last-row logits once the last token's step is done.
+    fn prefill_advance(
+        &mut self,
+        run: &mut PrefillRun,
+        budget: usize,
+        hidden: &mut Option<&mut Vec<MlxArray>>,
+    ) -> Result<Option<MlxArray>, Error> {
+        let logits = if run.head == 0 {
             // A one-token prompt: the token is the step.
             prefill_forward(
                 &self.model,
                 &mut self.cache,
-                tokens,
-                dflash_of(&mut self.rounds, capture),
+                &run.tokens,
+                dflash_of(&mut self.rounds, run.capture),
                 hidden,
             )?
         } else {
-            let mut at = if done { prefix_len } else { 0 };
             // The previous chunk's last-row logits: computed after every layer
             // of that chunk, so waiting on them waits for the whole chunk
             // without holding a handle on any cache buffer.
             let mut pending: Option<MlxArray> = None;
             let mut submitted: Option<Instant> = None;
-            while let Some(chunk) = plan.next_chunk(at) {
-                if self.cancelled() {
-                    return self.abort_prefill(pending);
+            let mut spent = 0usize;
+            while let Some(chunk) = run.plan.next_chunk(run.at) {
+                // The budget counts prompt tokens: a chunk is never split
+                // (its extent decides the bits), so the first chunk always
+                // runs and later ones only while they fit.
+                if spent > 0 && spent + chunk.len() > budget {
+                    break;
                 }
-                let t0 = traced.map(|_| Instant::now());
+                if self.cancelled() {
+                    return self.abort_prefill(pending).map(|_| None);
+                }
+                let t0 = run.traced.then(Instant::now);
+                let at = run.at;
                 let end = chunk.end;
                 let row = prefill_forward(
                     &self.model,
                     &mut self.cache,
-                    &tokens[at..end],
-                    dflash_of(&mut self.rounds, capture),
+                    &run.tokens[at..end],
+                    dflash_of(&mut self.rounds, run.capture),
                     hidden,
                 )?;
                 // This chunk's PLE rows were read while its graph was built.
@@ -1425,8 +1498,8 @@ impl ModelGraph {
                 // so they arrive while the GPU runs this one. Issued after
                 // the build, not before: a read of the next chunk racing this
                 // chunk's own misses would only slow the critical path.
-                let next = plan.next_chunk(end).map_or(head + 1, |c| c.end);
-                if let Err(e) = self.model.prefetch_ple(tokens, end, next) {
+                let next = run.plan.next_chunk(end).map_or(run.head + 1, |c| c.end);
+                if let Err(e) = self.model.prefetch_ple(&run.tokens, end, next) {
                     // Only a warm-up: the chunk's own gather reads any row
                     // the prefetch missed, and reports a real error.
                     eprintln!("tachyon: PLE prefetch failed: {e}");
@@ -1454,7 +1527,7 @@ impl ModelGraph {
                     row.eval()?;
                 }
                 pending = Some(row);
-                at = end;
+                run.at = end;
                 // The last split point (a chat prompt's generation header) is
                 // where the next turn continues, the tail-grid boundary where
                 // a raw prompt's next turn (and the same prompt again) does;
@@ -1464,41 +1537,89 @@ impl ModelGraph {
                 // snapshot: each would be a full copy of the attention buffers
                 // (~1.2 GB at 54k tokens). A hit stores too, so later turns of
                 // the same session reuse what this turn prefilled.
-                let snapshot = if plan.snapshot_after(&chunk, self.prefix_every) {
+                let snapshot = if run.plan.snapshot_after(&chunk, self.prefix_every) {
                     let s0 = t0.map(|_| Instant::now());
-                    let kind = SnapKind::at(&plan, at);
-                    let draft = dflash_of(&mut self.rounds, capture).map(|d| d.context().clone());
-                    self.remember_prefix(&tokens[..at], plan.splits_below(at), kind, usage, draft);
-                    s0.map(|s0| (at, self.snapshot_bytes(at), ms_since(s0)))
+                    let kind = SnapKind::at(&run.plan, end);
+                    let draft =
+                        dflash_of(&mut self.rounds, run.capture).map(|d| d.context().clone());
+                    self.remember_prefix(
+                        &run.tokens[..end],
+                        run.plan.splits_below(end),
+                        kind,
+                        run.usage,
+                        draft,
+                    );
+                    s0.map(|s0| (end, self.snapshot_bytes(end), ms_since(s0)))
                 } else {
                     None
                 };
                 if let (Some(trace), Some(t0)) = (self.trace.as_mut(), t0) {
                     trace.chunk("chunk", chunk.start, chunk.len(), t0, snapshot);
                 }
+                spent += chunk.len();
+            }
+            if run.plan.next_chunk(run.at).is_some() {
+                // More chunks: settle the one in flight before handing the
+                // graph back, so a parked decode step runs between chunks.
+                if let Some(prev) = pending.take() {
+                    prev.eval()?;
+                    if let Some(t) = submitted {
+                        crate::nice::prefill_chunk(t.elapsed());
+                    }
+                }
+                return Ok(None);
             }
             if self.cancelled() {
-                return self.abort_prefill(pending);
+                return self.abort_prefill(pending).map(|_| None);
             }
             drop(pending);
-            let t0 = traced.map(|_| Instant::now());
+            let t0 = run.traced.then(Instant::now);
             let logits = prefill_forward(
                 &self.model,
                 &mut self.cache,
-                &tokens[head..],
-                dflash_of(&mut self.rounds, capture),
+                &run.tokens[run.head..],
+                dflash_of(&mut self.rounds, run.capture),
                 hidden,
             )?;
             if let (Some(trace), Some(t0)) = (self.trace.as_mut(), t0) {
                 logits.eval()?;
-                trace.chunk("step", head, 1, t0, None);
+                trace.chunk("step", run.head, 1, t0, None);
             }
             logits
         };
         let last = last_row_array(&logits, 1)?;
         self.tokens.clear();
-        self.tokens.extend_from_slice(tokens);
-        Ok(last)
+        self.tokens.extend_from_slice(&run.tokens);
+        Ok(Some(last))
+    }
+
+    /// Turn a split prefill's last-row logits into its first token, as the
+    /// matching [`DecodeGraph`] prefill call does.
+    fn finish_split_prefill(
+        &mut self,
+        finish: SplitFinish,
+        logits: MlxArray,
+    ) -> Result<u32, Error> {
+        match finish {
+            SplitFinish::Greedy => {
+                let idx = logits.argmax()?;
+                self.greedy_token(idx, true)
+            }
+            SplitFinish::Sampled(sampler) => {
+                self.sampler = Some(sampler);
+                let idx = select(&mut self.sampler, &logits)?;
+                self.greedy_token(idx, true)
+            }
+            SplitFinish::Dflash(params) => {
+                let rounds = self.rounds.as_mut().expect("rounds enabled");
+                let Drafter::Dflash(d) = &mut rounds.inner else {
+                    unreachable!("split prefill checked the drafter");
+                };
+                let first = d.finish_prefill(&logits, params.as_ref())?;
+                rounds.expect = Some(first);
+                Ok(first)
+            }
+        }
     }
 }
 
@@ -1871,6 +1992,67 @@ impl DecodeGraph for ModelGraph {
         self.cancel = flag;
     }
 
+    fn split_prefill_supported(&self) -> bool {
+        self.spec.is_none()
+            && !matches!(
+                self.rounds.as_ref().map(|r| &r.inner),
+                Some(Drafter::Mtp(_))
+            )
+    }
+
+    fn start_split_prefill(
+        &mut self,
+        tokens: &[u32],
+        params: Option<&SampleParams>,
+    ) -> Result<bool, Error> {
+        if !self.split_prefill_supported() {
+            return Ok(false);
+        }
+        self.sampler = None;
+        let dflash = self.drafts_dflash();
+        let (capture, finish) = match params {
+            None => {
+                if dflash {
+                    (true, SplitFinish::Dflash(None))
+                } else {
+                    (false, SplitFinish::Greedy)
+                }
+            }
+            Some(p) => {
+                if self.sampled_rounds
+                    && dflash
+                    && self.rounds.as_ref().is_some_and(|r| r.inner.samples(p))
+                {
+                    (true, SplitFinish::Dflash(Some(*p)))
+                } else {
+                    // As `prefill_token_sampled`: the sampler is created before
+                    // the prefill and fails early on bad parameters.
+                    (false, SplitFinish::Sampled(DeviceSampler::new(*p)?))
+                }
+            }
+        };
+        let run = self.prefill_begin(tokens, capture, true)?;
+        self.split_prefill = Some(SplitPrefillJob { run, finish });
+        Ok(true)
+    }
+
+    fn step_split_prefill(&mut self, budget: usize) -> Result<SplitPrefill, Error> {
+        let mut job = self
+            .split_prefill
+            .take()
+            .ok_or_else(|| Error::InvalidConfig("no split prefill in progress".into()))?;
+        let mut hidden: Option<&mut Vec<MlxArray>> = None;
+        match self.prefill_advance(&mut job.run, budget, &mut hidden)? {
+            None => {
+                self.split_prefill = Some(job);
+                Ok(SplitPrefill::Pending)
+            }
+            Some(logits) => Ok(SplitPrefill::Done(
+                self.finish_split_prefill(job.finish, logits)?,
+            )),
+        }
+    }
+
     fn set_prefill_splits(&mut self, prompt_len: usize, splits: Vec<usize>) {
         self.prefill_splits = Some((prompt_len, splits));
     }
@@ -1889,6 +2071,7 @@ impl DecodeGraph for ModelGraph {
     }
 
     fn discard_prefill_state(&mut self) {
+        self.split_prefill = None;
         self.ahead = None;
         self.sampler = None;
         if let Some(spec) = &mut self.spec {
