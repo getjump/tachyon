@@ -47,7 +47,7 @@ tachyon-core = { path = "../tachyon-core", optional = true }
 rayon = { version = "1", optional = true }
 flate2 = "1"
 tar = "0.4"
-minisign-verify = "0.2"
+minisign-verify = "0.3"
 base64 = "0.22"
 rquickjs = "0.15"
 
