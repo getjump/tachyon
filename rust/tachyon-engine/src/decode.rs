@@ -656,7 +656,7 @@ impl ModelGraph {
     /// (default 1024): without a cap it keeps the peak of the longest prompt
     /// seen for the life of the process.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::load_impl(dir.as_ref(), None)
+        Self::load_impl(dir.as_ref(), None, None)
     }
 
     /// [`Self::load`] with an explicit abliteration sidecar; `None` keeps the
@@ -666,10 +666,20 @@ impl ModelGraph {
         dir: impl AsRef<Path>,
         ablation: Option<&Path>,
     ) -> Result<Self, Error> {
-        Self::load_impl(dir.as_ref(), ablation)
+        Self::load_impl(dir.as_ref(), ablation, None)
     }
 
-    fn load_impl(dir: &Path, ablation: Option<&Path>) -> Result<Self, Error> {
+    /// [`Self::load_with_ablation`] with an explicit LoRA adapter directory;
+    /// `None` keeps the `TACHYON_LORA` env fallback.
+    pub fn load_with_ablation_and_lora(
+        dir: impl AsRef<Path>,
+        ablation: Option<&Path>,
+        lora: Option<&Path>,
+    ) -> Result<Self, Error> {
+        Self::load_impl(dir.as_ref(), ablation, lora)
+    }
+
+    fn load_impl(dir: &Path, ablation: Option<&Path>, lora: Option<&Path>) -> Result<Self, Error> {
         let mb = std::env::var("TACHYON_CACHE_LIMIT_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -687,7 +697,12 @@ impl ModelGraph {
         }
         // Load clean (an explicit `None` ignores the env sidecar), then attach
         // the sidecar here so the graph owns a copy it can switch.
-        let model = Model::load_dir_with_ablation(dir, None)?;
+        let lora = lora.map(Path::to_path_buf).or_else(|| {
+            std::env::var_os("TACHYON_LORA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let model = Model::load_dir_with_ablation_and_lora(dir, None, lora.as_deref())?;
         let locked = tachyon_mlx::memory_locked_bytes();
         if locked > 0 {
             eprintln!(

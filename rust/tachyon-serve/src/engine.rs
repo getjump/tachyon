@@ -718,6 +718,7 @@ impl EngineBackend {
         model_id: impl Into<String>,
         ablation: Option<PathBuf>,
         ablation_default: Option<bool>,
+        lora: Option<PathBuf>,
     ) -> Self {
         let model_dir = model_dir.into();
         let tokenizer_path = tokenizer_path.into();
@@ -735,6 +736,7 @@ impl EngineBackend {
                     &tokenizer_path,
                     ablation.as_deref(),
                     ablation_default,
+                    lora.as_deref(),
                 )
             },
             models,
@@ -1342,6 +1344,7 @@ impl GraphEngine<ModelGraph> {
         tokenizer_path: impl AsRef<Path>,
         ablation: Option<&Path>,
         ablation_default: Option<bool>,
+        lora: Option<&Path>,
     ) -> Result<Self, BackendError> {
         let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(map_core)?;
         // The checkpoint's own limit, for rejecting over-long prompts before
@@ -1350,7 +1353,8 @@ impl GraphEngine<ModelGraph> {
             .ok()
             .map(|c| c.max_position_embeddings)
             .filter(|n| *n > 0);
-        let mut graph = ModelGraph::load_with_ablation(model_dir, ablation).map_err(map_core)?;
+        let mut graph =
+            ModelGraph::load_with_ablation_and_lora(model_dir, ablation, lora).map_err(map_core)?;
         crate::introspect::remember_fused_default(&graph);
         // A loaded sidecar is on unless the caller asked for a clean default.
         let default =
