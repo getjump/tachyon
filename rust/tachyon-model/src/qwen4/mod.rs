@@ -28,6 +28,8 @@ mod invariant;
 #[cfg(feature = "mlx")]
 pub mod layers;
 #[cfg(feature = "mlx")]
+pub mod lora;
+#[cfg(feature = "mlx")]
 pub mod model;
 #[cfg(feature = "mlx")]
 pub mod moe;
@@ -82,6 +84,8 @@ pub use cache::Cache;
 pub use config::Qwen4Config;
 #[cfg(feature = "mlx")]
 pub use dflash::{Dflash, DflashCache, DflashConfig, DflashLoad, Proposal, capture_aux};
+#[cfg(feature = "mlx")]
+pub use lora::{LORA_ENV, Lora};
 #[cfg(feature = "mlx")]
 pub use model::Model;
 #[cfg(feature = "mlx")]

@@ -776,6 +776,7 @@ pub fn run() {
         model_id: model_id.clone(),
         ablation: None,
         ablation_default: None,
+        lora: None,
         max_queue: tachyon_serve::DEFAULT_QUEUE_LIMIT,
     });
     let load_s = t0.elapsed().as_secs_f64() - load_start;

@@ -18,6 +18,7 @@ use tachyon_mlx::{HostColumn, HostRows, MlxArray};
 use crate::load::aligned::Sidecar;
 use crate::load::{Fold, LoadError, Store, WeightMap};
 
+use super::lora::Lora;
 use super::moe_cache::ExpertCache;
 use super::ops::shape_i64;
 
@@ -29,6 +30,8 @@ pub struct Loader<'a> {
     map: &'a WeightMap,
     /// `TACHYON_MEM_BUDGET`: routed experts live in the cache, not here.
     moe_cache: Option<Rc<RefCell<ExpertCache>>>,
+    /// PEFT LoRA adapter merged into each targeted linear at load.
+    lora: Option<Rc<Lora>>,
     /// Serve large tensors as no-copy views over the shard mappings.
     mmap: bool,
     /// Aligned copies of the tensors the shards store at awkward addresses.
@@ -61,6 +64,7 @@ impl<'a> Loader<'a> {
             store,
             map,
             moe_cache: None,
+            lora: None,
             mmap: false,
             sidecar: None,
             stats: MmapStats::default(),
@@ -102,6 +106,14 @@ impl<'a> Loader<'a> {
     /// zero-expert placeholder instead of the 18.12 GB of routed experts.
     pub fn with_moe_cache(mut self, cache: Option<Rc<RefCell<ExpertCache>>>) -> Self {
         self.moe_cache = cache;
+        self
+    }
+
+    /// Attach a PEFT LoRA adapter; every targeted `linear` is merged and
+    /// requantized at load. The expert hot-set cache reads base weights
+    /// directly, so a LoRA adapter is refused together with `TACHYON_MEM_BUDGET`.
+    pub fn with_lora(mut self, lora: Option<Rc<Lora>>) -> Self {
+        self.lora = lora;
         self
     }
 
@@ -189,10 +201,23 @@ impl<'a> Loader<'a> {
     }
 
     /// A quantized linear layer (`name.weight` / `.scales` / `.biases`).
+    /// With a LoRA adapter attached, a targeted linear is dequantized, its
+    /// delta `B @ A * scale` added in f32, and the result requantized with
+    /// the same quant spec.
     pub fn linear(&self, name: &str, spec: &QuantSpec) -> R<QuantLinear> {
         let weight = self.array(&format!("{name}.weight"))?;
         let scales = self.array(&format!("{name}.scales"))?;
         let biases = self.optional(&format!("{name}.biases"))?;
+        let (weight, scales, biases) = match &self.lora {
+            Some(lora) if lora.has(name) => {
+                let target = dtype_of_name(&scales.dtype())?;
+                let delta = lora.delta(name, target)?.ok_or_else(|| {
+                    Error::InvalidConfig(format!("lora: missing delta for {name}"))
+                })?;
+                merge_quantized(weight, scales, biases, spec, &delta)?
+            }
+            _ => (weight, scales, biases),
+        };
         Ok(QuantLinear {
             weight,
             scales,
@@ -449,6 +474,104 @@ impl QuantLinear {
     }
 }
 
+/// Add a LoRA delta to a quantized weight and requantize it with the same
+/// spec. Both 2-D linears and 3-D expert stacks are flattened to 2-D for
+/// `dequantize` / `quantize`, then reshaped back to the base shapes.
+pub(crate) fn merge_quantized(
+    weight: MlxArray,
+    scales: MlxArray,
+    biases: Option<MlxArray>,
+    spec: &QuantSpec,
+    delta: &MlxArray,
+) -> R<(MlxArray, MlxArray, Option<MlxArray>)> {
+    let w_shape = weight.shape();
+    let s_shape = scales.shape();
+    let b_shape = biases.as_ref().map(MlxArray::shape);
+    if w_shape.is_empty() || s_shape.is_empty() {
+        return Err(Error::InvalidConfig(
+            "lora merge: scalar weight or scales".into(),
+        ));
+    }
+    let group = spec.group_size as usize;
+    let rows = w_shape[..w_shape.len() - 1]
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or_else(|| Error::InvalidConfig("lora merge: weight shape overflow".into()))?;
+    let in_dim = *s_shape.last().unwrap() * group;
+    let w2 = reshape(&weight, &[rows, w_shape[w_shape.len() - 1]])?;
+    let s2 = reshape(&scales, &[rows, s_shape[s_shape.len() - 1]])?;
+    let b2 = match (&biases, &b_shape) {
+        (Some(b), Some(shape)) => Some(reshape(b, &[rows, shape[shape.len() - 1]])?),
+        (Some(_), None) => None,
+        (None, _) => None,
+    };
+    let values = w2.dequantize(
+        &s2,
+        b2.as_ref(),
+        spec.group_size as i32,
+        spec.bits as i32,
+        &spec.mode,
+    )?;
+    let d_shape = delta.shape();
+    let d_rows = d_shape[..d_shape.len() - 1]
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or_else(|| Error::InvalidConfig("lora merge: delta shape overflow".into()))?;
+    if d_rows != rows || d_shape.last().copied() != Some(in_dim) {
+        return Err(Error::InvalidConfig(format!(
+            "lora merge: delta shape {d_shape:?} does not match base weight shape {w_shape:?} \
+             (dequantized [{rows}, {in_dim}])"
+        )));
+    }
+    let delta2 = if d_shape.len() == 2 {
+        delta.try_clone()?
+    } else {
+        reshape(delta, &[rows, in_dim])?
+    };
+    let target = dtype_of_name(&values.dtype())?;
+    let values = if target == DType::F32 {
+        values
+    } else {
+        values.astype(DType::F32)?
+    };
+    let delta2 = if delta.dtype() == "float32" {
+        delta2
+    } else {
+        delta2.astype(DType::F32)?
+    };
+    let merged = values.add(&delta2)?;
+    let merged = if target == DType::F32 {
+        merged
+    } else {
+        merged.astype(target)?
+    };
+    let (wq, sq, bq) = tachyon_mlx::quantize(
+        &merged,
+        spec.group_size as i32,
+        spec.bits as i32,
+        &spec.mode,
+    )?;
+    let reshape_like = |array: MlxArray, shape: &[usize]| -> R<MlxArray> {
+        let mut out_shape = shape.to_vec();
+        *out_shape.last_mut().unwrap() = array.shape()[1];
+        reshape(&array, &out_shape)
+    };
+    let wq = reshape_like(wq, &w_shape)?;
+    let sq = reshape_like(sq, &s_shape)?;
+    let bq = match (bq, &b_shape) {
+        (Some(b), Some(shape)) => Some(reshape_like(b, shape)?),
+        (b, None) => b,
+        (None, Some(_)) => None,
+    };
+    // Materialize the packed result before the temporaries go out of scope.
+    let mut eval = vec![wq.try_clone()?, sq.try_clone()?];
+    if let Some(b) = &bq {
+        eval.push(b.try_clone()?);
+    }
+    tachyon_mlx::eval(&eval)?;
+    Ok((wq, sq, bq))
+}
+
 /// `numel * itemsize` of one resident array; an unknown dtype is an error,
 /// not a guess.
 fn array_bytes(a: &MlxArray) -> R<u64> {
@@ -567,7 +690,7 @@ pub(crate) fn dtype_of_name(name: &str) -> R<DType> {
 #[cfg(test)]
 mod requant_tests {
     use super::*;
-    use crate::qwen4::moe::{synthetic_linear, synthetic_values};
+    use crate::qwen4::moe::{synthetic_linear, synthetic_switch, synthetic_values};
 
     /// Requantizing is a double quantization of the values the layer already
     /// holds. MLX's affine `quantize` uses `scale = (min - max) / 2^bits`
@@ -660,5 +783,147 @@ mod requant_tests {
             after < 64 * 32 * 4,
             "3-bit g128 packing {after} is not smaller than the 4-bit weight alone"
         );
+    }
+
+    fn dequant(weight: &MlxArray, scales: &MlxArray, biases: Option<&MlxArray>) -> Vec<f32> {
+        weight
+            .dequantize(scales, biases, 64, 4, "affine")
+            .expect("dequantize")
+            .to_vec_f32()
+            .expect("f32")
+    }
+
+    /// Merging a 2-D LoRA delta: dequant(base) + delta is requantized with the
+    /// same 4-bit g64 affine spec, within one quantization step of the target.
+    #[test]
+    fn merge_quantized_adds_delta_2d() {
+        let (out, input) = (64usize, 128usize);
+        let mut lin = synthetic_linear(out, input, 64, 4, 11);
+        let base = dequant(&lin.weight, &lin.scales, lin.biases.as_ref());
+        let delta = MlxArray::from_f32(
+            &[out, input],
+            &synthetic_values(out * input, 12)
+                .into_iter()
+                .map(|v| v * 0.2)
+                .collect::<Vec<_>>(),
+        )
+        .expect("delta");
+        let delta_values = delta.to_vec_f32().expect("delta f32");
+        let spec = QuantSpec::affine_4bit_g64();
+        let (weight, scales, biases) = merge_quantized(
+            lin.weight.try_clone().unwrap(),
+            lin.scales.try_clone().unwrap(),
+            lin.biases
+                .as_ref()
+                .map(MlxArray::try_clone)
+                .transpose()
+                .unwrap(),
+            &spec,
+            &delta,
+        )
+        .expect("merge");
+        assert_eq!(weight.shape(), lin.weight.shape());
+        assert_eq!(scales.shape(), lin.scales.shape());
+        assert!(biases.is_some());
+        let merged = dequant(&weight, &scales, biases.as_ref());
+        for (group_index, target) in base.chunks(64).zip(delta_values.chunks(64)).enumerate() {
+            let _ = group_index;
+            let target: Vec<f32> = target.0.iter().zip(target.1).map(|(b, d)| b + d).collect();
+            let min = target.iter().copied().fold(f32::INFINITY, f32::min);
+            let max = target.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let step = (max - min) / 16.0;
+            for (i, want) in target.iter().enumerate() {
+                let got = merged[group_index * 64 + i];
+                assert!(
+                    (got - want).abs() <= step + 1e-3,
+                    "group {group_index} value {i}: got {got}, want {want}, step {step}"
+                );
+            }
+        }
+        // The merged packing still multiplies.
+        let x = MlxArray::from_f32(&[1, input], &synthetic_values(input, 13))
+            .unwrap()
+            .astype(DType::BF16)
+            .unwrap();
+        lin.weight = weight;
+        lin.scales = scales;
+        lin.biases = biases;
+        assert_eq!(lin.forward(&x).unwrap().shape(), vec![1, out]);
+    }
+
+    /// Merging a 3-D expert stack: flattened for dequantize/quantize and
+    /// reshaped back to [E, out, packed].
+    #[test]
+    fn merge_quantized_adds_delta_3d_experts() {
+        let (experts, out, input) = (4usize, 32usize, 128usize);
+        let switch = synthetic_switch(experts, out, input, 64, 4, 21);
+        let base = dequant(&switch.w.weight, &switch.w.scales, switch.w.biases.as_ref());
+        let delta = MlxArray::from_f32(
+            &[experts, out, input],
+            &synthetic_values(experts * out * input, 22)
+                .into_iter()
+                .map(|v| v * 0.1)
+                .collect::<Vec<_>>(),
+        )
+        .expect("delta");
+        let delta_values = delta.to_vec_f32().expect("delta f32");
+        let spec = QuantSpec::affine_4bit_g64();
+        let (weight, scales, biases) = merge_quantized(
+            switch.w.weight.try_clone().unwrap(),
+            switch.w.scales.try_clone().unwrap(),
+            switch
+                .w
+                .biases
+                .as_ref()
+                .map(MlxArray::try_clone)
+                .transpose()
+                .unwrap(),
+            &spec,
+            &delta,
+        )
+        .expect("merge");
+        assert_eq!(weight.shape(), vec![experts, out, input / 8]);
+        assert_eq!(scales.shape(), vec![experts, out, input / 64]);
+        assert_eq!(biases.as_ref().unwrap().shape(), scales.shape());
+        let merged = dequant(&weight, &scales, biases.as_ref());
+        assert_eq!(merged.len(), base.len());
+        for expert in 0..experts {
+            for row in 0..out {
+                for group in 0..input / 64 {
+                    let base_at = (expert * out + row) * input + group * 64;
+                    let target: Vec<f32> = (0..64)
+                        .map(|i| base[base_at + i] + delta_values[base_at + i])
+                        .collect();
+                    let min = target.iter().copied().fold(f32::INFINITY, f32::min);
+                    let max = target.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let step = (max - min) / 16.0;
+                    for i in 0..64 {
+                        let got = merged[base_at + i];
+                        assert!(
+                            (got - target[i]).abs() <= step + 1e-3,
+                            "expert {expert} row {row} group {group} i {i}: \
+                             got {got}, want {}, step {step}",
+                            target[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_quantized_rejects_shape_mismatch() {
+        let lin = synthetic_linear(64, 128, 64, 4, 31);
+        let delta = MlxArray::zeros(&[64, 64], DType::F32).unwrap();
+        let err = merge_quantized(
+            lin.weight,
+            lin.scales,
+            lin.biases,
+            &QuantSpec::affine_4bit_g64(),
+            &delta,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not match base weight shape"), "{err}");
     }
 }

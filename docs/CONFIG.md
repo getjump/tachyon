@@ -33,6 +33,7 @@ disagree.
 | `--mcp-host HOST` | | extra allowed `Host`, merged into the same guard as `--allow-host` (repeatable); `/mcp` is also bounded by `--max-body-mb` |
 | `--ablation FILE` | `$TACHYON_ABLATION` | directional ablation sidecar applied at runtime (`mlx` only) |
 | `--ablation-default on\|off` | `on` | whether the plain model id uses the sidecar |
+| `--lora DIR` | `$TACHYON_LORA` | PEFT LoRA adapter directory merged into the Qwen4 weights at load (`mlx` only; requires resident routed experts, so not with `TACHYON_MEM_BUDGET`) |
 | `--nice` | `$TACHYON_NICE`, else off | back off when the rest of the machine needs memory, GPU or disk (see [Nice mode](#nice-mode)) |
 | `--mesh HOST:PORT,...` | off | split the model's layers between this machine and these workers, in pipeline order (`mlx` only; `docs/MESH.md`) |
 | `--mesh-split A..B,...` | split by memory | explicit spans, the first one this machine's: `0..20,20..40` |
@@ -120,6 +121,7 @@ without loading anything (`docs/MESH.md`).
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_QWEN4_DIR` | `~/.cache/qwen4-35b` | checkpoint directory (also used by tests and benches) |
+| `TACHYON_LORA` | unset | directory of a PEFT LoRA adapter merged into the Qwen4 weights at load (`adapter_config.json` + `adapter_model.safetensors`); `--lora` takes precedence |
 | `TACHYON_ABLATION_ANY_CHECKPOINT` | `0` | `1` applies an ablation sidecar that names a different checkpoint, with a warning; by default the load refuses it before reading any weight (`docs/ABLATION.md`, "Checkpoint binding") |
 | `TACHYON_TOKENIZER` | `<dir>/tokenizer.json` | tokenizer used by tests |
 | `TACHYON_CRASH_DIR` | `$XDG_STATE_HOME/tachyon/crashes` (else `~/.local/state/tachyon/crashes`) on Linux, `tachyon-crashes` in the temp directory elsewhere | where an engine crash bundle goes: version, backend, model id, settings, the panic and the last engine log lines (up to 64 lines or 16 KB, each cut at 512 bytes), never prompt or reply text; written by temp file and rename, the newest 20 stay; the desktop app sets `crashes/` in its data folder. A panic or engine error is caught; a C++ abort or a kill ends the process with no bundle (see `docs/API.md`) |

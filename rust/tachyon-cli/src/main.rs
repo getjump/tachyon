@@ -185,7 +185,7 @@ fn usage() {
          \x20                       [--allow-host HOST]... [--allow-origin ORIGIN]...\n\
          \x20                       [--max-queue N] [--max-tokens-limit N] [--max-body-mb N]\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
-         \x20                       [--force-load]\n\
+         \x20                       [--lora DIR] [--force-load]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
          \x20                       [--mesh-balance 0..1]\n\
          \x20      tachyon-cli plan [--model DIR] [--json]\n\
@@ -215,6 +215,7 @@ fn usage() {
          \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge; default: the API token),\n\
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
          \x20    TACHYON_ABLATION_ANY_CHECKPOINT (apply a sidecar measured on another checkpoint),\n\
+         \x20    TACHYON_LORA (PEFT LoRA adapter directory for every load without --lora),\n\
          \x20    TACHYON_MESH_TOKEN (shared secret of a mesh head and its workers)\n\
          \n\
          serve prints the memory plan before it loads: the weights it keeps in memory\n\
@@ -305,6 +306,9 @@ fn serve() {
     let mut addr: SocketAddr = DEFAULT_ADDR.parse().expect("default address");
     let mut ablation = None;
     let mut ablation_default: Option<bool> = None;
+    let mut lora: Option<PathBuf> = std::env::var_os("TACHYON_LORA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut backend_kind =
         std::env::var("TACHYON_BACKEND").unwrap_or_else(|_| backends()[0].to_string());
     #[cfg(feature = "mesh")]
@@ -338,6 +342,7 @@ fn serve() {
             "--tokenizer" => tokenizer = Some(PathBuf::from(next_arg(&mut args, "--tokenizer"))),
             "--model-id" => model_id = next_arg(&mut args, "--model-id"),
             "--ablation" => ablation = Some(PathBuf::from(next_arg(&mut args, "--ablation"))),
+            "--lora" => lora = Some(PathBuf::from(next_arg(&mut args, "--lora"))),
             "--ablation-default" => {
                 let raw = next_arg(&mut args, "--ablation-default");
                 ablation_default = Some(match raw.as_str() {
@@ -523,6 +528,9 @@ fn serve() {
             if ablation.is_some() {
                 fail("--ablation needs the whole model on one machine; drop --mesh");
             }
+            if lora.is_some() {
+                fail("--lora needs the whole model on one machine; drop --mesh");
+            }
             let backend = mesh::spawn(&model_dir, tokenizer, &model_id, mesh_args)
                 .with_queue_limit(max_queue);
             mcp.model_dir = Some(model_dir.clone());
@@ -536,6 +544,7 @@ fn serve() {
                 model_id: model_id.clone(),
                 ablation: ablation.clone(),
                 ablation_default,
+                lora: lora.clone(),
                 max_queue,
             });
             if kind != "mock" {
@@ -613,6 +622,7 @@ struct Load {
     model_id: String,
     ablation: Option<PathBuf>,
     ablation_default: Option<bool>,
+    lora: Option<PathBuf>,
     max_queue: usize,
 }
 
@@ -630,6 +640,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
         model_id,
         ablation,
         ablation_default,
+        lora,
         max_queue,
     } = load;
     #[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
@@ -646,6 +657,9 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
     let (model_dir, model_id) = (model_dir.clone(), model_id.clone());
     match kind.as_str() {
         "mock" => {
+            if lora.is_some() {
+                fail("--lora needs --backend mlx");
+            }
             eprintln!("tachyon serve: mock backend (echo), model {model_id}");
             std::sync::Arc::new(MockBackend::new().with_models([model_id]))
         }
@@ -659,6 +673,9 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
         "torch" => {
             if ablation.is_some() {
                 fail("--ablation needs --backend mlx");
+            }
+            if lora.is_some() {
+                fail("--lora needs --backend mlx");
             }
             if !tachyon_torch::linked() {
                 fail(
@@ -742,6 +759,9 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                     if ablation.is_some() {
                         fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
                     }
+                    if lora.is_some() {
+                        fail("--lora is Qwen4-only; this checkpoint is ZAYA");
+                    }
                     eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
                     EngineBackend::spawn_zaya(model_dir, tokenizer, model_id)
                 }
@@ -751,6 +771,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                     model_id,
                     ablation.clone(),
                     *ablation_default,
+                    lora.clone(),
                 ),
                 Architecture::Qwen35 => fail("Qwen3.5 checkpoints need --backend cpu"),
             };
@@ -764,6 +785,9 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
         name if tachyon_portable::available().contains(&name) => {
             if ablation.is_some() {
                 fail("--ablation needs --backend mlx");
+            }
+            if lora.is_some() {
+                fail("--lora needs --backend mlx");
             }
             let tokenizer = tokenizer
                 .clone()

@@ -51,7 +51,11 @@ impl Model {
     /// Load `/path/to/checkpoint`: the header-only store, the logical weight
     /// map, then every tensor uploaded once.
     pub fn load_dir(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::load_dir_env_cache(dir.as_ref(), env_ablation().as_deref())
+        Self::load_dir_env_cache(
+            dir.as_ref(),
+            env_ablation().as_deref(),
+            env_lora().as_deref(),
+        )
     }
 
     /// [`Self::load_dir`] with the routed-expert hot-set cache forced on or
@@ -69,6 +73,7 @@ impl Model {
             enabled,
             budget,
             env_ablation().as_deref(),
+            env_lora().as_deref(),
             None,
         )
     }
@@ -92,6 +97,7 @@ impl Model {
                 ("TACHYON_MEM_BUDGET", budget::request_from_env()?.is_some()),
                 ("TACHYON_ANE_PREFILL", super::ane::flag_from_env()),
                 ("TACHYON_ABLATION", env_ablation().is_some()),
+                ("TACHYON_LORA", env_lora().is_some()),
             ];
             if let Some((name, _)) = refused.iter().find(|(_, on)| *on) {
                 return Err(Error::InvalidConfig(format!(
@@ -100,7 +106,7 @@ impl Model {
                 )));
             }
         }
-        Self::load_dir_impl(dir, false, None, None, Some(span))
+        Self::load_dir_impl(dir, false, None, None, None, Some(span))
     }
 
     /// [`Self::load_dir`] with an explicit abliteration sidecar; `None` also
@@ -110,14 +116,29 @@ impl Model {
         dir: impl AsRef<Path>,
         ablation: Option<&Path>,
     ) -> Result<Self, Error> {
-        Self::load_dir_env_cache(dir.as_ref(), ablation)
+        Self::load_dir_env_cache(dir.as_ref(), ablation, None)
+    }
+
+    /// [`Self::load_dir_with_ablation`] with an explicit LoRA adapter
+    /// directory. `None` ignores `TACHYON_LORA`; the engine resolves the
+    /// environment itself so `--lora` and the variable share one path.
+    pub fn load_dir_with_ablation_and_lora(
+        dir: impl AsRef<Path>,
+        ablation: Option<&Path>,
+        lora: Option<&Path>,
+    ) -> Result<Self, Error> {
+        Self::load_dir_env_cache(dir.as_ref(), ablation, lora)
     }
 
     /// `TACHYON_MEM_BUDGET` implies the expert cache.
-    fn load_dir_env_cache(dir: &Path, ablation: Option<&Path>) -> Result<Self, Error> {
+    fn load_dir_env_cache(
+        dir: &Path,
+        ablation: Option<&Path>,
+        lora: Option<&Path>,
+    ) -> Result<Self, Error> {
         let budget = budget::request_from_env()?;
         let cached = budget.is_some();
-        Self::load_dir_impl(dir, cached, budget, ablation, None)
+        Self::load_dir_impl(dir, cached, budget, ablation, lora, None)
     }
 
     fn load_dir_impl(
@@ -125,10 +146,28 @@ impl Model {
         moe_cache: bool,
         budget: Option<BudgetRequest>,
         ablation: Option<&Path>,
+        lora: Option<&Path>,
         span: Option<Range<usize>>,
     ) -> Result<Self, Error> {
         let cfg = Qwen4Config::from_dir(dir)?;
         let span = span.unwrap_or(0..cfg.n_layers);
+        if lora.is_some() && moe_cache {
+            return Err(Error::InvalidConfig(
+                "TACHYON_LORA needs the resident routed experts; unset TACHYON_MEM_BUDGET".into(),
+            ));
+        }
+        let lora = match lora {
+            Some(path) => {
+                let lora = Rc::new(super::lora::Lora::open(path, cfg.n_experts)?);
+                eprintln!(
+                    "tachyon: lora: merged {} modules from {}",
+                    lora.len(),
+                    path.display()
+                );
+                Some(lora)
+            }
+            None => None,
+        };
         // A sidecar measured on another checkpoint fails before the weights load.
         if let Some(path) = ablation {
             super::ablation::Ablation::check_file(path, dir)?;
@@ -143,7 +182,9 @@ impl Model {
         } else {
             None
         };
-        let l = Loader::new(&store, &map).with_moe_cache(moe_cache.clone());
+        let l = Loader::new(&store, &map)
+            .with_moe_cache(moe_cache.clone())
+            .with_lora(lora);
 
         let embed = l.embedding("model.embed_tokens", &cfg.quant)?;
         let mut layers = Vec::with_capacity(span.len());
@@ -1093,6 +1134,14 @@ fn drafter_from_env() -> bool {
 /// Sidecar named by `TACHYON_ABLATION`; empty and unset mean "no ablation".
 fn env_ablation() -> Option<std::path::PathBuf> {
     std::env::var_os("TACHYON_ABLATION")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// PEFT LoRA adapter directory named by `TACHYON_LORA`; empty and unset mean
+/// no adapter.
+fn env_lora() -> Option<std::path::PathBuf> {
+    std::env::var_os(super::lora::LORA_ENV)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
 }
