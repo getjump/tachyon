@@ -4556,14 +4556,9 @@ mod tests {
                 .expect("start resume")
         );
         let mut steps = 0usize;
-        loop {
-            match graph.step_resume(64).expect("step resume") {
-                crate::worker::ResumeStep::Pending => {
-                    steps += 1;
-                    assert!(steps < 10_000, "resume did not finish");
-                }
-                crate::worker::ResumeStep::Done => break,
-            }
+        while let crate::worker::ResumeStep::Pending = graph.step_resume(64).expect("step resume") {
+            steps += 1;
+            assert!(steps < 10_000, "resume did not finish");
         }
         let mut got = vec![t0, t1];
         let mut next = t2;
