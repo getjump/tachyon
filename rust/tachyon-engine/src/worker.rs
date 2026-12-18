@@ -218,6 +218,32 @@ pub trait DecodeGraph {
 
     /// Drop parked request `id` and its cache.
     fn release(&mut self, _id: u64) {}
+
+    /// Memory accounting for admission and preemption; `limit: None` disables
+    /// memory-based admission on this graph.
+    fn memory_budget(&self) -> MemoryBudget {
+        MemoryBudget::default()
+    }
+
+    /// Rebuild the graph state for a preempted request: prefill `prompt` and
+    /// feed every token of `generated`, returning the token that follows them.
+    /// The default runs the plain prefill and decode path; graphs with
+    /// drafters override it to bypass them.
+    fn resume_prefill(
+        &mut self,
+        prompt: &[u32],
+        generated: &[u32],
+        params: Option<&SampleParams>,
+    ) -> Result<u32, Error> {
+        let mut next = match params {
+            Some(p) => self.prefill_token_sampled(prompt, p)?,
+            None => self.prefill_token(prompt)?,
+        };
+        for &t in generated {
+            next = self.decode_token(t)?;
+        }
+        Ok(next)
+    }
 }
 
 #[cfg(feature = "mlx")]
@@ -319,6 +345,26 @@ pub enum SplitPrefill {
     Pending,
     /// The prompt is prefilled; the first token is ready.
     Done(u32),
+}
+
+/// What a graph reports for memory-aware admission and preemption.
+///
+/// The engine charges each live request `state_bytes + kv_bytes_per_token *
+/// max_length` against `limit - committed`. `committed` includes resident
+/// weights, the expert cache budget, prefix snapshots and runtime scratch, so
+/// admission never overcommits them. A graph without a memory limit leaves
+/// `limit` as `None` and keeps the token-budget behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryBudget {
+    /// Hard limit in bytes, or `None` when this graph has no memory limit.
+    pub limit: Option<usize>,
+    /// Bytes already committed outside live request state: resident weights,
+    /// the expert cache, prefix snapshots, scratch and runtime overhead.
+    pub committed: usize,
+    /// KV bytes one request holds per token of sequence length.
+    pub kv_bytes_per_token: usize,
+    /// Recurrent state bytes one request holds regardless of length.
+    pub state_bytes: usize,
 }
 
 /// The token a parked request consumes in [`DecodeGraph::decode_parked`].

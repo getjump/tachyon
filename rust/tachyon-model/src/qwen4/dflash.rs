@@ -458,6 +458,15 @@ pub struct DflashCache {
 }
 
 impl DflashCache {
+    /// Live arrays of the draft context, for snapshot memory accounting.
+    pub fn arrays(&self) -> Vec<&MlxArray> {
+        self.keys
+            .iter()
+            .flatten()
+            .chain(self.values.iter().flatten())
+            .collect()
+    }
+
     /// Forget everything from position `len` on. Only possible while the
     /// window still holds `len` (always, short of a 2048-token trim).
     pub fn truncate(&mut self, len: usize) -> R<()> {

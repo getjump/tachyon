@@ -62,6 +62,19 @@ The default path reads all weights into memory (~32 GB for Qwen4-35B-A3B
 sizes the prefill chunk, prefix slots and MLX cache to the budget, keeps a
 cache of hot routed experts and reads the rest from disk on demand.
 
+The graph reports its memory accounting to the engine: the hard limit, the
+bytes committed outside live request state (resident weights, expert cache
+budget, prefix snapshots, scratch, MLX cache and overhead) and the KV and
+recurrent state bytes one request holds. Batched admission charges each
+request its maximum length (`prompt + max_tokens`) against the limit; a request
+that cannot fit alone fails with `memory_limit_exceeded` naming the bytes it
+needs and the bytes available, and no partial admit or swap. When committed
+memory grows mid-decode, the newest held request is preempted: its KV is
+released and it waits in the engine; when memory frees it resumes by replaying
+its prompt and accepted tokens through plain prefill and decode, which keeps
+greedy tokens identical to a solo run and leaves the other requests unchanged.
+Cancellation releases a request's KV in the same step.
+
 ## Speculative decoding
 
 An MTP draft head or a DFlash draft model proposes several tokens; the target

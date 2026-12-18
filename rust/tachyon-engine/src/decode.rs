@@ -2277,6 +2277,59 @@ impl DecodeGraph for ModelGraph {
     fn release(&mut self, id: u64) {
         self.parked.remove(&id);
     }
+
+    fn memory_budget(&self) -> crate::worker::MemoryBudget {
+        let Some(plan) = self.model.fat_free_plan() else {
+            return crate::worker::MemoryBudget::default();
+        };
+        let snapshots: usize = self
+            .prefix
+            .iter()
+            .map(|s| {
+                let cache: usize = s.cache.arrays().into_iter().map(array_bytes).sum::<usize>();
+                let draft: usize = s.draft.as_ref().map_or(0, |d| {
+                    d.arrays().into_iter().map(array_bytes).sum::<usize>()
+                });
+                cache + draft
+            })
+            .sum::<usize>();
+        let (kv_bytes_per_token, state_bytes) =
+            tachyon_model::qwen4::budget::per_request_bytes(&self.model.cfg);
+        crate::worker::MemoryBudget {
+            limit: Some(plan.budget),
+            committed: plan.committed_bytes(snapshots),
+            kv_bytes_per_token,
+            state_bytes,
+        }
+    }
+
+    fn resume_prefill(
+        &mut self,
+        prompt: &[u32],
+        generated: &[u32],
+        params: Option<&SampleParams>,
+    ) -> Result<u32, Error> {
+        // A preempted request was batched: plain prefill and one-token steps,
+        // never the drafter's rounds.
+        self.sampler = None;
+        let mut next = match params {
+            Some(p) => {
+                let sampler = DeviceSampler::new(*p)?;
+                let logits = self.prefill_logits(prompt)?;
+                self.sampler = Some(sampler);
+                let idx = select(&mut self.sampler, &logits)?;
+                self.greedy_token(idx, true)?
+            }
+            None => {
+                let idx = self.prefill_logits(prompt)?.argmax()?;
+                self.greedy_token(idx, true)?
+            }
+        };
+        for &t in generated {
+            next = self.decode_token(t)?;
+        }
+        Ok(next)
+    }
 }
 
 impl ModelGraph {

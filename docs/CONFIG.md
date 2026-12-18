@@ -196,6 +196,24 @@ so every request still gets the tokens it would get served alone. MTP rounds
 `split_prefill_supported` is false. DFlash (`TACHYON_DFLASH`) supports split
 prefill.
 
+With a memory limit (the `TACHYON_MEM_BUDGET` plan on MLX Qwen4), admission
+also checks memory. Each request reserves its recurrent state plus KV for its
+maximum length (prompt plus `max_tokens` tokens) against the limit less the
+committed part of the plan: resident weights, the expert cache budget, the
+prefix snapshot share (or the bytes the snapshot store actually holds, if
+larger), scratch, MLX cache and runtime overhead. A request that does not fit
+beside the held ones waits in arrival order; one that cannot fit even alone is
+rejected with 400 `memory_limit_exceeded` naming the bytes it needs and the
+bytes available, before any prefill. When memory runs short mid-decode (for
+example a snapshot store past its planned share), the newest held request is
+preempted: its KV is dropped and it waits, then resumes when memory frees by
+replaying its prompt and accepted tokens through plain prefill and decode, so
+its greedy tokens match an uninterrupted run and the other requests' tokens do
+not change. A sampled request replays with its sampling parameters (without a
+seed, the resumed draws are fresh). A cancelled request releases its KV before
+the step's decode. No separate switch: the limit is `TACHYON_MEM_BUDGET`; without
+a limit only the token budget applies.
+
 With four concurrent 256-token requests on an M4 Pro, batching took the
 aggregate decode from about 75 to about 130 tok/s and the worst time to first
 token from about 10 s to under 1 s; a single request decodes at the same
