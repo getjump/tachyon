@@ -4915,7 +4915,7 @@ dependencies = [
 name = "tachyon-desktop"
 version = "0.0.2"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "cpal",
  "dirs 7.0.0",
  "flate2",
