@@ -4396,7 +4396,10 @@ mod tests {
         let mut max_swapouts = swap_start.0;
         let mut e = GraphEngine::<ModelGraph>::load(&dir, dir.join("tokenizer.json"), None, None)
             .expect("load Qwen4 checkpoint")
-            .with_batching(Some(BatchConfig::DEFAULT));
+            .with_batching(Some(BatchConfig {
+                max: 16,
+                ..BatchConfig::DEFAULT
+            }));
         let report = e.graph.memory_budget();
         let limit = report.limit.expect("TACHYON_MEM_BUDGET sets a limit");
         let prompt = "Write a haiku about autumn rain.";
@@ -4443,7 +4446,15 @@ mod tests {
         let report = e.graph.memory_budget();
         let available = limit.saturating_sub(report.committed);
         let fits = (available / need.max(1)).max(2);
+        assert!(
+            fits < 16,
+            "batch max is 16; budget {} fits {} requests; lower TACHYON_MEM_BUDGET",
+            limit,
+            fits
+        );
         let n = fits + 1;
+        let mut max_held = 0usize;
+        let mut waited_for_memory = false;
         let mut pending: VecDeque<(usize, GenerateRequest, Sink, Stream)> = VecDeque::new();
         let mut streams: Vec<Option<Stream>> = (0..n).map(|_| None).collect();
         for i in 0..n {
@@ -4462,8 +4473,10 @@ mod tests {
                 Admission::Taken => {
                     streams[i] = Some(rx);
                     admitted += 1;
+                    max_held = max_held.max(e.held());
                 }
                 Admission::Wait(req, sink) => {
+                    waited_for_memory = true;
                     pending.push_front((i, req, sink, rx));
                     e.step();
                     peak_footprint = peak_footprint.max(footprint());
@@ -4473,6 +4486,7 @@ mod tests {
             }
         }
         assert_eq!(e.held.len(), 2);
+        assert_eq!(e.counters.preemptions, 0);
         let report = e.graph.memory_budget();
         let inflate = limit
             .saturating_sub(report.committed)
@@ -4481,9 +4495,9 @@ mod tests {
         e.held_reserved += inflate;
         e.step();
         e.held_reserved -= inflate;
-        assert!(
-            e.counters.preemptions >= 1,
-            "the injected overage preempted the newest request"
+        assert_eq!(
+            e.counters.preemptions, 1,
+            "the injected overage preempted exactly the newest request"
         );
         peak_footprint = peak_footprint.max(footprint());
         max_swapouts = max_swapouts.max(swap_pages().0);
@@ -4492,14 +4506,31 @@ mod tests {
         loop {
             while let Some((i, req, sink, rx)) = pending.pop_front() {
                 match e.admit(req, sink) {
-                    Admission::Taken => streams[i] = Some(rx),
+                    Admission::Taken => {
+                        streams[i] = Some(rx);
+                        max_held = max_held.max(e.held());
+                        assert!(
+                            e.held() <= fits,
+                            "held {} above memory fits {}",
+                            e.held(),
+                            fits
+                        );
+                    }
                     Admission::Wait(req, sink) => {
+                        waited_for_memory = true;
                         pending.push_front((i, req, sink, rx));
                         break;
                     }
                     Admission::Alone(_, _) => panic!("a greedy request must be batchable"),
                 }
             }
+            max_held = max_held.max(e.held());
+            assert!(
+                e.held() <= fits,
+                "held {} above memory fits {}",
+                e.held(),
+                fits
+            );
             peak_footprint = peak_footprint.max(footprint());
             max_swapouts = max_swapouts.max(swap_pages().0);
             if pending.is_empty() && e.held() == 0 {
@@ -4509,6 +4540,15 @@ mod tests {
             steps += 1;
             assert!(steps < 100_000, "engine did not finish");
         }
+        assert_eq!(
+            max_held, fits,
+            "held requests must reach the memory fits count"
+        );
+        assert!(
+            waited_for_memory,
+            "at least one request must wait for memory, not the batch max"
+        );
+        assert_eq!(e.counters.preemptions, 1);
         for (i, rx) in streams.iter_mut().enumerate() {
             let seen = drain_seen(rx.as_mut().expect("stream"));
             assert_eq!(seen, solo, "request r{i} differs from solo");
@@ -4527,8 +4567,17 @@ mod tests {
             limit
         );
         eprintln!(
-            "qwen4 memory budget: limit={} need={} fits={} requests={} preemptions={} peak_footprint={} swapouts={}->{}",
-            limit, need, fits, n, e.counters.preemptions, peak_footprint, swap_start.0, swap_end.0
+            "qwen4 memory budget: limit={} need={} fits={} requests={} max_held={} waited={} preemptions={} peak_footprint={} swapouts={}->{}",
+            limit,
+            need,
+            fits,
+            n,
+            max_held,
+            waited_for_memory,
+            e.counters.preemptions,
+            peak_footprint,
+            swap_start.0,
+            swap_end.0
         );
     }
 }
