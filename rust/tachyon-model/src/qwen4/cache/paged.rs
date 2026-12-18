@@ -5,9 +5,10 @@
 //! vector SDPA kernels (`sdpa_vector` and the two-pass pair) with the
 //! key/value address taken from the table instead of a contiguous buffer, so
 //! their bits are the same as MLX SDPA over the gathered rows. The int8
-//! kernels (`single_i8`, `two_pass_1_i8`, `gather_i8`) dequantize rows with
-//! their scales on the fly and are not bit-identical to MLX SDPA over the
-//! dequantized rows. Prefill and the opt-in `TACHYON_VERIFY_EXACT=0` batched
+//! kernels (`gqa_i8`, `sparse_gqa_i8`) fuse dequantization into GQA-shared
+//! split-KV decode attention and are not bit-identical to MLX SDPA over the
+//! dequantized rows (or to the earlier int8 kernels). Prefill and the opt-in
+//! `TACHYON_VERIFY_EXACT=0` batched
 //! verification path still gather their rows once per chunk; batched decode,
 //! single-position decode and exact verification rows read the table directly.
 
@@ -354,6 +355,7 @@ fn supported_i8(
         && (qs[3] == 128 || qs[3] == 256)
         && ks[2] > 0
         && qs[1].is_multiple_of(ks[2])
+        && qs[1] / ks[2] <= 16
         && dtype_supported(&q.dtype())
         && q.dtype() == k_tail.dtype()
         && q.dtype() == v_tail.dtype()
@@ -363,145 +365,46 @@ fn supported_i8(
         && v_scales.dtype() == "float32"
 }
 
-/// One-position dense decode over an int8 paged cache plus its plain tail
-/// block. `table` holds physical rows (int8 slab rows for logical blocks below
-/// `n_i8`, plain tail rows after). `None` when the geometry takes the gathered
-/// fallback.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn dense_decode_i8(
-    q: &MlxArray,
-    k_i8: &MlxArray,
-    v_i8: &MlxArray,
-    k_scales: &MlxArray,
-    v_scales: &MlxArray,
-    k_tail: &MlxArray,
-    v_tail: &MlxArray,
-    table: &MlxArray,
-    len: usize,
-    n_i8: usize,
-    scale: f32,
-) -> R<Option<MlxArray>> {
-    if len == 0
-        || !supported_i8(q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail)
-        || n_i8 > len.div_ceil(KV_BLOCK)
-    {
-        return Ok(None);
+/// Split count for the fused int8 kernels: a multiple of 32 (the combine
+/// kernel's lane count), with roughly `per_split` keys per split.
+fn i8_split_blocks(n_keys: usize, per_split: usize) -> usize {
+    let b = n_keys.div_ceil(per_split).clamp(32, 512);
+    b.div_ceil(32) * 32
+}
+
+/// Query heads one simdgroup computes in the fused int8 kernels: four when
+/// the GQA ratio allows it, keeping the K/V read duplication at `GQA / HPT`.
+fn i8_hpt(gqa: usize) -> usize {
+    if gqa.is_multiple_of(4) {
+        4
+    } else if gqa.is_multiple_of(2) {
+        2
+    } else {
+        1
     }
-    let q = q.contiguous()?;
-    let qs = q.shape();
-    let ks = k_i8.shape();
-    let (hq, hkv, dim) = (qs[1], ks[2], qs[3]);
-    let dtype = to_dtype(&q.dtype());
-    let gqa = hq / hkv;
-    let meta = meta2(len, n_i8)?;
-    let scale_bits = scale.to_bits() as i32;
-    let arch = tachyon_mlx::gpu_architecture();
-    let devc = arch.chars().last().unwrap_or(' ');
-    let two_pass = ((devc == 'd' || devc == 's') && len >= 1024) || (hkv < hq && len >= 4096);
-    if !two_pass {
-        let cache_key = format!(
-            "single_i8_{}_{}_{}_{}",
-            q.dtype(),
-            dim,
-            KV_BLOCK,
-            scale_bits
-        );
-        let source = body("single_i8");
-        let kernel_name = "tachyon_paged_sdpa_single_i8";
-        let inputs = [
-            "queries", "k_i8", "v_i8", "k_scales", "v_scales", "k_tail", "v_tail", "table", "meta",
-        ];
-        let outputs = ["out"];
-        return with_kernel(
-            cache_key,
-            kernel_name,
-            &inputs,
-            &outputs,
-            source,
-            |kernel| {
-                let mut out = kernel.apply(
-                    &[
-                        &q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail, table, &meta,
-                    ],
-                    &[MetalOutput {
-                        shape: vec![1, hq, 1, dim],
-                        dtype,
-                    }],
-                    [(hq * 1024) as i32, 1, 1],
-                    [1024, 1, 1],
-                    &[
-                        ("T", TemplateArg::DType(dtype)),
-                        ("S", TemplateArg::DType(DType::I8)),
-                        ("D", TemplateArg::Int(dim as i32)),
-                        ("V", TemplateArg::Int(dim as i32)),
-                        ("BLOCK", TemplateArg::Int(KV_BLOCK as i32)),
-                        ("SCALE_BITS", TemplateArg::Int(scale_bits)),
-                    ],
-                    None,
-                    false,
-                )?;
-                Ok(out.pop())
-            },
-        );
-    }
-    let blocks = two_pass_blocks(len, gqa, 1);
-    let cache_key = format!(
-        "2p1_i8_{}_{}_{}_{}_{}",
-        q.dtype(),
-        dim,
-        KV_BLOCK,
-        blocks,
-        scale_bits
-    );
-    let source = body("two_pass_1_i8");
-    let kernel_name = "tachyon_paged_sdpa_2pass_1_i8";
-    let inputs = [
-        "queries", "k_i8", "v_i8", "k_scales", "v_scales", "k_tail", "v_tail", "table", "meta",
-    ];
-    let outputs = ["out", "sums", "maxs"];
-    let parts = with_kernel(
-        cache_key,
-        kernel_name,
-        &inputs,
-        &outputs,
-        source,
-        |kernel| {
-            kernel.apply(
-                &[
-                    &q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail, table, &meta,
-                ],
-                &[
-                    MetalOutput {
-                        shape: vec![1, hq, 1, blocks, dim],
-                        dtype,
-                    },
-                    MetalOutput {
-                        shape: vec![1, hq, 1, blocks],
-                        dtype: DType::F32,
-                    },
-                    MetalOutput {
-                        shape: vec![1, hq, 1, blocks],
-                        dtype: DType::F32,
-                    },
-                ],
-                [(hkv * 32) as i32, gqa as i32, blocks as i32],
-                [32, gqa as i32, 1],
-                &[
-                    ("T", TemplateArg::DType(dtype)),
-                    ("S", TemplateArg::DType(DType::I8)),
-                    ("D", TemplateArg::Int(dim as i32)),
-                    ("V", TemplateArg::Int(dim as i32)),
-                    ("BLOCK", TemplateArg::Int(KV_BLOCK as i32)),
-                    ("BLOCKS", TemplateArg::Int(blocks as i32)),
-                    ("SCALE_BITS", TemplateArg::Int(scale_bits)),
-                ],
-                None,
-                false,
-            )
-        },
-    )?;
-    let (partials, sums, maxs) = (&parts[0], &parts[1], &parts[2]);
-    let cache_key = format!("2p2_{}_{}_{}", q.dtype(), dim, blocks);
+}
+
+/// Combine per-split partials from an int8 split-KV kernel into the output.
+fn combine_i8(
+    partials: &MlxArray,
+    sums: &MlxArray,
+    maxs: &MlxArray,
+    dtype: DType,
+    hq: usize,
+    dim: usize,
+    blocks: usize,
+) -> R<MlxArray> {
+    let dtype_name = match dtype {
+        DType::BF16 => "bfloat16",
+        DType::F16 => "float16",
+        DType::F32 => "float32",
+        _ => {
+            return Err(Error::InvalidConfig(
+                "unsupported int8 attention dtype".into(),
+            ));
+        }
+    };
+    let cache_key = format!("2p2_{}_{}_{}", dtype_name, dim, blocks);
     let source = body("two_pass_2");
     let kernel_name = "tachyon_paged_sdpa_2pass_2";
     let inputs = ["partials", "sums", "maxs"];
@@ -530,54 +433,111 @@ pub(crate) fn dense_decode_i8(
                 None,
                 false,
             )?;
-            Ok(out.pop())
+            out.pop()
+                .ok_or_else(|| Error::Mlx("int8 attention combine returned no output".into()))
         },
     )
 }
 
-const GATHER_I8_SOURCE: &str = r#"
-    uint lane = thread_position_in_grid.x;
-    uint p = thread_position_in_grid.y;
-    uint h = thread_position_in_grid.z;
-    uint picks = tok_shape[2];
-    int N = meta[0];
-    int NQ = meta[1];
-    int t = clamp(int(tok[p * tok_strides[2]]), 0, N - 1);
-    int lb = t / BLOCK;
-    int pos = t - lb * BLOCK;
-    int pb = table[lb];
-    size_t o = (size_t(h) * picks + p) * DIM;
-    device T* ko = k_out + o;
-    device T* vo = v_out + o;
-    if (lb < NQ) {
-      float ks = k_scales[int64_t(pb) * k_scales_strides[0] +
-          int64_t(h) * k_scales_strides[2]];
-      float vs = v_scales[int64_t(pb) * v_scales_strides[0] +
-          int64_t(h) * v_scales_strides[2]];
-      const device S* kr = k_i8 + int64_t(pb) * k_i8_strides[0] +
-          int64_t(h) * k_i8_strides[2] + int64_t(pos) * k_i8_strides[3];
-      const device S* vr = v_i8 + int64_t(pb) * v_i8_strides[0] +
-          int64_t(h) * v_i8_strides[2] + int64_t(pos) * v_i8_strides[3];
-      for (uint d = lane; d < DIM; d += LANES) {
-        ko[d] = static_cast<T>(static_cast<float>(kr[d]) * ks);
-        vo[d] = static_cast<T>(static_cast<float>(vr[d]) * vs);
-      }
-    } else {
-      const device T* kr = k_tail + int64_t(pb) * k_tail_strides[0] +
-          int64_t(h) * k_tail_strides[2] + int64_t(pos) * k_tail_strides[3];
-      const device T* vr = v_tail + int64_t(pb) * v_tail_strides[0] +
-          int64_t(h) * v_tail_strides[2] + int64_t(pos) * v_tail_strides[3];
-      for (uint d = lane; d < DIM; d += LANES) {
-        ko[d] = kr[d];
-        vo[d] = vr[d];
-      }
-    }
-"#;
-
-/// Gather picked rows from an int8 paged cache plus its plain tail block into
-/// contiguous dequantized `[1, kv_heads, picks, dim]` arrays of `q`'s dtype.
+/// One-position dense decode over an int8 paged cache with the fused
+/// GQA-shared split-KV kernel. Each key/value row is loaded and dequantized
+/// once per `HPT` query heads; the per-split partials are combined by
+/// `two_pass_2`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gather_paged_i8(
+pub(crate) fn dense_decode_i8(
+    q: &MlxArray,
+    k_i8: &MlxArray,
+    v_i8: &MlxArray,
+    k_scales: &MlxArray,
+    v_scales: &MlxArray,
+    k_tail: &MlxArray,
+    v_tail: &MlxArray,
+    table: &MlxArray,
+    len: usize,
+    n_i8: usize,
+    scale: f32,
+) -> R<Option<MlxArray>> {
+    if len == 0
+        || !supported_i8(q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail)
+        || n_i8 > len.div_ceil(KV_BLOCK)
+    {
+        return Ok(None);
+    }
+    let q = q.contiguous()?;
+    let qs = q.shape();
+    let ks = k_i8.shape();
+    let (hq, hkv, dim) = (qs[1], ks[2], qs[3]);
+    let gqa = hq / hkv;
+    let hpt = i8_hpt(gqa);
+    let dtype = to_dtype(&q.dtype());
+    let blocks = i8_split_blocks(len, 512);
+    let splits = blocks * hpt;
+    let meta = meta2(len, n_i8)?;
+    let scale_bits = scale.to_bits() as i32;
+    let cache_key = format!(
+        "gqa_i8_{}_{}_{}_{}_{}_{}",
+        q.dtype(),
+        dim,
+        KV_BLOCK,
+        gqa,
+        blocks,
+        scale_bits
+    );
+    let inputs = [
+        "queries", "k_i8", "v_i8", "k_scales", "v_scales", "k_tail", "v_tail", "table", "meta",
+    ];
+    let outputs = ["out", "sums", "maxs"];
+    let parts = with_kernel(
+        cache_key,
+        "tachyon_paged_sdpa_gqa_i8",
+        &inputs,
+        &outputs,
+        body("gqa_i8"),
+        |kernel| {
+            kernel.apply(
+                &[
+                    &q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail, table, &meta,
+                ],
+                &[
+                    MetalOutput {
+                        shape: vec![1, hq, 1, splits, dim],
+                        dtype,
+                    },
+                    MetalOutput {
+                        shape: vec![1, hq, 1, splits],
+                        dtype: DType::F32,
+                    },
+                    MetalOutput {
+                        shape: vec![1, hq, 1, splits],
+                        dtype: DType::F32,
+                    },
+                ],
+                [(hkv * 32) as i32, gqa as i32, blocks as i32],
+                [32, gqa as i32, 1],
+                &[
+                    ("T", TemplateArg::DType(dtype)),
+                    ("S", TemplateArg::DType(DType::I8)),
+                    ("D", TemplateArg::Int(dim as i32)),
+                    ("V", TemplateArg::Int(dim as i32)),
+                    ("BLOCK", TemplateArg::Int(KV_BLOCK as i32)),
+                    ("BLOCKS", TemplateArg::Int(blocks as i32)),
+                    ("G", TemplateArg::Int(gqa as i32)),
+                    ("H", TemplateArg::Int(hpt as i32)),
+                    ("SCALE_BITS", TemplateArg::Int(scale_bits)),
+                ],
+                None,
+                false,
+            )
+        },
+    )?;
+    combine_i8(&parts[0], &parts[1], &parts[2], dtype, hq, dim, splits).map(Some)
+}
+
+/// One-position sparse decode over an int8 paged cache with the fused
+/// GQA-shared split-KV kernel: only the picked rows are dequantized, on the
+/// fly, and invalid picks are skipped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sparse_decode_i8(
     q: &MlxArray,
     k_i8: &MlxArray,
     v_i8: &MlxArray,
@@ -589,69 +549,96 @@ pub(crate) fn gather_paged_i8(
     len: usize,
     n_i8: usize,
     tok: &MlxArray,
-) -> R<Option<(MlxArray, MlxArray)>> {
-    if !tachyon_mlx::metal_available() || len == 0 {
-        return Ok(None);
-    }
-    let ks = k_i8.shape();
-    let ts = tok.shape();
-    if !supported_i8(q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail)
-        || ts.len() != 3
-        || ts[0] != 1
-        || ts[1] != 1
-        || tok.dtype() != "int32"
-        || ts[2] == 0
+    valid: &MlxArray,
+    scale: f32,
+) -> R<Option<MlxArray>> {
+    if len == 0
+        || !supported_i8(q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail)
+        || n_i8 > len.div_ceil(KV_BLOCK)
     {
         return Ok(None);
     }
-    let (heads, dim, picks) = (ks[2], ks[4], ts[2]);
+    let ts = tok.shape();
+    if ts.len() != 3
+        || ts[0] != 1
+        || ts[1] != 1
+        || ts[2] == 0
+        || tok.dtype() != "int32"
+        || valid.shape() != ts
+        || valid.dtype() != "bool"
+    {
+        return Ok(None);
+    }
+    let q = q.contiguous()?;
+    let qs = q.shape();
+    let ks = k_i8.shape();
+    let (hq, hkv, dim) = (qs[1], ks[2], qs[3]);
+    let gqa = hq / hkv;
+    let hpt = i8_hpt(gqa);
+    let picks = ts[2];
     let dtype = to_dtype(&q.dtype());
+    let blocks = i8_split_blocks(picks, 256);
+    let splits = blocks * hpt;
     let meta = meta2(len, n_i8)?;
-    let cache_key = format!("gather_i8_{}_{}_{}", q.dtype(), dim, KV_BLOCK);
+    let scale_bits = scale.to_bits() as i32;
+    let cache_key = format!(
+        "sparse_gqa_i8_{}_{}_{}_{}_{}_{}",
+        q.dtype(),
+        dim,
+        KV_BLOCK,
+        gqa,
+        blocks,
+        scale_bits
+    );
     let inputs = [
-        "k_i8", "v_i8", "k_scales", "v_scales", "k_tail", "v_tail", "table", "meta", "tok",
+        "queries", "k_i8", "v_i8", "k_scales", "v_scales", "k_tail", "v_tail", "table", "meta",
+        "tok", "valid",
     ];
-    let outputs = ["k_out", "v_out"];
-    let out = with_kernel(
+    let outputs = ["out", "sums", "maxs"];
+    let parts = with_kernel(
         cache_key,
-        "tachyon_paged_gather_rows_i8",
+        "tachyon_paged_sdpa_sparse_gqa_i8",
         &inputs,
         &outputs,
-        GATHER_I8_SOURCE,
+        body("sparse_gqa_i8"),
         |kernel| {
             kernel.apply(
                 &[
-                    k_i8, v_i8, k_scales, v_scales, k_tail, v_tail, table, &meta, tok,
+                    &q, k_i8, v_i8, k_scales, v_scales, k_tail, v_tail, table, &meta, tok, valid,
                 ],
                 &[
                     MetalOutput {
-                        shape: vec![1, heads, picks, dim],
+                        shape: vec![1, hq, 1, splits, dim],
                         dtype,
                     },
                     MetalOutput {
-                        shape: vec![1, heads, picks, dim],
-                        dtype,
+                        shape: vec![1, hq, 1, splits],
+                        dtype: DType::F32,
+                    },
+                    MetalOutput {
+                        shape: vec![1, hq, 1, splits],
+                        dtype: DType::F32,
                     },
                 ],
-                [GATHER_LANES as i32, picks as i32, heads as i32],
-                [GATHER_LANES as i32, GATHER_ROWS.min(picks) as i32, 1],
+                [(hkv * 32) as i32, gqa as i32, blocks as i32],
+                [32, gqa as i32, 1],
                 &[
                     ("T", TemplateArg::DType(dtype)),
                     ("S", TemplateArg::DType(DType::I8)),
-                    ("DIM", TemplateArg::Int(dim as i32)),
+                    ("D", TemplateArg::Int(dim as i32)),
+                    ("V", TemplateArg::Int(dim as i32)),
                     ("BLOCK", TemplateArg::Int(KV_BLOCK as i32)),
-                    ("LANES", TemplateArg::Int(GATHER_LANES as i32)),
+                    ("BLOCKS", TemplateArg::Int(blocks as i32)),
+                    ("G", TemplateArg::Int(gqa as i32)),
+                    ("H", TemplateArg::Int(hpt as i32)),
+                    ("SCALE_BITS", TemplateArg::Int(scale_bits)),
                 ],
                 None,
                 false,
             )
         },
     )?;
-    let mut out = out.into_iter();
-    match (out.next(), out.next()) {
-        (Some(k), Some(v)) => Ok(Some((k, v))),
-        _ => Err(Error::Mlx("paged int8 gather returned no outputs".into())),
-    }
+    combine_i8(&parts[0], &parts[1], &parts[2], dtype, hq, dim, splits).map(Some)
 }
 
 /// Body of the paged row gather: copy the picked rows `tok` out of the slab
