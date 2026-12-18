@@ -87,8 +87,12 @@ budget, prefix snapshots, scratch, MLX cache and overhead), and the KV and
 recurrent state bytes one request holds, including the graph's KV capacity
 headroom, rounding, growth slack and the decode-ahead state copy. Prefix
 snapshot accounting charges only the physical KV blocks no live or parked
-cache references plus each pool's free slab rows once across all snapshots
-sharing it, plus each snapshot's per-sequence state. Batched
+cache owns plus each pool's free slab rows once across all snapshots sharing
+it, plus each snapshot's per-sequence state. The live cache counts as owned
+only while a request with a KV reservation is using it; an idle live cache
+left after an alone request does not exempt shared blocks. Unallocated
+reservation rows of live or parked requests are already charged to those
+requests and are not charged again as free rows. Batched
 admission charges each request at `prompt + max_tokens`, evicting prefix
 snapshots above the plan's share and re-reading the budget before rejecting a
 request that cannot fit alone (with `memory_limit_exceeded` naming the bytes it

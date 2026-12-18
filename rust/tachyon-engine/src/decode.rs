@@ -383,6 +383,11 @@ struct SnapMeta<'a> {
 pub struct ModelGraph {
     model: Model,
     cache: Cache,
+    /// Whether a request whose KV reservation is charged currently owns
+    /// `cache`. Cleared when the request finishes, parks or is dropped; an
+    /// idle cache left after a request served alone is not live for snapshot
+    /// accounting.
+    live_owned: bool,
     tokens: Vec<u32>,
     ahead: Option<Ahead>,
     /// Device sampling state of the current request; `None` decodes greedily.
@@ -527,6 +532,7 @@ impl ModelGraph {
         Self {
             model,
             cache,
+            live_owned: false,
             tokens: Vec::new(),
             ahead: None,
             sampler: None,
@@ -900,6 +906,7 @@ impl ModelGraph {
         }
         self.ahead = None;
         self.prefix_hit = 0;
+        self.live_owned = false;
         self.report = Some(PrefixReport::disabled(tokens.len()));
         let chunk = self.prefill_chunk;
         let cancel = self.cancel.clone();
@@ -916,6 +923,7 @@ impl ModelGraph {
                 // The rounds stopped themselves; drop the half prompt like
                 // `abort_prefill` does, so nothing decodes from it.
                 self.cache = self.model.new_cache();
+                self.live_owned = false;
                 self.tokens.clear();
                 return Err(e);
             }
@@ -923,6 +931,7 @@ impl ModelGraph {
         rounds.expect = Some(first);
         self.tokens.clear();
         self.tokens.extend_from_slice(tokens);
+        self.live_owned = true;
         Ok(first)
     }
 
@@ -937,6 +946,7 @@ impl ModelGraph {
         }
         self.ahead = None;
         self.prefix_hit = 0;
+        self.live_owned = false;
         self.report = Some(PrefixReport::disabled(tokens.len()));
         let chunk = self.prefill_chunk;
         let rounds = self.rounds.as_mut().expect("rounds enabled");
@@ -948,6 +958,7 @@ impl ModelGraph {
         rounds.expect = Some(first);
         self.tokens.clear();
         self.tokens.extend_from_slice(tokens);
+        self.live_owned = true;
         Ok(first)
     }
 
@@ -1236,6 +1247,7 @@ impl ModelGraph {
             }
         }
         self.cache = self.model.new_cache();
+        self.live_owned = false;
         self.tokens.clear();
         Err(Error::Cancelled)
     }
@@ -1307,6 +1319,7 @@ impl ModelGraph {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
+        self.live_owned = false;
         let live = match reuse {
             true => self.live_prefix(tokens, capture)?,
             false => None,
@@ -1436,6 +1449,7 @@ impl ModelGraph {
         // block (copy-on-write), never aliases the live buffer.
         self.cache
             .reserve(tokens.len() + tachyon_model::qwen4::cache::KV_DECODE_HEADROOM);
+        self.live_owned = true;
         // `mlx_lm.generate.generate_step` prefills every prompt token but the
         // last in one chunk, then runs the last token through the 1-token step
         // (`while total - processed > 1`). The cache state is the same, but
@@ -2106,6 +2120,7 @@ impl DecodeGraph for ModelGraph {
             &mut self.prefix_hit,
         );
         self.cache = self.model.new_cache();
+        self.live_owned = false;
     }
 
     fn prefill_chunk(&self) -> usize {
@@ -2236,6 +2251,7 @@ impl DecodeGraph for ModelGraph {
             sampler: self.sampler.take(),
             ahead: self.ahead.take(),
         };
+        self.live_owned = false;
         self.parked.insert(id, parked);
         Ok(id)
     }
@@ -2302,7 +2318,11 @@ impl DecodeGraph for ModelGraph {
         };
         let snapshots = prefix_snapshots_bytes(
             &self.prefix,
-            std::iter::once(&self.cache).chain(self.parked.values().map(|p| &p.cache)),
+            live_caches(
+                &self.cache,
+                self.live_owned,
+                self.parked.values().map(|p| &p.cache),
+            ),
         );
         let (kv_bytes_per_token, state_bytes) =
             tachyon_model::qwen4::budget::per_request_bytes(&self.model.cfg);
@@ -2327,7 +2347,11 @@ impl DecodeGraph for ModelGraph {
         loop {
             let total = prefix_snapshots_bytes(
                 &self.prefix,
-                std::iter::once(&self.cache).chain(self.parked.values().map(|p| &p.cache)),
+                live_caches(
+                    &self.cache,
+                    self.live_owned,
+                    self.parked.values().map(|p| &p.cache),
+                ),
             );
             if total <= share {
                 break;
@@ -2430,6 +2454,7 @@ impl DecodeGraph for ModelGraph {
         self.tokens.clear();
         self.prefix_hit = 0;
         self.cache = self.model.new_cache();
+        self.live_owned = false;
     }
 
     fn cancel_resume(&mut self) {
@@ -2438,6 +2463,11 @@ impl DecodeGraph for ModelGraph {
         self.sampler = None;
         self.tokens.clear();
         self.cache = self.model.new_cache();
+        self.live_owned = false;
+    }
+
+    fn release_live(&mut self) {
+        self.live_owned = false;
     }
 }
 
@@ -2623,6 +2653,18 @@ impl ModelGraph {
 /// Milliseconds since `t0`.
 fn ms_since(t0: Instant) -> f64 {
     t0.elapsed().as_secs_f64() * 1e3
+}
+
+/// The caches whose KV reservations are charged: the live cache only while a
+/// request owns it, plus parked requests. An idle live cache left after a
+/// request served alone has no reservation, so snapshot blocks it shares are
+/// not excluded from the snapshot charge.
+fn live_caches<'a>(
+    live: &'a Cache,
+    live_owned: bool,
+    parked: impl IntoIterator<Item = &'a Cache>,
+) -> impl Iterator<Item = &'a Cache> {
+    live_owned.then_some(live).into_iter().chain(parked)
 }
 
 /// Bytes the stored prefix snapshots hold beyond the live and parked caches:
@@ -3039,6 +3081,52 @@ mod tests {
             "Write a short Python function that reverses a linked list.",
         );
         assert_eq!(ids, read_golden_ids("prompt_ids.json"));
+    }
+
+    /// An idle live cache left after an alone request has no reservation, so
+    /// snapshot accounting charges its shared blocks again; while a request
+    /// owns the live cache those blocks are already charged.
+    #[test]
+    fn idle_live_cache_does_not_exempt_snapshot_blocks() {
+        use tachyon_model::qwen4::cache::{KvCache, LayerCache};
+        let k = MlxArray::zeros(&[1, 2, 600, 8], DType::BF16).unwrap();
+        let v = MlxArray::zeros(&[1, 2, 600, 8], DType::BF16).unwrap();
+        let mut live = Cache {
+            layers: vec![LayerCache {
+                kv: Some(KvCache::from_arrays(k, v)),
+                ..LayerCache::default()
+            }],
+            len: 600,
+        };
+        live.reserve(600 + tachyon_model::qwen4::cache::KV_DECODE_HEADROOM);
+        let snap = live.try_clone().unwrap();
+        let slab = live.bytes();
+        let prefix = vec![PrefixSnapshot {
+            tokens: vec![0; 600],
+            splits: Vec::new(),
+            chunk: 256,
+            anchor: false,
+            tip: false,
+            ablated: false,
+            cache: snap,
+            draft: None,
+        }];
+        assert_eq!(
+            prefix_snapshots_bytes(
+                &prefix,
+                live_caches(&live, false, std::iter::empty::<&Cache>())
+            ),
+            slab,
+            "idle live cache must not exempt shared snapshot blocks"
+        );
+        assert_eq!(
+            prefix_snapshots_bytes(
+                &prefix,
+                live_caches(&live, true, std::iter::empty::<&Cache>())
+            ),
+            0,
+            "owned live cache blocks are charged to its request"
+        );
     }
 
     /// Graph that follows the same full-recompute contract and records the

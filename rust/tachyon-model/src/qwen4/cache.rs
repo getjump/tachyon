@@ -52,10 +52,10 @@ pub const KV_STEP: usize = 256;
 /// top of the new length (`len / 16`, capped here).
 pub const KV_GROW_MAX: usize = 4096;
 
-/// Spare rows required before compaction shrinks a slab. It must exceed the
-/// largest growth slack (`KV_GROW_MAX / KV_BLOCK` blocks), or a rollback would
-/// shrink the slab that the next append immediately regrows with the same
-/// slack.
+/// Spare rows required before compaction shrinks a slab. It exceeds the
+/// largest growth slack (`KV_GROW_MAX / KV_BLOCK` blocks); `truncate`/rollback
+/// never compacts because a mark may be followed by an append that regrows
+/// the same slack.
 const KV_SHRINK_MIN_SPARE_BLOCKS: usize = KV_GROW_MAX / KV_BLOCK + 1;
 
 /// Positions [`Cache::reserve`] callers add to the prompt length for decode.
@@ -887,7 +887,8 @@ impl KvCache {
         }
         let new_extra = self.reserve_target.saturating_sub(self.blocks.len());
         adjust_reservation(&mut pool, &mut self.reserved_extra, new_extra);
-        let _ = pool.shrink_if_sparse();
+        // A rollback mark may be followed by another append with the same
+        // growth slack; do not compact here. Drop and take_views still shrink.
         drop(pool);
         if self.blocks.len() < self.blocks.capacity() || keep != self.offset {
             self.invalidate_table();
@@ -1299,6 +1300,9 @@ struct SnapshotPool {
     block_bytes: usize,
     cap: usize,
     live_blocks: usize,
+    /// Unallocated reservation rows of the live/parked caches in this pool,
+    /// already charged to their requests' reservations.
+    live_reserved: usize,
     live_handles: std::collections::HashSet<u32>,
     snapshot_handles: std::collections::HashSet<u32>,
     charged: bool,
@@ -1326,6 +1330,7 @@ pub fn bytes_for_snapshots<'s, 'l>(
                     block_bytes: pool.block_bytes(),
                     cap: pool.cap,
                     live_blocks: pool.live_blocks(),
+                    live_reserved: 0,
                     live_handles: std::collections::HashSet::new(),
                     snapshot_handles: std::collections::HashSet::new(),
                     charged: false,
@@ -1333,12 +1338,12 @@ pub fn bytes_for_snapshots<'s, 'l>(
                 entry.block_bytes = pool.block_bytes();
                 entry.cap = pool.cap;
                 entry.live_blocks = pool.live_blocks();
-                let handles = if live {
-                    &mut entry.live_handles
+                if live {
+                    entry.live_handles.extend(kv.blocks.iter().copied());
+                    entry.live_reserved += kv.reserved_extra;
                 } else {
-                    &mut entry.snapshot_handles
-                };
-                handles.extend(kv.blocks.iter().copied());
+                    entry.snapshot_handles.extend(kv.blocks.iter().copied());
+                }
             }
         };
     for cache in live {
@@ -1355,6 +1360,7 @@ pub fn bytes_for_snapshots<'s, 'l>(
                     block_bytes: pool.block_bytes(),
                     cap: pool.cap,
                     live_blocks: pool.live_blocks(),
+                    live_reserved: 0,
                     live_handles: std::collections::HashSet::new(),
                     snapshot_handles: std::collections::HashSet::new(),
                     charged: false,
@@ -1376,7 +1382,10 @@ pub fn bytes_for_snapshots<'s, 'l>(
             .iter()
             .filter(|id| !entry.live_handles.contains(id))
             .count();
-        let free_rows = entry.cap.saturating_sub(entry.live_blocks);
+        let reserved = entry.live_reserved.min(entry.cap);
+        let free_rows = entry
+            .cap
+            .saturating_sub(entry.live_blocks.saturating_add(reserved));
         total += (snapshot_only + free_rows) * entry.block_bytes;
     }
     total
@@ -1817,6 +1826,56 @@ pub(crate) mod tests {
         assert_eq!(bytes_for_snapshots([&snap], []), slab);
     }
 
+    /// Reservation rows of live/parked caches are already charged to their
+    /// requests, so snapshot accounting does not charge them again; an idle
+    /// cache with no reservation does not exempt its shared blocks.
+    #[test]
+    fn snapshot_bytes_exclude_live_reservations_but_not_idle_cache() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let mut live_kv = KvCache::default();
+        live_kv.reserve(4 * KV_BLOCK);
+        live_kv
+            .append_paged(
+                &bf16(80, &[1, h, 2 * KV_BLOCK, d], 1.0),
+                &bf16(81, &[1, h, 2 * KV_BLOCK, d], 1.0),
+            )
+            .unwrap();
+        let snap_kv = live_kv.try_clone().unwrap();
+        let (block, cap, live_blocks, reserved) = {
+            let pool = live_kv.pool.borrow();
+            (
+                pool.block_bytes(),
+                pool.cap,
+                pool.live_blocks(),
+                pool.reserved,
+            )
+        };
+        assert_eq!((cap, live_blocks, reserved), (4, 2, 2));
+        let live = Cache {
+            layers: vec![LayerCache {
+                kv: Some(live_kv),
+                ..LayerCache::default()
+            }],
+            len: 2 * KV_BLOCK,
+        };
+        let snap = Cache {
+            layers: vec![LayerCache {
+                kv: Some(snap_kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 2 * KV_BLOCK,
+        };
+        let slab = snap_kv.kv_bytes();
+        assert_eq!(slab, 4 * block);
+        // All snapshot blocks are live and the two spare rows are reserved:
+        // the live request's reservation already pays for them.
+        assert_eq!(bytes_for_snapshots([&snap], [&live]), 0);
+        // Idle cache: its blocks are shared but it has no live reservation, so
+        // the snapshot pays for the whole slab.
+        assert_eq!(bytes_for_snapshots([&snap], []), slab);
+    }
+
     /// Rollback after appending past the reservation keeps the slab large
     /// enough for the next append's growth slack instead of shrinking and
     /// regrowing on every step.
@@ -1824,7 +1883,7 @@ pub(crate) mod tests {
     fn rollback_past_reservation_does_not_shrink_and_regrow() {
         let _alloc = alloc_guard();
         let (h, d) = (1usize, 8usize);
-        let total = 32_768usize;
+        let total = 61_440usize;
         let mut kv = KvCache::default();
         kv.append_paged(
             &bf16(76, &[1, h, total, d], 1.0),
@@ -1833,8 +1892,22 @@ pub(crate) mod tests {
         .unwrap();
         let cap = kv.pool.borrow().cap;
         assert!(cap > total / KV_BLOCK);
-        let tail = bf16(78, &[1, h, 1024, d], 1.0);
-        let tail_v = bf16(79, &[1, h, 1024, d], 1.0);
+        let short = bf16(78, &[1, h, 17, d], 1.0);
+        let short_v = bf16(79, &[1, h, 17, d], 1.0);
+        for _ in 0..16 {
+            let mark = kv.mark().unwrap();
+            kv.append_paged(&short, &short_v).unwrap();
+            let grown = kv.pool.borrow().cap;
+            assert!(grown >= cap);
+            kv.rollback(mark);
+            assert_eq!(
+                kv.pool.borrow().cap,
+                grown,
+                "rollback shrank the growth slack after a short append"
+            );
+        }
+        let tail = bf16(80, &[1, h, 1024, d], 1.0);
+        let tail_v = bf16(81, &[1, h, 1024, d], 1.0);
         for _ in 0..12 {
             let mark = kv.mark().unwrap();
             kv.append_paged(&tail, &tail_v).unwrap();
@@ -1844,7 +1917,7 @@ pub(crate) mod tests {
             assert_eq!(
                 kv.pool.borrow().cap,
                 grown,
-                "rollback shrank the growth slack"
+                "rollback shrank the growth slack after a long append"
             );
         }
     }

@@ -284,6 +284,11 @@ pub trait DecodeGraph {
         self.discard_prefill_state();
     }
 
+    /// The live cache's request finished: the cache stays until the next
+    /// prefill or park replaces it, but no request whose KV reservation is
+    /// charged owns it anymore, so snapshot accounting must count it again.
+    fn release_live(&mut self) {}
+
     /// Drop a resume in progress without touching stored prefixes.
     fn cancel_resume(&mut self) {}
 }

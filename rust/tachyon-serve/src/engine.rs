@@ -2424,6 +2424,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         mut live: Live,
         emit: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(), BackendError> {
+        self.graph.release_live();
         if let Some(s) = &live.search {
             live.sampling_desc.push_str(&format!(
                 " trajectory_width={} forks={} previews={}",

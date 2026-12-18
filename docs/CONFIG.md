@@ -205,8 +205,10 @@ capacity with its bounded slack when `max_tokens` passes that reserve. The
 charge is against the limit less the committed part of the plan: resident
 weights, the expert cache budget, the prefix snapshot share (or the physical
 bytes the snapshot store actually holds, if larger; blocks shared with a live
-or parked cache are charged to that request, and a pool's snapshot-only blocks
-plus free slab rows are charged once across snapshots sharing it), scratch,
+cache are charged to that request only while a request owns it, blocks shared
+with parked requests are charged to them, and a pool's snapshot-only blocks
+plus free slab rows (less live/parked unallocated reservations already charged
+to those requests) are charged once across snapshots sharing it), scratch,
 MLX cache and runtime overhead.
 Admission evicts prefix snapshots above the plan's share and
 re-reads the memory budget before it decides: a request that cannot fit even
