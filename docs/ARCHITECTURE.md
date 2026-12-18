@@ -77,9 +77,14 @@ call.
 With `TACHYON_KV_BITS=8` (opt-in, Qwen4) completed 256-token blocks are stored
 as symmetric int8 keys and values with one f32 scale per block and KV head;
 the partial tail block stays bf16. The block table, reference counts,
-copy-on-write, snapshots and image format carry both kinds, and the paged
-decode and sparse-gather kernels dequantize int8 rows on the fly (the int8
-kernels are not bit-identical to MLX SDPA over dequantized rows). Exact
+copy-on-write, snapshots and image format carry both kinds. Dense and sparse
+(QSA picked-key) decode use fused split-KV int8 attention kernels: a
+threadgroup owns one kv head and key split, and each simdgroup computes
+several query heads of that kv head from one dequantized key/value row, so
+the slab is read once per few heads instead of once per query head. Per-split
+partials combine through the two-pass reduction; invalid sparse picks are
+skipped. The int8 kernels are not bit-identical to MLX SDPA over dequantized
+rows (or to the earlier per-head int8 kernels). Exact
 verification (fused and op-by-op) keeps the plain bf16 row of a block that
 fills while a live partial mark can still roll back into it, and a rollback
 restores those rows; a shared int8 block truncated to a partial block is

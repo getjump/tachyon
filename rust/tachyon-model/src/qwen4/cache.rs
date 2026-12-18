@@ -1974,35 +1974,37 @@ impl KvCache {
         let own = sel
             .tok
             .slice(&[0, 0, 0], &[b as i32, 1, picks as i32], &[1, 1, 1])?;
-        let gathered = if self.quant {
+        if self.quant {
             let plan = if len == self.offset {
                 Some((self.table_array()?, self.n_i8_blocks()))
             } else {
                 self.prefix_table(len)?
             };
-            match plan {
-                Some((table, n_i8)) if n_i8 > 0 => {
-                    let pool = self.pool.borrow();
-                    match (
-                        &pool.i8_keys,
-                        &pool.i8_values,
-                        &pool.k_scales,
-                        &pool.v_scales,
-                        &pool.keys,
-                        &pool.values,
-                    ) {
-                        (Some(ik), Some(iv), Some(ks), Some(vs), Some(tk), Some(tv)) => {
-                            paged::gather_paged_i8(
-                                q, ik, iv, ks, vs, tk, tv, &table, len, n_i8, &own,
-                            )?
-                        }
-                        _ => None,
-                    }
+            if let Some((table, n_i8)) = plan
+                && n_i8 > 0
+            {
+                let own_valid =
+                    sel.valid
+                        .slice(&[0, 0, 0], &[b as i32, 1, picks as i32], &[1, 1, 1])?;
+                let pool = self.pool.borrow();
+                if let (Some(ik), Some(iv), Some(ks), Some(vs), Some(tk), Some(tv)) = (
+                    &pool.i8_keys,
+                    &pool.i8_values,
+                    &pool.k_scales,
+                    &pool.v_scales,
+                    &pool.keys,
+                    &pool.values,
+                ) && let Some(out) = paged::sparse_decode_i8(
+                    q, ik, iv, ks, vs, tk, tv, &table, len, n_i8, &own, &own_valid, scale,
+                )? {
+                    return Ok(out);
                 }
-                _ => None,
             }
-        } else {
-            let table = self.table_array()?;
+            let (keys, values) = self.quant_views_prefix(len)?;
+            return super::qsa::sparse_decode(q, &keys, &values, sel, scale);
+        }
+        let table = self.table_array()?;
+        let gathered = {
             let pool = self.pool.borrow();
             match (&pool.keys, &pool.values) {
                 (Some(k), Some(v)) => paged::gather_paged(k, v, &table, len, &own)?,
@@ -2012,25 +2014,21 @@ impl KvCache {
         let (k, v) = match gathered {
             Some(kv) => kv,
             None => {
-                let (keys, values) = if self.quant {
-                    self.quant_views_prefix(len)?
+                let (keys, values) = self
+                    .views()?
+                    .ok_or_else(|| Error::InvalidConfig("empty KV cache".into()))?;
+                let (keys, values) = if len == self.offset {
+                    (keys, values)
                 } else {
-                    let (keys, values) = self
-                        .views()?
-                        .ok_or_else(|| Error::InvalidConfig("empty KV cache".into()))?;
-                    if len == self.offset {
-                        (keys, values)
-                    } else {
-                        let (b, h, d) = (keys.shape()[0], keys.shape()[1], keys.shape()[3]);
-                        let slice = |a: &MlxArray| {
-                            a.slice(
-                                &[0, 0, 0, 0],
-                                &[b as i32, h as i32, len as i32, d as i32],
-                                &[1, 1, 1, 1],
-                            )
-                        };
-                        (slice(&keys)?, slice(&values)?)
-                    }
+                    let (b, h, d) = (keys.shape()[0], keys.shape()[1], keys.shape()[3]);
+                    let slice = |a: &MlxArray| {
+                        a.slice(
+                            &[0, 0, 0, 0],
+                            &[b as i32, h as i32, len as i32, d as i32],
+                            &[1, 1, 1, 1],
+                        )
+                    };
+                    (slice(&keys)?, slice(&values)?)
                 };
                 return super::qsa::sparse_decode(q, &keys, &values, sel, scale);
             }
@@ -3738,46 +3736,60 @@ pub(crate) mod tests {
             return;
         }
         let _alloc = alloc_guard();
-        let (hq, hkv, d) = (4usize, 2usize, 256usize);
-        let scale = (d as f32).powf(-0.5);
-        for (i, &n) in [1usize, 255, 256, 257, 1100].iter().enumerate() {
-            let seed = 600 + i as u64 * 10;
-            let k = bf16(seed, &[1, hkv, n, d], 1.0);
-            let v = bf16(seed + 1, &[1, hkv, n, d], 1.0);
+        let cases: [(usize, usize, usize, &[usize]); 3] = [
+            (4, 2, 256, &[1, 255, 256, 257, 1100]),
+            (16, 2, 256, &[256, 257, 1100, 4096, 32768]),
+            (8, 2, 128, &[257, 1100]),
+        ];
+        for (hq, hkv, d, lengths) in cases {
+            let scale = (d as f32).powf(-0.5);
+            for (i, &n) in lengths.iter().enumerate() {
+                let seed = 600 + i as u64 * 10 + (hq * d) as u64;
+                let k = bf16(seed, &[1, hkv, n, d], 1.0);
+                let v = bf16(seed + 1, &[1, hkv, n, d], 1.0);
+                let mut kv = KvCache::new(true);
+                kv.append_paged(&k, &v).unwrap();
+                let q = bf16(seed + 2, &[1, hq, 1, d], 1.0);
+                let got = kv.dense_decode_attention(&q, scale).unwrap();
+                let (keys, values) = kv.views().unwrap().unwrap();
+                let want = q
+                    .scaled_dot_product_attention(&keys, &values, scale, None, "")
+                    .unwrap();
+                let diff = max_abs_diff(&got, &want);
+                assert!(
+                    diff < 0.05,
+                    "int8 paged decode ({hq}x{hkv}x{d}) differs by {diff} at n={n}"
+                );
+            }
+            // Sparse decode (QSA picked rows, with masked-out picks) also
+            // dequantizes from the table.
+            let n = KV_BLOCK * 2 + 77;
+            let k = bf16(650 + hq as u64, &[1, hkv, n, d], 1.0);
+            let v = bf16(651 + hq as u64, &[1, hkv, n, d], 1.0);
             let mut kv = KvCache::new(true);
             kv.append_paged(&k, &v).unwrap();
-            let q = bf16(seed + 2, &[1, hq, 1, d], 1.0);
-            let got = kv.dense_decode_attention(&q, scale).unwrap();
+            let q = bf16(652 + hq as u64, &[1, hq, 1, d], 1.0);
+            let picks = 1024usize.min(n);
+            let mut tok = Vec::with_capacity(picks * 4);
+            let mut x = 0x1234_5678u64 ^ (hq as u64);
+            for _ in 0..picks {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                tok.extend_from_slice(&(((x >> 33) as usize % n) as i32).to_le_bytes());
+            }
+            let valid: Vec<bool> = (0..picks).map(|i| i % 37 != 0).collect();
+            let sel = super::super::qsa::Selection {
+                tok: MlxArray::from_bytes(&[1, 1, picks], DType::I32, &tok).unwrap(),
+                valid: MlxArray::from_bool(&[1, 1, picks], &valid).unwrap(),
+            };
+            let got = kv.sparse_decode_attention(&q, &sel, scale).unwrap();
             let (keys, values) = kv.views().unwrap().unwrap();
-            let want = q
-                .scaled_dot_product_attention(&keys, &values, scale, None, "")
-                .unwrap();
+            let want = super::super::qsa::sparse_decode(&q, &keys, &values, &sel, scale).unwrap();
             let diff = max_abs_diff(&got, &want);
-            assert!(diff < 0.05, "int8 paged decode differs by {diff} at n={n}");
+            assert!(
+                diff < 0.05,
+                "int8 sparse decode ({hq}x{hkv}x{d}) differs by {diff}"
+            );
         }
-        // Sparse decode (QSA picked rows) also dequantizes from the table.
-        let n = KV_BLOCK * 2 + 77;
-        let k = bf16(650, &[1, hkv, n, d], 1.0);
-        let v = bf16(651, &[1, hkv, n, d], 1.0);
-        let mut kv = KvCache::new(true);
-        kv.append_paged(&k, &v).unwrap();
-        let q = bf16(652, &[1, hq, 1, d], 1.0);
-        let picks = 19usize;
-        let mut tok = Vec::with_capacity(picks * 4);
-        let mut x = 0x1234_5678u64;
-        for _ in 0..picks {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-            tok.extend_from_slice(&(((x >> 33) as usize % n) as i32).to_le_bytes());
-        }
-        let sel = super::super::qsa::Selection {
-            tok: MlxArray::from_bytes(&[1, 1, picks], DType::I32, &tok).unwrap(),
-            valid: MlxArray::full_bool(&[1, 1, picks], true).unwrap(),
-        };
-        let got = kv.sparse_decode_attention(&q, &sel, scale).unwrap();
-        let (keys, values) = kv.views().unwrap().unwrap();
-        let want = super::super::qsa::sparse_decode(&q, &keys, &values, &sel, scale).unwrap();
-        let diff = max_abs_diff(&got, &want);
-        assert!(diff < 0.05, "int8 sparse decode differs by {diff}");
     }
 
     #[test]
