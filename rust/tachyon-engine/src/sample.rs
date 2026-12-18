@@ -102,6 +102,43 @@ impl DeviceSampler {
         Ok(s)
     }
 
+    /// A sampler continuing a preempted request: `drawn` are the device draws
+    /// made so far, in order (including a drawn token the caller replaced
+    /// with a forced close). The seeded key advances past those draws and the
+    /// penalty/history counts start from them; unseeded requests continue
+    /// with a fresh key.
+    pub fn resumed(params: SampleParams, drawn: &[u32]) -> Result<Self, Error> {
+        if !(params.temperature > 0.0) {
+            return Err(Error::InvalidConfig(
+                "device sampling needs a positive temperature".into(),
+            ));
+        }
+        let seed = params.seed.unwrap_or_else(fresh_seed);
+        let mut key = random_key(seed)?;
+        for (i, _) in drawn.iter().enumerate() {
+            let (next, _sub) = random_split(&key)?;
+            key = next;
+            if i % 64 == 63 {
+                key.eval()?;
+            }
+        }
+        let mut counts: Vec<(u32, f32)> = Vec::new();
+        for &t in drawn {
+            match counts.iter_mut().find(|(id, _)| *id == t) {
+                Some((_, c)) => *c += 1.0,
+                None => counts.push((t, 1.0)),
+            }
+        }
+        Ok(Self {
+            params,
+            key,
+            counts: None,
+            drawn: Vec::new(),
+            width: None,
+            seed_counts: counts,
+        })
+    }
+
     pub fn params(&self) -> &SampleParams {
         &self.params
     }
@@ -847,5 +884,31 @@ mod tests {
             let ratio = report("lazy", &new_t);
             assert!(ratio < 5.0, "lazy counts spiked {ratio:.1}x at escalation");
         }
+    }
+    #[test]
+    fn resumed_continues_seeded_key_and_penalty_counts() {
+        let logits: Vec<f32> = (0..64).map(|i| ((i * 29 + 7) % 31) as f32 / 9.0).collect();
+        let row = row(&logits);
+        let p = SampleParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: Some(42),
+            vocab: usize::MAX,
+            presence_penalty: 0.5,
+            frequency_penalty: 0.25,
+            history: true,
+        };
+        let mut a = DeviceSampler::new(p).unwrap();
+        let t0 = a.draw(&row).unwrap().item_i32().unwrap() as u32;
+        let t1 = a.draw(&row).unwrap().item_i32().unwrap() as u32;
+        let t2 = a.draw(&row).unwrap().item_i32().unwrap() as u32;
+        let mut b = DeviceSampler::resumed(p, &[t0, t1]).unwrap();
+        let got = b.draw(&row).unwrap().item_i32().unwrap() as u32;
+        assert_eq!(
+            got, t2,
+            "resumed sampler continues the seeded draws and counts"
+        );
     }
 }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::backend::{CancelToken, Sampling};
-use tachyon_engine::worker::SplitPrefill;
+use tachyon_engine::worker::{ResumeStep, SplitPrefill};
 
 /// The words the tests' prompts and scripts use, one token each, with a
 /// leading space where they follow another word.
@@ -117,6 +117,51 @@ struct Script {
     split_cancel_after: Option<usize>,
     /// Interleaved prefill chunks and parked decode steps, in order.
     events: Vec<String>,
+    /// Memory limit reported to the engine (`None` disables accounting).
+    mem_limit: Option<usize>,
+    /// Bytes committed outside live request state (weights, expert cache,
+    /// snapshots).
+    committed: usize,
+    kv_bytes_per_token: usize,
+    state_bytes: usize,
+    /// Highest `committed + live bytes` seen at a graph operation.
+    max_used: usize,
+    /// Graph operations that would have run over the limit (swap-outs).
+    swap_outs: usize,
+    /// Times a preempted request was rebuilt.
+    resumes: usize,
+    /// Resume replay in progress.
+    resume: Option<ScriptResume>,
+    /// Parameters and drawn tokens passed to each `start_resume`.
+    resume_calls: Vec<(Option<SampleParams>, Vec<u32>)>,
+    /// Resume attempts that fail with a GPU timeout before running.
+    resume_timeouts: usize,
+    /// Bytes that `evict_snapshots_above_plan` can free once.
+    evictable: usize,
+    evict_calls: usize,
+    /// Set `committed` after this many split-prefill chunks.
+    commit_after_chunk: Option<(usize, usize)>,
+    /// Set `committed` after this many `decode_parked` calls.
+    commit_after_decode: Option<(usize, usize)>,
+    decode_calls: usize,
+    /// Penalties set on parked requests by the loop guard.
+    parked_penalties: Vec<(u64, f32, f32)>,
+    /// Bytes that `shed_memory` can free once.
+    shedable: usize,
+    shed_calls: usize,
+    /// KV capacity headroom/step/growth and state copies reported in the
+    /// memory budget.
+    kv_headroom: usize,
+    kv_step: usize,
+    kv_grow_max: usize,
+    state_copies: usize,
+}
+
+struct ScriptResume {
+    prompt: Vec<u32>,
+    generated: Vec<u32>,
+    prompt_at: usize,
+    gen_at: usize,
 }
 
 impl Script {
@@ -137,6 +182,55 @@ impl Script {
             split_timeouts: 0,
             split_cancel_after: None,
             events: Vec::new(),
+            mem_limit: None,
+            committed: 0,
+            kv_bytes_per_token: 0,
+            state_bytes: 0,
+            max_used: 0,
+            swap_outs: 0,
+            resumes: 0,
+            resume: None,
+            resume_calls: Vec::new(),
+            resume_timeouts: 0,
+            evictable: 0,
+            evict_calls: 0,
+            commit_after_chunk: None,
+            commit_after_decode: None,
+            decode_calls: 0,
+            parked_penalties: Vec::new(),
+            shedable: 0,
+            shed_calls: 0,
+            kv_headroom: 0,
+            kv_step: 1,
+            kv_grow_max: 0,
+            state_copies: 1,
+        }
+    }
+
+    fn live_bytes(&self) -> usize {
+        let mut states = self.parked.len();
+        let mut tokens: usize = self.parked.values().map(Vec::len).sum();
+        if let Some(r) = &self.resume {
+            states += 1;
+            tokens += r.prompt_at + r.gen_at;
+        } else if !self.live.is_empty() {
+            states += 1;
+            tokens += self.live.len();
+        }
+        if self.split.is_some() {
+            states += 1;
+            tokens += self.split_at;
+        }
+        states * self.state_bytes + tokens * self.kv_bytes_per_token
+    }
+
+    fn note_memory(&mut self) {
+        if let Some(limit) = self.mem_limit {
+            let used = self.committed + self.live_bytes();
+            self.max_used = self.max_used.max(used);
+            if used > limit {
+                self.swap_outs += 1;
+            }
         }
     }
 
@@ -151,10 +245,12 @@ impl Script {
 impl DecodeGraph for Script {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, tachyon_core::Error> {
         self.live = tokens.to_vec();
+        self.note_memory();
         Ok(vec![0.0; 4])
     }
     fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, tachyon_core::Error> {
         self.live = tokens.to_vec();
+        self.note_memory();
         Ok(self.next(&self.live))
     }
     fn decode(&mut self, _token: u32) -> Result<Vec<f32>, tachyon_core::Error> {
@@ -162,6 +258,7 @@ impl DecodeGraph for Script {
     }
     fn decode_token(&mut self, token: u32) -> Result<u32, tachyon_core::Error> {
         self.live.push(token);
+        self.note_memory();
         Ok(self.next(&self.live))
     }
     fn device_sampling_supported(&self) -> bool {
@@ -195,6 +292,7 @@ impl DecodeGraph for Script {
         self.split_at = 0;
         self.split_chunks = 0;
         self.events.push(format!("prefill-start {}", tokens.len()));
+        self.note_memory();
         Ok(true)
     }
     fn step_split_prefill(&mut self, budget: usize) -> Result<SplitPrefill, tachyon_core::Error> {
@@ -215,6 +313,7 @@ impl DecodeGraph for Script {
             self.split = None;
             self.split_at = 0;
             self.split_chunks = 0;
+            self.note_memory();
             return Err(tachyon_core::Error::CommandBufferTimeout(
                 "scripted timeout".into(),
             ));
@@ -233,6 +332,13 @@ impl DecodeGraph for Script {
             self.split_chunks += 1;
             spent += len;
         }
+        if let Some((n, committed)) = self.commit_after_chunk
+            && self.split_chunks >= n
+        {
+            self.committed = committed;
+            self.commit_after_chunk = None;
+        }
+        self.note_memory();
         if self
             .split_cancel_after
             .is_some_and(|n| self.split_chunks >= n)
@@ -241,6 +347,7 @@ impl DecodeGraph for Script {
             self.split = None;
             self.split_at = 0;
             self.split_chunks = 0;
+            self.note_memory();
             return Err(tachyon_core::Error::Cancelled);
         }
         if self.split_at < head {
@@ -250,6 +357,7 @@ impl DecodeGraph for Script {
         self.split_at = 0;
         self.split_chunks = 0;
         self.live = tokens;
+        self.note_memory();
         self.events.push("prefill-done".into());
         Ok(SplitPrefill::Done(self.next(&self.live)))
     }
@@ -268,7 +376,127 @@ impl DecodeGraph for Script {
         self.split = None;
         self.split_at = 0;
         self.split_chunks = 0;
+        self.resume = None;
         self.events.push("discard".into());
+    }
+    fn drop_in_progress(&mut self) {
+        self.split = None;
+        self.split_at = 0;
+        self.split_chunks = 0;
+        self.resume = None;
+        self.events.push("drop".into());
+        self.note_memory();
+    }
+    fn cancel_resume(&mut self) {
+        self.resume = None;
+        self.events.push("cancel-resume".into());
+    }
+    fn memory_budget(&self) -> MemoryBudget {
+        MemoryBudget {
+            limit: self.mem_limit,
+            committed: self.committed,
+            kv_bytes_per_token: self.kv_bytes_per_token,
+            state_bytes: self.state_bytes,
+            state_copies: self.state_copies,
+            kv_headroom: self.kv_headroom,
+            kv_step: self.kv_step,
+            kv_grow_max: self.kv_grow_max,
+        }
+    }
+    fn evict_snapshots_above_plan(&mut self) -> bool {
+        if self.evictable == 0 {
+            return false;
+        }
+        self.committed = self.committed.saturating_sub(self.evictable);
+        self.evictable = 0;
+        self.evict_calls += 1;
+        self.events.push("evict".into());
+        true
+    }
+    fn start_resume(
+        &mut self,
+        prompt: &[u32],
+        generated: &[u32],
+        params: Option<&SampleParams>,
+        drawn: &[u32],
+    ) -> Result<bool, tachyon_core::Error> {
+        if self.chunk == 0 {
+            return Ok(false);
+        }
+        self.resume_calls.push((params.copied(), drawn.to_vec()));
+        self.resume = Some(ScriptResume {
+            prompt: prompt.to_vec(),
+            generated: generated.to_vec(),
+            prompt_at: 0,
+            gen_at: 0,
+        });
+        self.events
+            .push(format!("resume-start {} {}", prompt.len(), generated.len()));
+        self.note_memory();
+        Ok(true)
+    }
+    fn step_resume(&mut self, budget: usize) -> Result<ResumeStep, tachyon_core::Error> {
+        if self.resume_timeouts > 0 {
+            self.resume_timeouts -= 1;
+            self.resume = None;
+            self.events.push("resume-timeout".into());
+            return Err(tachyon_core::Error::CommandBufferTimeout(
+                "scripted resume timeout".into(),
+            ));
+        }
+        let mut r = self
+            .resume
+            .take()
+            .ok_or_else(|| tachyon_core::Error::InvalidConfig("no resume in progress".into()))?;
+        if r.prompt_at < r.prompt.len() {
+            let mut spent = 0usize;
+            while r.prompt_at < r.prompt.len() {
+                let len = (r.prompt.len() - r.prompt_at).min(self.chunk);
+                if spent > 0 && spent + len > budget {
+                    break;
+                }
+                self.events.push(format!("resume-chunk {len}"));
+                r.prompt_at += len;
+                spent += len;
+            }
+            self.live = r.prompt[..r.prompt_at].to_vec();
+            self.note_memory();
+            if r.prompt_at < r.prompt.len() {
+                self.resume = Some(r);
+                return Ok(ResumeStep::Pending);
+            }
+        }
+        if r.gen_at < r.generated.len() {
+            let token = r.generated[r.gen_at];
+            self.live.push(token);
+            r.gen_at += 1;
+            self.events.push("resume-token".into());
+            self.note_memory();
+            if r.gen_at < r.generated.len() {
+                self.resume = Some(r);
+                return Ok(ResumeStep::Pending);
+            }
+        }
+        self.resumes += 1;
+        self.events.push("resume-done".into());
+        self.note_memory();
+        Ok(ResumeStep::Done)
+    }
+    fn resume_prefill(
+        &mut self,
+        prompt: &[u32],
+        generated: &[u32],
+        params: Option<&SampleParams>,
+    ) -> Result<u32, tachyon_core::Error> {
+        self.resumes += 1;
+        let mut next = match params {
+            Some(p) => self.prefill_token_sampled(prompt, p)?,
+            None => self.prefill_token(prompt)?,
+        };
+        for &t in generated {
+            next = self.decode_token(t)?;
+        }
+        Ok(next)
     }
     fn drafts(&self) -> bool {
         self.drafts
@@ -277,6 +505,7 @@ impl DecodeGraph for Script {
         let id = self.next_id;
         self.next_id += 1;
         self.parked.insert(id, std::mem::take(&mut self.live));
+        self.note_memory();
         Ok(id)
     }
     fn check_parked(&self, feed: &Feed) -> Result<(), tachyon_core::Error> {
@@ -296,6 +525,7 @@ impl DecodeGraph for Script {
             return Err(tachyon_core::Error::Mlx("past the length limit".into()));
         }
         self.batches.push(feeds.len());
+        self.decode_calls += 1;
         self.events.push(format!("decode {}", feeds.len()));
         let mut out = Vec::new();
         for f in feeds {
@@ -304,14 +534,39 @@ impl DecodeGraph for Script {
             out.push(self.next(&seq));
             self.parked.insert(f.id, seq);
         }
+        if let Some((n, committed)) = self.commit_after_decode
+            && self.decode_calls >= n
+        {
+            self.committed = committed;
+            self.commit_after_decode = None;
+        }
+        self.note_memory();
         Ok(out)
+    }
+    fn set_parked_penalties(
+        &mut self,
+        id: u64,
+        presence: f32,
+        frequency: f32,
+    ) -> Result<(), tachyon_core::Error> {
+        self.parked_penalties.push((id, presence, frequency));
+        Ok(())
     }
     fn release(&mut self, id: u64) {
         self.parked.remove(&id);
     }
 }
 
-impl Introspect for Script {}
+impl Introspect for Script {
+    fn shed_memory(&mut self, _deep: bool) {
+        self.shed_calls += 1;
+        if self.shedable > 0 {
+            self.committed = self.committed.saturating_sub(self.shedable);
+            self.shedable = 0;
+            self.events.push("shed".into());
+        }
+    }
+}
 
 fn engine(batch: Option<BatchConfig>) -> GraphEngine<Script> {
     let tokenizer = tokenizer();
@@ -859,6 +1114,726 @@ fn a_client_that_stops_reading_does_not_stall_the_batch() {
         waiting > 256,
         "the stalled stream holds its deltas: {waiting}"
     );
+}
+
+fn memory_requests(n: usize) -> Vec<GenerateRequest> {
+    let prompts = [
+        "Once upon a time",
+        "The quick brown fox",
+        "In a distant galaxy",
+    ];
+    (0..n)
+        .map(|i| {
+            let mut r = request(prompts[i % prompts.len()], 8, &[]);
+            r.request_id = format!("m{i}");
+            r
+        })
+        .collect()
+}
+
+fn memory_engine(limit: usize, committed: usize) -> GraphEngine<Script> {
+    let mut e = engine(Some(BatchConfig::DEFAULT));
+    e.graph.mem_limit = Some(limit);
+    e.graph.committed = committed;
+    e.graph.kv_bytes_per_token = 1;
+    e.graph.state_bytes = 0;
+    e
+}
+
+/// Drive the scheduler like `serve_commands`: offer waiting requests in
+/// order, step held ones, and return every stream in request order.
+fn run_pending(e: &mut GraphEngine<Script>, reqs: Vec<GenerateRequest>) -> Vec<Seen> {
+    let n = reqs.len();
+    let mut out: Vec<Option<Stream>> = (0..n).map(|_| None).collect();
+    let mut pending: VecDeque<(usize, GenerateRequest, Sink, Stream)> = reqs
+        .into_iter()
+        .enumerate()
+        .map(|(i, req)| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let sink = Sink::new(tx, req.cancel.clone());
+            (i, req, sink, rx)
+        })
+        .collect();
+    let mut steps = 0;
+    loop {
+        while let Some((i, req, sink, rx)) = pending.pop_front() {
+            match e.admit(req, sink) {
+                Admission::Taken => out[i] = Some(rx),
+                Admission::Wait(req, sink) => {
+                    pending.push_front((i, req, sink, rx));
+                    break;
+                }
+                Admission::Alone(req, sink) => {
+                    let mut slot = Some(sink);
+                    e.run_alone(req, &mut slot).unwrap();
+                    out[i] = Some(rx);
+                }
+            }
+        }
+        if pending.is_empty() && e.held() == 0 && e.preempted.is_empty() {
+            break;
+        }
+        e.step();
+        steps += 1;
+        assert!(steps < 1000, "scheduler did not finish");
+    }
+    out.into_iter()
+        .map(|mut rx| drain(rx.as_mut().unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_hard_memory_limit_serves_more_requests_than_fit_with_zero_swap_outs() {
+    let reqs = memory_requests(5);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    // Each request needs 4 prompt + 8 max_tokens = 12 bytes; 10 committed
+    // leaves room for only one (ignoring committed would fit two).
+    let mut e = memory_engine(30, 10);
+    let got = run_pending(&mut e, reqs);
+    assert_eq!(got, want);
+    assert_eq!(e.graph.swap_outs, 0);
+    assert!(e.graph.max_used <= 30, "used {} > 30", e.graph.max_used);
+    assert_eq!(e.counters.preemptions, 0);
+    assert_eq!(e.held_reserved, 0);
+    assert!(e.graph.parked.is_empty());
+    assert!(
+        e.graph.batches.iter().all(|&n| n == 1),
+        "the second request must wait for the first: {:?}",
+        e.graph.batches
+    );
+}
+
+#[test]
+fn memory_pressure_preempts_newest_and_resumes_with_exact_tokens() {
+    let reqs = memory_requests(3);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    let (mut rx0, taken0) = admit(&mut e, reqs[0].clone());
+    let (mut rx1, taken1) = admit(&mut e, reqs[1].clone());
+    assert!(taken0 && taken1);
+    e.step();
+    assert_eq!(e.counters.preemptions, 0);
+    // Snapshots/expert cache grow: memory runs short mid-decode.
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    assert_eq!(e.preempted.len(), 1);
+    assert_eq!(e.graph.parked.len(), 1);
+    assert_eq!(
+        e.preempted.front().unwrap().live.req.request_id,
+        reqs[1].request_id,
+        "the newest request is preempted"
+    );
+    let rest = run_pending(&mut e, vec![reqs[2].clone()]);
+    let mut got = vec![drain(&mut rx0), drain(&mut rx1)];
+    got.extend(rest);
+    assert_eq!(got, want);
+    assert!(e.graph.resumes >= 1, "the preempted request resumed");
+    assert_eq!(e.graph.swap_outs, 0);
+    assert!(e.graph.max_used <= 34, "used {} > 34", e.graph.max_used);
+    assert_eq!(e.held_reserved, 0);
+    assert!(e.preempted.is_empty());
+}
+
+#[test]
+fn a_request_that_cannot_fit_alone_is_rejected_with_the_memory_numbers() {
+    let req = memory_requests(1).remove(0);
+    let mut e = memory_engine(20, 10);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink = Sink::new(tx, req.cancel.clone());
+    assert!(matches!(e.admit(req.clone(), sink), Admission::Taken));
+    let err = last_error(&mut rx).expect("the request is rejected");
+    match &err {
+        BackendError::InvalidRequest { message, code } => {
+            assert_eq!(code, "memory_limit_exceeded");
+            assert!(message.contains("needs 12 bytes"), "{message}");
+            assert!(message.contains("only 10 bytes"), "{message}");
+            assert!(message.contains("TACHYON_MEM_BUDGET"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(e.held(), 0);
+    assert!(e.graph.parked.is_empty());
+
+    let mut solo = memory_engine(20, 10).with_batching(None);
+    let err = solo.generate(req, &mut |_| true).unwrap_err();
+    match err {
+        BackendError::InvalidRequest { message, code } => {
+            assert_eq!(code, "memory_limit_exceeded");
+            assert!(message.contains("needs 12 bytes"), "{message}");
+            assert!(message.contains("only 10 bytes"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn a_cancelled_request_frees_its_memory_within_the_step() {
+    let reqs = memory_requests(3);
+    let mut e = memory_engine(34, 10);
+    let mut b = reqs[1].clone();
+    let cancel = CancelToken::new();
+    b.cancel = cancel.clone();
+    let (mut rxa, taken_a) = admit(&mut e, reqs[0].clone());
+    let (mut rxb, taken_b) = admit(&mut e, b);
+    assert!(taken_a && taken_b);
+    assert_eq!(e.held_reserved, 24);
+    cancel.cancel();
+    e.step();
+    assert_eq!(e.held(), 1);
+    assert_eq!(e.held_reserved, 12, "the cancelled reservation is freed");
+    assert_eq!(e.graph.parked.len(), 1, "the cancelled KV is dropped");
+    // The memory freed in the step admits the next request at once.
+    let (mut rxc, taken_c) = admit(&mut e, reqs[2].clone());
+    assert!(taken_c, "room freed by cancellation is usable at once");
+    assert_eq!(e.held(), 2);
+    while e.held() > 0 {
+        e.step();
+    }
+    assert_eq!(drain(&mut rxb).finish, None);
+    assert_eq!(drain(&mut rxa).finish, Some(FinishReason::Length));
+    assert_eq!(drain(&mut rxc).finish, Some(FinishReason::Length));
+    assert_eq!(e.held_reserved, 0);
+    assert!(e.graph.parked.is_empty());
+}
+
+fn drive(e: &mut GraphEngine<Script>) {
+    let mut steps = 0;
+    while e.held() > 0 {
+        e.step();
+        steps += 1;
+        assert!(steps < 1000, "scheduler did not finish");
+    }
+}
+
+#[test]
+fn memory_charge_counts_capacity_rounding_growth_and_state_copies() {
+    let b = MemoryBudget {
+        limit: None,
+        committed: 0,
+        kv_bytes_per_token: 100,
+        state_bytes: 10,
+        state_copies: 2,
+        kv_headroom: 2048,
+        kv_step: 256,
+        kv_grow_max: 4096,
+    };
+    // 100 + 2048 = 2148 -> 2304 reserved; 100 + 256 = 356 stays under it.
+    assert_eq!(b.request_bytes(100, 256), 2304 * 100 + 20);
+    // 100 + 10000 = 10100 > 2304: growth adds 10100/16 = 631, rounded to
+    // 10752.
+    assert_eq!(b.request_bytes(100, 10000), 10752 * 100 + 20);
+    // The old charge (one state copy, no capacity) would be 10 + 35600.
+    assert!(b.request_bytes(100, 256) > 10 + 356 * 100);
+}
+
+#[test]
+fn several_preemptions_resume_in_order_with_exact_tokens() {
+    let reqs = memory_requests(3);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(46, 10);
+    let mut streams = Vec::new();
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken);
+        streams.push(rx);
+    }
+    e.step();
+    e.graph.committed = 30;
+    e.step();
+    assert_eq!(e.counters.preemptions, 2);
+    assert_eq!(e.preempted.len(), 2);
+    assert_eq!(
+        e.preempted.front().unwrap().live.req.request_id,
+        "m1",
+        "oldest preempted first"
+    );
+    assert_eq!(e.preempted.back().unwrap().live.req.request_id, "m2");
+    drive(&mut e);
+    let got: Vec<Seen> = streams.iter_mut().map(drain).collect();
+    assert_eq!(got, want);
+    assert_eq!(e.graph.swap_outs, 0);
+    assert_eq!(e.held_reserved, 0);
+}
+
+#[test]
+fn pressure_during_interleaved_prefill_suspends_the_newer_request() {
+    let reqs = memory_requests(2);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    e.graph.chunk = 2;
+    e.graph.chunk_configured = 2;
+    e.graph.commit_after_chunk = Some((1, 22));
+    let got = run_pending(&mut e, reqs);
+    assert_eq!(got, want);
+    assert_eq!(e.counters.preemptions, 0);
+    assert_eq!(e.graph.swap_outs, 0);
+    assert!(
+        e.graph.events.iter().any(|ev| ev == "drop"),
+        "the incoming prefill was suspended: {:?}",
+        e.graph.events
+    );
+    assert!(
+        e.graph.events.iter().any(|ev| ev == "prefill-start 4"),
+        "{:?}",
+        e.graph.events
+    );
+}
+
+#[test]
+fn preempted_requests_do_not_hang_serve_commands() {
+    let mut solo = engine(None);
+    let a = request("Once upon a time", 6, &[]);
+    let b = request("The quick brown fox", 6, &[]);
+    let want_b = alone(&mut solo, b.clone());
+    let mut e = memory_engine(34, 10);
+    let cancel_a = a.cancel.clone();
+    let (mut rxa, taken_a) = admit(&mut e, a);
+    let (mut rxb, taken_b) = admit(&mut e, b);
+    assert!(taken_a && taken_b);
+    e.step();
+    // Memory pressure preempts the newest request (b), leaving a held.
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.preempted.len(), 1);
+    cancel_a.cancel();
+    // A closed command channel must not return while the preempted request
+    // is still outstanding; serve_commands resumes it and finishes.
+    let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
+    drop(tx);
+    let pending = Arc::new(AtomicUsize::new(0));
+    let log = crate::crash::EngineLog::default();
+    assert!(
+        serve_commands(&mut e, &mut rx, &pending, &log).is_ok(),
+        "serve_commands finishes"
+    );
+    assert_eq!(e.held(), 0);
+    assert_eq!(e.preempted.len(), 0);
+    assert!(e.resuming.is_none());
+    assert_eq!(drain(&mut rxb), want_b);
+    let seen_a = drain(&mut rxa);
+    assert_eq!(seen_a.finish, None, "a was cancelled");
+}
+
+#[test]
+fn snapshots_above_the_plan_share_are_evicted_before_preemption() {
+    let reqs = memory_requests(2);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    let mut streams = Vec::new();
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken);
+        streams.push(rx);
+    }
+    e.graph.committed = 22;
+    e.graph.evictable = 12;
+    e.step();
+    assert_eq!(e.graph.evict_calls, 1);
+    assert_eq!(e.counters.preemptions, 0);
+    drive(&mut e);
+    let got: Vec<Seen> = streams.iter_mut().map(drain).collect();
+    assert_eq!(got, want);
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn resume_interleaves_with_held_decode_and_retries_timeouts() {
+    let reqs = memory_requests(2);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    e.graph.chunk = 2;
+    e.graph.chunk_configured = 2;
+    let mut streams = Vec::new();
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken);
+        streams.push(rx);
+    }
+    e.step();
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    e.graph.committed = 10;
+    e.graph.resume_timeouts = 1;
+    drive(&mut e);
+    let got: Vec<Seen> = streams.iter_mut().map(drain).collect();
+    assert_eq!(got, want);
+    assert!(e.counters.gpu_timeouts >= 1);
+    assert!(e.counters.gpu_timeout_retries >= 1);
+    let events = &e.graph.events;
+    let start = events
+        .iter()
+        .position(|ev| ev == "resume-start 4 1")
+        .expect("resume started");
+    let done = events
+        .iter()
+        .rposition(|ev| ev == "resume-done")
+        .expect("resume finished");
+    assert!(
+        events[start..done]
+            .iter()
+            .any(|ev| ev.starts_with("decode ")),
+        "held decode interleaved with resume: {:?}",
+        &events[start..=done]
+    );
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn a_resumed_sampled_request_keeps_params_penalties_and_drawn_tokens() {
+    let mut solo = engine(None);
+    let mut s = request("Once upon a time", 5, &[]);
+    s.request_id = "sampled".into();
+    s.sampling = Sampling {
+        temperature: Some(0.7),
+        seed: Some(7),
+        presence_penalty: Some(0.5),
+        frequency_penalty: Some(0.25),
+        ..Default::default()
+    };
+    let g = request("The quick brown fox", 5, &[]);
+    let want_s = alone(&mut solo, s.clone());
+    let mut e = memory_engine(34, 10);
+    let (mut rxg, taken_g) = admit(&mut e, g);
+    let (mut rxs, taken_s) = admit(&mut e, s);
+    assert!(taken_s && taken_g);
+    e.step();
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.preempted.len(), 1);
+    assert_eq!(e.preempted.front().unwrap().live.req.request_id, "sampled");
+    e.graph.committed = 10;
+    drive(&mut e);
+    assert_eq!(drain(&mut rxs), want_s);
+    let _ = drain(&mut rxg);
+    assert!(!e.graph.resume_calls.is_empty());
+    let (params, drawn) = &e.graph.resume_calls[0];
+    let params = params.expect("sampling parameters restored");
+    assert_eq!(params.seed, Some(7));
+    assert_eq!(params.presence_penalty, 0.5);
+    assert_eq!(params.frequency_penalty, 0.25);
+    assert_eq!(drawn.len(), 2, "initial token plus one step: {drawn:?}");
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn a_resumed_sampled_request_restores_loop_guard_penalties() {
+    let chat = |text: &str| {
+        let mut r = request("", 5, &[]);
+        r.prompt = None;
+        r.messages = vec![Message::new(Role::User, text)];
+        r.thinking = Some(Thinking {
+            enabled: true,
+            effort: None,
+            budget_tokens: None,
+        });
+        r.sampling = Sampling {
+            temperature: Some(0.7),
+            seed: Some(5),
+            ..Default::default()
+        };
+        r.request_id = text.into();
+        r
+    };
+    let mut e = memory_engine(0, 10);
+    // One possible token: every reasoning token repeats, so the loop guard
+    // escalates after two tokens.
+    let word = e.graph.words[0];
+    e.graph.words = vec![word];
+    e.loop_guard = LoopGuardConfig {
+        enabled: true,
+        ngram: 1,
+        window: 2,
+        min_tokens: 1,
+        threshold: 0.5,
+        repeats: 1,
+        escalate: Some(crate::loop_guard::Escalation {
+            presence_penalty: 2.0,
+            frequency_penalty: 1.0,
+        }),
+    };
+    e.think_close = Some(9999);
+    e.graph.chunk = 64;
+    e.graph.chunk_configured = 64;
+    let f = chat("Once upon a time");
+    let g = request("The quick brown fox", 8, &[]);
+    let need_f = {
+        let prompt_len = e.prepare(&f).unwrap().prompt.len();
+        memory_need(&e.graph.memory_budget(), prompt_len, f.max_tokens)
+    };
+    let need_g = memory_need(&e.graph.memory_budget(), 4, g.max_tokens);
+    e.graph.mem_limit = Some(10 + need_f + need_g);
+    let (mut rxg, taken_g) = admit(&mut e, g);
+    let (mut rxf, taken_f) = admit(&mut e, f);
+    assert!(taken_f && taken_g);
+    e.step();
+    e.step();
+    assert_eq!(e.counters.loop_escalated, 1);
+    assert!(
+        e.graph
+            .parked_penalties
+            .iter()
+            .any(|&(_, p, f)| p == 2.0 && f == 1.0),
+        "{:?}",
+        e.graph.parked_penalties
+    );
+    e.graph.committed = 10 + need_g;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    assert_eq!(e.preempted.len(), 1);
+    assert_eq!(
+        e.preempted.front().unwrap().live.req.request_id,
+        "Once upon a time"
+    );
+    e.graph.committed = 10;
+    drive(&mut e);
+    let _ = drain(&mut rxg);
+    let seen = drain(&mut rxf);
+    assert_eq!(seen.finish, Some(FinishReason::Length));
+    let (params, drawn) = &e.graph.resume_calls[0];
+    let params = params.expect("sampling parameters restored");
+    assert_eq!(params.presence_penalty, 2.0);
+    assert_eq!(params.frequency_penalty, 1.0);
+    assert!(params.history, "history keeps penalty counts");
+    assert_eq!(drawn.len(), 3, "initial token plus two steps: {drawn:?}");
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn admission_evicts_snapshots_above_share_before_rejecting() {
+    // admit: 12 needed, 11 available until the excess snapshot is evicted.
+    let mut e = memory_engine(34, 23);
+    e.graph.evictable = 10;
+    let req = memory_requests(1).remove(0);
+    let (mut rx, taken) = admit(&mut e, req);
+    assert!(taken, "admission succeeds after eviction");
+    assert_eq!(e.graph.evict_calls, 1);
+    drive(&mut e);
+    assert_eq!(drain(&mut rx).finish, Some(FinishReason::Length));
+    assert_eq!(e.graph.swap_outs, 0);
+
+    // admit before returning Wait for memory: two fit only after eviction.
+    let mut e = memory_engine(34, 10);
+    let (mut rxa, taken_a) = admit(&mut e, memory_requests(1).remove(0));
+    assert!(taken_a);
+    e.graph.committed = 11;
+    e.graph.evictable = 1;
+    let (mut rxb, taken_b) = admit(&mut e, memory_requests(1).remove(0));
+    assert!(taken_b, "the second request is admitted, not waiting");
+    assert_eq!(e.graph.evict_calls, 1);
+    drive(&mut e);
+    assert_eq!(drain(&mut rxa).finish, Some(FinishReason::Length));
+    assert_eq!(drain(&mut rxb).finish, Some(FinishReason::Length));
+
+    // run_alone: begin evicts before rejecting the request.
+    let mut e = engine(None);
+    e.graph.mem_limit = Some(34);
+    e.graph.committed = 23;
+    e.graph.evictable = 10;
+    e.graph.kv_bytes_per_token = 1;
+    let seen = alone(&mut e, memory_requests(1).remove(0));
+    assert_eq!(seen.finish, Some(FinishReason::Length));
+    assert_eq!(e.graph.evict_calls, 1);
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn pressure_while_resuming_drops_the_resuming_request_first() {
+    let reqs = memory_requests(2);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    let mut streams = Vec::new();
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken);
+        streams.push(rx);
+    }
+    e.step();
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    assert_eq!(e.preempted.front().unwrap().live.req.request_id, "m1");
+    // Free memory so m1 starts resuming while m0 is still held.
+    e.graph.committed = 10;
+    e.step();
+    assert!(e.resuming.is_some());
+    assert_eq!(e.held.len(), 1);
+    assert_eq!(e.held[0].live.req.request_id, "m0");
+    // Pressure now drops the newer resuming m1 before touching held m0.
+    e.graph.committed = 22;
+    e.step();
+    assert!(e.resuming.is_none());
+    assert_eq!(e.preempted.len(), 1);
+    assert_eq!(e.preempted.front().unwrap().live.req.request_id, "m1");
+    assert_eq!(e.held.len(), 1);
+    assert_eq!(e.held[0].live.req.request_id, "m0");
+    assert_eq!(e.counters.preemptions, 1, "m0 was not preempted");
+    e.graph.committed = 10;
+    drive(&mut e);
+    let got: Vec<Seen> = streams.iter_mut().map(drain).collect();
+    assert_eq!(got, want);
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn pressure_during_prefill_suspends_newer_then_preempts_older() {
+    let reqs = memory_requests(2);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    e.graph.chunk = 2;
+    e.graph.chunk_configured = 2;
+    e.graph.commit_after_chunk = Some((1, 28));
+    e.graph.shedable = 6;
+    let got = run_pending(&mut e, reqs);
+    assert_eq!(got, want);
+    assert_eq!(e.counters.preemptions, 1);
+    assert_eq!(e.graph.swap_outs, 0);
+    let events = &e.graph.events;
+    let drop_at = events
+        .iter()
+        .position(|ev| ev == "drop")
+        .expect("incoming prefill suspended");
+    let shed_at = events
+        .iter()
+        .position(|ev| ev == "shed")
+        .expect("memory shed for the preempted older request");
+    assert!(drop_at < shed_at, "{events:?}");
+}
+
+#[test]
+fn a_preempted_request_sheds_memory_before_failing() {
+    let reqs = memory_requests(2);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    let mut streams = Vec::new();
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken);
+        streams.push(rx);
+    }
+    e.step();
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    // More committed memory makes the preempted request not fit alone; only
+    // shedding memory can let it resume.
+    e.graph.committed = 25;
+    e.graph.shedable = 15;
+    drive(&mut e);
+    let got: Vec<Seen> = streams.iter_mut().map(drain).collect();
+    assert_eq!(got, want);
+    assert!(e.graph.shed_calls >= 1);
+    assert!(e.graph.events.iter().any(|ev| ev == "shed"));
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn a_forced_think_close_survives_preemption_and_resume() {
+    let chat = |text: &str| {
+        let mut r = request("", 5, &[]);
+        r.prompt = None;
+        r.messages = vec![Message::new(Role::User, text)];
+        r.thinking = Some(Thinking {
+            enabled: true,
+            effort: None,
+            budget_tokens: Some(1),
+        });
+        r.request_id = text.into();
+        r
+    };
+    let mut e = memory_engine(0, 10);
+    let f = chat("Once upon a time");
+    let g = request("The quick brown fox", 5, &[]);
+    let need_f = {
+        let prompt_len = e.prepare(&f).unwrap().prompt.len();
+        memory_need(&e.graph.memory_budget(), prompt_len, f.max_tokens)
+    };
+    let need_g = memory_need(&e.graph.memory_budget(), 4, g.max_tokens);
+    e.graph.mem_limit = Some(10 + need_f + need_g);
+    e.graph.chunk = 64;
+    e.graph.chunk_configured = 64;
+    let close = e.tokenizer.encode(" upon")[0];
+    e.think_close = Some(close);
+    // Solo reference with the same forced close token.
+    let mut solo = memory_engine(10 + need_f, 10);
+    solo.think_close = Some(close);
+    let want_f = alone(&mut solo, f.clone());
+    assert!(
+        want_f.text.contains("upon"),
+        "the forced close token is in the output: {want_f:?}"
+    );
+    let (mut rxg, taken_g) = admit(&mut e, g);
+    let (mut rxf, taken_f) = admit(&mut e, f);
+    assert!(taken_f && taken_g);
+    e.step();
+    assert!(
+        e.held
+            .iter()
+            .find(|h| h.live.req.request_id == "Once upon a time")
+            .unwrap()
+            .live
+            .force_close,
+        "the first token hit the thinking budget"
+    );
+    e.graph.committed = 10 + need_g;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    assert_eq!(e.preempted.len(), 1);
+    assert_eq!(
+        e.preempted.front().unwrap().live.req.request_id,
+        "Once upon a time"
+    );
+    e.graph.committed = 10;
+    drive(&mut e);
+    assert_eq!(drain(&mut rxf), want_f);
+    let _ = drain(&mut rxg);
+    assert_eq!(e.graph.swap_outs, 0);
 }
 
 /// An engine double that holds every request for a fixed number of steps

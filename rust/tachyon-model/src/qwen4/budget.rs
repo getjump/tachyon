@@ -60,15 +60,8 @@ pub fn request_from_env() -> R<Option<BudgetRequest>> {
     }))
 }
 
-/// The plan's inputs from the config and the expert layout; `dense` is
-/// measured or estimated by the caller.
-pub fn sizes_from_model(
-    cfg: &Qwen4Config,
-    layout: &ExpertLayout,
-    dense: usize,
-    context_cap: usize,
-    host: usize,
-) -> R<ModelSizes> {
+/// KV bytes per token and recurrent state bytes one request holds.
+pub fn per_request_bytes(cfg: &Qwen4Config) -> (usize, usize) {
     let full = cfg
         .layer_types
         .iter()
@@ -84,6 +77,19 @@ pub fn sizes_from_model(
         + la.conv_kernel_dim.saturating_sub(1) * conv_dim * 2;
     // PLE short-conv tails, counted at f32 hidden width (an upper bound).
     let ple: usize = cfg.ple.iter().map(|p| p.state_len * cfg.hidden * 4).sum();
+    (kv_bytes_per_token, linear * gdn + ple)
+}
+
+/// The plan's inputs from the config and the expert layout; `dense` is
+/// measured or estimated by the caller.
+pub fn sizes_from_model(
+    cfg: &Qwen4Config,
+    layout: &ExpertLayout,
+    dense: usize,
+    context_cap: usize,
+    host: usize,
+) -> R<ModelSizes> {
+    let (kv_bytes_per_token, state_bytes) = per_request_bytes(cfg);
     Ok(ModelSizes {
         dense,
         record_expert: layout.max_record_bytes(SideMode::Expert)?,
@@ -93,7 +99,7 @@ pub fn sizes_from_model(
         top_k: cfg.top_k,
         n_layers: layout.layers(),
         kv_bytes_per_token,
-        state_bytes: linear * gdn + ple,
+        state_bytes,
         context_cap,
         host,
     })

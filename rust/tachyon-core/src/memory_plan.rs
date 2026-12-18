@@ -182,6 +182,22 @@ impl Plan {
         self.budget
     }
 
+    /// Bytes committed outside live request state when the prefix store holds
+    /// `snapshots` bytes: resident weights, the expert cache, the prefix
+    /// snapshots, scratch and runtime overhead. The plan's snapshot share stays
+    /// reserved even when the store is smaller; snapshots beyond it come out of
+    /// the live-state share.
+    pub fn committed_bytes(&self, snapshots: usize) -> usize {
+        self.host
+            + self.dense
+            + snapshots.max(self.snapshots)
+            + self.scratch
+            + self.mlx_cache
+            + self.prefetch
+            + self.overhead
+            + self.experts
+    }
+
     /// Every layer's share holds all its experts: the cache can be filled at
     /// load (`TACHYON_MOE_WARM`) and decoding never waits for the disk.
     pub fn holds_all(&self) -> bool {
@@ -388,5 +404,23 @@ mod tests {
         assert!(part.capacity >= min_records(&qwen4()));
         let err = plan(&req(1.5), &qwen4()).unwrap_err();
         assert!(err.contains("too small"), "{err}");
+    }
+
+    #[test]
+    fn committed_bytes_counts_experts_and_snapshots() {
+        let p = plan(&req(16.0), &qwen4()).unwrap();
+        let base = p.committed_bytes(0);
+        assert_eq!(base + p.state, p.budget, "{}", p.summary());
+        assert!(base >= p.experts, "{}", p.summary());
+        assert_eq!(
+            p.committed_bytes(p.snapshots + 4096),
+            base + 4096,
+            "snapshots past the plan's share reduce live headroom"
+        );
+        assert_eq!(
+            p.committed_bytes(p.snapshots / 2),
+            base,
+            "the plan's snapshot share stays reserved"
+        );
     }
 }

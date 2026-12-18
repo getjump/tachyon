@@ -218,6 +218,74 @@ pub trait DecodeGraph {
 
     /// Drop parked request `id` and its cache.
     fn release(&mut self, _id: u64) {}
+
+    /// Memory accounting for admission and preemption; `limit: None` disables
+    /// memory-based admission on this graph.
+    fn memory_budget(&self) -> MemoryBudget {
+        MemoryBudget::default()
+    }
+
+    /// Drop prefix snapshots above the plan's snapshot share, freeing
+    /// committed memory before live requests are preempted. Returns whether
+    /// anything was dropped.
+    fn evict_snapshots_above_plan(&mut self) -> bool {
+        false
+    }
+
+    /// Rebuild the graph state for a preempted request: prefill `prompt` and
+    /// feed every token of `generated`, returning the token that follows them.
+    /// The default runs the plain prefill and decode path; graphs with
+    /// drafters override it to bypass them.
+    fn resume_prefill(
+        &mut self,
+        prompt: &[u32],
+        generated: &[u32],
+        params: Option<&SampleParams>,
+    ) -> Result<u32, Error> {
+        let mut next = match params {
+            Some(p) => self.prefill_token_sampled(prompt, p)?,
+            None => self.prefill_token(prompt)?,
+        };
+        for &t in generated {
+            next = self.decode_token(t)?;
+        }
+        Ok(next)
+    }
+
+    /// Start a resumable replay of a preempted request: prefill `prompt` and
+    /// feed `generated` without drawing tokens, leaving the next token's state
+    /// ready. `params` carries the sampling parameters and penalties in force;
+    /// `drawn` are the device draws so far, for sampler continuation. Returns
+    /// `false` when the graph needs the synchronous [`Self::resume_prefill`]
+    /// fallback.
+    fn start_resume(
+        &mut self,
+        _prompt: &[u32],
+        _generated: &[u32],
+        _params: Option<&SampleParams>,
+        _drawn: &[u32],
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Advance a resume started by [`Self::start_resume`] by at most `budget`
+    /// prompt tokens (or one generated token): `Pending` keeps other requests
+    /// decoding between steps, `Done` leaves the graph ready for the next
+    /// parked step.
+    fn step_resume(&mut self, _budget: usize) -> Result<ResumeStep, Error> {
+        Err(Error::InvalidConfig(
+            "resume replay is not supported by this graph".into(),
+        ))
+    }
+
+    /// Drop a prefill or resume in progress and its live cache, keeping
+    /// stored prefix snapshots (memory-pressure suspension).
+    fn drop_in_progress(&mut self) {
+        self.discard_prefill_state();
+    }
+
+    /// Drop a resume in progress without touching stored prefixes.
+    fn cancel_resume(&mut self) {}
 }
 
 #[cfg(feature = "mlx")]
@@ -319,6 +387,72 @@ pub enum SplitPrefill {
     Pending,
     /// The prompt is prefilled; the first token is ready.
     Done(u32),
+}
+
+/// What a graph reports for memory-aware admission and preemption.
+///
+/// The engine charges each live request `state_bytes + kv_bytes_per_token *
+/// max_length` against `limit - committed`. `committed` includes resident
+/// weights, the expert cache budget, prefix snapshots and runtime scratch, so
+/// admission never overcommits them. A graph without a memory limit leaves
+/// `limit` as `None` and keeps the token-budget behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryBudget {
+    /// Hard limit in bytes, or `None` when this graph has no memory limit.
+    pub limit: Option<usize>,
+    /// Bytes already committed outside live request state: resident weights,
+    /// the expert cache, prefix snapshots, scratch and runtime overhead.
+    pub committed: usize,
+    /// KV bytes one request holds per token of allocated capacity.
+    pub kv_bytes_per_token: usize,
+    /// Recurrent state bytes one request holds per state copy.
+    pub state_bytes: usize,
+    /// State copies one request holds (the decode step ahead keeps the
+    /// previous state, so MLX Qwen4 is 2); `0` is treated as 1.
+    pub state_copies: usize,
+    /// KV capacity headroom reserved with the prompt, in tokens.
+    pub kv_headroom: usize,
+    /// KV capacity rounding step, in tokens (`1` disables rounding).
+    pub kv_step: usize,
+    /// Largest growth slack beyond an over-reserved length (`0` disables).
+    pub kv_grow_max: usize,
+}
+
+/// What one [`DecodeGraph::step_resume`] call did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeStep {
+    /// More replay steps remain.
+    Pending,
+    /// The cache holds prompt plus generated tokens and the sampler is ready.
+    Done,
+}
+
+fn round_up(value: usize, step: usize) -> usize {
+    if step <= 1 {
+        return value;
+    }
+    value.div_ceil(step).saturating_mul(step)
+}
+
+impl MemoryBudget {
+    /// Bytes one request reserves at `prompt_len + max_tokens`, counting the
+    /// KV capacity the graph allocates (prompt headroom, rounding and growth
+    /// slack) and every recurrent state copy the request can hold.
+    pub fn request_bytes(&self, prompt_len: usize, max_tokens: usize) -> usize {
+        let max_len = prompt_len.saturating_add(max_tokens);
+        let step = self.kv_step.max(1);
+        let reserved = round_up(prompt_len.saturating_add(self.kv_headroom), step);
+        let growth = if max_len > reserved {
+            let slack = (max_len / 16).min(self.kv_grow_max);
+            round_up(max_len.saturating_add(slack), step)
+        } else {
+            reserved
+        };
+        let capacity = reserved.max(growth);
+        let kv = capacity.saturating_mul(self.kv_bytes_per_token);
+        let state = self.state_bytes.saturating_mul(self.state_copies.max(1));
+        state.saturating_add(kv)
+    }
 }
 
 /// The token a parked request consumes in [`DecodeGraph::decode_parked`].

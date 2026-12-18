@@ -26,7 +26,7 @@ use futures_util::StreamExt;
 use tachyon_engine::decode::ModelGraph;
 use tachyon_engine::prefix_obs::PrefixReport;
 use tachyon_engine::sample::SampleParams;
-use tachyon_engine::worker::{DecodeGraph, Feed, SplitPrefill};
+use tachyon_engine::worker::{DecodeGraph, Feed, MemoryBudget, PrefixUse, SplitPrefill};
 use tachyon_model::chat_template::{
     ChatTemplate, Message as TemplateMessage, ReasoningEffort as TemplateEffort,
     Role as TemplateRole, TemplateFamily, ToolCall as TemplateCall, ToolSpec as TemplateTool,
@@ -1176,6 +1176,7 @@ struct Counters {
     loop_escalated: u64,
     gpu_timeout_retries: u64,
     gpu_timeouts: u64,
+    preemptions: u64,
 }
 
 /// A request's rendered prompt and its tokens.
@@ -1231,6 +1232,20 @@ struct Live {
     parked: Option<u64>,
     /// The most requests that decoded in one step with this one.
     peak_batch: usize,
+    /// Prompt tokens, kept to rebuild graph state after preemption.
+    prompt: Vec<u32>,
+    /// Split points of that prompt, so a replay prefills the same chunks.
+    splits: Vec<usize>,
+    /// Device sampler parameters of a fast sampled request, for replay.
+    device_params: Option<SampleParams>,
+    /// Penalties currently in force for the device sampler (loop guard
+    /// escalations included), restored on replay.
+    penalties: (f32, f32),
+    /// Device-sampler draws made so far, in order, including a drawn token
+    /// replaced by a forced think close.
+    drawn: Vec<u32>,
+    /// The previous step forced the think close on `next`.
+    force_close: bool,
     /// Nice mode's mark of a request in progress, from prefill to the end.
     _nice: Option<tachyon_engine::nice::Request>,
 }
@@ -1240,6 +1255,32 @@ impl Live {
     /// logits come back to the host.
     fn fast(&self) -> bool {
         self.greedy_fast || self.sampled_fast
+    }
+}
+
+/// Memory one request reserves at its maximum length, including the KV
+/// capacity the graph allocates and every state copy it holds.
+fn memory_need(report: &MemoryBudget, prompt_len: usize, max_tokens: usize) -> usize {
+    report.request_bytes(prompt_len, max_tokens)
+}
+
+/// A request that cannot fit even alone under the memory limit: fail closed
+/// with the number it needs and the number available.
+fn memory_limit_error(
+    need: usize,
+    available: usize,
+    prompt_len: usize,
+    max_tokens: usize,
+) -> BackendError {
+    BackendError::InvalidRequest {
+        code: "memory_limit_exceeded".to_string(),
+        message: format!(
+            "request needs {need} bytes of KV for {} tokens (prompt {prompt_len} + max_tokens \
+             {max_tokens}), but only {available} bytes are available under the memory limit \
+             (weights, expert cache and prefix snapshots counted); lower max_tokens or raise \
+             TACHYON_MEM_BUDGET",
+            prompt_len.saturating_add(max_tokens)
+        ),
     }
 }
 
@@ -1303,6 +1344,14 @@ impl BatchConfig {
 struct Held {
     live: Live,
     sink: Sink,
+    /// Memory charged for this request at its maximum length.
+    reserved: usize,
+}
+
+/// A preempted request whose replay is in progress.
+struct Resuming {
+    held: Held,
+    timeouts: tachyon_engine::worker::PrefillTimeoutCounts,
 }
 
 /// Generation over any [`DecodeGraph`]: chat templating, sampling, logprobs,
@@ -1337,6 +1386,23 @@ pub struct GraphEngine<G> {
     batch: Option<BatchConfig>,
     /// The requests decoding together, in admission order.
     held: Vec<Held>,
+    /// Requests preempted to stay under the memory limit, oldest first.
+    preempted: VecDeque<Held>,
+    /// The oldest preempted request being replayed in chunks between steps.
+    resuming: Option<Resuming>,
+    /// Sum of `reserved` over the held and resuming requests.
+    held_reserved: usize,
+    /// A prefill is in progress (admission or resume), so a nested step must
+    /// not start a resume prefill over the live cache.
+    prefill_active: bool,
+    /// The in-progress prefill belongs to `admit` and can be suspended for
+    /// memory pressure (newest request) instead of preempting older held ones.
+    suspendable_prefill: bool,
+    /// Set by a step under memory pressure while a suspendable prefill runs.
+    suspend_prefill: bool,
+    /// A suspended admission: its request and prepared prompt return to the
+    /// queue and keep their reservation released.
+    suspended_prepare: Option<(GenerateRequest, Prepared)>,
     /// The prompt of the request at the head of the queue that waits for
     /// room in the batch, by request id: rendered once, not every step.
     waiting: Option<(String, Prepared)>,
@@ -1504,6 +1570,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             loop_guard: LoopGuardConfig::from_env(),
             batch: BatchConfig::from_env(),
             held: Vec::new(),
+            preempted: VecDeque::new(),
+            resuming: None,
+            held_reserved: 0,
+            prefill_active: false,
+            suspendable_prefill: false,
+            suspend_prefill: false,
+            suspended_prepare: None,
             waiting: None,
             queued: None,
             timeout_watch: None,
@@ -1735,12 +1808,15 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         {
             let graph_t0 = Instant::now();
             live.next = if live.fast() {
-                let n = if more {
+                let n = if more && !force_close {
                     self.graph.decode_token(token)
                 } else {
                     self.graph.decode_token_last(token)
                 }
                 .map_err(map_core)?;
+                if live.sampled_fast {
+                    live.drawn.push(n);
+                }
                 self.close_or(force_close, n)
             } else {
                 live.logits = self.graph.decode(token).map_err(map_core)?;
@@ -1763,6 +1839,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                     t
                 }
             };
+            live.force_close = force_close;
             let step_t = graph_t0.elapsed();
             live.graph_time += step_t;
             self.nice_step(step_t);
@@ -1845,6 +1922,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         if prompt.is_empty() {
             return Err(BackendError::Internal("empty prompt".to_string()));
         }
+        self.memory_report_for(prompt.len(), req.max_tokens)?;
 
         let mut search = Search::new(&req, &self.graph)?;
         let cfg = if search.is_some() {
@@ -1942,6 +2020,8 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         // the prefill chunk: a chunk is never split, so its bits stay those
         // of a solo run.
         let interleave = fast && !self.held.is_empty() && self.graph.split_prefill_supported();
+        self.prefill_active = true;
+        let mut suspended = false;
         let prefilled = if interleave {
             let mut result = Err(tachyon_core::Error::CommandBufferTimeout(
                 "prefill still timing out at the smallest chunk".into(),
@@ -1957,15 +2037,20 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                     self.graph.start_split_prefill(&prompt, None)
                 };
                 let outcome = match started {
-                    Ok(true) => loop {
+                    Ok(true) => 'chunks: loop {
                         match self.graph.step_split_prefill(budget) {
                             Ok(SplitPrefill::Pending) => {
                                 if !self.held.is_empty() {
                                     self.step();
+                                    if self.suspend_prefill {
+                                        self.suspend_prefill = false;
+                                        suspended = true;
+                                        break 'chunks Ok(0);
+                                    }
                                 }
                             }
-                            Ok(SplitPrefill::Done(token)) => break Ok(token),
-                            Err(e) => break Err(e),
+                            Ok(SplitPrefill::Done(token)) => break 'chunks Ok(token),
+                            Err(e) => break 'chunks Err(e),
                         }
                     },
                     Ok(false) if sampled_fast => {
@@ -1974,6 +2059,9 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                     Ok(false) => self.graph.prefill_token(&prompt),
                     Err(e) => Err(e),
                 };
+                if suspended {
+                    break;
+                }
                 match outcome {
                     Err(e) if e.is_command_buffer_timeout() => {
                         if tachyon_engine::worker::retry_prefill_after_timeout(
@@ -1990,6 +2078,9 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                         break;
                     }
                 }
+            }
+            if suspended {
+                self.graph.drop_in_progress();
             }
             self.graph.restore_prefill_chunk();
             result
@@ -2013,6 +2104,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 },
             )
         };
+        self.prefill_active = false;
         self.counters.gpu_timeouts += timeout_counts.timeouts;
         self.counters.gpu_timeout_retries += timeout_counts.retries;
         if let Some(watch) = &self.timeout_watch {
@@ -2024,6 +2116,10 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 .fetch_add(timeout_counts.retries, Ordering::SeqCst);
         }
         self.graph.set_cancel(None);
+        if suspended {
+            self.suspended_prepare = Some((req, Prepared { rendered, prompt }));
+            return Ok(None);
+        }
         let next = match prefilled {
             Ok(t) if fast => t,
             Ok(_) => {
@@ -2124,6 +2220,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             step: 0,
             parked: None,
             peak_batch: 0,
+            prompt,
+            splits,
+            device_params: sampled_fast.then_some(device_params),
+            penalties: request_penalties,
+            drawn: if sampled_fast { vec![next] } else { Vec::new() },
+            force_close: false,
             _nice: nice,
         }))
     }
@@ -2288,6 +2390,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 ));
                 self.counters.loop_escalated += 1;
                 live.loop_escalated_at = Some(live.reasoning_tokens);
+                live.penalties = (presence, frequency);
             } else {
                 looping = true;
             }
@@ -2461,6 +2564,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 "cached_prompt_tokens": self.counters.cached_tokens,
                 "gpu_timeout_retries": self.counters.gpu_timeout_retries,
                 "gpu_timeouts": self.counters.gpu_timeouts,
+                "preemptions": self.counters.preemptions,
                 "loop_guard": {
                     "config": self.loop_guard.json(),
                     "closed": self.counters.loop_closed,
@@ -2769,7 +2873,15 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
         let ran = self.generate_alone(request, &mut |delta| sink.emit(delta), true);
         match ran {
             Ok(Some(live)) => {
-                self.held.push(Held { live, sink });
+                let report = self.graph.memory_budget();
+                let reserved =
+                    report.request_bytes(live.input_tokens as usize, live.req.max_tokens);
+                self.held_reserved += reserved;
+                self.held.push(Held {
+                    live,
+                    sink,
+                    reserved,
+                });
                 Ok(())
             }
             Ok(None) => {
@@ -2804,7 +2916,9 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
         if self.graph.drafts() && self.held.is_empty() && self.queued() <= 1 {
             return Admission::Alone(request, sink);
         }
-        if self.held.len() >= cfg.max {
+        // Older preempted requests get the first claim on memory that freed.
+        self.resume_preempted();
+        if !self.preempted.is_empty() || self.resuming.is_some() || self.held.len() >= cfg.max {
             return Admission::Wait(request, sink);
         }
         let mut sink = sink;
@@ -2818,20 +2932,59 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                 }
             },
         };
+        let mut report = match self.memory_report_for(prepared.prompt.len(), request.max_tokens) {
+            Ok(report) => report,
+            Err(err) => {
+                sink.fail(err);
+                self.resume_preempted();
+                return Admission::Taken;
+            }
+        };
+        let need = memory_need(&report, prepared.prompt.len(), request.max_tokens);
         let held_tokens: usize = self
             .held
             .iter()
             .map(|h| (h.live.input_tokens + h.live.output_tokens) as usize)
             .sum();
-        if !self.held.is_empty() && held_tokens + prepared.prompt.len() > cfg.tokens {
+        let over_tokens = !self.held.is_empty() && held_tokens + prepared.prompt.len() > cfg.tokens;
+        let over_limit = |report: &MemoryBudget, held_reserved: usize| {
+            report.limit.is_some_and(|limit| {
+                report
+                    .committed
+                    .saturating_add(held_reserved)
+                    .saturating_add(need)
+                    > limit
+            })
+        };
+        let mut over_memory = over_limit(&report, self.held_reserved);
+        if over_memory && self.graph.evict_snapshots_above_plan() {
+            report = self.graph.memory_budget();
+            over_memory = over_limit(&report, self.held_reserved);
+        }
+        if over_tokens || over_memory {
             self.waiting = Some((request.request_id.clone(), prepared));
             return Admission::Wait(request, sink);
         }
-        let live = match self.begin(request, &mut |delta| sink.emit(delta), Some(prepared)) {
+        self.held_reserved += need;
+        self.suspendable_prefill = true;
+        let begun = self.begin(request, &mut |delta| sink.emit(delta), Some(prepared));
+        self.suspendable_prefill = false;
+        let live = match begun {
             Ok(Some(live)) => live,
-            Ok(None) => return Admission::Taken,
+            Ok(None) => {
+                self.held_reserved = self.held_reserved.saturating_sub(need);
+                if let Some((req, prepared)) = self.suspended_prepare.take() {
+                    self.waiting = Some((req.request_id.clone(), prepared));
+                    self.resume_preempted();
+                    return Admission::Wait(req, sink);
+                }
+                self.resume_preempted();
+                return Admission::Taken;
+            }
             Err(err) => {
+                self.held_reserved = self.held_reserved.saturating_sub(need);
                 sink.fail(err);
+                self.resume_preempted();
                 return Admission::Taken;
             }
         };
@@ -2839,21 +2992,87 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
         match self.graph.park() {
             Ok(id) => live.parked = Some(id),
             Err(err) => {
+                self.held_reserved = self.held_reserved.saturating_sub(need);
                 sink.fail(map_core(err));
+                self.resume_preempted();
                 return Admission::Taken;
             }
         }
-        self.held.push(Held { live, sink });
+        self.held.push(Held {
+            live,
+            sink,
+            reserved: need,
+        });
         Admission::Taken
     }
 
     fn step(&mut self) {
         let held = std::mem::take(&mut self.held);
-        let mut stepping = Vec::with_capacity(held.len());
-        let mut feeds = Vec::with_capacity(held.len());
-        let mut closes = Vec::with_capacity(held.len());
+        // A cancelled request frees its KV before this step's memory check
+        // and decode, so another request can use it within the same step.
+        let mut live_held = Vec::with_capacity(held.len());
         for mut h in held {
-            let Held { live, sink } = &mut h;
+            if h.live.req.cancel.is_cancelled() {
+                h.live.cancelled = true;
+                self.retire(h);
+            } else {
+                live_held.push(h);
+            }
+        }
+        // Memory pressure: drop snapshots above the plan's share first, then
+        // suspend a newer prefill or preempt the newest held requests until
+        // the reservations fit the limit again.
+        let mut evicted = false;
+        loop {
+            let report = self.graph.memory_budget();
+            let Some(limit) = report.limit else {
+                break;
+            };
+            if report.committed.saturating_add(self.held_reserved) <= limit {
+                break;
+            }
+            if !evicted {
+                evicted = true;
+                if self.graph.evict_snapshots_above_plan() {
+                    continue;
+                }
+            }
+            if self.prefill_active && self.suspendable_prefill {
+                // The incoming request is newer than every held one: suspend
+                // it and let admission release its reservation before any
+                // older request is preempted.
+                self.suspend_prefill = true;
+                self.held = live_held;
+                return;
+            }
+            if let Some(r) = self.resuming.take() {
+                // A resuming request is newer than every held one (admission
+                // waits while one is preempted): drop it back to preempted
+                // before preempting an older held request.
+                self.graph.drop_in_progress();
+                self.graph.restore_prefill_chunk();
+                self.note_prefill_timeouts(r.timeouts);
+                self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                self.preempted.push_front(r.held);
+                continue;
+            }
+            if let Some(mut h) = live_held.pop() {
+                if let Some(id) = h.live.parked.take() {
+                    self.graph.release(id);
+                }
+                self.held_reserved = self.held_reserved.saturating_sub(h.reserved);
+                self.counters.preemptions += 1;
+                self.preempted.push_front(h);
+                continue;
+            }
+            break;
+        }
+        let mut stepping = Vec::with_capacity(live_held.len());
+        let mut feeds = Vec::with_capacity(live_held.len());
+        let mut closes = Vec::with_capacity(live_held.len());
+        for mut h in live_held {
+            let reserved = h.reserved;
+            let Held { live, sink, .. } = &mut h;
             match self.accept(live, &mut |delta| sink.emit(delta)) {
                 Ok(Next::Feed {
                     token,
@@ -2861,10 +3080,15 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                     more,
                 }) => {
                     let id = live.parked.expect("a held request is parked");
-                    let feed = Feed { id, token, more };
+                    let feed = Feed {
+                        id,
+                        token,
+                        more: more && !force_close,
+                    };
                     // A request that cannot take the step fails alone, as it
                     // would served alone, instead of failing the batch.
                     if let Err(err) = self.graph.check_parked(&feed) {
+                        self.held_reserved = self.held_reserved.saturating_sub(reserved);
                         self.graph.release(id);
                         sink.fail(map_core(err));
                         continue;
@@ -2875,6 +3099,7 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                 }
                 Ok(Next::Stop) => self.retire(h),
                 Err(err) => {
+                    self.held_reserved = self.held_reserved.saturating_sub(reserved);
                     if let Some(id) = live.parked {
                         self.graph.release(id);
                     }
@@ -2882,48 +3107,65 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                 }
             }
         }
-        if stepping.is_empty() {
-            return;
-        }
-        let t0 = Instant::now();
-        match self.graph.decode_parked(&feeds) {
-            Ok(tokens) => {
-                let dt = t0.elapsed();
-                let rows = stepping.len();
-                for ((h, n), force_close) in stepping.iter_mut().zip(tokens).zip(closes) {
-                    h.live.next = self.close_or(force_close, n);
-                    h.live.graph_time += dt;
-                    h.live.peak_batch = h.live.peak_batch.max(rows);
-                }
-                self.held = stepping;
-                self.nice_step(dt);
-            }
-            Err(err) => {
-                let err = map_core(err);
-                crate::crash::log(format_args!(
-                    "{} tachyon: batched step of {} requests failed: {err:?}",
-                    local_timestamp(),
-                    stepping.len()
-                ));
-                for mut h in stepping {
-                    if let Some(id) = h.live.parked {
-                        self.graph.release(id);
+        if !stepping.is_empty() {
+            let t0 = Instant::now();
+            match self.graph.decode_parked(&feeds) {
+                Ok(tokens) => {
+                    let dt = t0.elapsed();
+                    let rows = stepping.len();
+                    for ((h, n), force_close) in stepping.iter_mut().zip(tokens).zip(closes) {
+                        if h.live.sampled_fast {
+                            h.live.drawn.push(n);
+                        }
+                        h.live.next = self.close_or(force_close, n);
+                        h.live.force_close = force_close;
+                        h.live.graph_time += dt;
+                        h.live.peak_batch = h.live.peak_batch.max(rows);
                     }
-                    h.sink.fail(err.clone());
+                    self.held = stepping;
+                    self.nice_step(dt);
+                }
+                Err(err) => {
+                    let err = map_core(err);
+                    crate::crash::log(format_args!(
+                        "{} tachyon: batched step of {} requests failed: {err:?}",
+                        local_timestamp(),
+                        stepping.len()
+                    ));
+                    for mut h in stepping {
+                        self.held_reserved = self.held_reserved.saturating_sub(h.reserved);
+                        if let Some(id) = h.live.parked {
+                            self.graph.release(id);
+                        }
+                        h.sink.fail(err.clone());
+                    }
                 }
             }
         }
+        self.advance_resume();
+        self.resume_preempted();
     }
 
     fn held(&self) -> usize {
-        self.held.len()
+        self.held.len() + self.preempted.len() + usize::from(self.resuming.is_some())
     }
 
     fn abandon(&mut self, err: &BackendError) {
         for mut h in std::mem::take(&mut self.held) {
             h.sink.fail(err.clone());
         }
+        for mut h in self.preempted.drain(..) {
+            h.sink.fail(err.clone());
+        }
+        if let Some(mut r) = self.resuming.take() {
+            self.graph.cancel_resume();
+            r.held.sink.fail(err.clone());
+        }
+        self.held_reserved = 0;
         self.waiting = None;
+        self.suspended_prepare = None;
+        self.suspend_prefill = false;
+        self.suspendable_prefill = false;
     }
 
     fn control_between_steps(
@@ -2955,6 +3197,29 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
 }
 
 impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
+    /// The graph's memory report after evicting snapshots above the plan's
+    /// share when the request would not fit the limit alone. Fails closed with
+    /// the updated numbers when it still cannot fit.
+    fn memory_report_for(
+        &mut self,
+        prompt_len: usize,
+        max_tokens: usize,
+    ) -> Result<MemoryBudget, BackendError> {
+        let mut report = self.graph.memory_budget();
+        let need = memory_need(&report, prompt_len, max_tokens);
+        if let Some(limit) = report.limit {
+            let mut available = limit.saturating_sub(report.committed);
+            if need > available && self.graph.evict_snapshots_above_plan() {
+                report = self.graph.memory_budget();
+                available = limit.saturating_sub(report.committed);
+            }
+            if need > available {
+                return Err(memory_limit_error(need, available, prompt_len, max_tokens));
+            }
+        }
+        Ok(report)
+    }
+
     /// Whether `req` can decode in a batch: the graph batches, the request
     /// draws its tokens on the device (greedy or device-sampled), reads no
     /// logprobs, follows no response format and runs without the
@@ -2983,12 +3248,299 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
 
     /// A held request is over: free its cache first, then finish its stream.
     fn retire(&mut self, h: Held) {
-        let Held { live, mut sink } = h;
+        let Held {
+            live,
+            mut sink,
+            reserved,
+        } = h;
+        self.held_reserved = self.held_reserved.saturating_sub(reserved);
         if let Some(id) = live.parked {
             self.graph.release(id);
         }
         if let Err(err) = self.finish(live, &mut |delta| sink.emit(delta)) {
             sink.fail(err);
+        }
+    }
+
+    /// Finish a preempted request that is over (cancelled or failed). Its
+    /// reservation was already released when it was preempted.
+    fn finish_preempted(&mut self, h: Held) {
+        let Held { live, mut sink, .. } = h;
+        if let Err(err) = self.finish(live, &mut |delta| sink.emit(delta)) {
+            sink.fail(err);
+        }
+    }
+
+    /// Sampling parameters for replay with the penalties currently in force.
+    fn resumed_params(live: &Live) -> Option<SampleParams> {
+        live.device_params.map(|mut p| {
+            p.presence_penalty = live.penalties.0;
+            p.frequency_penalty = live.penalties.1;
+            p
+        })
+    }
+
+    fn note_prefill_timeouts(&mut self, counts: tachyon_engine::worker::PrefillTimeoutCounts) {
+        self.counters.gpu_timeouts += counts.timeouts;
+        self.counters.gpu_timeout_retries += counts.retries;
+        if let Some(watch) = &self.timeout_watch {
+            watch.timeouts.fetch_add(counts.timeouts, Ordering::SeqCst);
+            watch.retries.fetch_add(counts.retries, Ordering::SeqCst);
+        }
+    }
+
+    /// Start a resumable replay attempt, retrying command-buffer timeouts
+    /// with a smaller chunk. `Ok(false)` means the graph has no resumable
+    /// replay and the caller should use the synchronous fallback.
+    fn start_resume_attempt(
+        &mut self,
+        h: &mut Held,
+        counts: &mut tachyon_engine::worker::PrefillTimeoutCounts,
+    ) -> Result<bool, BackendError> {
+        loop {
+            self.graph.set_cancel(Some(h.live.req.cancel.flag()));
+            self.graph
+                .set_prefill_splits(h.live.prompt.len(), h.live.splits.clone());
+            self.graph.set_prefix_use(PrefixUse::ReadOnly);
+            let params = Self::resumed_params(&h.live);
+            let started = self.graph.start_resume(
+                &h.live.prompt,
+                &h.live.generated,
+                params.as_ref(),
+                &h.live.drawn,
+            );
+            self.graph.set_cancel(None);
+            match started {
+                Ok(supported) => return Ok(supported),
+                Err(e) if e.is_command_buffer_timeout() => {
+                    if tachyon_engine::worker::retry_prefill_after_timeout(&mut self.graph, counts)
+                    {
+                        continue;
+                    }
+                    self.graph.restore_prefill_chunk();
+                    return Err(map_core(e));
+                }
+                Err(e) => {
+                    self.graph.restore_prefill_chunk();
+                    return Err(map_core(e));
+                }
+            }
+        }
+    }
+
+    /// Rebuild a preempted request's graph state synchronously (fallback for
+    /// graphs without resumable replay), without changing its tokens.
+    fn replay_live(
+        &mut self,
+        live: &mut Live,
+        params: Option<&SampleParams>,
+    ) -> Result<(), tachyon_core::Error> {
+        self.graph.set_cancel(Some(live.req.cancel.flag()));
+        self.graph
+            .set_prefill_splits(live.prompt.len(), live.splits.clone());
+        self.graph.set_prefix_use(PrefixUse::ReadOnly);
+        let result = self
+            .graph
+            .resume_prefill(&live.prompt, &live.generated, params);
+        self.graph.set_cancel(None);
+        let next = result?;
+        live.next = self.close_or(live.force_close, next);
+        Ok(())
+    }
+
+    /// Advance the replay of a preempted request by one prompt chunk or one
+    /// generated token, interleaving it with held requests' decode steps.
+    fn advance_resume(&mut self) {
+        let Some(mut r) = self.resuming.take() else {
+            return;
+        };
+        if r.held.live.req.cancel.is_cancelled() {
+            self.graph.cancel_resume();
+            self.graph.restore_prefill_chunk();
+            self.note_prefill_timeouts(r.timeouts);
+            self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+            r.held.live.cancelled = true;
+            self.finish_preempted(r.held);
+            return;
+        }
+        let budget = self.graph.prefill_chunk().max(1);
+        self.graph.set_cancel(Some(r.held.live.req.cancel.flag()));
+        let outcome = self.graph.step_resume(budget);
+        self.graph.set_cancel(None);
+        match outcome {
+            Ok(tachyon_engine::worker::ResumeStep::Pending) => {
+                self.resuming = Some(r);
+            }
+            Ok(tachyon_engine::worker::ResumeStep::Done) => {
+                self.graph.restore_prefill_chunk();
+                self.note_prefill_timeouts(r.timeouts);
+                match self.graph.park() {
+                    Ok(id) => {
+                        r.held.live.parked = Some(id);
+                        self.held.push(r.held);
+                    }
+                    Err(err) => {
+                        self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                        r.held.sink.fail(map_core(err));
+                    }
+                }
+            }
+            Err(e) if e.is_command_buffer_timeout() => {
+                let retry = tachyon_engine::worker::retry_prefill_after_timeout(
+                    &mut self.graph,
+                    &mut r.timeouts,
+                );
+                if retry {
+                    match self.start_resume_attempt(&mut r.held, &mut r.timeouts) {
+                        Ok(true) => self.resuming = Some(r),
+                        Ok(false) => {
+                            self.graph.restore_prefill_chunk();
+                            self.note_prefill_timeouts(r.timeouts);
+                            self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                            r.held.sink.fail(BackendError::Internal(
+                                "resume replay is not supported by this graph".into(),
+                            ));
+                        }
+                        Err(err) => {
+                            self.graph.restore_prefill_chunk();
+                            self.note_prefill_timeouts(r.timeouts);
+                            self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                            r.held.sink.fail(err);
+                        }
+                    }
+                } else {
+                    self.graph.restore_prefill_chunk();
+                    self.note_prefill_timeouts(r.timeouts);
+                    self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                    r.held.sink.fail(map_core(e));
+                }
+            }
+            Err(tachyon_core::Error::Cancelled) => {
+                self.graph.cancel_resume();
+                self.graph.restore_prefill_chunk();
+                self.note_prefill_timeouts(r.timeouts);
+                self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                r.held.live.cancelled = true;
+                self.finish_preempted(r.held);
+            }
+            Err(err) => {
+                self.graph.cancel_resume();
+                self.graph.restore_prefill_chunk();
+                self.note_prefill_timeouts(r.timeouts);
+                self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                r.held.sink.fail(map_core(err));
+            }
+        }
+    }
+
+    /// Start resuming preempted requests when memory, batch room and token
+    /// budget allow, oldest first. A request that cannot fit even alone under
+    /// the current committed memory fails closed with the memory error.
+    fn resume_preempted(&mut self) {
+        if self.prefill_active || self.resuming.is_some() {
+            return;
+        }
+        let Some(cfg) = self.batch else {
+            return;
+        };
+        let mut shed = false;
+        let mut evicted = false;
+        while let Some(h) = self.preempted.front() {
+            let cancel = h.live.req.cancel.is_cancelled();
+            let need = h.reserved;
+            let prompt_len = h.live.input_tokens as usize;
+            let max_tokens = h.live.req.max_tokens;
+            let current = h.live.input_tokens as usize + h.live.output_tokens as usize;
+            if cancel {
+                let mut h = self.preempted.pop_front().expect("front");
+                h.live.cancelled = true;
+                self.finish_preempted(h);
+                continue;
+            }
+            let report = self.graph.memory_budget();
+            if let Some(limit) = report.limit {
+                let available = limit.saturating_sub(report.committed);
+                if need > available {
+                    if !evicted {
+                        evicted = true;
+                        if self.graph.evict_snapshots_above_plan() {
+                            continue;
+                        }
+                    }
+                    if !shed {
+                        self.graph.shed_memory(true);
+                        shed = true;
+                        continue;
+                    }
+                    let mut h = self.preempted.pop_front().expect("front");
+                    h.sink
+                        .fail(memory_limit_error(need, available, prompt_len, max_tokens));
+                    continue;
+                }
+                if report
+                    .committed
+                    .saturating_add(self.held_reserved)
+                    .saturating_add(need)
+                    > limit
+                {
+                    break;
+                }
+            }
+            if self.held.len() >= cfg.max {
+                break;
+            }
+            let held_tokens: usize = self
+                .held
+                .iter()
+                .map(|h| (h.live.input_tokens + h.live.output_tokens) as usize)
+                .sum();
+            if !self.held.is_empty() && held_tokens + current > cfg.tokens {
+                break;
+            }
+            let mut h = self.preempted.pop_front().expect("front");
+            let mut counts = tachyon_engine::worker::PrefillTimeoutCounts::default();
+            match self.start_resume_attempt(&mut h, &mut counts) {
+                Ok(true) => {
+                    self.held_reserved += h.reserved;
+                    self.resuming = Some(Resuming {
+                        held: h,
+                        timeouts: counts,
+                    });
+                    return;
+                }
+                Ok(false) => {
+                    self.graph.restore_prefill_chunk();
+                    self.note_prefill_timeouts(counts);
+                    let params = Self::resumed_params(&h.live);
+                    self.prefill_active = true;
+                    let replayed = self.replay_live(&mut h.live, params.as_ref());
+                    self.prefill_active = false;
+                    match replayed {
+                        Ok(()) => match self.graph.park() {
+                            Ok(id) => {
+                                h.live.parked = Some(id);
+                                self.held_reserved += h.reserved;
+                                self.held.push(h);
+                            }
+                            Err(err) => h.sink.fail(map_core(err)),
+                        },
+                        Err(tachyon_core::Error::Cancelled) => {
+                            h.live.cancelled = true;
+                            self.finish_preempted(h);
+                        }
+                        Err(err) => h.sink.fail(map_core(err)),
+                    }
+                }
+                Err(err) => {
+                    self.note_prefill_timeouts(counts);
+                    if h.live.req.cancel.is_cancelled() {
+                        h.live.cancelled = true;
+                        self.finish_preempted(h);
+                    } else {
+                        h.sink.fail(err);
+                    }
+                }
+            }
         }
     }
 }
@@ -3747,5 +4299,285 @@ mod tests {
     fn f16_decodes() {
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f16_to_f32(0xc000), -2.0);
+    }
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    type Stream = mpsc::UnboundedReceiver<Result<Delta, BackendError>>;
+
+    /// `(pages swapped out, pages swapped in)` from `vm_stat`.
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    fn swap_pages() -> (u64, u64) {
+        let vm = std::process::Command::new("vm_stat")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let get = |key: &str| -> u64 {
+            vm.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0)
+        };
+        (get("Swapouts"), get("Swapins"))
+    }
+
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        text: String,
+        finish: Option<FinishReason>,
+        output_tokens: u32,
+        error: bool,
+    }
+
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    fn drain_seen(rx: &mut Stream) -> Seen {
+        let mut seen = Seen {
+            text: String::new(),
+            finish: None,
+            output_tokens: 0,
+            error: false,
+        };
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                Ok(Delta::Text(t)) => seen.text.push_str(&t),
+                Ok(Delta::Done {
+                    finish_reason,
+                    usage,
+                }) => {
+                    seen.finish = Some(finish_reason);
+                    seen.output_tokens = usage.output_tokens;
+                }
+                Ok(_) => {}
+                Err(_) => seen.error = true,
+            }
+        }
+        seen
+    }
+
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    fn greedy_request(prompt: &str, max_tokens: usize, id: &str) -> GenerateRequest {
+        GenerateRequest {
+            prompt: Some(prompt.into()),
+            max_tokens,
+            request_id: id.into(),
+            sampling: Sampling {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Opt-in on a budgeted MLX run:
+    /// `TACHYON_RUN_QWEN4=1 TACHYON_MEM_BUDGET=... cargo test ... --ignored`.
+    /// Sends more requests than fit through GraphEngine admission, forces one
+    /// preemption, samples peak footprint and swap-outs, and compares every
+    /// request's output with a solo run.
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    #[test]
+    #[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and TACHYON_MEM_BUDGET=..."]
+    fn qwen4_memory_budget_preempts_more_requests_than_fit_without_swap() {
+        if std::env::var_os("TACHYON_RUN_QWEN4").is_none()
+            || std::env::var_os("TACHYON_MEM_BUDGET").is_none()
+        {
+            eprintln!(
+                "qwen4 memory budget: set TACHYON_RUN_QWEN4=1 and TACHYON_MEM_BUDGET=... to run"
+            );
+            return;
+        }
+        let dir = tachyon_model::default_checkpoint_dir();
+        if !dir.join("model.safetensors.index.json").is_file() {
+            eprintln!("qwen4 memory budget: checkpoint absent, skipped");
+            return;
+        }
+        let footprint = || tachyon_model::qwen4::budget::process_footprint().unwrap_or(0);
+        let swap_start = swap_pages();
+        let mut peak_footprint = footprint();
+        let mut max_swapouts = swap_start.0;
+        let mut e = GraphEngine::<ModelGraph>::load(&dir, dir.join("tokenizer.json"), None, None)
+            .expect("load Qwen4 checkpoint")
+            .with_batching(Some(BatchConfig {
+                max: 16,
+                ..BatchConfig::DEFAULT
+            }));
+        let report = e.graph.memory_budget();
+        let limit = report.limit.expect("TACHYON_MEM_BUDGET sets a limit");
+        let prompt = "Write a haiku about autumn rain.";
+        let max_tokens = 8usize;
+        let prompt_len = e.tokenizer.encode(prompt).len();
+        let need = memory_need(&report, prompt_len, max_tokens);
+        let copies = report.state_copies.max(1);
+        let step = report.kv_step.max(1);
+        let capacity = (prompt_len + report.kv_headroom).div_ceil(step) * step;
+        let floor = report
+            .state_bytes
+            .saturating_mul(copies)
+            .saturating_add(report.kv_bytes_per_token.saturating_mul(capacity));
+        assert!(
+            need >= floor && report.kv_headroom > 0 && copies >= 2,
+            "charge {} bytes must cover the graph's {} state copies and {} KV capacity (floor {} bytes)",
+            need,
+            copies,
+            capacity,
+            floor
+        );
+        let available = limit.saturating_sub(report.committed);
+        assert!(
+            available / need.max(1) >= 2,
+            "budget {} leaves {} bytes; a request needs {} bytes; raise TACHYON_MEM_BUDGET",
+            limit,
+            available,
+            need
+        );
+        peak_footprint = peak_footprint.max(footprint());
+
+        // Solo reference for the same prompt.
+        let solo = {
+            let req = greedy_request(prompt, max_tokens, "solo");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut sink = Sink::new(tx, req.cancel.clone());
+            e.generate(req, &mut |delta| sink.emit(delta))
+                .expect("solo generation");
+            drop(sink);
+            drain_seen(&mut rx)
+        };
+        e.graph.clear_prefix();
+        DecodeGraph::drop_in_progress(&mut e.graph);
+        let report = e.graph.memory_budget();
+        let available = limit.saturating_sub(report.committed);
+        let fits = (available / need.max(1)).max(2);
+        assert!(
+            fits < 16,
+            "batch max is 16; budget {} fits {} requests; lower TACHYON_MEM_BUDGET",
+            limit,
+            fits
+        );
+        let n = fits + 1;
+        let mut max_held = 0usize;
+        let mut waited_for_memory = false;
+        let mut pending: VecDeque<(usize, GenerateRequest, Sink, Stream)> = VecDeque::new();
+        let mut streams: Vec<Option<Stream>> = (0..n).map(|_| None).collect();
+        for i in 0..n {
+            let req = greedy_request(prompt, max_tokens, &format!("r{i}"));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let sink = Sink::new(tx, req.cancel.clone());
+            pending.push_back((i, req, sink, rx));
+        }
+        // Admit two requests, then inject one step of over-limit reservation
+        // to force a preemption (MLX Qwen4 evicts excess snapshots before it
+        // would preempt, so normal traffic does not reach this path).
+        let mut admitted = 0usize;
+        while admitted < 2 {
+            let (i, req, sink, rx) = pending.pop_front().expect("two requests");
+            match e.admit(req, sink) {
+                Admission::Taken => {
+                    streams[i] = Some(rx);
+                    admitted += 1;
+                    max_held = max_held.max(e.held());
+                }
+                Admission::Wait(req, sink) => {
+                    waited_for_memory = true;
+                    pending.push_front((i, req, sink, rx));
+                    e.step();
+                    peak_footprint = peak_footprint.max(footprint());
+                    max_swapouts = max_swapouts.max(swap_pages().0);
+                }
+                Admission::Alone(_, _) => panic!("a greedy request must be batchable"),
+            }
+        }
+        assert_eq!(e.held.len(), 2);
+        assert_eq!(e.counters.preemptions, 0);
+        let report = e.graph.memory_budget();
+        let inflate = limit
+            .saturating_sub(report.committed)
+            .saturating_sub(e.held_reserved)
+            + 1;
+        e.held_reserved += inflate;
+        e.step();
+        e.held_reserved -= inflate;
+        assert_eq!(
+            e.counters.preemptions, 1,
+            "the injected overage preempted exactly the newest request"
+        );
+        peak_footprint = peak_footprint.max(footprint());
+        max_swapouts = max_swapouts.max(swap_pages().0);
+
+        let mut steps = 0usize;
+        loop {
+            while let Some((i, req, sink, rx)) = pending.pop_front() {
+                match e.admit(req, sink) {
+                    Admission::Taken => {
+                        streams[i] = Some(rx);
+                        max_held = max_held.max(e.held());
+                        assert!(
+                            e.held() <= fits,
+                            "held {} above memory fits {}",
+                            e.held(),
+                            fits
+                        );
+                    }
+                    Admission::Wait(req, sink) => {
+                        waited_for_memory = true;
+                        pending.push_front((i, req, sink, rx));
+                        break;
+                    }
+                    Admission::Alone(_, _) => panic!("a greedy request must be batchable"),
+                }
+            }
+            max_held = max_held.max(e.held());
+            assert!(
+                e.held() <= fits,
+                "held {} above memory fits {}",
+                e.held(),
+                fits
+            );
+            peak_footprint = peak_footprint.max(footprint());
+            max_swapouts = max_swapouts.max(swap_pages().0);
+            if pending.is_empty() && e.held() == 0 {
+                break;
+            }
+            e.step();
+            steps += 1;
+            assert!(steps < 100_000, "engine did not finish");
+        }
+        assert_eq!(
+            max_held, fits,
+            "held requests must reach the memory fits count"
+        );
+        assert!(
+            waited_for_memory,
+            "at least one request must wait for memory, not the batch max"
+        );
+        assert_eq!(e.counters.preemptions, 1);
+        for (i, rx) in streams.iter_mut().enumerate() {
+            let seen = drain_seen(rx.as_mut().expect("stream"));
+            assert_eq!(seen, solo, "request r{i} differs from solo");
+        }
+        let swap_end = swap_pages();
+        assert_eq!(
+            max_swapouts, swap_start.0,
+            "the budgeted run swapped out pages: {} -> {}",
+            swap_start.0, max_swapouts
+        );
+        assert_eq!(swap_end.0, swap_start.0);
+        assert!(
+            peak_footprint <= limit + (256 << 20),
+            "peak process footprint {} bytes over budget {} bytes (+256 MiB slack)",
+            peak_footprint,
+            limit
+        );
+        eprintln!(
+            "qwen4 memory budget: limit={} need={} fits={} requests={} max_held={} waited={} preemptions={} peak_footprint={} swapouts={}->{}",
+            limit,
+            need,
+            fits,
+            n,
+            max_held,
+            waited_for_memory,
+            e.counters.preemptions,
+            peak_footprint,
+            swap_start.0,
+            swap_end.0
+        );
     }
 }
