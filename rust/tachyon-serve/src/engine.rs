@@ -4300,4 +4300,235 @@ mod tests {
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f16_to_f32(0xc000), -2.0);
     }
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    type Stream = mpsc::UnboundedReceiver<Result<Delta, BackendError>>;
+
+    /// `(pages swapped out, pages swapped in)` from `vm_stat`.
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    fn swap_pages() -> (u64, u64) {
+        let vm = std::process::Command::new("vm_stat")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let get = |key: &str| -> u64 {
+            vm.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0)
+        };
+        (get("Swapouts"), get("Swapins"))
+    }
+
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        text: String,
+        finish: Option<FinishReason>,
+        output_tokens: u32,
+        error: bool,
+    }
+
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    fn drain_seen(rx: &mut Stream) -> Seen {
+        let mut seen = Seen {
+            text: String::new(),
+            finish: None,
+            output_tokens: 0,
+            error: false,
+        };
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                Ok(Delta::Text(t)) => seen.text.push_str(&t),
+                Ok(Delta::Done {
+                    finish_reason,
+                    usage,
+                }) => {
+                    seen.finish = Some(finish_reason);
+                    seen.output_tokens = usage.output_tokens;
+                }
+                Ok(_) => {}
+                Err(_) => seen.error = true,
+            }
+        }
+        seen
+    }
+
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    fn greedy_request(prompt: &str, max_tokens: usize, id: &str) -> GenerateRequest {
+        GenerateRequest {
+            prompt: Some(prompt.into()),
+            max_tokens,
+            request_id: id.into(),
+            sampling: Sampling {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Opt-in on a budgeted MLX run:
+    /// `TACHYON_RUN_QWEN4=1 TACHYON_MEM_BUDGET=... cargo test ... --ignored`.
+    /// Sends more requests than fit through GraphEngine admission, forces one
+    /// preemption, samples peak footprint and swap-outs, and compares every
+    /// request's output with a solo run.
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    #[test]
+    #[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and TACHYON_MEM_BUDGET=..."]
+    fn qwen4_memory_budget_preempts_more_requests_than_fit_without_swap() {
+        if std::env::var_os("TACHYON_RUN_QWEN4").is_none()
+            || std::env::var_os("TACHYON_MEM_BUDGET").is_none()
+        {
+            eprintln!(
+                "qwen4 memory budget: set TACHYON_RUN_QWEN4=1 and TACHYON_MEM_BUDGET=... to run"
+            );
+            return;
+        }
+        let dir = tachyon_model::default_checkpoint_dir();
+        if !dir.join("model.safetensors.index.json").is_file() {
+            eprintln!("qwen4 memory budget: checkpoint absent, skipped");
+            return;
+        }
+        let footprint = || tachyon_model::qwen4::budget::process_footprint().unwrap_or(0);
+        let swap_start = swap_pages();
+        let mut peak_footprint = footprint();
+        let mut max_swapouts = swap_start.0;
+        let mut e = GraphEngine::<ModelGraph>::load(&dir, dir.join("tokenizer.json"), None, None)
+            .expect("load Qwen4 checkpoint")
+            .with_batching(Some(BatchConfig::DEFAULT));
+        let report = e.graph.memory_budget();
+        let limit = report.limit.expect("TACHYON_MEM_BUDGET sets a limit");
+        let prompt = "Write a haiku about autumn rain.";
+        let max_tokens = 8usize;
+        let prompt_len = e.tokenizer.encode(prompt).len();
+        let need = memory_need(&report, prompt_len, max_tokens);
+        let copies = report.state_copies.max(1);
+        let step = report.kv_step.max(1);
+        let capacity = (prompt_len + report.kv_headroom).div_ceil(step) * step;
+        let floor = report
+            .state_bytes
+            .saturating_mul(copies)
+            .saturating_add(report.kv_bytes_per_token.saturating_mul(capacity));
+        assert!(
+            need >= floor && report.kv_headroom > 0 && copies >= 2,
+            "charge {} bytes must cover the graph's {} state copies and {} KV capacity (floor {} bytes)",
+            need,
+            copies,
+            capacity,
+            floor
+        );
+        let available = limit.saturating_sub(report.committed);
+        assert!(
+            available / need.max(1) >= 2,
+            "budget {} leaves {} bytes; a request needs {} bytes; raise TACHYON_MEM_BUDGET",
+            limit,
+            available,
+            need
+        );
+        peak_footprint = peak_footprint.max(footprint());
+
+        // Solo reference for the same prompt.
+        let solo = {
+            let req = greedy_request(prompt, max_tokens, "solo");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut sink = Sink::new(tx, req.cancel.clone());
+            e.generate(req, &mut |delta| sink.emit(delta))
+                .expect("solo generation");
+            drop(sink);
+            drain_seen(&mut rx)
+        };
+        e.graph.clear_prefix();
+        DecodeGraph::drop_in_progress(&mut e.graph);
+        let report = e.graph.memory_budget();
+        let available = limit.saturating_sub(report.committed);
+        let fits = (available / need.max(1)).max(2);
+        let n = fits + 1;
+        let mut pending: VecDeque<(usize, GenerateRequest, Sink, Stream)> = VecDeque::new();
+        let mut streams: Vec<Option<Stream>> = (0..n).map(|_| None).collect();
+        for i in 0..n {
+            let req = greedy_request(prompt, max_tokens, &format!("r{i}"));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let sink = Sink::new(tx, req.cancel.clone());
+            pending.push_back((i, req, sink, rx));
+        }
+        // Admit two requests, then inject one step of over-limit reservation
+        // to force a preemption (MLX Qwen4 evicts excess snapshots before it
+        // would preempt, so normal traffic does not reach this path).
+        let mut admitted = 0usize;
+        while admitted < 2 {
+            let (i, req, sink, rx) = pending.pop_front().expect("two requests");
+            match e.admit(req, sink) {
+                Admission::Taken => {
+                    streams[i] = Some(rx);
+                    admitted += 1;
+                }
+                Admission::Wait(req, sink) => {
+                    pending.push_front((i, req, sink, rx));
+                    e.step();
+                    peak_footprint = peak_footprint.max(footprint());
+                    max_swapouts = max_swapouts.max(swap_pages().0);
+                }
+                Admission::Alone(_, _) => panic!("a greedy request must be batchable"),
+            }
+        }
+        assert_eq!(e.held.len(), 2);
+        let report = e.graph.memory_budget();
+        let inflate = limit
+            .saturating_sub(report.committed)
+            .saturating_sub(e.held_reserved)
+            + 1;
+        e.held_reserved += inflate;
+        e.step();
+        e.held_reserved -= inflate;
+        assert!(
+            e.counters.preemptions >= 1,
+            "the injected overage preempted the newest request"
+        );
+        peak_footprint = peak_footprint.max(footprint());
+        max_swapouts = max_swapouts.max(swap_pages().0);
+
+        let mut steps = 0usize;
+        loop {
+            while let Some((i, req, sink, rx)) = pending.pop_front() {
+                match e.admit(req, sink) {
+                    Admission::Taken => streams[i] = Some(rx),
+                    Admission::Wait(req, sink) => {
+                        pending.push_front((i, req, sink, rx));
+                        break;
+                    }
+                    Admission::Alone(_, _) => panic!("a greedy request must be batchable"),
+                }
+            }
+            peak_footprint = peak_footprint.max(footprint());
+            max_swapouts = max_swapouts.max(swap_pages().0);
+            if pending.is_empty() && e.held() == 0 {
+                break;
+            }
+            e.step();
+            steps += 1;
+            assert!(steps < 100_000, "engine did not finish");
+        }
+        for (i, rx) in streams.iter_mut().enumerate() {
+            let seen = drain_seen(rx.as_mut().expect("stream"));
+            assert_eq!(seen, solo, "request r{i} differs from solo");
+        }
+        let swap_end = swap_pages();
+        assert_eq!(
+            max_swapouts, swap_start.0,
+            "the budgeted run swapped out pages: {} -> {}",
+            swap_start.0, max_swapouts
+        );
+        assert_eq!(swap_end.0, swap_start.0);
+        assert!(
+            peak_footprint <= limit + (256 << 20),
+            "peak process footprint {} bytes over budget {} bytes (+256 MiB slack)",
+            peak_footprint,
+            limit
+        );
+        eprintln!(
+            "qwen4 memory budget: limit={} need={} fits={} requests={} preemptions={} peak_footprint={} swapouts={}->{}",
+            limit, need, fits, n, e.counters.preemptions, peak_footprint, swap_start.0, swap_end.0
+        );
+    }
 }
