@@ -4262,6 +4262,90 @@ mod tests {
         assert_eq!(token, want_token);
     }
 
+    /// The real graph marks its live cache owned only while a request is
+    /// using it, and clears ownership on every drop/cancel/abort path.
+    #[test]
+    fn live_ownership_follows_prefill_and_resume_lifecycle() {
+        use crate::worker::ResumeStep;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tachyon-torch/fixtures/tiny");
+        if !dir.join("model.safetensors").is_file() {
+            eprintln!("tiny qwen4 fixture absent, skipped");
+            return;
+        }
+        let tokens: Vec<u32> = (0..300u32).map(|i| (i * 7 + 3) % 512).collect();
+        let mut graph = ModelGraph::load(&dir).expect("load tiny checkpoint");
+        graph.set_prefix_enabled(false);
+        graph.prefix_disk = None;
+        graph.prefill_chunk = 64;
+        graph.prefill_chunk_configured = 64;
+
+        assert!(!graph.live_owned, "loaded graph owns no live cache");
+        let _ = graph.prefill_token(&tokens).expect("prefill");
+        assert!(graph.live_owned, "prefill marks the live cache owned");
+        graph.release_live();
+        assert!(!graph.live_owned, "release_live idles the live cache");
+
+        assert!(graph.start_split_prefill(&tokens, None).expect("start"));
+        assert!(graph.live_owned, "split prefill start owns the live cache");
+        while matches!(
+            graph.step_split_prefill(64).expect("split step"),
+            SplitPrefill::Pending
+        ) {}
+        assert!(
+            graph.live_owned,
+            "completed split prefill remains owned until released"
+        );
+        graph.release_live();
+        assert!(!graph.live_owned);
+
+        let prompt = &tokens[..128];
+        let generated = &tokens[..4];
+        assert!(
+            graph
+                .start_resume(prompt, generated, None, &[])
+                .expect("start resume")
+        );
+        assert!(graph.live_owned, "resume start owns the live cache");
+        let mut steps = 0usize;
+        while matches!(
+            graph.step_resume(64).expect("resume step"),
+            ResumeStep::Pending
+        ) {
+            steps += 1;
+        }
+        assert!(steps >= 1, "resume yielded between chunks");
+        assert!(
+            graph.live_owned,
+            "completed resume remains owned until parked"
+        );
+        graph.cancel_resume();
+        assert!(!graph.live_owned, "cancel_resume idles the live cache");
+
+        assert!(graph.start_split_prefill(&tokens, None).expect("start"));
+        assert!(graph.live_owned);
+        graph.drop_in_progress();
+        assert!(!graph.live_owned, "drop_in_progress idles the live cache");
+
+        assert!(graph.start_split_prefill(&tokens, None).expect("start"));
+        assert!(graph.live_owned);
+        graph.discard_prefill_state();
+        assert!(
+            !graph.live_owned,
+            "discard_prefill_state idles the live cache"
+        );
+
+        assert!(graph.start_split_prefill(&tokens, None).expect("start"));
+        assert!(graph.live_owned);
+        graph.set_cancel(Some(Arc::new(AtomicBool::new(true))));
+        assert!(
+            matches!(graph.step_split_prefill(64), Err(Error::Cancelled)),
+            "cancelled prefill returns Cancelled"
+        );
+        assert!(!graph.live_owned, "aborted prefill idles the live cache");
+        graph.set_cancel(None);
+    }
+
     /// Differential on the dense prefill path at the first cached-decode
     /// divergence point. Python full prefill of `prompt + tokens[..19]` picks
     /// 7873; Python cached decode picks 11. Rust must match the prefill path.

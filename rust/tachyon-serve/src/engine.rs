@@ -3398,6 +3398,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                         self.held.push(r.held);
                     }
                     Err(err) => {
+                        self.graph.release_live();
                         self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
                         r.held.sink.fail(map_core(err));
                     }
