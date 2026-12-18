@@ -86,8 +86,9 @@ bytes committed outside live request state (resident weights, expert cache
 budget, prefix snapshots, scratch, MLX cache and overhead), and the KV and
 recurrent state bytes one request holds, including the graph's KV capacity
 headroom, rounding, growth slack and the decode-ahead state copy. Prefix
-snapshot accounting charges each physical KV pool slab once across all
-snapshots sharing it, plus each snapshot's per-sequence state. Batched
+snapshot accounting charges only the physical KV blocks no live or parked
+cache references plus each pool's free slab rows once across all snapshots
+sharing it, plus each snapshot's per-sequence state. Batched
 admission charges each request at `prompt + max_tokens`, evicting prefix
 snapshots above the plan's share and re-reading the budget before rejecting a
 request that cannot fit alone (with `memory_limit_exceeded` naming the bytes it

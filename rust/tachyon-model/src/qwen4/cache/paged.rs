@@ -4,9 +4,10 @@
 //! the kernels in `qwen4/paged_attention.metal` are MLX's own vector SDPA
 //! kernels (`sdpa_vector` and the two-pass pair) with the key/value address
 //! taken from the table instead of a contiguous buffer, so their bits are the
-//! same as MLX SDPA over the gathered rows. Prefill and multi-row
-//! verification still gather their rows once per chunk; batched decode and
-//! single-position decode read the table directly.
+//! same as MLX SDPA over the gathered rows. Prefill and the opt-in
+//! `TACHYON_VERIFY_EXACT=0` batched verification path still gather their rows
+//! once per chunk; batched decode, single-position decode and exact
+//! verification rows read the table directly.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -75,10 +76,12 @@ fn meta(len: usize) -> R<MlxArray> {
     MlxArray::from_bytes(&[1], DType::I32, &(len as i32).to_le_bytes())
 }
 
-/// Whether a decode of `q` over a slab cache uses the paged kernel. The
-/// kernel reproduces MLX's vector SDPA for head_dim 128/256 GQA; other
-/// geometries use the gathered fallback.
-fn supported(q: &MlxArray, k_slab: &MlxArray, v_slab: &MlxArray) -> bool {
+/// Whether a decode of `q` over a slab cache of `len` positions uses the
+/// paged kernel. The kernel reproduces MLX's vector SDPA for head_dim
+/// 128/256 GQA except head_dim 128 at 8192+ keys with GQA ratios 8, 12 or
+/// 16: MLX dispatches `sdpa_vector_2pass_1_gqa` there and its bits differ
+/// (ZAYA's ratio 4 matches). Other geometries use the gathered fallback.
+fn supported(q: &MlxArray, k_slab: &MlxArray, v_slab: &MlxArray, len: usize) -> bool {
     if !tachyon_mlx::metal_available() {
         return false;
     }
@@ -101,6 +104,7 @@ fn supported(q: &MlxArray, k_slab: &MlxArray, v_slab: &MlxArray) -> bool {
         && (qs[3] == 128 || qs[3] == 256)
         && ks[2] > 0
         && qs[1].is_multiple_of(ks[2])
+        && !(qs[3] == 128 && len >= 8192 && matches!(qs[1] / ks[2], 8 | 12 | 16))
         && dtype_supported(&q.dtype())
         && q.dtype() == k_slab.dtype()
         && q.dtype() == v_slab.dtype()
@@ -162,7 +166,7 @@ pub(crate) fn dense_decode(
     len: usize,
     scale: f32,
 ) -> R<Option<MlxArray>> {
-    if len == 0 || !supported(q, k_slab, v_slab) {
+    if len == 0 || !supported(q, k_slab, v_slab, len) {
         return Ok(None);
     }
     let q = q.contiguous()?;
@@ -414,5 +418,39 @@ pub(crate) fn gather_paged(
     match (out.next(), out.next()) {
         (Some(k), Some(v)) => Ok(Some((k, v))),
         _ => Err(Error::Mlx("paged gather returned no outputs".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MLX's head_dim 128 large-context GQA dispatch differs at ratios 8, 12
+    /// and 16; those geometries must take the gathered fallback.
+    #[test]
+    fn head_dim_128_large_gqa_ratios_fall_back() {
+        if !tachyon_mlx::metal_available() {
+            return;
+        }
+        let hkv = 2usize;
+        let k = MlxArray::zeros(&[1, 1, hkv, KV_BLOCK, 128], DType::BF16).unwrap();
+        let v = MlxArray::zeros(&[1, 1, hkv, KV_BLOCK, 128], DType::BF16).unwrap();
+        for ratio in [4usize, 8, 12, 16] {
+            let q = MlxArray::zeros(&[1, ratio * hkv, 1, 128], DType::BF16).unwrap();
+            let expected = !matches!(ratio, 8 | 12 | 16);
+            assert_eq!(
+                supported(&q, &k, &v, 8192),
+                expected,
+                "ratio {ratio} at 8192 keys"
+            );
+            assert!(
+                supported(&q, &k, &v, 8191),
+                "ratio {ratio} below 8192 keys stays paged"
+            );
+        }
+        let q = MlxArray::zeros(&[1, 8 * hkv, 1, 256], DType::BF16).unwrap();
+        let k = MlxArray::zeros(&[1, 1, hkv, KV_BLOCK, 256], DType::BF16).unwrap();
+        let v = MlxArray::zeros(&[1, 1, hkv, KV_BLOCK, 256], DType::BF16).unwrap();
+        assert!(supported(&q, &k, &v, 8192), "head_dim 256 stays paged");
     }
 }

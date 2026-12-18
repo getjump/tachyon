@@ -52,6 +52,12 @@ pub const KV_STEP: usize = 256;
 /// top of the new length (`len / 16`, capped here).
 pub const KV_GROW_MAX: usize = 4096;
 
+/// Spare rows required before compaction shrinks a slab. It must exceed the
+/// largest growth slack (`KV_GROW_MAX / KV_BLOCK` blocks), or a rollback would
+/// shrink the slab that the next append immediately regrows with the same
+/// slack.
+const KV_SHRINK_MIN_SPARE_BLOCKS: usize = KV_GROW_MAX / KV_BLOCK + 1;
+
 /// Positions [`Cache::reserve`] callers add to the prompt length for decode.
 pub const KV_DECODE_HEADROOM: usize = 2048;
 
@@ -109,6 +115,12 @@ impl KvPool {
 
     fn live_blocks(&self) -> usize {
         self.allocated - self.free.len()
+    }
+
+    /// Bytes of one key/value block row (both keys and values).
+    fn block_bytes(&self) -> usize {
+        let item = self.dtype.map_or(2, |d| d.bytes());
+        KV_BLOCK * self.b * self.heads * self.dim * item * 2
     }
 
     fn refs(&self, id: u32) -> u32 {
@@ -270,7 +282,7 @@ impl KvPool {
             self.generation = self.generation.wrapping_add(1);
             return Ok(());
         }
-        if self.cap < desired + 8 {
+        if self.cap < desired + KV_SHRINK_MIN_SPARE_BLOCKS {
             return Ok(());
         }
         let mut order = Vec::with_capacity(live);
@@ -684,8 +696,9 @@ impl KvCache {
     }
 
     /// `update_and_fetch`: store `k`/`v` after the cached positions and return
-    /// contiguous views over all of them. The gather is for prefill and
-    /// multi-row verification; decode reads the block table through
+    /// contiguous views over all of them. The gather is for prefill and the
+    /// opt-in `TACHYON_VERIFY_EXACT=0` batched verification path; decode,
+    /// exact verification rows and batched decode read the block table through
     /// [`Self::dense_decode_attention`] or [`Self::sparse_decode_attention`].
     pub fn append(&mut self, k: &MlxArray, v: &MlxArray) -> R<(MlxArray, MlxArray)> {
         self.append_paged(k, v)?;
@@ -920,8 +933,7 @@ impl KvCache {
     /// pool's slab capacity), counted once per pool by [`bytes_for_caches`].
     pub(crate) fn kv_bytes(&self) -> usize {
         let pool = self.pool.borrow();
-        let item = pool.dtype.map_or(2, |d| d.bytes());
-        pool.cap * KV_BLOCK * pool.b * pool.heads * pool.dim * item * 2
+        pool.cap * pool.block_bytes()
     }
 
     /// Identity of the pool shared by caches cloned from each other.
@@ -1205,13 +1217,11 @@ impl Cache {
         self.bytes_with_seen(&mut std::collections::HashSet::new())
     }
 
-    fn bytes_with_seen(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+    /// Per-sequence arrays other than KV blocks (indexer, GDN and PLE state).
+    fn state_bytes(&self) -> usize {
         let mut total = 0usize;
         for layer in &self.layers {
             if let Some(kv) = &layer.kv {
-                if seen.insert(kv.pool_id()) {
-                    total += kv.kv_bytes();
-                }
                 total += kv
                     .indexer
                     .arrays()
@@ -1234,30 +1244,25 @@ impl Cache {
         total
     }
 
+    fn bytes_with_seen(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        let mut total = self.state_bytes();
+        for layer in &self.layers {
+            if let Some(kv) = &layer.kv
+                && seen.insert(kv.pool_id())
+            {
+                total += kv.kv_bytes();
+            }
+        }
+        total
+    }
+
     /// Bytes an image of this cache would carry (live KV rows, not slab
     /// capacity, plus the other arrays).
     pub fn image_bytes(&self) -> usize {
-        let mut total = 0usize;
+        let mut total = self.state_bytes();
         for layer in &self.layers {
             if let Some(kv) = &layer.kv {
                 total += kv.image_bytes();
-                total += kv
-                    .indexer
-                    .arrays()
-                    .into_iter()
-                    .map(array_bytes)
-                    .sum::<usize>();
-            }
-            if let Some(gdn) = &layer.gdn {
-                total += gdn
-                    .conv
-                    .iter()
-                    .chain(gdn.recurrent.iter())
-                    .map(array_bytes)
-                    .sum::<usize>();
-            }
-            if let Some(ple) = &layer.ple {
-                total += ple.conv.iter().map(array_bytes).sum::<usize>();
             }
         }
         total
@@ -1278,14 +1283,103 @@ impl Cache {
     }
 }
 
-/// Physical bytes held by a set of caches (for example the prefix snapshots),
-/// counting each shared KV pool slab once across all of them.
+/// Physical bytes held by a set of caches, counting each shared KV pool slab
+/// once across all of them.
 pub fn bytes_for_caches<'a>(caches: impl IntoIterator<Item = &'a Cache>) -> usize {
     let mut seen = std::collections::HashSet::new();
     caches
         .into_iter()
         .map(|cache| cache.bytes_with_seen(&mut seen))
         .sum()
+}
+
+/// A pool's snapshot charge: blocks referenced by snapshots but by no live or
+/// parked cache, plus the pool's free slab rows once.
+struct SnapshotPool {
+    block_bytes: usize,
+    cap: usize,
+    live_blocks: usize,
+    live_handles: std::collections::HashSet<u32>,
+    snapshot_handles: std::collections::HashSet<u32>,
+    charged: bool,
+}
+
+/// Physical bytes the prefix snapshots hold beyond the live and parked
+/// caches: each shared KV pool charges the blocks only snapshots reference
+/// plus its free slab rows once, and every snapshot's non-KV state is counted
+/// per snapshot. A snapshot sharing all its blocks with a live cache is
+/// therefore charged only the pool's free rows, not the live blocks already
+/// charged to that request.
+pub fn bytes_for_snapshots<'s, 'l>(
+    snapshots: impl IntoIterator<Item = &'s Cache>,
+    live: impl IntoIterator<Item = &'l Cache>,
+) -> usize {
+    let mut pools: std::collections::HashMap<usize, SnapshotPool> =
+        std::collections::HashMap::new();
+    let record =
+        |cache: &Cache, live: bool, pools: &mut std::collections::HashMap<usize, SnapshotPool>| {
+            for layer in &cache.layers {
+                let Some(kv) = &layer.kv else { continue };
+                let id = kv.pool_id();
+                let pool = kv.pool.borrow();
+                let entry = pools.entry(id).or_insert_with(|| SnapshotPool {
+                    block_bytes: pool.block_bytes(),
+                    cap: pool.cap,
+                    live_blocks: pool.live_blocks(),
+                    live_handles: std::collections::HashSet::new(),
+                    snapshot_handles: std::collections::HashSet::new(),
+                    charged: false,
+                });
+                entry.block_bytes = pool.block_bytes();
+                entry.cap = pool.cap;
+                entry.live_blocks = pool.live_blocks();
+                let handles = if live {
+                    &mut entry.live_handles
+                } else {
+                    &mut entry.snapshot_handles
+                };
+                handles.extend(kv.blocks.iter().copied());
+            }
+        };
+    for cache in live {
+        record(cache, true, &mut pools);
+    }
+    let mut total = 0usize;
+    for cache in snapshots {
+        total += cache.state_bytes();
+        for layer in &cache.layers {
+            if let Some(kv) = &layer.kv {
+                let id = kv.pool_id();
+                let pool = kv.pool.borrow();
+                let entry = pools.entry(id).or_insert_with(|| SnapshotPool {
+                    block_bytes: pool.block_bytes(),
+                    cap: pool.cap,
+                    live_blocks: pool.live_blocks(),
+                    live_handles: std::collections::HashSet::new(),
+                    snapshot_handles: std::collections::HashSet::new(),
+                    charged: false,
+                });
+                entry.block_bytes = pool.block_bytes();
+                entry.cap = pool.cap;
+                entry.live_blocks = pool.live_blocks();
+                entry.charged = true;
+                entry.snapshot_handles.extend(kv.blocks.iter().copied());
+            }
+        }
+    }
+    for entry in pools.values() {
+        if !entry.charged {
+            continue;
+        }
+        let snapshot_only = entry
+            .snapshot_handles
+            .iter()
+            .filter(|id| !entry.live_handles.contains(id))
+            .count();
+        let free_rows = entry.cap.saturating_sub(entry.live_blocks);
+        total += (snapshot_only + free_rows) * entry.block_bytes;
+    }
+    total
 }
 
 /// Bytes of `a`'s elements.
@@ -1661,6 +1755,98 @@ pub(crate) mod tests {
         let slab = kv.kv_bytes();
         assert_eq!(one.bytes(), slab);
         assert_eq!(bytes_for_caches([&one, &two]), slab);
+    }
+
+    /// Snapshot accounting excludes blocks referenced by a live or parked
+    /// cache and counts a pool's free rows once across snapshots.
+    #[test]
+    fn snapshot_bytes_charge_only_blocks_outside_live_caches() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let mut base = KvCache::default();
+        base.append_paged(
+            &bf16(72, &[1, h, 2 * KV_BLOCK, d], 1.0),
+            &bf16(73, &[1, h, 2 * KV_BLOCK, d], 1.0),
+        )
+        .unwrap();
+        let live_kv = base.try_clone().unwrap();
+        let mut snap_kv = base.try_clone().unwrap();
+        drop(base);
+        snap_kv
+            .append_paged(
+                &bf16(74, &[1, h, KV_BLOCK, d], 1.0),
+                &bf16(75, &[1, h, KV_BLOCK, d], 1.0),
+            )
+            .unwrap();
+        let (block, cap, live_blocks) = {
+            let pool = snap_kv.pool.borrow();
+            (pool.block_bytes(), pool.cap, pool.live_blocks())
+        };
+        assert_eq!((cap, live_blocks), (4, 3));
+        let live = Cache {
+            layers: vec![LayerCache {
+                kv: Some(live_kv),
+                ..LayerCache::default()
+            }],
+            len: 2 * KV_BLOCK,
+        };
+        let snap = Cache {
+            layers: vec![LayerCache {
+                kv: Some(snap_kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 3 * KV_BLOCK,
+        };
+        let snap2 = Cache {
+            layers: vec![LayerCache {
+                kv: Some(snap_kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 3 * KV_BLOCK,
+        };
+        let slab = snap_kv.kv_bytes();
+        assert_eq!(slab, 4 * block);
+        // Two blocks are shared with live, one is snapshot-only and one row is free.
+        assert_eq!(bytes_for_snapshots([&snap], [&live]), 2 * block);
+        assert_eq!(
+            bytes_for_snapshots([&snap, &snap2], [&live]),
+            2 * block,
+            "shared snapshot blocks and free rows are charged once"
+        );
+        assert_eq!(bytes_for_caches([&snap]), slab);
+        assert_eq!(bytes_for_snapshots([&snap], []), slab);
+    }
+
+    /// Rollback after appending past the reservation keeps the slab large
+    /// enough for the next append's growth slack instead of shrinking and
+    /// regrowing on every step.
+    #[test]
+    fn rollback_past_reservation_does_not_shrink_and_regrow() {
+        let _alloc = alloc_guard();
+        let (h, d) = (1usize, 8usize);
+        let total = 32_768usize;
+        let mut kv = KvCache::default();
+        kv.append_paged(
+            &bf16(76, &[1, h, total, d], 1.0),
+            &bf16(77, &[1, h, total, d], 1.0),
+        )
+        .unwrap();
+        let cap = kv.pool.borrow().cap;
+        assert!(cap > total / KV_BLOCK);
+        let tail = bf16(78, &[1, h, 1024, d], 1.0);
+        let tail_v = bf16(79, &[1, h, 1024, d], 1.0);
+        for _ in 0..12 {
+            let mark = kv.mark().unwrap();
+            kv.append_paged(&tail, &tail_v).unwrap();
+            let grown = kv.pool.borrow().cap;
+            assert!(grown >= cap);
+            kv.rollback(mark);
+            assert_eq!(
+                kv.pool.borrow().cap,
+                grown,
+                "rollback shrank the growth slack"
+            );
+        }
     }
 
     /// The paged kernel also reproduces MLX SDPA for the 128-wide ZAYA

@@ -2300,7 +2300,10 @@ impl DecodeGraph for ModelGraph {
         let Some(plan) = self.model.fat_free_plan() else {
             return crate::worker::MemoryBudget::default();
         };
-        let snapshots = prefix_snapshots_bytes(&self.prefix);
+        let snapshots = prefix_snapshots_bytes(
+            &self.prefix,
+            std::iter::once(&self.cache).chain(self.parked.values().map(|p| &p.cache)),
+        );
         let (kv_bytes_per_token, state_bytes) =
             tachyon_model::qwen4::budget::per_request_bytes(&self.model.cfg);
         crate::worker::MemoryBudget {
@@ -2322,7 +2325,10 @@ impl DecodeGraph for ModelGraph {
         let share = plan.snapshots;
         let mut dropped = false;
         loop {
-            let total = prefix_snapshots_bytes(&self.prefix);
+            let total = prefix_snapshots_bytes(
+                &self.prefix,
+                std::iter::once(&self.cache).chain(self.parked.values().map(|p| &p.cache)),
+            );
             if total <= share {
                 break;
             }
@@ -2619,10 +2625,16 @@ fn ms_since(t0: Instant) -> f64 {
     t0.elapsed().as_secs_f64() * 1e3
 }
 
-/// Bytes the stored prefix snapshots hold: shared KV pool slabs once per pool,
-/// each snapshot's other cache arrays, and draft contexts.
-fn prefix_snapshots_bytes(prefix: &[PrefixSnapshot]) -> usize {
-    let caches = tachyon_model::qwen4::cache::bytes_for_caches(prefix.iter().map(|s| &s.cache));
+/// Bytes the stored prefix snapshots hold beyond the live and parked caches:
+/// blocks only snapshots reference plus free slab rows once per pool, each
+/// snapshot's other cache arrays, and draft contexts. Blocks shared with a
+/// live or parked cache are already charged to that request's KV reservation.
+fn prefix_snapshots_bytes<'a>(
+    prefix: &[PrefixSnapshot],
+    live: impl IntoIterator<Item = &'a Cache>,
+) -> usize {
+    let caches =
+        tachyon_model::qwen4::cache::bytes_for_snapshots(prefix.iter().map(|s| &s.cache), live);
     let drafts: usize = prefix
         .iter()
         .map(|s| {
