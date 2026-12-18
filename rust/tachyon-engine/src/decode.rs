@@ -455,6 +455,8 @@ pub struct ModelGraph {
     /// A prefill in progress between scheduling steps
     /// ([`DecodeGraph::start_split_prefill`]).
     split_prefill: Option<SplitPrefillJob>,
+    /// Resume replay in progress, if any.
+    resume_job: Option<ResumeJob>,
 }
 
 /// A prefill in progress between chunks: setup done, `at` prompt tokens
@@ -484,6 +486,17 @@ enum SplitFinish {
 struct SplitPrefillJob {
     run: PrefillRun,
     finish: SplitFinish,
+}
+
+/// A preempted request's replay in progress: prompt prefill chunks first,
+/// then the accepted tokens one forward at a time, with no sampling draw.
+struct ResumeJob {
+    run: PrefillRun,
+    generated: Vec<u32>,
+    at: usize,
+    prompt_done: bool,
+    params: Option<SampleParams>,
+    drawn: Vec<u32>,
 }
 
 impl ModelGraph {
@@ -545,6 +558,7 @@ impl ModelGraph {
             parked: HashMap::new(),
             next_parked: 1,
             split_prefill: None,
+            resume_job: None,
         }
     }
 
@@ -2072,6 +2086,7 @@ impl DecodeGraph for ModelGraph {
 
     fn discard_prefill_state(&mut self) {
         self.split_prefill = None;
+        self.resume_job = None;
         self.ahead = None;
         self.sampler = None;
         if let Some(spec) = &mut self.spec {
@@ -2282,17 +2297,7 @@ impl DecodeGraph for ModelGraph {
         let Some(plan) = self.model.fat_free_plan() else {
             return crate::worker::MemoryBudget::default();
         };
-        let snapshots: usize = self
-            .prefix
-            .iter()
-            .map(|s| {
-                let cache: usize = s.cache.arrays().into_iter().map(array_bytes).sum::<usize>();
-                let draft: usize = s.draft.as_ref().map_or(0, |d| {
-                    d.arrays().into_iter().map(array_bytes).sum::<usize>()
-                });
-                cache + draft
-            })
-            .sum::<usize>();
+        let snapshots: usize = self.prefix.iter().map(prefix_snapshot_bytes).sum::<usize>();
         let (kv_bytes_per_token, state_bytes) =
             tachyon_model::qwen4::budget::per_request_bytes(&self.model.cfg);
         crate::worker::MemoryBudget {
@@ -2300,35 +2305,130 @@ impl DecodeGraph for ModelGraph {
             committed: plan.committed_bytes(snapshots),
             kv_bytes_per_token,
             state_bytes,
+            state_copies: 2,
+            kv_headroom: tachyon_model::qwen4::cache::KV_DECODE_HEADROOM,
+            kv_step: tachyon_model::qwen4::cache::KV_STEP,
+            kv_grow_max: tachyon_model::qwen4::cache::KV_GROW_MAX,
         }
     }
 
-    fn resume_prefill(
+    fn evict_snapshots_above_plan(&mut self) -> bool {
+        let Some(plan) = self.model.fat_free_plan() else {
+            return false;
+        };
+        let share = plan.snapshots;
+        let mut dropped = false;
+        loop {
+            let total: usize = self.prefix.iter().map(prefix_snapshot_bytes).sum();
+            if total <= share {
+                break;
+            }
+            if self.prefix.is_empty() {
+                break;
+            }
+            let ablated = self.prefix[0].ablated as usize;
+            let s = self.prefix.remove(0);
+            self.tombs[ablated].push(&s.tokens, &s.splits, Cause::Budget);
+            dropped = true;
+        }
+        dropped
+    }
+
+    fn start_resume(
         &mut self,
         prompt: &[u32],
         generated: &[u32],
         params: Option<&SampleParams>,
-    ) -> Result<u32, Error> {
-        // A preempted request was batched: plain prefill and one-token steps,
-        // never the drafter's rounds.
-        self.sampler = None;
-        let mut next = match params {
-            Some(p) => {
-                let sampler = DeviceSampler::new(*p)?;
-                let logits = self.prefill_logits(prompt)?;
-                self.sampler = Some(sampler);
-                let idx = select(&mut self.sampler, &logits)?;
-                self.greedy_token(idx, true)?
-            }
-            None => {
-                let idx = self.prefill_logits(prompt)?.argmax()?;
-                self.greedy_token(idx, true)?
-            }
-        };
-        for &t in generated {
-            next = self.decode_token(t)?;
+        drawn: &[u32],
+    ) -> Result<bool, Error> {
+        if !self.split_prefill_supported() {
+            return Ok(false);
         }
-        Ok(next)
+        self.resume_job = None;
+        self.split_prefill = None;
+        self.sampler = None;
+        self.ahead = None;
+        self.tokens.clear();
+        self.prefix_hit = 0;
+        let run = self.prefill_begin(prompt, false, true)?;
+        self.resume_job = Some(ResumeJob {
+            run,
+            generated: generated.to_vec(),
+            at: 0,
+            prompt_done: false,
+            params: params.copied(),
+            drawn: drawn.to_vec(),
+        });
+        Ok(true)
+    }
+
+    fn step_resume(&mut self, budget: usize) -> Result<crate::worker::ResumeStep, Error> {
+        use crate::worker::ResumeStep;
+        if self.cancelled() {
+            self.cancel_resume();
+            return Err(Error::Cancelled);
+        }
+        let mut job = self
+            .resume_job
+            .take()
+            .ok_or_else(|| Error::InvalidConfig("no resume in progress".into()))?;
+        if !job.prompt_done {
+            let mut hidden: Option<&mut Vec<MlxArray>> = None;
+            match self.prefill_advance(&mut job.run, budget, &mut hidden)? {
+                None => {
+                    self.resume_job = Some(job);
+                    return Ok(ResumeStep::Pending);
+                }
+                Some(logits) => {
+                    logits.eval()?;
+                    job.prompt_done = true;
+                    self.ahead = None;
+                }
+            }
+        }
+        if job.at < job.generated.len() {
+            let token = job.generated[job.at];
+            self.settle();
+            let logits = self.model.forward_cached(&mut self.cache, &[token])?;
+            logits.eval()?;
+            self.tokens.push(token);
+            job.at += 1;
+            if job.at < job.generated.len() {
+                self.resume_job = Some(job);
+                return Ok(ResumeStep::Pending);
+            }
+        }
+        self.sampler = match job.params {
+            Some(params) => Some(DeviceSampler::resumed(params, &job.drawn)?),
+            None => None,
+        };
+        self.ahead = None;
+        Ok(ResumeStep::Done)
+    }
+
+    fn drop_in_progress(&mut self) {
+        self.split_prefill = None;
+        self.resume_job = None;
+        self.ahead = None;
+        self.sampler = None;
+        if let Some(spec) = &mut self.spec {
+            spec.phase = Phase::Idle;
+        }
+        if let Some(rounds) = &mut self.rounds {
+            rounds.inner.stop();
+            rounds.clear();
+        }
+        self.tokens.clear();
+        self.prefix_hit = 0;
+        self.cache = self.model.new_cache();
+    }
+
+    fn cancel_resume(&mut self) {
+        self.resume_job = None;
+        self.ahead = None;
+        self.sampler = None;
+        self.tokens.clear();
+        self.cache = self.model.new_cache();
     }
 }
 
@@ -2514,6 +2614,16 @@ impl ModelGraph {
 /// Milliseconds since `t0`.
 fn ms_since(t0: Instant) -> f64 {
     t0.elapsed().as_secs_f64() * 1e3
+}
+
+/// Bytes a prefix snapshot's cache and draft context reference.
+fn prefix_snapshot_bytes(s: &PrefixSnapshot) -> usize {
+    let cache: usize = s.cache.arrays().into_iter().map(array_bytes).sum();
+    let draft: usize = s
+        .draft
+        .as_ref()
+        .map_or(0, |d| d.arrays().into_iter().map(array_bytes).sum());
+    cache + draft
 }
 
 /// Bytes of `a`'s elements (its full shape, e.g. a KV buffer's capacity).
@@ -4369,6 +4479,113 @@ mod tests {
             steps += 1;
         }
         (outs, rows)
+    }
+
+    /// `(pages swapped out, pages swapped in)` from `vm_stat`.
+    #[cfg(target_os = "macos")]
+    fn swap_pages() -> (u64, u64) {
+        let vm = std::process::Command::new("vm_stat")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let get = |key: &str| -> u64 {
+            vm.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0)
+        };
+        (get("Swapouts"), get("Swapins"))
+    }
+
+    /// Opt-in on a budgeted MLX run: `TACHYON_RUN_QWEN4=1 TACHYON_MEM_BUDGET=...`.
+    /// Checks the graph's real memory report, that replaying a preempted
+    /// request produces the same greedy tokens, and that the run does not
+    /// swap.
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    #[test]
+    #[ignore = "loads the 32 GB Qwen4 checkpoint; set TACHYON_RUN_QWEN4=1 and TACHYON_MEM_BUDGET=..."]
+    fn qwen4_memory_budget_replay_matches_solo_without_swap() {
+        if std::env::var_os("TACHYON_RUN_QWEN4").is_none()
+            || std::env::var_os("TACHYON_MEM_BUDGET").is_none()
+        {
+            eprintln!(
+                "qwen4 memory budget: set TACHYON_RUN_QWEN4=1 and TACHYON_MEM_BUDGET=... to run"
+            );
+            return;
+        }
+        let dir = checkpoint_dir();
+        if !dir.join("model.safetensors.index.json").is_file() {
+            eprintln!("qwen4 memory budget: checkpoint absent, skipped");
+            return;
+        }
+        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer");
+        let swap_before = swap_pages();
+        let footprint_before = tachyon_model::qwen4::budget::process_footprint().unwrap_or(0);
+        let mut graph = ModelGraph::load(&dir).expect("load Qwen4 checkpoint");
+        graph.set_prefix_enabled(false);
+        let report = graph.memory_budget();
+        let limit = report.limit.expect("TACHYON_MEM_BUDGET sets a limit");
+        assert_eq!(report.state_copies, 2);
+        assert_eq!(
+            report.kv_headroom,
+            tachyon_model::qwen4::cache::KV_DECODE_HEADROOM
+        );
+        assert!(report.committed > 0 && report.kv_bytes_per_token > 0);
+        let prompt = tokenizer.encode_chat_prompt("Write a haiku about autumn rain.");
+        let n = 8usize;
+        let solo: Vec<u32> = {
+            let mut tokens = Vec::new();
+            let mut next = graph.prefill_token(&prompt).expect("prefill");
+            for _ in 0..n {
+                tokens.push(next);
+                next = graph.decode_token(next).expect("decode");
+            }
+            graph.drop_in_progress();
+            tokens
+        };
+        // Prefill, decode two tokens, drop the cache (preemption), then replay
+        // prompt + generated tokens without drawing and continue.
+        let t0 = graph.prefill_token(&prompt).expect("prefill");
+        let t1 = graph.decode_token(t0).expect("decode t0");
+        let t2 = graph.decode_token(t1).expect("decode t1");
+        graph.drop_in_progress();
+        assert!(
+            graph
+                .start_resume(&prompt, &[t0, t1], None, &[])
+                .expect("start resume")
+        );
+        let mut steps = 0usize;
+        loop {
+            match graph.step_resume(64).expect("step resume") {
+                crate::worker::ResumeStep::Pending => {
+                    steps += 1;
+                    assert!(steps < 10_000, "resume did not finish");
+                }
+                crate::worker::ResumeStep::Done => break,
+            }
+        }
+        let mut got = vec![t0, t1];
+        let mut next = t2;
+        for _ in 2..n {
+            got.push(next);
+            next = graph.decode_token(next).expect("decode after resume");
+        }
+        assert_eq!(got, solo, "resumed greedy tokens differ from solo");
+        let swap_after = swap_pages();
+        assert_eq!(
+            swap_after.0, swap_before.0,
+            "the budgeted run swapped pages: {} -> {}",
+            swap_before.0, swap_after.0
+        );
+        let footprint_after = tachyon_model::qwen4::budget::process_footprint().unwrap_or(0);
+        assert!(
+            footprint_after <= limit + (256 << 20),
+            "process footprint {} bytes over budget {} bytes (+256 MiB slack); before {}",
+            footprint_after,
+            limit,
+            footprint_before
+        );
     }
 
     #[test]

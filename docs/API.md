@@ -152,7 +152,7 @@ waiting for room in the batch count toward `--max-queue`.
 |---|---|---|
 | 400 | `invalid_max_tokens` | `max_tokens` (`max_output_tokens` on Responses) above `--max-tokens-limit` (131072 by default) |
 | 400 | `context_length_exceeded` | prompt plus `max_tokens` cannot fit the model context; Chat, Messages, Responses and Ollama reject it during validation, before streaming headers. Legacy completions returns the engine's 400 when not streaming (an error event mid-stream otherwise), and the engine checks the rendered prompt again at prefill |
-| 400 | `memory_limit_exceeded` | the request's KV at its maximum length does not fit the memory limit even alone (with weights, expert cache and prefix snapshots counted); the message names the bytes needed and available. See `docs/CONFIG.md`, "Concurrent requests" |
+| 400 | `memory_limit_exceeded` | the request's KV at its maximum length (allocated capacity, including prompt headroom and state copies) does not fit the memory limit even alone (with weights, expert cache and prefix snapshots counted); the message names the bytes needed and available. Admission rejects it before prefill; a preempted request can also receive it mid-stream after streaming output if memory cannot fit it even after snapshots above the plan's share are evicted and `shed_memory` runs. See `docs/CONFIG.md`, "Concurrent requests" |
 | 400 | `invalid_trajectory_width` | width outside 2 to 8 or incompatible Chat options |
 | 400 | `invalid_response_format` | a JSON Schema the structured-output mask cannot follow, or a `strict: true` schema using a keyword it does not enforce |
 | 400 | `invalid_presence_penalty`, `invalid_frequency_penalty` | a Responses penalty outside -2 to 2 |

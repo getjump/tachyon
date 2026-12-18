@@ -64,16 +64,21 @@ cache of hot routed experts and reads the rest from disk on demand.
 
 The graph reports its memory accounting to the engine: the hard limit, the
 bytes committed outside live request state (resident weights, expert cache
-budget, prefix snapshots, scratch, MLX cache and overhead) and the KV and
-recurrent state bytes one request holds. Batched admission charges each
-request its maximum length (`prompt + max_tokens`) against the limit; a request
-that cannot fit alone fails with `memory_limit_exceeded` naming the bytes it
-needs and the bytes available, and no partial admit or swap. When committed
-memory grows mid-decode, the newest held request is preempted: its KV is
-released and it waits in the engine; when memory frees it resumes by replaying
-its prompt and accepted tokens through plain prefill and decode, which keeps
-greedy tokens identical to a solo run and leaves the other requests unchanged.
-Cancellation releases a request's KV in the same step.
+budget, prefix snapshots, scratch, MLX cache and overhead), and the KV and
+recurrent state bytes one request holds, including the graph's KV capacity
+headroom, rounding, growth slack and the decode-ahead state copy. Batched
+admission charges each request at `prompt + max_tokens`; a request that cannot
+fit alone fails with `memory_limit_exceeded` naming the bytes it needs and the
+bytes available, and no partial admit or swap. When memory runs short, prefix
+snapshots above the plan's share are evicted first; during an interleaved
+prefill the incoming newest request is suspended and requeued before older
+requests are preempted; otherwise the newest held request is preempted (its KV
+released). When memory frees it resumes by replaying its prompt and accepted
+tokens in chunks between other requests' decode steps, retrying GPU timeouts
+with a smaller chunk and restoring device sampler penalties and draw counts
+without drawing during replay. Greedy tokens stay identical to a solo run and
+the other requests' tokens are unchanged. Cancellation releases a request's KV
+in the same step.
 
 ## Speculative decoding
 

@@ -197,22 +197,36 @@ so every request still gets the tokens it would get served alone. MTP rounds
 prefill.
 
 With a memory limit (the `TACHYON_MEM_BUDGET` plan on MLX Qwen4), admission
-also checks memory. Each request reserves its recurrent state plus KV for its
-maximum length (prompt plus `max_tokens` tokens) against the limit less the
-committed part of the plan: resident weights, the expert cache budget, the
-prefix snapshot share (or the bytes the snapshot store actually holds, if
-larger), scratch, MLX cache and runtime overhead. A request that does not fit
-beside the held ones waits in arrival order; one that cannot fit even alone is
-rejected with 400 `memory_limit_exceeded` naming the bytes it needs and the
-bytes available, before any prefill. When memory runs short mid-decode (for
-example a snapshot store past its planned share), the newest held request is
+also checks memory. Each request reserves its recurrent state copies (two while the decode step
+ahead holds the previous state) plus KV for its maximum length (prompt plus
+`max_tokens` tokens) at the capacity the graph allocates: the prompt reserve
+with `KV_DECODE_HEADROOM`, rounded up to `KV_STEP`, or the geometric growth
+capacity with its bounded slack when `max_tokens` passes that reserve. The
+charge is against the limit less the committed part of the plan: resident
+weights, the expert cache budget, the prefix snapshot share (or the bytes the
+snapshot store actually holds, if larger), scratch, MLX cache and runtime
+overhead. A request that does not fit beside the held ones waits in arrival
+order; one that cannot fit even alone is rejected with 400
+`memory_limit_exceeded` naming the bytes it needs and the bytes available,
+before any prefill.
+
+When memory runs short, the engine first evicts prefix snapshots above the
+plan's snapshot share. If memory is still short during an interleaved prefill,
+the incoming (newest) request's prefill is suspended and requeued before any
+older held request is preempted. Otherwise the newest held request is
 preempted: its KV is dropped and it waits, then resumes when memory frees by
-replaying its prompt and accepted tokens through plain prefill and decode, so
-its greedy tokens match an uninterrupted run and the other requests' tokens do
-not change. A sampled request replays with its sampling parameters (without a
-seed, the resumed draws are fresh). A cancelled request releases its KV before
-the step's decode. No separate switch: the limit is `TACHYON_MEM_BUDGET`; without
-a limit only the token budget applies.
+replaying its prompt and accepted tokens in chunks between other requests'
+decode steps (with the same GPU command-buffer timeout retry as a normal
+prefill), never drawing during replay. Greedy tokens match an uninterrupted
+run and the other requests' tokens do not change. A sampled request restores
+its sampling parameters, the penalties in force (including loop-guard
+escalations) and the counts of its device draws; a seeded request advances its
+key past those draws, while an unseeded request continues with a fresh key. A
+preempted request that still cannot fit alone after snapshots above the plan's
+share are evicted and memory is shed fails with `memory_limit_exceeded` even
+if it has already streamed output. A cancelled request releases its KV before
+the step's decode. No separate switch: the limit is `TACHYON_MEM_BUDGET`;
+without a limit only the token budget applies.
 
 With four concurrent 256-token requests on an M4 Pro, batching took the
 aggregate decode from about 75 to about 130 tok/s and the worst time to first
