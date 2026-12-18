@@ -67,17 +67,20 @@ bytes committed outside live request state (resident weights, expert cache
 budget, prefix snapshots, scratch, MLX cache and overhead), and the KV and
 recurrent state bytes one request holds, including the graph's KV capacity
 headroom, rounding, growth slack and the decode-ahead state copy. Batched
-admission charges each request at `prompt + max_tokens`; a request that cannot
-fit alone fails with `memory_limit_exceeded` naming the bytes it needs and the
-bytes available, and no partial admit or swap. When memory runs short, prefix
-snapshots above the plan's share are evicted first; during an interleaved
-prefill the incoming newest request is suspended and requeued before older
-requests are preempted; otherwise the newest held request is preempted (its KV
-released). When memory frees it resumes by replaying its prompt and accepted
-tokens in chunks between other requests' decode steps, retrying GPU timeouts
-with a smaller chunk and restoring device sampler penalties and draw counts
-without drawing during replay. Greedy tokens stay identical to a solo run and
-the other requests' tokens are unchanged. Cancellation releases a request's KV
+admission charges each request at `prompt + max_tokens`, evicting prefix
+snapshots above the plan's share and re-reading the budget before rejecting a
+request that cannot fit alone (with `memory_limit_exceeded` naming the bytes it
+needs and the bytes available) or making one wait, and no partial admit or
+swap. When memory runs short, prefix snapshots above the plan's share are
+evicted first; during an interleaved prefill the incoming newest request is
+suspended and requeued, a resuming request is dropped back to preempted, and
+only then is an older held request preempted (its KV released). When memory
+frees it resumes by replaying its prompt and accepted tokens in chunks between
+other requests' decode steps, retrying GPU timeouts with a smaller chunk and
+restoring device sampler penalties and draw counts without drawing during
+replay (MTP and sampled DFlash keep their documented exceptions in
+`docs/CONFIG.md`). Greedy tokens stay identical to a solo run and the other
+requests' tokens are unchanged. Cancellation releases a request's KV
 in the same step.
 
 ## Speculative decoding

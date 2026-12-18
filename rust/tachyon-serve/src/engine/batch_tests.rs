@@ -1631,6 +1631,87 @@ fn a_resumed_sampled_request_restores_loop_guard_penalties() {
 }
 
 #[test]
+fn admission_evicts_snapshots_above_share_before_rejecting() {
+    // admit: 12 needed, 11 available until the excess snapshot is evicted.
+    let mut e = memory_engine(34, 23);
+    e.graph.evictable = 10;
+    let req = memory_requests(1).remove(0);
+    let (mut rx, taken) = admit(&mut e, req);
+    assert!(taken, "admission succeeds after eviction");
+    assert_eq!(e.graph.evict_calls, 1);
+    drive(&mut e);
+    assert_eq!(drain(&mut rx).finish, Some(FinishReason::Length));
+    assert_eq!(e.graph.swap_outs, 0);
+
+    // admit before returning Wait for memory: two fit only after eviction.
+    let mut e = memory_engine(34, 10);
+    let (mut rxa, taken_a) = admit(&mut e, memory_requests(1).remove(0));
+    assert!(taken_a);
+    e.graph.committed = 11;
+    e.graph.evictable = 1;
+    let (mut rxb, taken_b) = admit(&mut e, memory_requests(1).remove(0));
+    assert!(taken_b, "the second request is admitted, not waiting");
+    assert_eq!(e.graph.evict_calls, 1);
+    drive(&mut e);
+    assert_eq!(drain(&mut rxa).finish, Some(FinishReason::Length));
+    assert_eq!(drain(&mut rxb).finish, Some(FinishReason::Length));
+
+    // run_alone: begin evicts before rejecting the request.
+    let mut e = engine(None);
+    e.graph.mem_limit = Some(34);
+    e.graph.committed = 23;
+    e.graph.evictable = 10;
+    e.graph.kv_bytes_per_token = 1;
+    let seen = alone(&mut e, memory_requests(1).remove(0));
+    assert_eq!(seen.finish, Some(FinishReason::Length));
+    assert_eq!(e.graph.evict_calls, 1);
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
+fn pressure_while_resuming_drops_the_resuming_request_first() {
+    let reqs = memory_requests(2);
+    let mut solo = engine(None);
+    let want: Vec<Seen> = reqs
+        .clone()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+    let mut e = memory_engine(34, 10);
+    let mut streams = Vec::new();
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken);
+        streams.push(rx);
+    }
+    e.step();
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    assert_eq!(e.preempted.front().unwrap().live.req.request_id, "m1");
+    // Free memory so m1 starts resuming while m0 is still held.
+    e.graph.committed = 10;
+    e.step();
+    assert!(e.resuming.is_some());
+    assert_eq!(e.held.len(), 1);
+    assert_eq!(e.held[0].live.req.request_id, "m0");
+    // Pressure now drops the newer resuming m1 before touching held m0.
+    e.graph.committed = 22;
+    e.step();
+    assert!(e.resuming.is_none());
+    assert_eq!(e.preempted.len(), 1);
+    assert_eq!(e.preempted.front().unwrap().live.req.request_id, "m1");
+    assert_eq!(e.held.len(), 1);
+    assert_eq!(e.held[0].live.req.request_id, "m0");
+    assert_eq!(e.counters.preemptions, 1, "m0 was not preempted");
+    e.graph.committed = 10;
+    drive(&mut e);
+    let got: Vec<Seen> = streams.iter_mut().map(drain).collect();
+    assert_eq!(got, want);
+    assert_eq!(e.graph.swap_outs, 0);
+}
+
+#[test]
 fn pressure_during_prefill_suspends_newer_then_preempts_older() {
     let reqs = memory_requests(2);
     let mut solo = engine(None);

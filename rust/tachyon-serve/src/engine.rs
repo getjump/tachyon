@@ -1922,19 +1922,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         if prompt.is_empty() {
             return Err(BackendError::Internal("empty prompt".to_string()));
         }
-        let report = self.graph.memory_budget();
-        if let Some(limit) = report.limit {
-            let need = report.request_bytes(prompt.len(), req.max_tokens);
-            let available = limit.saturating_sub(report.committed);
-            if need > available {
-                return Err(memory_limit_error(
-                    need,
-                    available,
-                    prompt.len(),
-                    req.max_tokens,
-                ));
-            }
-        }
+        self.memory_report_for(prompt.len(), req.max_tokens)?;
 
         let mut search = Search::new(&req, &self.graph)?;
         let cfg = if search.is_some() {
@@ -2944,34 +2932,35 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                 }
             },
         };
-        let report = self.graph.memory_budget();
-        let need = memory_need(&report, prepared.prompt.len(), request.max_tokens);
-        if let Some(limit) = report.limit {
-            let available = limit.saturating_sub(report.committed);
-            if need > available {
-                sink.fail(memory_limit_error(
-                    need,
-                    available,
-                    prepared.prompt.len(),
-                    request.max_tokens,
-                ));
+        let mut report = match self.memory_report_for(prepared.prompt.len(), request.max_tokens) {
+            Ok(report) => report,
+            Err(err) => {
+                sink.fail(err);
                 self.resume_preempted();
                 return Admission::Taken;
             }
-        }
+        };
+        let need = memory_need(&report, prepared.prompt.len(), request.max_tokens);
         let held_tokens: usize = self
             .held
             .iter()
             .map(|h| (h.live.input_tokens + h.live.output_tokens) as usize)
             .sum();
         let over_tokens = !self.held.is_empty() && held_tokens + prepared.prompt.len() > cfg.tokens;
-        let over_memory = report.limit.is_some_and(|limit| {
-            report
-                .committed
-                .saturating_add(self.held_reserved)
-                .saturating_add(need)
-                > limit
-        });
+        let over_limit = |report: &MemoryBudget, held_reserved: usize| {
+            report.limit.is_some_and(|limit| {
+                report
+                    .committed
+                    .saturating_add(held_reserved)
+                    .saturating_add(need)
+                    > limit
+            })
+        };
+        let mut over_memory = over_limit(&report, self.held_reserved);
+        if over_memory && self.graph.evict_snapshots_above_plan() {
+            report = self.graph.memory_budget();
+            over_memory = over_limit(&report, self.held_reserved);
+        }
         if over_tokens || over_memory {
             self.waiting = Some((request.request_id.clone(), prepared));
             return Admission::Wait(request, sink);
@@ -3056,6 +3045,17 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                 self.held = live_held;
                 return;
             }
+            if let Some(r) = self.resuming.take() {
+                // A resuming request is newer than every held one (admission
+                // waits while one is preempted): drop it back to preempted
+                // before preempting an older held request.
+                self.graph.drop_in_progress();
+                self.graph.restore_prefill_chunk();
+                self.note_prefill_timeouts(r.timeouts);
+                self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
+                self.preempted.push_front(r.held);
+                continue;
+            }
             if let Some(mut h) = live_held.pop() {
                 if let Some(id) = h.live.parked.take() {
                     self.graph.release(id);
@@ -3064,14 +3064,6 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                 self.counters.preemptions += 1;
                 self.preempted.push_front(h);
                 continue;
-            }
-            if let Some(r) = self.resuming.take() {
-                self.graph.drop_in_progress();
-                self.graph.restore_prefill_chunk();
-                self.note_prefill_timeouts(r.timeouts);
-                self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
-                self.preempted.push_front(r.held);
-                break;
             }
             break;
         }
@@ -3205,6 +3197,29 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
 }
 
 impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
+    /// The graph's memory report after evicting snapshots above the plan's
+    /// share when the request would not fit the limit alone. Fails closed with
+    /// the updated numbers when it still cannot fit.
+    fn memory_report_for(
+        &mut self,
+        prompt_len: usize,
+        max_tokens: usize,
+    ) -> Result<MemoryBudget, BackendError> {
+        let mut report = self.graph.memory_budget();
+        let need = memory_need(&report, prompt_len, max_tokens);
+        if let Some(limit) = report.limit {
+            let mut available = limit.saturating_sub(report.committed);
+            if need > available && self.graph.evict_snapshots_above_plan() {
+                report = self.graph.memory_budget();
+                available = limit.saturating_sub(report.committed);
+            }
+            if need > available {
+                return Err(memory_limit_error(need, available, prompt_len, max_tokens));
+            }
+        }
+        Ok(report)
+    }
+
     /// Whether `req` can decode in a batch: the graph batches, the request
     /// draws its tokens on the device (greedy or device-sampled), reads no
     /// logprobs, follows no response format and runs without the

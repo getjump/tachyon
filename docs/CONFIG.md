@@ -205,23 +205,35 @@ capacity with its bounded slack when `max_tokens` passes that reserve. The
 charge is against the limit less the committed part of the plan: resident
 weights, the expert cache budget, the prefix snapshot share (or the bytes the
 snapshot store actually holds, if larger), scratch, MLX cache and runtime
-overhead. A request that does not fit beside the held ones waits in arrival
-order; one that cannot fit even alone is rejected with 400
-`memory_limit_exceeded` naming the bytes it needs and the bytes available,
-before any prefill.
+overhead. Admission evicts prefix snapshots above the plan's share and
+re-reads the memory budget before it decides: a request that cannot fit even
+alone is rejected with 400 `memory_limit_exceeded` naming the bytes it needs
+and the bytes available, before any prefill, and a request that does not fit
+beside the held ones waits in arrival order (after the same eviction and
+re-read).
 
 When memory runs short, the engine first evicts prefix snapshots above the
 plan's snapshot share. If memory is still short during an interleaved prefill,
 the incoming (newest) request's prefill is suspended and requeued before any
-older held request is preempted. Otherwise the newest held request is
-preempted: its KV is dropped and it waits, then resumes when memory frees by
-replaying its prompt and accepted tokens in chunks between other requests'
-decode steps (with the same GPU command-buffer timeout retry as a normal
-prefill), never drawing during replay. Greedy tokens match an uninterrupted
-run and the other requests' tokens do not change. A sampled request restores
-its sampling parameters, the penalties in force (including loop-guard
-escalations) and the counts of its device draws; a seeded request advances its
-key past those draws, while an unseeded request continues with a fresh key. A
+older held request is preempted. A resuming request is newer than every held
+one, so pressure drops it back to preempted before any held request is
+preempted. Otherwise the newest held request is preempted: its KV is dropped
+and it waits, then resumes when memory frees by replaying its prompt and
+accepted tokens in chunks between other requests' decode steps (with the same
+GPU command-buffer timeout retry as a normal prefill), never drawing during
+replay. Greedy tokens match an uninterrupted run and the other requests'
+tokens do not change. A sampled request restores its sampling parameters, the
+penalties in force (including loop-guard escalations) and the counts of its
+device draws; a seeded request advances its key past those draws, while an
+unseeded request continues with a fresh key. Two drafter cases are exceptions
+to the chunked, non-drawing replay: with `TACHYON_MTP`, split prefill is
+unavailable, so a preempted request uses the synchronous fallback
+(`resume_prefill`), prefilling through the MTP drafter (drawing during replay)
+and stalling other held requests, with no GPU-timeout retry; with sampled
+DFlash rounds (`TACHYON_DFLASH_SAMPLED=1`), `park()` hands the rounds' sampler
+to the device with a seed from the rounds' generator, while resume restarts
+from the request seed, so a seeded sampled DFlash request does not continue
+the same random stream after preemption (greedy output is unaffected). A
 preempted request that still cannot fit alone after snapshots above the plan's
 share are evicted and memory is shed fails with `memory_limit_exceeded` even
 if it has already streamed output. A cancelled request releases its KV before
