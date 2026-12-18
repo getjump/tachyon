@@ -423,10 +423,9 @@ pub struct ModelGraph {
     prefill_chunk_configured: usize,
     /// Inside one prefill a snapshot is taken at the first boundary past
     /// every `prefix_every` tokens (rounded up to a multiple of the chunk),
-    /// at the first and last split point and at the plan's tail grid. Each
-    /// snapshot holds its own copy of the attention buffers once the live
-    /// cache appends past it (~22 KB per token): one per chunk kept eight
-    /// near-full copies of a long prompt alive, 6 GB at 50k tokens.
+    /// at the first and last split point and at the plan's tail grid.
+    /// Snapshots share their prefix blocks with the live cache; appending
+    /// past one copies only the shared tail block, not the whole prefix.
     prefix_every: usize,
     /// Upper bound on the summed token length of the stored snapshots (a
     /// proxy for their bytes); the newest snapshot is always kept.
@@ -1432,8 +1431,9 @@ impl ModelGraph {
         }
         // Reserve full-attention KV for the whole prompt plus decode headroom
         // once: prefill chunks then write in place instead of growing (and
-        // copying) the buffers every chunk. A restored snapshot is copied into
-        // the reserved capacity on the first append, never aliased.
+        // copying) the buffers every chunk. A restored snapshot shares its
+        // prefix blocks; appending past its end copies only a shared tail
+        // block (copy-on-write), never aliases the live buffer.
         self.cache
             .reserve(tokens.len() + tachyon_model::qwen4::cache::KV_DECODE_HEADROOM);
         // `mlx_lm.generate.generate_step` prefills every prompt token but the
@@ -1550,9 +1550,10 @@ impl ModelGraph {
                 // the first split is a system prefix other sessions share, and
                 // sparse crossings of `prefix_every` serve requests that share
                 // only the start of a session. Other split points get no
-                // snapshot: each would be a full copy of the attention buffers
-                // (~1.2 GB at 54k tokens). A hit stores too, so later turns of
-                // the same session reuse what this turn prefilled.
+                // snapshot: each would spend the store's token budget and slots
+                // on another prefix (its blocks are already shared in the pool).
+                // A hit stores too, so later turns of the same session reuse
+                // what this turn prefilled.
                 let snapshot = if run.plan.snapshot_after(&chunk, self.prefix_every) {
                     let s0 = t0.map(|_| Instant::now());
                     let kind = SnapKind::at(&run.plan, end);
@@ -2299,7 +2300,7 @@ impl DecodeGraph for ModelGraph {
         let Some(plan) = self.model.fat_free_plan() else {
             return crate::worker::MemoryBudget::default();
         };
-        let snapshots: usize = self.prefix.iter().map(prefix_snapshot_bytes).sum::<usize>();
+        let snapshots = prefix_snapshots_bytes(&self.prefix);
         let (kv_bytes_per_token, state_bytes) =
             tachyon_model::qwen4::budget::per_request_bytes(&self.model.cfg);
         crate::worker::MemoryBudget {
@@ -2321,7 +2322,7 @@ impl DecodeGraph for ModelGraph {
         let share = plan.snapshots;
         let mut dropped = false;
         loop {
-            let total: usize = self.prefix.iter().map(prefix_snapshot_bytes).sum();
+            let total = prefix_snapshots_bytes(&self.prefix);
             if total <= share {
                 break;
             }
@@ -2618,14 +2619,19 @@ fn ms_since(t0: Instant) -> f64 {
     t0.elapsed().as_secs_f64() * 1e3
 }
 
-/// Bytes a prefix snapshot's cache and draft context reference.
-fn prefix_snapshot_bytes(s: &PrefixSnapshot) -> usize {
-    let cache = s.cache.bytes();
-    let draft: usize = s
-        .draft
-        .as_ref()
-        .map_or(0, |d| d.arrays().into_iter().map(array_bytes).sum());
-    cache + draft
+/// Bytes the stored prefix snapshots hold: shared KV pool slabs once per pool,
+/// each snapshot's other cache arrays, and draft contexts.
+fn prefix_snapshots_bytes(prefix: &[PrefixSnapshot]) -> usize {
+    let caches = tachyon_model::qwen4::cache::bytes_for_caches(prefix.iter().map(|s| &s.cache));
+    let drafts: usize = prefix
+        .iter()
+        .map(|s| {
+            s.draft
+                .as_ref()
+                .map_or(0, |d| d.arrays().into_iter().map(array_bytes).sum())
+        })
+        .sum();
+    caches + drafts
 }
 
 /// Bytes of `a`'s elements (its full shape, e.g. a KV buffer's capacity).
@@ -2865,8 +2871,8 @@ impl ModelGraph {
         };
         let snap = &self.prefix[i];
         // The image size the poll gate needs, without exporting: the cache's
-        // array bytes are what the image carries (plus a few headers).
-        let need: u64 = snap.cache.bytes() as u64;
+        // live array bytes are what the image carries (plus a few headers).
+        let need: u64 = snap.cache.image_bytes() as u64;
         let (key, poll) = disk.poll(ident, &snap.tokens, &snap.splits, need, now);
         match poll {
             Poll::OnDisk => PrefixPersist::OnDisk,

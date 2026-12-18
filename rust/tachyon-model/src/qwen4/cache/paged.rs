@@ -76,8 +76,8 @@ fn meta(len: usize) -> R<MlxArray> {
 }
 
 /// Whether a decode of `q` over a slab cache uses the paged kernel. The
-/// kernel reproduces MLX's vector SDPA for the Qwen4 attention geometry
-/// (head_dim 256, GQA); other geometries use the gathered fallback.
+/// kernel reproduces MLX's vector SDPA for head_dim 128/256 GQA; other
+/// geometries use the gathered fallback.
 fn supported(q: &MlxArray, k_slab: &MlxArray, v_slab: &MlxArray) -> bool {
     if !tachyon_mlx::metal_available() {
         return false;
@@ -98,7 +98,7 @@ fn supported(q: &MlxArray, k_slab: &MlxArray, v_slab: &MlxArray) -> bool {
         && vs[3] == KV_BLOCK
         && ks[4] == qs[3]
         && vs[4] == qs[3]
-        && qs[3] == 256
+        && (qs[3] == 128 || qs[3] == 256)
         && ks[2] > 0
         && qs[1].is_multiple_of(ks[2])
         && dtype_supported(&q.dtype())

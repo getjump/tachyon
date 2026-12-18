@@ -239,11 +239,7 @@ impl Cache {
                             {
                                 return Err(bad(format!("layer {index} KV length")));
                             }
-                            KvCache::from_arrays_with(
-                                keys.array(map)?,
-                                values.array(map)?,
-                                map.is_some(),
-                            )?
+                            KvCache::from_arrays_with(keys.array(map)?, values.array(map)?)?
                         }
                         (None, None) if k.offset == 0 => KvCache::default(),
                         _ => return Err(bad(format!("layer {index} KV buffers"))),

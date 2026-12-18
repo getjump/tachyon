@@ -4,9 +4,10 @@
 //!
 //! `TACHYON_PAGED_MODE=memory` (default) prefills the system prompt once,
 //! clones it for each session, appends a distinct tail and reports the MLX
-//! active-memory growth. `TACHYON_PAGED_MODE=turn2` prefills turn one, decodes
-//! three tokens, then times turn two (turn one plus new tokens) and reports
-//! the reused prefix length and a token hash.
+//! active-memory growth and a hash of every session's logits.
+//! `TACHYON_PAGED_MODE=turn2` prefills turn one, decodes three tokens, then
+//! times turn two (turn one plus new tokens) and reports the reused prefix
+//! length and a token hash.
 //!
 //! Env: `TACHYON_QWEN4_DIR`, `TACHYON_PAGED_SYSTEM` (20000),
 //! `TACHYON_PAGED_SESSIONS` (8), `TACHYON_PAGED_TAIL` (64),
@@ -88,7 +89,9 @@ fn memory(dir: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let mut cache = base.try_clone()?;
         let tail_ids = ids(0xa1 + s as u64, tail);
         let logits = model.forward_cached_last(&mut cache, &tail_ids)?;
-        tachyon_mlx::eval(&[logits])?;
+        for value in logits.to_vec_f32()? {
+            fnv(&mut h, value.to_bits());
+        }
         fnv(&mut h, cache.len as u32);
         held.push(cache);
     }

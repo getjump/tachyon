@@ -942,25 +942,10 @@ impl Attention {
         let pos = offset as i32;
         let q = q.rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, pos)?;
         let k = k.rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, pos)?;
-        let (keys, values) = kv.append(&k, &v)?;
-        // Nothing reads the indexer cache below the budget: keep its graph
-        // from growing, as `forward_cached` does, by evaluating it with this
-        // attention.
-        let deps = kv.indexer.arrays();
-        let unselected = rows_sel.is_none() && sels.iter().all(Option::is_none);
-        let keys = if self.indexer.is_some() && !deps.is_empty() && unselected {
-            tachyon_mlx::depends(&[&keys], &deps)?.remove(0)
-        } else {
-            keys
-        };
-        let (hq, hkv, hd) = (
-            self.n_heads as i32,
-            self.n_kv_heads as i32,
-            self.head_dim as i32,
-        );
-        let mut outs = Vec::with_capacity(rows);
         let batched = mlx_rows() && sels.iter().all(Option::is_none);
+        let mut outs = Vec::with_capacity(rows);
         if batched {
+            let (keys, values) = kv.append(&k, &v)?;
             // `TACHYON_VERIFY_EXACT=0`: one attention for all rows, causal
             // below the key budget, over the picked keys past it.
             outs.push(match &rows_sel {
@@ -970,20 +955,21 @@ impl Attention {
                     q.scaled_dot_product_attention(&keys, &values, self.scale, Some(&mask), "")?
                 }
             });
-        }
-        for i in (0..rows).filter(|_| !batched) {
-            let n = (offset + i + 1) as i32;
-            let kr = keys.slice(&[0, 0, 0, 0], &[1, hkv, n, hd], &[1, 1, 1, 1])?;
-            let vr = values.slice(&[0, 0, 0, 0], &[1, hkv, n, hd], &[1, 1, 1, 1])?;
-            let qr = q.slice(
-                &[0, 0, i as i32, 0],
-                &[1, hq, i as i32 + 1, hd],
-                &[1, 1, 1, 1],
-            )?;
-            outs.push(match sels.get(i).and_then(Option::as_ref) {
-                Some(sel) => crate::qwen4::qsa::attend(&qr, &kr, &vr, sel, self.scale)?,
-                None => qr.scaled_dot_product_attention(&kr, &vr, self.scale, None, "")?,
-            });
+        } else {
+            kv.append_paged(&k, &v)?;
+            let hq = self.n_heads as i32;
+            for i in 0..rows {
+                let qr = q.slice(
+                    &[0, 0, i as i32, 0],
+                    &[1, hq, i as i32 + 1, self.head_dim as i32],
+                    &[1, 1, 1, 1],
+                )?;
+                let n = offset + i + 1;
+                outs.push(match sels.get(i).and_then(Option::as_ref) {
+                    Some(sel) => kv.sparse_decode_attention_prefix(&qr, sel, self.scale, n)?,
+                    None => kv.dense_decode_attention_prefix(&qr, self.scale, n)?,
+                });
+            }
         }
         for (i, b) in before.iter_mut().enumerate() {
             b.kv = Some(KvCache::mark_at(
@@ -995,9 +981,17 @@ impl Attention {
                     .unwrap_or_default(),
             ));
         }
-        drop((keys, values));
+        // Nothing reads the indexer cache below the budget: keep its graph
+        // from growing, as `forward_cached` does, by evaluating it with this
+        // attention.
         let refs: Vec<&MlxArray> = outs.iter().collect();
-        let out = tachyon_mlx::concatenate(&refs, 2)?;
+        let mut out = tachyon_mlx::concatenate(&refs, 2)?;
+        let deps: Vec<MlxArray> = kv.indexer.arrays().into_iter().cloned().collect();
+        let unselected = rows_sel.is_none() && sels.iter().all(Option::is_none);
+        if self.indexer.is_some() && !deps.is_empty() && unselected {
+            let dep_refs: Vec<&MlxArray> = deps.iter().collect();
+            out = tachyon_mlx::depends(&[&out], &dep_refs)?.remove(0);
+        }
         let out = reshape(
             &out.transpose(&[0, 2, 1, 3])?,
             &[1, rows, self.n_heads * self.head_dim],

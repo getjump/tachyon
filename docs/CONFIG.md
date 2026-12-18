@@ -203,9 +203,10 @@ ahead holds the previous state) plus KV for its maximum length (prompt plus
 with `KV_DECODE_HEADROOM`, rounded up to `KV_STEP`, or the geometric growth
 capacity with its bounded slack when `max_tokens` passes that reserve. The
 charge is against the limit less the committed part of the plan: resident
-weights, the expert cache budget, the prefix snapshot share (or the bytes the
-snapshot store actually holds, if larger), scratch, MLX cache and runtime
-overhead. Admission evicts prefix snapshots above the plan's share and
+weights, the expert cache budget, the prefix snapshot share (or the physical
+bytes the snapshot store actually holds, if larger; a KV pool slab is charged
+once across snapshots sharing it), scratch, MLX cache and runtime overhead.
+Admission evicts prefix snapshots above the plan's share and
 re-reads the memory budget before it decides: a request that cannot fit even
 alone is rejected with 400 `memory_limit_exceeded` naming the bytes it needs
 and the bytes available, before any prefill, and a request that does not fit
@@ -375,8 +376,10 @@ that change numerics, so a restart with different settings never restores a
 mismatched state. Attention KV is held in fixed 256-token blocks with a block
 table and reference counts per sequence: a restored snapshot or cloned cache
 shares the blocks of its prefix with the cache it came from, and the first
-write to a shared block copies it. There is no switch for this; it is the
-cache's only layout.
+write to a shared block copies it. A pool compacts and shrinks its slab when
+its live blocks plus reservations are much smaller than its capacity, and a
+mapped disk restore copies KV into blocks and drops the mapping after the copy
+is evaluated. There is no switch for this; it is the cache's only layout.
 
 ## Nice mode
 

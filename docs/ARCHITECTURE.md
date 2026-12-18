@@ -57,13 +57,22 @@ reference count. Cloning a cache or restoring a snapshot takes references on
 the existing blocks, so sessions that share a prompt prefix share its blocks,
 and the first write to a shared block copies it (copy-on-write). A snapshot
 therefore stores only the blocks its prefix holds and shares them with the
-live cache and other snapshots. Snapshots live in RAM (a few slots, bounded by
-a token budget) and optionally on disk, keyed by the checkpoint, the ablation
-sidecar and every switch that changes numerics.
+live cache and other snapshots. Freed blocks return to the pool; a pool whose
+slab is much larger than its live blocks plus reservations compacts its live
+rows and shrinks the slab, so a short snapshot does not keep a long sibling's
+capacity allocated. Reservations are summed across the caches sharing a pool.
+Snapshots live in RAM (a few slots, bounded by a token budget) and optionally
+on disk, keyed by the checkpoint, the ablation sidecar and every switch that
+changes numerics. A mapped disk restore copies KV into fixed blocks and
+evaluates the copy before dropping the mapping; the other mapped arrays keep
+the mapping themselves.
 
 Decode attention reads the sequence's block table directly in the attention
 kernel, for both dense and sparse attention; batched decode runs that path for
-each session, so no step gathers blocks into a contiguous copy.
+each session. Exact verification rows and ZAYA single-token decode also read
+the block table per row; prefill chunks, the `TACHYON_VERIFY_EXACT=0` batched
+verification path and ZAYA multi-row or canvas paths still gather once per
+call.
 
 ## Memory
 
@@ -76,7 +85,9 @@ The graph reports its memory accounting to the engine: the hard limit, the
 bytes committed outside live request state (resident weights, expert cache
 budget, prefix snapshots, scratch, MLX cache and overhead), and the KV and
 recurrent state bytes one request holds, including the graph's KV capacity
-headroom, rounding, growth slack and the decode-ahead state copy. Batched
+headroom, rounding, growth slack and the decode-ahead state copy. Prefix
+snapshot accounting charges each physical KV pool slab once across all
+snapshots sharing it, plus each snapshot's per-sequence state. Batched
 admission charges each request at `prompt + max_tokens`, evicting prefix
 snapshots above the plan's share and re-reading the budget before rejecting a
 request that cannot fit alone (with `memory_limit_exceeded` naming the bytes it
