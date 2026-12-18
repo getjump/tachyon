@@ -3,14 +3,20 @@
 // Adapted from MLX v0.32.5
 // (https://github.com/ml-explore/mlx), mlx/backend/metal/kernels/sdpa_vector.h
 // (MIT License, Copyright (c) 2023 Apple Inc.; third_party/LICENSE.mlx). The
-// arithmetic, lane layout, reduction order and online-softmax steps are the
-// upstream kernels' (sdpa_vector, sdpa_vector_2pass_1 without the GQA/TK1
-// variants, sdpa_vector_2pass_2); only the key/value addressing reads the
-// physical block from `table[token / BLOCK]` in the layer's slab instead of
-// walking a contiguous pointer. So a decode step has the bits of MLX's own
-// SDPA on the same rows.
+// bf16/f16/f32 kernels (`single`, `two_pass_1`, `two_pass_2`) keep the
+// upstream arithmetic, lane layout, reduction order and online-softmax steps
+// (sdpa_vector, sdpa_vector_2pass_1 without the GQA/TK1 variants,
+// sdpa_vector_2pass_2); only the key/value addressing reads the physical block
+// from `table[token / BLOCK]` in the layer's slab instead of walking a
+// contiguous pointer. So a bf16 decode step has the bits of MLX's own SDPA on
+// the same rows.
 //
-// The file holds three kernel bodies, split on the `// @@kernel: <name>`
+// The int8 kernels (`single_i8`, `two_pass_1_i8`, `gather_i8`) dequantize
+// int8 rows with their per-block per-head scales inside the loop. They use
+// the same lane layout and online softmax but are not bit-identical to MLX
+// SDPA over the dequantized rows.
+//
+// The file holds five kernel bodies, split on the `// @@kernel: <name>`
 // lines by cache/paged.rs (mx::fast::metal_kernel takes one body per kernel).
 
 // @@kernel: single

@@ -261,29 +261,37 @@ impl Cache {
                 None => None,
                 Some(k) => {
                     let mut cache = if k.quant {
-                        let keys = k
-                            .keys
-                            .ok_or_else(|| bad(format!("layer {index} int8 KV keys")))?;
-                        let values = k
-                            .values
-                            .ok_or_else(|| bad(format!("layer {index} int8 KV values")))?;
-                        let k_scales = k
-                            .k_scales
-                            .ok_or_else(|| bad(format!("layer {index} int8 KV k scales")))?;
-                        let v_scales = k
-                            .v_scales
-                            .ok_or_else(|| bad(format!("layer {index} int8 KV v scales")))?;
-                        let tail_keys = restore(k.tail_keys, map)?;
-                        let tail_values = restore(k.tail_values, map)?;
-                        KvCache::from_quant_image(
-                            keys.array(map)?,
-                            values.array(map)?,
-                            k_scales.array(map)?,
-                            v_scales.array(map)?,
-                            tail_keys,
-                            tail_values,
-                            k.offset,
-                        )?
+                        match (k.keys, k.values, k.k_scales, k.v_scales) {
+                            (Some(keys), Some(values), Some(k_scales), Some(v_scales)) => {
+                                let tail_keys = restore(k.tail_keys, map)?;
+                                let tail_values = restore(k.tail_values, map)?;
+                                KvCache::from_quant_image(
+                                    keys.array(map)?,
+                                    values.array(map)?,
+                                    k_scales.array(map)?,
+                                    v_scales.array(map)?,
+                                    tail_keys,
+                                    tail_values,
+                                    k.offset,
+                                )?
+                            }
+                            (None, None, None, None) => {
+                                let tail_keys = restore(k.tail_keys, map)?;
+                                let tail_values = restore(k.tail_values, map)?;
+                                match (tail_keys, tail_values) {
+                                    (Some(tk), Some(tv)) if k.offset > 0 => {
+                                        KvCache::from_quant_tail(tk, tv, k.offset)?
+                                    }
+                                    (None, None) if k.offset == 0 => KvCache::new(true),
+                                    _ => {
+                                        return Err(bad(format!(
+                                            "layer {index} int8 KV tail tensors"
+                                        )));
+                                    }
+                                }
+                            }
+                            _ => return Err(bad(format!("layer {index} int8 KV tensors"))),
+                        }
                     } else {
                         match (k.keys, k.values) {
                             (Some(keys), Some(values)) => {

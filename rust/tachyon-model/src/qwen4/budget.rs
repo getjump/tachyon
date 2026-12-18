@@ -91,7 +91,14 @@ pub fn per_request_bytes_with(cfg: &Qwen4Config, kv_bits: u8) -> (usize, usize) 
         + la.conv_kernel_dim.saturating_sub(1) * conv_dim * 2;
     // PLE short-conv tails, counted at f32 hidden width (an upper bound).
     let ple: usize = cfg.ple.iter().map(|p| p.state_len * cfg.hidden * 4).sum();
-    (kv_bytes_per_token, linear * gdn + ple)
+    // Int8 mode also keeps at least one bf16 tail block per full-attention
+    // layer: the partial block (or a spare row while the cache is aligned).
+    let tail = if kv_bits == 8 {
+        full * crate::qwen4::cache::KV_BLOCK * 2 * cfg.n_kv_heads * cfg.head_dim * 2
+    } else {
+        0
+    };
+    (kv_bytes_per_token, linear * gdn + ple + tail)
 }
 
 /// The plan's inputs from the config and the expert layout; `dense` is
@@ -191,7 +198,11 @@ mod tests {
         let (bf16_kv, bf16_state) = per_request_bytes_with(&cfg, 16);
         let (int8_kv, int8_state) = per_request_bytes_with(&cfg, 8);
         assert!(bf16_kv > 0);
-        assert_eq!(bf16_state, int8_state);
+        // One bf16 tail block per full-attention layer is charged in state.
+        assert_eq!(
+            int8_state - bf16_state,
+            10 * crate::qwen4::cache::KV_BLOCK * 2 * cfg.n_kv_heads * cfg.head_dim * 2
+        );
         assert!(
             int8_kv * 2 <= bf16_kv + 4096,
             "int8 {int8_kv} vs bf16 {bf16_kv}"

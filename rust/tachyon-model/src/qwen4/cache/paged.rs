@@ -1,13 +1,15 @@
 //! Paged attention over the block-table KV cache.
 //!
 //! A decode step reads the layer's slab through the sequence's block table:
-//! the kernels in `qwen4/paged_attention.metal` are MLX's own vector SDPA
-//! kernels (`sdpa_vector` and the two-pass pair) with the key/value address
-//! taken from the table instead of a contiguous buffer, so their bits are the
-//! same as MLX SDPA over the gathered rows. Prefill and the opt-in
-//! `TACHYON_VERIFY_EXACT=0` batched verification path still gather their rows
-//! once per chunk; batched decode, single-position decode and exact
-//! verification rows read the table directly.
+//! the bf16/f16/f32 kernels in `qwen4/paged_attention.metal` are MLX's own
+//! vector SDPA kernels (`sdpa_vector` and the two-pass pair) with the
+//! key/value address taken from the table instead of a contiguous buffer, so
+//! their bits are the same as MLX SDPA over the gathered rows. The int8
+//! kernels (`single_i8`, `two_pass_1_i8`, `gather_i8`) dequantize rows with
+//! their scales on the fly and are not bit-identical to MLX SDPA over the
+//! dequantized rows. Prefill and the opt-in `TACHYON_VERIFY_EXACT=0` batched
+//! verification path still gather their rows once per chunk; batched decode,
+//! single-position decode and exact verification rows read the table directly.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,7 +23,7 @@ type R<T> = Result<T, Error>;
 
 const KERNEL_SOURCE: &str = include_str!("../paged_attention.metal");
 
-/// The three kernel bodies of `paged_attention.metal`.
+/// One of the five kernel bodies of `paged_attention.metal`.
 fn body(name: &str) -> &'static str {
     let marker = format!("// @@kernel: {name}");
     let start = KERNEL_SOURCE

@@ -4,15 +4,20 @@
 //! `TACHYON_KVBENCH_MODE`:
 //! - `speed` (default): interleaved bf16/int8 decode and first-token time on
 //!   one prompt, plus the live cache size.
-//! - `kld`: prefill one prompt in chunks on both caches in lockstep, comparing
-//!   logits at every chunk boundary; reports KLD at the configured contexts.
+//! - `kld`: prefill one random-token prompt in chunks on both caches in
+//!   lockstep (dequantized views, not decode kernels), comparing logits at
+//!   every chunk boundary; reports cumulative and near-context window KLD.
 //! - `capacity`: fills both caches to a token length without loading the
 //!   weights and reports attention-KV bytes and the 2 GiB token capacity.
+//! - `kernel`: attention-only A/B of dense decode (single-pass and two-pass
+//!   lengths) and QSA sparse gather over 10 full-attention layers, no model
+//!   weights loaded. This measures attention kernels only, not full decode.
 //!
 //! Env: `TACHYON_QWEN4_DIR`, `TACHYON_PROMPT_IDS` (speed), `TACHYON_TOKENS`
 //! (speed decode steps, 128), `TACHYON_REPS` (5), `TACHYON_KVBENCH_PROMPT`
 //! (8192), `TACHYON_KVBENCH_CONTEXTS` (16384,32768,65536),
-//! `TACHYON_KVBENCH_CHUNK` (1024), `TACHYON_KVBENCH_CAPACITY` (65536).
+//! `TACHYON_KVBENCH_CHUNK` (1024), `TACHYON_KVBENCH_WINDOW` (4096),
+//! `TACHYON_KVBENCH_CAPACITY` (65536), `TACHYON_KVBENCH_LEN` (8192).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -300,32 +305,71 @@ fn run_kld(dir: &PathBuf, guard: &tachyon_bench::guard::Guard) {
         "METRIC kld_wall_s={elapsed:.1} bf16_attn_kv_bytes={bf_kv} int8_attn_kv_bytes={i8_kv} attn_capacity_ratio={:.4}",
         bf_kv as f64 / i8_kv as f64
     );
-    let mut per_ctx = serde_json::Map::new();
-    for &ctx in &contexts {
-        let sel: Vec<_> = samples.iter().filter(|(p, _, _)| *p <= ctx).collect();
+    let window = env_usize("TACHYON_KVBENCH_WINDOW", 4096).max(1);
+    let stats = |sel: Vec<&(usize, f64, bool)>| -> Option<(usize, f64, f64, f64, f64, f64)> {
         let kls: Vec<f64> = sel.iter().map(|(_, k, _)| *k).collect();
-        let agrees = sel.iter().filter(|(_, _, a)| *a).count();
         if kls.is_empty() {
-            continue;
+            return None;
         }
+        let agrees = sel.iter().filter(|(_, _, a)| *a).count();
         let mean = kls.iter().sum::<f64>() / kls.len() as f64;
         let med = median(kls.clone());
         let max = kls.iter().copied().fold(0.0f64, f64::max);
         let agree = agrees as f64 / sel.len() as f64;
-        println!(
-            "METRIC context={ctx} samples={} kld_nats_mean={mean:.6} kld_nats_median={med:.6} kld_nats_max={max:.6} kld_bits_mean={:.6} greedy_agreement={agree:.5}",
+        Some((
             kls.len(),
-            mean / std::f64::consts::LN_2
-        );
-        per_ctx.insert(
-            ctx.to_string(),
+            mean,
+            med,
+            max,
+            mean / std::f64::consts::LN_2,
+            agree,
+        ))
+    };
+    let as_json = |s: Option<(usize, f64, f64, f64, f64, f64)>| -> Option<serde_json::Value> {
+        s.map(|(n, mean, med, max, bits, agree)| {
             serde_json::json!({
-                "samples": kls.len(),
+                "samples": n,
                 "kld_nats_mean": mean,
                 "kld_nats_median": med,
                 "kld_nats_max": max,
-                "kld_bits_mean": mean / std::f64::consts::LN_2,
+                "kld_bits_mean": bits,
                 "greedy_agreement": agree,
+            })
+        })
+    };
+    let mut per_ctx = serde_json::Map::new();
+    for &ctx in &contexts {
+        let cumulative = stats(samples.iter().filter(|(p, _, _)| *p <= ctx).collect());
+        let near = stats(
+            samples
+                .iter()
+                .filter(|(p, _, _)| *p <= ctx && *p > ctx.saturating_sub(window))
+                .collect(),
+        );
+        let at = samples.iter().find(|(p, _, _)| *p == ctx);
+        if let Some((n, mean, med, max, bits, agree)) = cumulative {
+            println!(
+                "METRIC context={ctx} label=cumulative samples={n} kld_nats_mean={mean:.6} kld_nats_median={med:.6} kld_nats_max={max:.6} kld_bits_mean={bits:.6} greedy_agreement={agree:.5}"
+            );
+        }
+        if let Some((n, mean, med, max, bits, agree)) = near {
+            println!(
+                "METRIC context={ctx} label=window window_tokens={window} samples={n} kld_nats_mean={mean:.6} kld_nats_median={med:.6} kld_nats_max={max:.6} kld_bits_mean={bits:.6} greedy_agreement={agree:.5}"
+            );
+        }
+        if let Some((_, k, agree)) = at {
+            println!(
+                "METRIC context={ctx} label=sample_at_context kld_nats={k:.6} greedy_agree={}",
+                u8::from(*agree)
+            );
+        }
+        per_ctx.insert(
+            ctx.to_string(),
+            serde_json::json!({
+                "cumulative": as_json(cumulative),
+                "window_tokens": window,
+                "window": as_json(near),
+                "sample_at_context": at.map(|(_, k, agree)| serde_json::json!({"kld_nats": k, "greedy_agree": agree})),
             }),
         );
     }
@@ -334,7 +378,9 @@ fn run_kld(dir: &PathBuf, guard: &tachyon_bench::guard::Guard) {
         serde_json::json!({
             "prompt_tokens": prompt.len(),
             "chunk": chunk,
+            "window_tokens": window,
             "wall_s": elapsed,
+            "limits": "prefill logits over dequantized views; random synthetic ids; not decode kernels",
             "contexts": per_ctx,
             "bf16_attn_kv_bytes": bf_kv,
             "int8_attn_kv_bytes": i8_kv,
@@ -404,8 +450,26 @@ fn run_capacity(dir: &PathBuf, guard: &tachyon_bench::guard::Guard) {
     );
 }
 
-/// Attention-only A/B for the shipped decode shape: 10 full-attention layers
-/// at 8192 tokens, QSA picking 2048 rows per step, no model weights loaded.
+fn rand_bf16(seed: u64, shape: &[usize]) -> MlxArray {
+    let n: usize = shape.iter().product();
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut vals = Vec::with_capacity(n);
+    for _ in 0..n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        vals.push(((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5);
+    }
+    MlxArray::from_f32(shape, &vals)
+        .unwrap()
+        .astype(DType::BF16)
+        .unwrap()
+}
+
+/// Attention-only A/B for the shipped decode shape, no model weights loaded:
+/// dense decode at a single-pass length and at the two-pass length, plus QSA
+/// sparse gather at the two-pass length. Each case has 10 full-attention
+/// layers and alternating bf16/int8 runs.
 fn run_kernel(dir: &PathBuf, guard: &tachyon_bench::guard::Guard) {
     use tachyon_model::qwen4::cache::KvCache;
     use tachyon_model::qwen4::qsa::Selection;
@@ -416,89 +480,117 @@ fn run_kernel(dir: &PathBuf, guard: &tachyon_bench::guard::Guard) {
         .filter(|t| matches!(t, tachyon_core::config::LayerType::FullAttention))
         .count()
         .max(1);
-    let len = env_usize("TACHYON_KVBENCH_LEN", 8192);
-    let picks = cfg.indexer_budget.min(len);
+    let long = env_usize("TACHYON_KVBENCH_LEN", 8192).max(256);
+    let single = 512.min(long);
     let reps = env_usize("TACHYON_REPS", 5).max(1);
     let (hq, hkv, d) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
     let scale = (d as f32).powf(-0.5);
-    let q = MlxArray::full(&[1, hq, 1, d], 0.01, DType::BF16).unwrap();
-    let mut tok = Vec::with_capacity(picks * 4);
-    for i in 0..picks {
-        tok.extend_from_slice(&(i as i32).to_le_bytes());
+    let mut cases = Vec::new();
+    if single < long {
+        cases.push((false, single));
     }
-    let sel = Selection {
-        tok: MlxArray::from_bytes(&[1, 1, picks], DType::I32, &tok).unwrap(),
-        valid: MlxArray::full_bool(&[1, 1, picks], true).unwrap(),
-    };
-    let mut arms: Vec<(u8, Vec<KvCache>)> = Vec::new();
-    for bits in [16u8, 8] {
-        let mut caches = Vec::with_capacity(full_layers);
-        for layer in 0..full_layers {
-            let mut kv = KvCache::new(bits == 8);
-            let mut done = 0usize;
-            while done < len {
-                let n = (len - done).min(1024);
-                let k = MlxArray::full(&[1, hkv, n, d], 0.5, DType::BF16).unwrap();
-                let v = MlxArray::full(&[1, hkv, n, d], -0.5, DType::BF16).unwrap();
-                kv.append_paged(&k, &v).unwrap();
-                done += n;
+    cases.push((false, long));
+    cases.push((true, long));
+    let mut reported = Vec::new();
+    for (case_idx, &(sparse, len)) in cases.iter().enumerate() {
+        let name = if sparse { "sparse" } else { "dense" };
+        let q = rand_bf16(900 + case_idx as u64, &[1, hq, 1, d]);
+        let picks = if sparse {
+            cfg.indexer_budget.min(len)
+        } else {
+            0
+        };
+        let sel = if sparse {
+            let mut order: Vec<usize> = (0..len).collect();
+            let mut x = 0x1234_5678u64 ^ case_idx as u64;
+            for i in (1..len).rev() {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = ((x >> 33) as usize) % (i + 1);
+                order.swap(i, j);
             }
-            let _ = layer;
-            caches.push(kv);
+            let mut picked: Vec<usize> = order[..picks].to_vec();
+            picked.sort_unstable();
+            let mut tok = Vec::with_capacity(picks * 4);
+            for i in picked {
+                tok.extend_from_slice(&(i as i32).to_le_bytes());
+            }
+            Some(Selection {
+                tok: MlxArray::from_bytes(&[1, 1, picks], DType::I32, &tok).unwrap(),
+                valid: MlxArray::full_bool(&[1, 1, picks], true).unwrap(),
+            })
+        } else {
+            None
+        };
+        let k = rand_bf16(1000 + case_idx as u64, &[1, hkv, len, d]);
+        let v = rand_bf16(2000 + case_idx as u64, &[1, hkv, len, d]);
+        let mut arms: Vec<(u8, Vec<KvCache>)> = Vec::new();
+        for bits in [16u8, 8] {
+            let mut caches = Vec::with_capacity(full_layers);
+            for _ in 0..full_layers {
+                let mut kv = KvCache::new(bits == 8);
+                kv.append_paged(&k, &v).unwrap();
+                caches.push(kv);
+            }
+            arms.push((bits, caches));
         }
-        arms.push((bits, caches));
-    }
-    let step = |caches: &mut [KvCache]| -> f64 {
-        let t = Instant::now();
-        let mut outs = Vec::with_capacity(caches.len());
-        for kv in caches.iter_mut() {
-            outs.push(kv.sparse_decode_attention(&q, &sel, scale).unwrap());
+        let step = |caches: &mut [KvCache]| -> f64 {
+            let t = Instant::now();
+            let mut outs = Vec::with_capacity(caches.len());
+            for kv in caches.iter_mut() {
+                let out = match &sel {
+                    Some(sel) => kv.sparse_decode_attention(&q, sel, scale).unwrap(),
+                    None => kv.dense_decode_attention(&q, scale).unwrap(),
+                };
+                outs.push(out);
+            }
+            tachyon_mlx::eval(&outs).unwrap();
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        for (_, caches) in arms.iter_mut() {
+            for _ in 0..3 {
+                let _ = step(caches);
+            }
         }
-        tachyon_mlx::eval(&outs).unwrap();
-        t.elapsed().as_secs_f64() * 1e3
-    };
-    for (_, caches) in arms.iter_mut() {
-        for _ in 0..3 {
-            let _ = step(caches);
+        let mut ms = [Vec::new(), Vec::new()];
+        for rep in 0..reps {
+            let order: [usize; 2] = if rep % 2 == 0 { [0, 1] } else { [1, 0] };
+            for i in order {
+                let t = step(&mut arms[i].1);
+                println!(
+                    "METRIC case={name} len={len} rep{rep} arm={} step_ms={t:.4}",
+                    if arms[i].0 == 8 { "int8" } else { "bf16" }
+                );
+                ms[i].push(t);
+            }
         }
-    }
-    let mut ms = [Vec::new(), Vec::new()];
-    for rep in 0..reps {
-        let order: [usize; 2] = if rep % 2 == 0 { [0, 1] } else { [1, 0] };
-        for i in order {
-            let t = step(&mut arms[i].1);
-            println!(
-                "METRIC rep{rep} arm={} step_ms={t:.4}",
-                if arms[i].0 == 8 { "int8" } else { "bf16" }
-            );
-            ms[i].push(t);
-        }
-    }
-    let bf = median(ms[0].clone());
-    let i8 = median(ms[1].clone());
-    let loss = (i8 - bf) / bf;
-    let (bf_min, bf_max) = spread(&ms[0]);
-    let (i8_min, i8_max) = spread(&ms[1]);
-    println!(
-        "METRIC full_attention_layers={full_layers} context_tokens={len} picks={picks} reps={reps}"
-    );
-    println!("METRIC bf16_step_ms_median={bf:.4} bf16_spread={bf_min:.4}..{bf_max:.4}");
-    println!("METRIC int8_step_ms_median={i8:.4} int8_spread={i8_min:.4}..{i8_max:.4}");
-    println!("METRIC kernel_speed_loss={loss:.5}");
-    guard.note(
-        "kernel",
-        serde_json::json!({
-            "full_attention_layers": full_layers,
+        let bf = median(ms[0].clone());
+        let i8 = median(ms[1].clone());
+        let (bf_min, bf_max) = spread(&ms[0]);
+        let (i8_min, i8_max) = spread(&ms[1]);
+        println!(
+            "METRIC case={name} len={len} full_attention_layers={full_layers} picks={picks} reps={reps}"
+        );
+        println!(
+            "METRIC case={name} bf16_step_ms_median={bf:.4} bf16_spread={bf_min:.4}..{bf_max:.4}"
+        );
+        println!(
+            "METRIC case={name} int8_step_ms_median={i8:.4} int8_spread={i8_min:.4}..{i8_max:.4}"
+        );
+        println!("METRIC case={name} int8_vs_bf16_step_ratio={:.5}", i8 / bf);
+        reported.push(serde_json::json!({
+            "case": name,
             "context_tokens": len,
             "picks": picks,
+            "full_attention_layers": full_layers,
             "reps": reps,
             "bf16_step_ms_median": bf,
             "bf16_spread": [bf_min, bf_max],
             "int8_step_ms_median": i8,
             "int8_spread": [i8_min, i8_max],
-            "kernel_speed_loss": loss,
-        }),
-    );
+            "int8_vs_bf16_step_ratio": i8 / bf,
+        }));
+    }
+    guard.note("kernel", serde_json::json!({ "cases": reported }));
 }
 
 fn main() {

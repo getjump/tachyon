@@ -221,6 +221,89 @@ fn a_cache_survives_the_file_bit_for_bit() {
 }
 
 #[test]
+fn an_int8_cache_shorter_than_one_block_survives_the_image() {
+    let cfg = cfg();
+    for len in [0usize, 100, 255] {
+        let mut cache = Cache::new_span_bits(&cfg, 0..cfg.n_layers, true);
+        cache.len = len;
+        if len > 0 {
+            for (i, layer) in cache.layers.iter_mut().enumerate() {
+                let seed = 500 + 10 * i as u64;
+                if let Some(kv) = &mut layer.kv {
+                    let k = array(&[1, 2, len, 32], DType::BF16, seed);
+                    let v = array(&[1, 2, len, 32], DType::BF16, seed + 1);
+                    kv.append(&k, &v).unwrap();
+                    kv.indexer.tail = Some(array(&[1, 3, 16], DType::BF16, seed + 2));
+                    kv.indexer.blocks = Some(array(&[1, len / 4, 16], DType::BF16, seed + 3));
+                    kv.indexer.len = len;
+                }
+                if let Some(g) = &mut layer.gdn {
+                    g.conv = Some(array(&[1, 3, 24], DType::BF16, seed + 4));
+                    g.recurrent = Some(array(&[1, 4, 8, 8], DType::F32, seed + 5));
+                }
+                if let Some(p) = &mut layer.ple {
+                    p.history = vec![7, 8, 9];
+                    p.conv = Some(array(&[1, 5, 12], DType::BF16, seed + 6));
+                }
+            }
+        }
+        let image = cache.to_image().unwrap();
+        let mut bytes = Vec::new();
+        image.write(&mut bytes).unwrap();
+        let back =
+            tachyon_model::qwen4::cache::CacheImage::read(&mut &bytes[..], bytes.len() as u64)
+                .unwrap();
+        let restored = Cache::from_image(&cfg, back).unwrap();
+        assert!(
+            restored
+                .layers
+                .iter()
+                .filter_map(|l| l.kv.as_ref())
+                .all(|kv| kv.is_quantized()),
+            "len {len} lost quant mode"
+        );
+        same(&cache, &restored);
+        if len > 0 {
+            let mut restored = restored;
+            let mut cache = cache;
+            let k = array(&[1, 2, 5, 32], DType::BF16, 999);
+            let v = array(&[1, 2, 5, 32], DType::BF16, 998);
+            let layer =
+                |c: &mut Cache| -> usize { c.layers.iter().position(|l| l.kv.is_some()).unwrap() };
+            let (i, j) = (layer(&mut cache), layer(&mut restored));
+            let (ka, va) = cache.layers[i].kv.as_mut().unwrap().append(&k, &v).unwrap();
+            let (kb, vb) = restored.layers[j]
+                .kv
+                .as_mut()
+                .unwrap()
+                .append(&k, &v)
+                .unwrap();
+            assert_eq!(ka.to_bytes().unwrap(), kb.to_bytes().unwrap());
+            assert_eq!(va.to_bytes().unwrap(), vb.to_bytes().unwrap());
+        }
+    }
+    // Disk path: a 255-token int8 snapshot must restore instead of being deleted.
+    let len = 255;
+    let mut cache = Cache::new_span_bits(&cfg, 0..cfg.n_layers, true);
+    cache.len = len;
+    for (i, layer) in cache.layers.iter_mut().enumerate() {
+        let seed = 700 + 10 * i as u64;
+        if let Some(kv) = &mut layer.kv {
+            let k = array(&[1, 2, len, 32], DType::BF16, seed);
+            let v = array(&[1, 2, len, 32], DType::BF16, seed + 1);
+            kv.append(&k, &v).unwrap();
+        }
+    }
+    let t = tokens(len);
+    let dir = temp_dir("int8-short");
+    write_file(&dir, 9, 77, &t, &[13, 40], &cache.to_image().unwrap()).unwrap();
+    let back = read_file(&dir.join(file_name(9)), 77, &t, &[13, 40]).unwrap();
+    let restored = Cache::from_image(&cfg, back).unwrap();
+    same(&cache, &restored);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_int8_cache_survives_the_file_bit_for_bit() {
     let cfg = cfg();
     let len = 300;

@@ -278,7 +278,7 @@ impl Model {
             .zip(&self.layers)
         {
             if let Some(kv) = &mut lc.kv {
-                kv.truncate(len);
+                kv.truncate(len)?;
                 if let (Some(t), Mixer::Full(attn)) = (&tape.attn, &layer.mixer)
                     && let Some(indexer) = &attn.indexer
                 {

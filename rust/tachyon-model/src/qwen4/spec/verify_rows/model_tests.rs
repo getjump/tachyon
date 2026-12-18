@@ -297,6 +297,23 @@ fn verify_rows_model_past_budget() {
     run(&STACK, 2, 16, false, &[4, 20]);
 }
 
+/// Int8 KV: verification rows that cross a 256-token block boundary must see
+/// the same prefixes as single-token decode, and partial rollbacks must
+/// restore the exact bf16 rows of the block that filled.
+#[test]
+fn verify_rows_model_int8_across_block_boundary() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    for budget in [2048usize, 16] {
+        let mut model = synthetic_model(&STACK, 2, budget, false);
+        model.set_kv_bits(8);
+        for prefix in [254usize, 255] {
+            check_model(&model, &format!("int8 budget {budget}"), prefix, &[2, 4, 8]);
+        }
+    }
+}
+
 /// Two sessions that share a prefix block table decode together through the
 /// paged attention path and keep the serial decode's logits bit for bit.
 #[test]
@@ -381,9 +398,11 @@ fn decode_batch_int8_matches_serial() {
         return;
     }
     use crate::qwen4::argmax_rows;
-    let model = synthetic_model(&STACK, 2, 2048, false);
+    let model = synthetic_model(&STACK, 2, 16, false);
     let mut rng = Rng(78);
-    let prefix = tokens(&mut rng, KV_BLOCK * 2 + 37);
+    // Start just before a block boundary so the 6 batched steps fill block 2;
+    // the 16-token QSA budget also makes every step take the sparse path.
+    let prefix = tokens(&mut rng, KV_BLOCK * 3 - 4);
     let mut base = Cache::new_span_bits(&model.cfg, model.span(), true);
     let head = prefix.len() - 1;
     model
