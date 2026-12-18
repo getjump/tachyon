@@ -1892,6 +1892,18 @@ pub(crate) mod tests {
         .unwrap();
         let cap = kv.pool.borrow().cap;
         assert!(cap > total / KV_BLOCK);
+        // Fill the growth slack so the next append must grow the slab; a
+        // rollback then has spare rows above the shrink threshold.
+        let pad = (cap - total / KV_BLOCK) * KV_BLOCK;
+        kv.append_paged(
+            &bf16(82, &[1, h, pad, d], 1.0),
+            &bf16(83, &[1, h, pad, d], 1.0),
+        )
+        .unwrap();
+        {
+            let pool = kv.pool.borrow();
+            assert_eq!(pool.cap, pool.live_blocks(), "slab is filled to cap");
+        }
         let short = bf16(78, &[1, h, 17, d], 1.0);
         let short_v = bf16(79, &[1, h, 17, d], 1.0);
         for _ in 0..16 {

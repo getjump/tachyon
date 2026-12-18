@@ -155,6 +155,12 @@ struct Script {
     kv_step: usize,
     kv_grow_max: usize,
     state_copies: usize,
+    /// Whether a request currently owns the live cache.
+    live_owned: bool,
+    /// Calls to [`DecodeGraph::release_live`].
+    release_calls: usize,
+    /// Fail the next decode step.
+    fail_decode: bool,
 }
 
 struct ScriptResume {
@@ -204,6 +210,9 @@ impl Script {
             kv_step: 1,
             kv_grow_max: 0,
             state_copies: 1,
+            live_owned: false,
+            release_calls: 0,
+            fail_decode: false,
         }
     }
 
@@ -245,11 +254,13 @@ impl Script {
 impl DecodeGraph for Script {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, tachyon_core::Error> {
         self.live = tokens.to_vec();
+        self.live_owned = true;
         self.note_memory();
         Ok(vec![0.0; 4])
     }
     fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, tachyon_core::Error> {
         self.live = tokens.to_vec();
+        self.live_owned = true;
         self.note_memory();
         Ok(self.next(&self.live))
     }
@@ -257,6 +268,10 @@ impl DecodeGraph for Script {
         Ok(vec![0.0; 4])
     }
     fn decode_token(&mut self, token: u32) -> Result<u32, tachyon_core::Error> {
+        if self.fail_decode {
+            self.fail_decode = false;
+            return Err(tachyon_core::Error::Mlx("scripted decode failure".into()));
+        }
         self.live.push(token);
         self.note_memory();
         Ok(self.next(&self.live))
@@ -291,6 +306,7 @@ impl DecodeGraph for Script {
         self.split = Some(tokens.to_vec());
         self.split_at = 0;
         self.split_chunks = 0;
+        self.live_owned = true;
         self.events.push(format!("prefill-start {}", tokens.len()));
         self.note_memory();
         Ok(true)
@@ -377,6 +393,7 @@ impl DecodeGraph for Script {
         self.split_at = 0;
         self.split_chunks = 0;
         self.resume = None;
+        self.live_owned = false;
         self.events.push("discard".into());
     }
     fn drop_in_progress(&mut self) {
@@ -384,12 +401,18 @@ impl DecodeGraph for Script {
         self.split_at = 0;
         self.split_chunks = 0;
         self.resume = None;
+        self.live_owned = false;
         self.events.push("drop".into());
         self.note_memory();
     }
     fn cancel_resume(&mut self) {
         self.resume = None;
+        self.live_owned = false;
         self.events.push("cancel-resume".into());
+    }
+    fn release_live(&mut self) {
+        self.live_owned = false;
+        self.release_calls += 1;
     }
     fn memory_budget(&self) -> MemoryBudget {
         MemoryBudget {
@@ -430,6 +453,7 @@ impl DecodeGraph for Script {
             prompt_at: 0,
             gen_at: 0,
         });
+        self.live_owned = true;
         self.events
             .push(format!("resume-start {} {}", prompt.len(), generated.len()));
         self.note_memory();
@@ -505,6 +529,7 @@ impl DecodeGraph for Script {
         let id = self.next_id;
         self.next_id += 1;
         self.parked.insert(id, std::mem::take(&mut self.live));
+        self.live_owned = false;
         self.note_memory();
         Ok(id)
     }
@@ -893,6 +918,89 @@ fn a_cancelled_interleaved_prefill_leaves_running_requests_going() {
     let mut seen_a = drain(&mut rx_a);
     seen_a = join_seen(seen_a, &mut rx_a);
     assert_eq!(seen_a, want_a);
+}
+
+#[test]
+fn a_failed_alone_request_releases_the_live_cache() {
+    let mut e = engine(Some(BatchConfig::DEFAULT));
+    let req = request("The quick brown fox", 8, &[]);
+    e.graph.fail_decode = true;
+    let err = e.generate(req.clone(), &mut |_| true).unwrap_err();
+    assert!(matches!(err, BackendError::Internal(_)));
+    assert_eq!(e.graph.release_calls, 1);
+    assert!(!e.graph.live_owned, "failed request leaves the cache idle");
+    let seen = alone(&mut e, req);
+    assert!(seen.finish.is_some());
+    assert_eq!(e.graph.release_calls, 2);
+    assert!(!e.graph.live_owned);
+}
+
+#[test]
+fn finishing_a_held_request_mid_prefill_keeps_live_owned() {
+    let mut e = engine(Some(BatchConfig::DEFAULT));
+    let mut a = request("The quick brown fox", 12, &[]);
+    let cancel = CancelToken::new();
+    a.cancel = cancel.clone();
+    let (mut rx_a, taken) = admit(&mut e, a);
+    assert!(taken);
+    cancel.cancel();
+    let long_prompt = ["Once upon a time"; 6].join(" ");
+    let (mut rx_b, taken) = admit(&mut e, request(&long_prompt, 8, &[]));
+    assert!(taken);
+    let ev = &e.graph.events;
+    assert!(
+        ev.iter().any(|s| s == "prefill-start 24"),
+        "split prefill started: {ev:?}"
+    );
+    assert!(
+        ev.iter().any(|s| s == "prefill-done"),
+        "split prefill finished: {ev:?}"
+    );
+    assert_eq!(
+        e.held(),
+        1,
+        "the held request finished during the interleaved prefill"
+    );
+    assert_eq!(
+        e.graph.release_calls, 0,
+        "finishing a held request must not release the incoming prefill's live cache"
+    );
+    drive(&mut e);
+    assert_eq!(e.graph.release_calls, 0);
+    assert_eq!(drain(&mut rx_a).finish, None);
+    assert_eq!(drain(&mut rx_b).finish, Some(FinishReason::Length));
+}
+
+#[test]
+fn finishing_a_held_request_mid_resume_keeps_live_owned() {
+    let reqs = memory_requests(2);
+    let mut e = memory_engine(34, 10);
+    e.graph.chunk = 2;
+    e.graph.chunk_configured = 2;
+    let mut a = reqs[0].clone();
+    let cancel = CancelToken::new();
+    a.cancel = cancel.clone();
+    let (mut rx_a, taken) = admit(&mut e, a);
+    let (mut rx_b, taken_b) = admit(&mut e, reqs[1].clone());
+    assert!(taken && taken_b);
+    e.step();
+    e.graph.committed = 22;
+    e.step();
+    assert_eq!(e.counters.preemptions, 1);
+    e.graph.committed = 10;
+    e.step();
+    assert!(e.resuming.is_some(), "resume started");
+    assert!(e.graph.live_owned, "resume owns the live cache");
+    cancel.cancel();
+    e.step();
+    assert_eq!(
+        e.graph.release_calls, 0,
+        "finishing a held request must not release the resuming live cache"
+    );
+    drive(&mut e);
+    assert_eq!(e.graph.release_calls, 0);
+    assert_eq!(drain(&mut rx_a).finish, None);
+    assert_eq!(drain(&mut rx_b).finish, Some(FinishReason::Length));
 }
 
 #[test]
