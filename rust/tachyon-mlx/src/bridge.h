@@ -346,6 +346,15 @@ Status array_slice_update(
     int32_t start,
     std::unique_ptr<MlxArray>& out);
 
+/// `mx::slice_update(src, update, starts, stops, strides)` over every axis.
+Status array_slice_update_region(
+    const MlxArray& src,
+    const MlxArray& update,
+    rust::Slice<const int32_t> starts,
+    rust::Slice<const int32_t> stops,
+    rust::Slice<const int32_t> strides,
+    std::unique_ptr<MlxArray>& out);
+
 Status ane_event_new(std::unique_ptr<AneEvent>& out);
 /// Graph node: outputs alias `inputs`; once they are computed the compute stream signals the event.
 Status ane_event_signal_node(

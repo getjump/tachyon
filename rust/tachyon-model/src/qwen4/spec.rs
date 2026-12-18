@@ -804,31 +804,22 @@ impl Attention {
             1.0,
             offset,
         )?;
-        let (keys, values) = kv.append(&k, &v)?;
+        kv.append_paged(&k, &v)?;
+        let (hq, hd) = (self.n_heads as i32, self.head_dim as i32);
+        let q0 = q.slice(&[0, 0, 0, 0], &[1, hq, 1, hd], &[1, 1, 1, 1])?;
+        let q1 = q.slice(&[0, 0, 1, 0], &[1, hq, 2, hd], &[1, 1, 1, 1])?;
+        let o0 = kv.dense_decode_attention_prefix(&q0, self.scale, offset as usize + 1)?;
+        let o1 = kv.dense_decode_attention_prefix(&q1, self.scale, offset as usize + 2)?;
+        before.kv = Some(KvCache::mark_at(offset as usize + 1, index_before));
+        let mut out = tachyon_mlx::concatenate(&[&o0, &o1], 2)?;
         // Nothing reads the indexer cache below the budget: keep its graph
         // from growing, as `forward_cached` does, by evaluating it with this
         // pair's attention.
-        let deps = kv.indexer.arrays();
-        let keys = if self.indexer.is_some() && !deps.is_empty() {
-            tachyon_mlx::depends(&[&keys], &deps)?.remove(0)
-        } else {
-            keys
-        };
-        let (hq, hkv, hd) = (
-            self.n_heads as i32,
-            self.n_kv_heads as i32,
-            self.head_dim as i32,
-        );
-        let n = keys.shape()[2] as i32;
-        let prefix = |a: &MlxArray| a.slice(&[0, 0, 0, 0], &[1, hkv, n - 1, hd], &[1, 1, 1, 1]);
-        let (k0, v0) = (prefix(&keys)?, prefix(&values)?);
-        let q0 = q.slice(&[0, 0, 0, 0], &[1, hq, 1, hd], &[1, 1, 1, 1])?;
-        let q1 = q.slice(&[0, 0, 1, 0], &[1, hq, 2, hd], &[1, 1, 1, 1])?;
-        let o0 = q0.scaled_dot_product_attention(&k0, &v0, self.scale, None, "")?;
-        let o1 = q1.scaled_dot_product_attention(&keys, &values, self.scale, None, "")?;
-        before.kv = Some(KvCache::mark_at(n as usize - 1, index_before));
-        drop((keys, values));
-        let out = tachyon_mlx::concatenate(&[&o0, &o1], 2)?;
+        let deps: Vec<MlxArray> = kv.indexer.arrays().into_iter().cloned().collect();
+        if self.indexer.is_some() && !deps.is_empty() {
+            let dep_refs: Vec<&MlxArray> = deps.iter().collect();
+            out = tachyon_mlx::depends(&[&out], &dep_refs)?.remove(0);
+        }
         let out = reshape(
             &out.transpose(&[0, 2, 1, 3])?,
             &[1, 2, self.n_heads * self.head_dim],

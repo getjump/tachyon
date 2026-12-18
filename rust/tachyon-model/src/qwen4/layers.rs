@@ -612,9 +612,16 @@ impl Attention {
         )?;
 
         // `kv_cache.update_and_fetch(k, v)`: append along the token axis and
-        // attend over the whole cache. `keys`/`values` are views into the
-        // cache's preallocated buffers, dropped before the next append.
-        let (keys, values) = kv.append(&k, &v)?;
+        // attend over the whole cache. One-position decode reads the cache's
+        // block table directly; prefill and multi-row verification gather the
+        // rows once for their chunk.
+        let single = s == 1 && b == 1;
+        let views = if single {
+            kv.append_paged(&k, &v)?;
+            None
+        } else {
+            Some(kv.append(&k, &v)?)
+        };
 
         if super::rows::recording() && self.indexer.is_some() {
             super::rows::put_attn(super::rows::AttnTape {
@@ -633,62 +640,80 @@ impl Attention {
             }
             None => None,
         };
-        let out = match &selection {
-            Some(sel) => super::qsa::attend(&q, &keys, &values, sel, self.scale)?,
-            None => {
-                // Nothing reads the indexer cache: keep its graph from growing
-                // by evaluating it with this step's attention.
-                let deps = kv.indexer.arrays();
-                let with_deps;
-                let keys = if self.indexer.is_some() && !deps.is_empty() {
-                    with_deps = tachyon_mlx::depends(&[&keys], &deps)?.remove(0);
-                    &with_deps
-                } else {
-                    &keys
-                };
-                if s == 1 {
-                    // `create_attention_mask` returns `None` for one row.
-                    q.scaled_dot_product_attention(keys, &values, self.scale, None, "")?
-                } else if b == 1 && super::rows::exact_rows() {
-                    // Verification: each row is the decode step's one-row query
-                    // over its own key prefix, not a causal-mask kernel.
-                    let mut outs = Vec::with_capacity(s);
-                    for i in 0..s {
-                        let qi = q
-                            .slice(
-                                &[0, 0, i as i32, 0],
-                                &[1, self.n_heads as i32, i as i32 + 1, self.head_dim as i32],
-                                &[1, 1, 1, 1],
-                            )?
-                            .contiguous()?;
-                        let len = (offset + i + 1) as i32;
-                        let prefix = |a: &MlxArray| {
-                            a.slice(
-                                &[0, 0, 0, 0],
-                                &[1, self.n_kv_heads as i32, len, self.head_dim as i32],
-                                &[1, 1, 1, 1],
-                            )?
-                            .contiguous()
-                        };
-                        outs.push(qi.scaled_dot_product_attention(
-                            &prefix(keys)?,
-                            &prefix(&values)?,
-                            self.scale,
-                            None,
-                            "",
-                        )?);
+        let out = if single {
+            match &selection {
+                Some(sel) => kv.sparse_decode_attention(&q, sel, self.scale)?,
+                None => {
+                    let out = kv.dense_decode_attention(&q, self.scale)?;
+                    // Nothing reads the indexer cache: keep its graph from
+                    // growing by evaluating it with this step's attention.
+                    let deps = kv.indexer.arrays();
+                    if self.indexer.is_some() && !deps.is_empty() {
+                        tachyon_mlx::depends(&[&out], &deps)?.remove(0)
+                    } else {
+                        out
                     }
-                    let refs: Vec<&MlxArray> = outs.iter().collect();
-                    tachyon_mlx::concatenate(&refs, 2)?
-                } else if offset == 0 {
-                    q.scaled_dot_product_attention(keys, &values, self.scale, None, "causal")?
-                } else {
-                    let mask = causal_mask(offset, s)?;
-                    q.scaled_dot_product_attention(keys, &values, self.scale, Some(&mask), "")?
+                }
+            }
+        } else {
+            let (keys, values) = views.as_ref().expect("gathered views");
+            match &selection {
+                Some(sel) => super::qsa::attend(&q, keys, values, sel, self.scale)?,
+                None => {
+                    // Nothing reads the indexer cache: keep its graph from growing
+                    // by evaluating it with this step's attention.
+                    let deps = kv.indexer.arrays();
+                    let with_deps;
+                    let keys = if self.indexer.is_some() && !deps.is_empty() {
+                        with_deps = tachyon_mlx::depends(&[keys], &deps)?.remove(0);
+                        &with_deps
+                    } else {
+                        keys
+                    };
+                    if s == 1 {
+                        // `create_attention_mask` returns `None` for one row.
+                        q.scaled_dot_product_attention(keys, values, self.scale, None, "")?
+                    } else if b == 1 && super::rows::exact_rows() {
+                        // Verification: each row is the decode step's one-row query
+                        // over its own key prefix, not a causal-mask kernel.
+                        let mut outs = Vec::with_capacity(s);
+                        for i in 0..s {
+                            let qi = q
+                                .slice(
+                                    &[0, 0, i as i32, 0],
+                                    &[1, self.n_heads as i32, i as i32 + 1, self.head_dim as i32],
+                                    &[1, 1, 1, 1],
+                                )?
+                                .contiguous()?;
+                            let len = (offset + i + 1) as i32;
+                            let prefix = |a: &MlxArray| {
+                                a.slice(
+                                    &[0, 0, 0, 0],
+                                    &[1, self.n_kv_heads as i32, len, self.head_dim as i32],
+                                    &[1, 1, 1, 1],
+                                )?
+                                .contiguous()
+                            };
+                            outs.push(qi.scaled_dot_product_attention(
+                                &prefix(keys)?,
+                                &prefix(values)?,
+                                self.scale,
+                                None,
+                                "",
+                            )?);
+                        }
+                        let refs: Vec<&MlxArray> = outs.iter().collect();
+                        tachyon_mlx::concatenate(&refs, 2)?
+                    } else if offset == 0 {
+                        q.scaled_dot_product_attention(keys, values, self.scale, None, "causal")?
+                    } else {
+                        let mask = causal_mask(offset, s)?;
+                        q.scaled_dot_product_attention(keys, values, self.scale, Some(&mask), "")?
+                    }
                 }
             }
         };
-        drop((keys, values));
+        drop(views);
 
         let out = reshape(
             &out.transpose(&[0, 2, 1, 3])?,

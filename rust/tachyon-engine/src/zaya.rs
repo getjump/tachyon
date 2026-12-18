@@ -136,11 +136,7 @@ impl ZayaGraph {
             }
             let last = self.model.forward_last(&mut self.cache, chunk)?;
             let mut live = self.cache.arrays();
-            live.push(&last);
-            let live: Vec<MlxArray> = live
-                .into_iter()
-                .map(MlxArray::try_clone)
-                .collect::<Result<_, _>>()?;
+            live.push(last.try_clone()?);
             tachyon_mlx::eval(&live)?;
             self.tokens.extend_from_slice(chunk);
             logits = Some(last);

@@ -514,9 +514,10 @@ pub fn components(model: &Model, reps: usize) -> R<Vec<Row>> {
                         let mut kv = KvCache::from_arrays(keys.try_clone()?, values.try_clone()?)
                             .with_indexer(indexer.try_clone()?);
                         outs.push(a.forward_cached(&x, b, s, &mut kv, len)?);
-                        let (k, v) = kv.take_views()?.expect("kv");
-                        outs.push(k);
-                        outs.push(v);
+                        if let Some((k, v)) = kv.views()? {
+                            outs.push(k);
+                            outs.push(v);
+                        }
                         for arr in kv.indexer.arrays() {
                             outs.push(arr.try_clone()?);
                         }
@@ -848,9 +849,8 @@ fn clone_cache(cache: &Cache) -> R<Cache> {
 fn cache_arrays(cache: &Cache) -> R<Vec<MlxArray>> {
     let mut out = Vec::new();
     for l in &cache.layers {
-        if let Some((k, v)) = l.kv.as_ref().map(KvCache::views).transpose()?.flatten() {
-            out.push(k);
-            out.push(v);
+        if let Some(kv) = &l.kv {
+            out.extend(kv.arrays());
         }
         let slots = [
             l.gdn.as_ref().and_then(|g| g.conv.as_ref()),
@@ -859,11 +859,6 @@ fn cache_arrays(cache: &Cache) -> R<Vec<MlxArray>> {
         ];
         for a in slots.into_iter().flatten() {
             out.push(a.try_clone()?);
-        }
-        if let Some(kv) = &l.kv {
-            for a in kv.indexer.arrays() {
-                out.push(a.try_clone()?);
-            }
         }
     }
     Ok(out)
@@ -1521,7 +1516,7 @@ pub fn prefill_parts(model: &Model, ids: &[u32], s: usize, reps: usize) -> R<Vec
                 for a in &attns {
                     let mut kv = KvCache::default();
                     outs.push(a.forward_cached(&x, 1, s, &mut kv, 0)?);
-                    if let Some((k, v)) = kv.take_views()? {
+                    if let Some((k, v)) = kv.views()? {
                         outs.push(k);
                         outs.push(v);
                     }

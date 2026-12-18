@@ -159,6 +159,14 @@ mod ffi {
             start: i32,
             out: &mut UniquePtr<MlxArray>,
         ) -> Status;
+        fn array_slice_update_region(
+            src: &MlxArray,
+            update: &MlxArray,
+            starts: &[i32],
+            stops: &[i32],
+            strides: &[i32],
+            out: &mut UniquePtr<MlxArray>,
+        ) -> Status;
         fn array_buffer_id(a: &MlxArray, out: &mut u64) -> Status;
 
         type AneEvent;
@@ -1212,6 +1220,28 @@ impl MlxArray {
             &update.inner,
             axis,
             start,
+            &mut out,
+        ))?;
+        take(out)
+    }
+
+    /// `mx::slice_update(src, update, starts, stops, strides)` over every
+    /// axis. MLX returns a full `src`-shaped output, donated in place when
+    /// the source has no other handle.
+    pub fn slice_update_region(
+        &self,
+        update: &Self,
+        starts: &[i32],
+        stops: &[i32],
+        strides: &[i32],
+    ) -> Result<Self> {
+        let mut out = cxx::UniquePtr::null();
+        check(ffi::array_slice_update_region(
+            &self.inner,
+            &update.inner,
+            starts,
+            stops,
+            strides,
             &mut out,
         ))?;
         take(out)

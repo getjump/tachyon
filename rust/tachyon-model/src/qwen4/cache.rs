@@ -6,20 +6,36 @@
 //! (conv state + recurrent state), with two more slots on a PLE layer (short
 //! conv state + n-gram history).
 //!
+//! Attention KV lives in fixed-size blocks ([`KV_BLOCK`] positions) in a
+//! per-layer [`KvPool`] shared by every cache cloned from it. A sequence holds
+//! a block table (logical block -> physical block); blocks are reference
+//! counted, so a prefix snapshot or a second sequence that continues the same
+//! prefix shares the prefix's blocks. The first write to a shared block copies
+//! it into a fresh block (copy-on-write) before the row is written.
+//!
 //! The indexer's cache ([`IndexerCache`]) rides in [`KvCache`]; while QSA is
 //! on (`TACHYON_QSA`, see `super::qsa`) it is updated on every step, below the
 //! key budget too, as the reference does.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use tachyon_core::config::LayerType;
 use tachyon_core::{DType, Error};
 use tachyon_mlx::MlxArray;
 
 use super::config::Qwen4Config;
+use super::ops::reshape;
 
 mod image;
+mod paged;
 pub use image::{CacheImage, DATA_ALIGN, pad_to_align};
 
 pub type R<T> = Result<T, Error>;
+
+/// Positions in one KV block. Fixed: a block is the unit of allocation,
+/// reference counting and copy-on-write.
+pub const KV_BLOCK: usize = 256;
 
 /// Stands in an n-gram history for a token that is still on the device.
 pub const LAZY_TOKEN: u32 = u32::MAX;
@@ -28,30 +44,22 @@ fn share(a: &Option<MlxArray>) -> R<Option<MlxArray>> {
     a.as_ref().map(MlxArray::try_clone).transpose()
 }
 
-/// Positions added to a [`KvCache`] buffer per growth, as `mlx_lm`'s
+/// Positions added to a cache buffer per growth, as `mlx_lm`'s
 /// `KVCache.step`.
 pub const KV_STEP: usize = 256;
 
 /// Largest slack, in positions, a growth past the reserved capacity adds on
-/// top of the new length (`len / 16`, capped here): ~20 KB per position over
-/// all full-attention layers, so at most ~80 MB, against a whole-buffer copy
-/// plus a transient 2x peak for every [`KV_STEP`] decode tokens.
+/// top of the new length (`len / 16`, capped here).
 pub const KV_GROW_MAX: usize = 4096;
 
-/// Positions [`Cache::reserve`] callers add to the prompt length for decode
-/// (~41 MB over all layers).
-pub const KV_DECODE_HEADROOM: usize = 2048;
+/// Spare rows required before compaction shrinks a slab. It exceeds the
+/// largest growth slack (`KV_GROW_MAX / KV_BLOCK` blocks); `truncate`/rollback
+/// never compacts because a mark may be followed by an append that regrows
+/// the same slack.
+const KV_SHRINK_MIN_SPARE_BLOCKS: usize = KV_GROW_MAX / KV_BLOCK + 1;
 
-/// Capacity for a buffer that must hold `new_len` positions when `want` were
-/// reserved: exactly `want` rounded to [`KV_STEP`] while it covers `new_len`,
-/// else `new_len` plus bounded geometric slack.
-fn grown_cap(new_len: usize, want: usize) -> usize {
-    let reserved = want.div_ceil(KV_STEP) * KV_STEP;
-    if new_len <= reserved {
-        return reserved;
-    }
-    (new_len + (new_len / 16).min(KV_GROW_MAX)).div_ceil(KV_STEP) * KV_STEP
-}
+/// Positions [`Cache::reserve`] callers add to the prompt length for decode.
+pub const KV_DECODE_HEADROOM: usize = 2048;
 
 fn dtype_of(a: &MlxArray) -> Option<DType> {
     match a.dtype().as_str() {
@@ -62,129 +70,452 @@ fn dtype_of(a: &MlxArray) -> Option<DType> {
     }
 }
 
-/// `[.., ..offset, ..]` of a `[B, H, cap, D]` buffer; the buffer itself when
-/// it is exactly full.
-fn head(buf: &MlxArray, offset: usize) -> R<MlxArray> {
-    let shape = buf.shape();
-    if shape[2] == offset {
-        return buf.try_clone();
-    }
-    buf.slice(
-        &[0, 0, 0, 0],
-        &[
-            shape[0] as i32,
-            shape[1] as i32,
-            offset as i32,
-            shape[3] as i32,
-        ],
-        &[1, 1, 1, 1],
-    )
+/// One layer's KV blocks: the slab `[cap, B, H, KV_BLOCK, D]` for keys and
+/// values plus a handle indirection, reference counts and free lists.
+///
+/// A cache's block table holds stable handle ids; `phys[handle]` is the row
+/// in the slab. Compaction can move live rows to the front and shrink the slab
+/// without changing any cache's block table.
+#[derive(Default)]
+struct KvPool {
+    b: usize,
+    heads: usize,
+    dim: usize,
+    dtype: Option<DType>,
+    keys: Option<MlxArray>,
+    values: Option<MlxArray>,
+    /// Slab capacity in blocks (`keys.shape()[0]` when allocated).
+    cap: usize,
+    /// Handles below this have been handed out at least once.
+    allocated: usize,
+    /// Reference count per handle; zero means free.
+    refs: Vec<u32>,
+    /// Handles with `refs == 0`, ready to reuse.
+    free: Vec<u32>,
+    /// Handle -> physical slab row.
+    phys: Vec<u32>,
+    /// Physical slab rows not in use, ready to reuse.
+    phys_free: Vec<u32>,
+    /// Extra blocks reserved across the caches sharing this pool.
+    reserved: usize,
+    /// Bumped when compaction moves rows, invalidating cached block tables.
+    generation: u64,
 }
 
-/// One tensor of the cache: `mlx_lm.KVCache`'s preallocated buffer. The buffer
-/// is `[B, H, cap, D]` with `cap >= len`, grown in [`KV_STEP`]s and written by
-/// `slice_update`. MLX donates the buffer to the update (an in-place write)
-/// only when nothing else references it, so the buffer lives in the cache
-/// alone: attention gets a view that must be dropped before the next append.
-/// A snapshot of a buffer with slack is an exact-size copy ([`Self::snapshot`]),
-/// so it neither pins the reserved capacity nor makes the next append copy.
-/// The second field is the capacity reserved for the next growth
-/// ([`KvCache::reserve`]); the first growth allocates it at once.
-#[derive(Default)]
-struct KvBuf(Option<MlxArray>, usize);
+impl KvPool {
+    fn new(b: usize, heads: usize, dim: usize, dtype: DType) -> Self {
+        Self {
+            b,
+            heads,
+            dim,
+            dtype: Some(dtype),
+            ..Self::default()
+        }
+    }
 
-impl KvBuf {
-    /// Append `x` (`[B, H, s, D]`) after `offset` valid positions and return
-    /// the view over all `offset + s`.
-    fn append(&mut self, x: &MlxArray, offset: usize) -> R<MlxArray> {
-        if self.0.is_none() && offset > 0 {
-            return Err(Error::InvalidConfig(
-                "KV append to a rollback mark: roll a live cache back to it instead".into(),
-            ));
+    fn live_blocks(&self) -> usize {
+        self.allocated - self.free.len()
+    }
+
+    /// Bytes of one key/value block row (both keys and values).
+    fn block_bytes(&self) -> usize {
+        let item = self.dtype.map_or(2, |d| d.bytes());
+        KV_BLOCK * self.b * self.heads * self.dim * item * 2
+    }
+
+    fn refs(&self, id: u32) -> u32 {
+        self.refs.get(id as usize).copied().unwrap_or(0)
+    }
+
+    /// Make room for `target` blocks in the slab. Copies the live blocks once.
+    fn grow(&mut self, target: usize) -> R<()> {
+        if target <= self.cap {
+            return Ok(());
         }
-        let s = x.shape()[2];
-        let new_len = offset + s;
-        let cap = self.0.as_ref().map_or(0, |b| b.shape()[2]);
-        if new_len <= cap {
-            let buf = self.0.take().expect("capacity implies a buffer");
-            let updated = buf.slice_update(x, 2, offset as i32)?;
-            drop(buf);
-            let view = head(&updated, new_len)?;
-            self.0 = Some(updated);
-            return Ok(view);
-        }
-        // Grow: one copy of the valid prefix, to the reserved capacity when
-        // there is one, else with bounded geometric slack.
-        let new_cap = grown_cap(new_len, self.1);
-        let prev = match self.0.take() {
-            Some(buf) => Some(head(&buf, offset)?),
-            None => None,
-        };
-        let shape = x.shape();
-        let slack = new_cap - new_len;
-        let zeros = match dtype_of(x) {
-            Some(dt) if slack > 0 => {
-                Some(MlxArray::zeros(&[shape[0], shape[1], slack, shape[3]], dt)?)
+        let dtype = self
+            .dtype
+            .ok_or_else(|| Error::InvalidConfig("KV pool has no dtype".into()))?;
+        let old_cap = self.cap;
+        let (keys, values) = match (&self.keys, &self.values) {
+            (Some(k), Some(v)) => {
+                let extra = target - old_cap;
+                let z = MlxArray::zeros(&[extra, self.b, self.heads, KV_BLOCK, self.dim], dtype)?;
+                let keys = tachyon_mlx::concatenate(&[k, &z], 0)?;
+                let values = tachyon_mlx::concatenate(&[v, &z], 0)?;
+                // Materialize the copy now: later appends update the new slab
+                // in place, and an unevaluated chain of grows would keep every
+                // older slab alive.
+                tachyon_mlx::eval(&[keys.try_clone()?, values.try_clone()?])?;
+                (keys, values)
             }
-            _ => None,
+            _ => {
+                let shape = [target, self.b, self.heads, KV_BLOCK, self.dim];
+                (
+                    MlxArray::zeros(&shape, dtype)?,
+                    MlxArray::zeros(&shape, dtype)?,
+                )
+            }
         };
-        let mut parts: Vec<&MlxArray> = Vec::with_capacity(3);
-        parts.extend(prev.as_ref());
-        parts.push(x);
-        parts.extend(zeros.as_ref());
-        let buf = if parts.len() == 1 {
-            x.try_clone()?
+        self.keys = Some(keys);
+        self.values = Some(values);
+        self.cap = target;
+        self.phys_free.extend(old_cap as u32..target as u32);
+        Ok(())
+    }
+
+    fn phys_of(&self, id: u32) -> u32 {
+        self.phys[id as usize]
+    }
+
+    fn alloc_block(&mut self, dtype: DType) -> R<u32> {
+        match self.dtype {
+            None => self.dtype = Some(dtype),
+            Some(d) if d == dtype => {}
+            Some(d) => {
+                return Err(Error::InvalidConfig(format!(
+                    "KV pool dtype {d:?} cannot take {dtype:?}"
+                )));
+            }
+        }
+        let live = self.live_blocks();
+        let row = if let Some(row) = self.phys_free.pop() {
+            row
         } else {
-            tachyon_mlx::concatenate(&parts, 2)?
+            let need = live + 1;
+            let target = if self.reserved > 0 {
+                need + self.reserved
+            } else {
+                let new_len = need * KV_BLOCK;
+                let slack = (new_len / 16).min(KV_GROW_MAX);
+                need + slack.div_ceil(KV_BLOCK)
+            };
+            self.grow(target)?;
+            self.phys_free
+                .pop()
+                .ok_or_else(|| Error::InvalidConfig("KV grow left no free row".into()))?
         };
-        drop(prev);
-        let view = head(&buf, new_len)?;
-        self.0 = Some(buf);
-        Ok(view)
-    }
-
-    fn view(&self, offset: usize) -> R<Option<MlxArray>> {
-        self.0.as_ref().map(|b| head(b, offset)).transpose()
-    }
-
-    /// A second handle on the same buffer.
-    fn try_clone(&self) -> R<Self> {
-        Ok(Self(share(&self.0)?, 0))
-    }
-
-    /// `[:offset]` as an array of its own, and whether it is a lazy copy that
-    /// still reads the buffer. A buffer without slack is shared as is.
-    fn snapshot(&self, offset: usize) -> R<(Self, bool)> {
-        match &self.0 {
-            Some(buf) if buf.shape()[2] != offset => {
-                Ok((Self(Some(head(buf, offset)?.contiguous()?), 0), true))
-            }
-            _ => Ok((self.try_clone()?, false)),
+        let id = if let Some(id) = self.free.pop() {
+            id as usize
+        } else {
+            let id = self.allocated;
+            self.allocated += 1;
+            id
+        };
+        if id >= self.refs.len() {
+            self.refs.resize(self.allocated, 0);
+            self.phys.resize(self.allocated, 0);
         }
+        self.phys[id] = row;
+        self.refs[id] = 1;
+        Ok(id as u32)
+    }
+
+    fn inc_ref(&mut self, id: u32) {
+        self.refs[id as usize] += 1;
+    }
+
+    fn release_block(&mut self, id: u32) {
+        let r = &mut self.refs[id as usize];
+        debug_assert!(*r > 0, "release of a free KV block {id}");
+        *r -= 1;
+        if *r == 0 {
+            self.free.push(id);
+            self.phys_free.push(self.phys[id as usize]);
+        }
+    }
+
+    /// Copy physical block `from` into the fresh block `to`.
+    fn copy_block(&mut self, from: u32, to: u32) -> R<()> {
+        let from_row = self.phys_of(from);
+        let to_row = self.phys_of(to);
+        let idx = MlxArray::from_bytes(&[1], DType::I32, &(from_row as i32).to_le_bytes())?;
+        let starts = [to_row as i32, 0, 0, 0, 0];
+        let stops = [
+            to_row as i32 + 1,
+            self.b as i32,
+            self.heads as i32,
+            KV_BLOCK as i32,
+            self.dim as i32,
+        ];
+        let strides = [1, 1, 1, 1, 1];
+        for slot in [&mut self.keys, &mut self.values] {
+            let slab = slot
+                .take()
+                .ok_or_else(|| Error::InvalidConfig("KV pool has no slab".into()))?;
+            let block = match slab.take(&idx, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    *slot = Some(slab);
+                    return Err(e);
+                }
+            };
+            block.eval()?;
+            match slab.slice_update_region(&block, &starts, &stops, &strides) {
+                Ok(next) => *slot = Some(next),
+                Err(e) => {
+                    *slot = Some(slab);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the live rows to the front and shrink the slab when the pool holds
+    /// far more capacity than live blocks plus reservations. Handle ids do not
+    /// change; only `phys` moves.
+    fn shrink_if_sparse(&mut self) -> R<()> {
+        let live = self.live_blocks();
+        let desired = live + self.reserved;
+        if self.cap <= desired {
+            return Ok(());
+        }
+        if desired == 0 {
+            self.keys = None;
+            self.values = None;
+            self.cap = 0;
+            self.phys_free.clear();
+            self.allocated = 0;
+            self.free.clear();
+            self.refs.clear();
+            self.phys.clear();
+            self.generation = self.generation.wrapping_add(1);
+            return Ok(());
+        }
+        if self.cap < desired + KV_SHRINK_MIN_SPARE_BLOCKS {
+            return Ok(());
+        }
+        let mut order = Vec::with_capacity(live);
+        for id in 0..self.allocated {
+            if self.refs[id] > 0 {
+                order.push(id);
+            }
+        }
+        debug_assert_eq!(order.len(), live);
+        let mut idx_bytes = Vec::with_capacity(live * 4);
+        for &id in &order {
+            idx_bytes.extend_from_slice(&(self.phys[id] as i32).to_le_bytes());
+        }
+        let idx = MlxArray::from_bytes(&[live], DType::I32, &idx_bytes)?;
+        let (keys, values) = match (&self.keys, &self.values) {
+            (Some(k), Some(v)) => (k.take(&idx, 0)?, v.take(&idx, 0)?),
+            _ => return Err(Error::InvalidConfig("KV pool has no slab".into())),
+        };
+        let (keys, values) = if desired > live {
+            let dtype = self
+                .dtype
+                .ok_or_else(|| Error::InvalidConfig("KV pool has no dtype".into()))?;
+            let z = MlxArray::zeros(
+                &[desired - live, self.b, self.heads, KV_BLOCK, self.dim],
+                dtype,
+            )?;
+            (
+                tachyon_mlx::concatenate(&[&keys, &z], 0)?,
+                tachyon_mlx::concatenate(&[&values, &z], 0)?,
+            )
+        } else {
+            (keys, values)
+        };
+        tachyon_mlx::eval(&[keys.try_clone()?, values.try_clone()?])?;
+        for (row, &id) in order.iter().enumerate() {
+            self.phys[id] = row as u32;
+        }
+        self.phys_free = (live..desired).map(|r| r as u32).collect();
+        self.keys = Some(keys);
+        self.values = Some(values);
+        self.cap = desired;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Write `rows` (`[b, H, rows, D]`) at position `pos` of physical block
+    /// `id` in both slabs.
+    fn write_rows(&mut self, id: u32, pos: usize, keys: &MlxArray, values: &MlxArray) -> R<()> {
+        let ks = keys.shape();
+        let (b, h, s, d) = (ks[0], ks[1], ks[2], ks[3]);
+        let row = self.phys_of(id) as i32;
+        let starts = [row, 0, 0, pos as i32, 0];
+        let stops = [row + 1, b as i32, h as i32, (pos + s) as i32, d as i32];
+        let strides = [1, 1, 1, 1, 1];
+        for (slot, x) in [(&mut self.keys, keys), (&mut self.values, values)] {
+            let slab = slot
+                .take()
+                .ok_or_else(|| Error::InvalidConfig("KV pool has no slab".into()))?;
+            let update = reshape(x, &[1, b, h, s, d])?;
+            match slab.slice_update_region(&update, &starts, &stops, &strides) {
+                Ok(next) => *slot = Some(next),
+                Err(e) => {
+                    *slot = Some(slab);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn adjust_reservation(pool: &mut KvPool, slot: &mut usize, new_extra: usize) {
+    let old = *slot;
+    if new_extra >= old {
+        pool.reserved += new_extra - old;
+    } else {
+        pool.reserved -= old - new_extra;
+    }
+    *slot = new_extra;
+}
+
+fn alloc_reserved(pool: &mut KvPool, reserved_extra: &mut usize, dtype: DType) -> R<(u32, bool)> {
+    let consumed = *reserved_extra > 0;
+    if consumed {
+        *reserved_extra -= 1;
+        pool.reserved -= 1;
+    }
+    match pool.alloc_block(dtype) {
+        Ok(id) => Ok((id, consumed)),
+        Err(e) => {
+            if consumed {
+                *reserved_extra += 1;
+                pool.reserved += 1;
+            }
+            Err(e)
+        }
+    }
+}
+
+fn restore_reservation(pool: &mut KvPool, reserved_extra: &mut usize, consumed: bool) {
+    if consumed {
+        *reserved_extra += 1;
+        pool.reserved += 1;
     }
 }
 
 /// `KVCache`: the appended keys/values, `[B, n_kv_heads, len, head_dim]`,
-/// held in preallocated buffers (see [`KvBuf`]), plus the indexer's cache of
-/// the same layer (`CacheList` slot 1).
-#[derive(Default)]
+/// held in fixed-size blocks of a shared [`KvPool`], plus the indexer's cache
+/// of the same layer (`CacheList` slot 1).
 pub struct KvCache {
-    keys: KvBuf,
-    values: KvBuf,
+    pool: Rc<RefCell<KvPool>>,
+    /// Logical block index -> pool block handle.
+    blocks: Vec<u32>,
     offset: usize,
     pub indexer: IndexerCache,
+    /// Cached int32 block table for the paged kernel.
+    table_arr: Option<MlxArray>,
+    /// Pool generation the cached table was built for.
+    table_gen: u64,
+    /// Logical blocks this cache has reserved room for (`reserve`).
+    reserve_target: usize,
+    /// Extra blocks this cache may still allocate under its reservation.
+    reserved_extra: usize,
+}
+
+impl Default for KvCache {
+    fn default() -> Self {
+        Self {
+            pool: Rc::new(RefCell::new(KvPool::default())),
+            blocks: Vec::new(),
+            offset: 0,
+            indexer: IndexerCache::default(),
+            table_arr: None,
+            table_gen: 0,
+            reserve_target: 0,
+            reserved_extra: 0,
+        }
+    }
+}
+
+impl Drop for KvCache {
+    fn drop(&mut self) {
+        let mut pool = self.pool.borrow_mut();
+        if self.reserved_extra > 0 {
+            pool.reserved -= self.reserved_extra;
+            self.reserved_extra = 0;
+        }
+        for id in self.blocks.drain(..) {
+            pool.release_block(id);
+        }
+        let _ = pool.shrink_if_sparse();
+    }
 }
 
 impl KvCache {
     /// A cache that already holds `keys`/`values` (`[B, H, len, D]`).
     pub fn from_arrays(keys: MlxArray, values: MlxArray) -> Self {
-        let offset = keys.shape()[2];
-        Self {
-            keys: KvBuf(Some(keys), 0),
-            values: KvBuf(Some(values), 0),
-            offset,
-            indexer: IndexerCache::default(),
+        Self::from_arrays_with(keys, values).expect("KvCache::from_arrays")
+    }
+
+    /// Build a block cache from `keys`/`values` (`[B, H, len, D]`). The copy
+    /// into the slabs is evaluated before returning, so the source arrays can
+    /// be dropped (a mapped disk restore does not pin its mapping here).
+    pub(crate) fn from_arrays_with(keys: MlxArray, values: MlxArray) -> R<Self> {
+        let ks = keys.shape();
+        let vs = values.shape();
+        if ks.len() != 4 || ks != vs {
+            return Err(Error::InvalidConfig(format!(
+                "KV arrays must both be [B, H, len, D], got {ks:?} and {vs:?}"
+            )));
         }
+        let (b, h, len, d) = (ks[0], ks[1], ks[2], ks[3]);
+        let dtype = dtype_of(&keys).ok_or_else(|| {
+            Error::InvalidConfig(format!("unsupported KV dtype {}", keys.dtype()))
+        })?;
+        if dtype_of(&values) != Some(dtype) {
+            return Err(Error::InvalidConfig(format!(
+                "KV keys and values dtypes differ: {} vs {}",
+                keys.dtype(),
+                values.dtype()
+            )));
+        }
+        let mut pool = KvPool::new(b, h, d, dtype);
+        if len == 0 {
+            return Ok(Self {
+                pool: Rc::new(RefCell::new(pool)),
+                blocks: Vec::new(),
+                offset: 0,
+                indexer: IndexerCache::default(),
+                table_arr: None,
+                table_gen: 0,
+                reserve_target: 0,
+                reserved_extra: 0,
+            });
+        }
+        let nblocks = len.div_ceil(KV_BLOCK);
+        pool.grow(nblocks)?;
+        let mut blocks = Vec::with_capacity(nblocks);
+        for i in 0..nblocks {
+            let id = pool.alloc_block(dtype)?;
+            let start = i * KV_BLOCK;
+            let rows = KV_BLOCK.min(len - start);
+            let kpart = keys.slice(
+                &[0, 0, start as i32, 0],
+                &[b as i32, h as i32, (start + rows) as i32, d as i32],
+                &[1, 1, 1, 1],
+            )?;
+            let vpart = values.slice(
+                &[0, 0, start as i32, 0],
+                &[b as i32, h as i32, (start + rows) as i32, d as i32],
+                &[1, 1, 1, 1],
+            )?;
+            pool.write_rows(id, 0, &kpart, &vpart)?;
+            blocks.push(id);
+        }
+        let mut arrays = Vec::with_capacity(2);
+        if let Some(k) = &pool.keys {
+            arrays.push(k.try_clone()?);
+        }
+        if let Some(v) = &pool.values {
+            arrays.push(v.try_clone()?);
+        }
+        tachyon_mlx::eval(&arrays)?;
+        Ok(Self {
+            pool: Rc::new(RefCell::new(pool)),
+            blocks,
+            offset: len,
+            indexer: IndexerCache::default(),
+            table_arr: None,
+            table_gen: 0,
+            reserve_target: 0,
+            reserved_extra: 0,
+        })
     }
 
     /// `self` with `indexer` as its indexer cache.
@@ -202,56 +533,371 @@ impl KvCache {
         self.offset == 0
     }
 
-    /// Allocated positions per tensor (`>= len`).
+    /// Allocated positions per tensor (`>= len`, a multiple of [`KV_BLOCK`]).
     pub fn capacity(&self) -> usize {
-        self.keys.0.as_ref().map_or(0, |b| b.shape()[2])
+        if self.is_mark() {
+            0
+        } else {
+            self.blocks.len() * KV_BLOCK
+        }
     }
 
-    /// Reserve room for `total` positions (rounded up to [`KV_STEP`]): the
-    /// next growth allocates that capacity in one copy of the valid prefix
-    /// (a restored exact-size snapshot is copied, never aliased), and appends
-    /// up to it write in place. Never shrinks; nothing is allocated here.
+    /// The logical block table: physical block id per [`KV_BLOCK`] positions.
+    pub fn block_table(&self) -> &[u32] {
+        &self.blocks
+    }
+
+    /// Reference count of each logical block in this cache.
+    pub fn block_refcounts(&self) -> Vec<u32> {
+        let pool = self.pool.borrow();
+        self.blocks.iter().map(|&id| pool.refs(id)).collect()
+    }
+
+    /// Reserve room for `total` positions: the pool grows its slab once
+    /// instead of copying it on every block the sequence adds. Reservations
+    /// are summed across the caches sharing the pool; this allocates no blocks
+    /// here.
     pub fn reserve(&mut self, total: usize) {
-        self.keys.1 = self.keys.1.max(total);
-        self.values.1 = self.values.1.max(total);
+        if self.is_mark() {
+            return;
+        }
+        let target = total.div_ceil(KV_BLOCK);
+        self.reserve_target = self.reserve_target.max(target);
+        let new_extra = self.reserve_target.saturating_sub(self.blocks.len());
+        let mut pool = self.pool.borrow_mut();
+        adjust_reservation(&mut pool, &mut self.reserved_extra, new_extra);
+        let _ = pool.shrink_if_sparse();
+    }
+
+    fn invalidate_table(&mut self) {
+        self.table_arr = None;
+    }
+
+    fn table_array(&mut self) -> R<MlxArray> {
+        let pool = self.pool.borrow();
+        if let Some(t) = &self.table_arr
+            && self.table_gen == pool.generation
+        {
+            return t.try_clone();
+        }
+        let generation = pool.generation;
+        let mut bytes = Vec::with_capacity(self.blocks.len() * 4);
+        for &id in &self.blocks {
+            let row = pool.phys_of(id);
+            bytes.extend_from_slice(&(row as i32).to_le_bytes());
+        }
+        drop(pool);
+        let t = MlxArray::from_bytes(&[self.blocks.len()], DType::I32, &bytes)?;
+        self.table_arr = Some(t.try_clone()?);
+        self.table_gen = generation;
+        Ok(t)
+    }
+
+    fn check_shape(&self, k: &MlxArray, v: &MlxArray) -> R<(usize, usize, usize, usize)> {
+        let ks = k.shape();
+        if ks.len() != 4 || ks != v.shape() {
+            return Err(Error::InvalidConfig(format!(
+                "KV append needs matching [B, H, S, D] arrays, got {ks:?} and {:?}",
+                v.shape()
+            )));
+        }
+        let dtype = dtype_of(k)
+            .ok_or_else(|| Error::InvalidConfig(format!("unsupported KV dtype {}", k.dtype())))?;
+        if dtype_of(v) != Some(dtype) {
+            return Err(Error::InvalidConfig(format!(
+                "KV keys and values dtypes differ: {} vs {}",
+                k.dtype(),
+                v.dtype()
+            )));
+        }
+        Ok((ks[0], ks[1], ks[2], ks[3]))
+    }
+
+    /// Store `k`/`v` after the cached positions without returning views.
+    /// A shared block touched by the append is copied first (copy-on-write).
+    pub(crate) fn append_paged(&mut self, k: &MlxArray, v: &MlxArray) -> R<()> {
+        if self.is_mark() {
+            return Err(Error::InvalidConfig(
+                "KV append to a rollback mark: roll a live cache back to it instead".into(),
+            ));
+        }
+        let (b, h, s, d) = self.check_shape(k, v)?;
+        if s == 0 {
+            return Ok(());
+        }
+        let dtype = dtype_of(k).expect("checked");
+        let mut pool = self.pool.borrow_mut();
+        if pool.b == 0 {
+            pool.b = b;
+            pool.heads = h;
+            pool.dim = d;
+        } else if (pool.b, pool.heads, pool.dim) != (b, h, d) {
+            return Err(Error::InvalidConfig(format!(
+                "KV append shape [{b}, {h}, S, {d}] does not match the pool [{}, {}, S, {}]",
+                pool.b, pool.heads, pool.dim
+            )));
+        }
+        let mut changed = false;
+        let mut written = 0usize;
+        while written < s {
+            let at = self.offset + written;
+            let lb = at / KV_BLOCK;
+            let pos = at % KV_BLOCK;
+            let chunk = (s - written).min(KV_BLOCK - pos);
+            let kpart = k.slice(
+                &[0, 0, written as i32, 0],
+                &[b as i32, h as i32, (written + chunk) as i32, d as i32],
+                &[1, 1, 1, 1],
+            )?;
+            let vpart = v.slice(
+                &[0, 0, written as i32, 0],
+                &[b as i32, h as i32, (written + chunk) as i32, d as i32],
+                &[1, 1, 1, 1],
+            )?;
+            if lb >= self.blocks.len() {
+                let (id, consumed) = alloc_reserved(&mut pool, &mut self.reserved_extra, dtype)?;
+                if let Err(e) = pool.write_rows(id, pos, &kpart, &vpart) {
+                    pool.release_block(id);
+                    restore_reservation(&mut pool, &mut self.reserved_extra, consumed);
+                    return Err(e);
+                }
+                self.blocks.push(id);
+                changed = true;
+            } else {
+                let cur = self.blocks[lb];
+                if pool.refs(cur) > 1 {
+                    let (new_id, consumed) =
+                        alloc_reserved(&mut pool, &mut self.reserved_extra, dtype)?;
+                    if let Err(e) = pool.copy_block(cur, new_id) {
+                        pool.release_block(new_id);
+                        restore_reservation(&mut pool, &mut self.reserved_extra, consumed);
+                        return Err(e);
+                    }
+                    if let Err(e) = pool.write_rows(new_id, pos, &kpart, &vpart) {
+                        pool.release_block(new_id);
+                        restore_reservation(&mut pool, &mut self.reserved_extra, consumed);
+                        return Err(e);
+                    }
+                    pool.release_block(cur);
+                    self.blocks[lb] = new_id;
+                    changed = true;
+                } else {
+                    pool.write_rows(cur, pos, &kpart, &vpart)?;
+                }
+            }
+            written += chunk;
+        }
+        self.offset += s;
+        drop(pool);
+        if changed {
+            self.invalidate_table();
+        }
+        Ok(())
     }
 
     /// `update_and_fetch`: store `k`/`v` after the cached positions and return
-    /// views over all of them. Drop the views before the next call.
+    /// contiguous views over all of them. The gather is for prefill and the
+    /// opt-in `TACHYON_VERIFY_EXACT=0` batched verification path; decode,
+    /// exact verification rows and batched decode read the block table through
+    /// [`Self::dense_decode_attention`] or [`Self::sparse_decode_attention`].
     pub fn append(&mut self, k: &MlxArray, v: &MlxArray) -> R<(MlxArray, MlxArray)> {
-        let keys = self.keys.append(k, self.offset)?;
-        let values = self.values.append(v, self.offset)?;
-        self.offset += k.shape()[2];
-        Ok((keys, values))
+        self.append_paged(k, v)?;
+        self.views()?
+            .ok_or_else(|| Error::InvalidConfig("KV append left no rows to view".into()))
     }
 
-    /// Views over the cached keys and values.
+    /// Contiguous views over the cached keys and values, `[B, H, len, D]`.
     pub fn views(&self) -> R<Option<(MlxArray, MlxArray)>> {
-        Ok(
-            match (self.keys.view(self.offset)?, self.values.view(self.offset)?) {
-                (Some(k), Some(v)) => Some((k, v)),
-                _ => None,
-            },
-        )
+        if self.offset == 0 || self.blocks.is_empty() {
+            return Ok(None);
+        }
+        let pool = self.pool.borrow();
+        let (keys, values) = match (&pool.keys, &pool.values) {
+            (Some(k), Some(v)) => (k, v),
+            _ => return Ok(None),
+        };
+        let (b, h, d) = (pool.b, pool.heads, pool.dim);
+        let gather = |slab: &MlxArray| -> R<MlxArray> {
+            let mut parts = Vec::with_capacity(self.blocks.len());
+            for (i, &id) in self.blocks.iter().enumerate() {
+                let start = i * KV_BLOCK;
+                let used = KV_BLOCK.min(self.offset - start);
+                let row = pool.phys_of(id) as i32;
+                parts.push(slab.slice(
+                    &[row, 0, 0, 0, 0],
+                    &[row + 1, b as i32, h as i32, used as i32, d as i32],
+                    &[1, 1, 1, 1, 1],
+                )?);
+            }
+            let refs: Vec<&MlxArray> = parts.iter().collect();
+            let all = if refs.len() == 1 {
+                refs[0].try_clone()?
+            } else {
+                tachyon_mlx::concatenate(&refs, 3)?
+            };
+            reshape(&all, &[b, h, self.offset, d])
+        };
+        Ok(Some((gather(keys)?, gather(values)?)))
     }
 
-    /// Empty the keys and values and return views over what they held; the
-    /// indexer cache stays.
+    /// One-position dense decode attention over the first `len` cached
+    /// positions. Falls back to MLX SDPA over gathered views when the geometry
+    /// or device has no paged kernel.
+    pub(crate) fn dense_decode_attention_prefix(
+        &mut self,
+        q: &MlxArray,
+        scale: f32,
+        len: usize,
+    ) -> R<MlxArray> {
+        if len == 0 {
+            return Err(Error::InvalidConfig(
+                "decode attention with an empty KV cache".into(),
+            ));
+        }
+        let table = self.table_array()?;
+        let paged = {
+            let pool = self.pool.borrow();
+            match (&pool.keys, &pool.values) {
+                (Some(k), Some(v)) => paged::dense_decode(q, k, v, &table, len, scale)?,
+                _ => None,
+            }
+        };
+        if let Some(out) = paged {
+            return Ok(out);
+        }
+        let (keys, values) = self
+            .views()?
+            .ok_or_else(|| Error::InvalidConfig("empty KV cache".into()))?;
+        let (keys, values) = if len == self.offset {
+            (keys, values)
+        } else {
+            let (b, h, d) = (keys.shape()[0], keys.shape()[1], keys.shape()[3]);
+            let slice = |a: &MlxArray| {
+                a.slice(
+                    &[0, 0, 0, 0],
+                    &[b as i32, h as i32, len as i32, d as i32],
+                    &[1, 1, 1, 1],
+                )
+            };
+            (slice(&keys)?, slice(&values)?)
+        };
+        q.scaled_dot_product_attention(&keys, &values, scale, None, "")
+    }
+
+    /// [`Self::dense_decode_attention_prefix`] over the whole cache.
+    pub(crate) fn dense_decode_attention(&mut self, q: &MlxArray, scale: f32) -> R<MlxArray> {
+        self.dense_decode_attention_prefix(q, scale, self.offset)
+    }
+
+    /// One-position sparse decode attention (QSA selection) over the first
+    /// `len` cached positions: gather only the picked rows from the block
+    /// table, then SDPA over them.
+    pub(crate) fn sparse_decode_attention_prefix(
+        &mut self,
+        q: &MlxArray,
+        sel: &super::qsa::Selection,
+        scale: f32,
+        len: usize,
+    ) -> R<MlxArray> {
+        if len == 0 {
+            return Err(Error::InvalidConfig(
+                "decode attention with an empty KV cache".into(),
+            ));
+        }
+        let table = self.table_array()?;
+        let b = q.shape()[0];
+        let picks = sel.tok.shape()[2];
+        let own = sel
+            .tok
+            .slice(&[0, 0, 0], &[b as i32, 1, picks as i32], &[1, 1, 1])?;
+        let gathered = {
+            let pool = self.pool.borrow();
+            match (&pool.keys, &pool.values) {
+                (Some(k), Some(v)) => paged::gather_paged(k, v, &table, len, &own)?,
+                _ => None,
+            }
+        };
+        let (k, v) = match gathered {
+            Some(kv) => kv,
+            None => {
+                let (keys, values) = self
+                    .views()?
+                    .ok_or_else(|| Error::InvalidConfig("empty KV cache".into()))?;
+                let (keys, values) = if len == self.offset {
+                    (keys, values)
+                } else {
+                    let (b, h, d) = (keys.shape()[0], keys.shape()[1], keys.shape()[3]);
+                    let slice = |a: &MlxArray| {
+                        a.slice(
+                            &[0, 0, 0, 0],
+                            &[b as i32, h as i32, len as i32, d as i32],
+                            &[1, 1, 1, 1],
+                        )
+                    };
+                    (slice(&keys)?, slice(&values)?)
+                };
+                return super::qsa::sparse_decode(q, &keys, &values, sel, scale);
+            }
+        };
+        let mask = reshape(&sel.valid, &[b, 1, 1, picks])?;
+        q.scaled_dot_product_attention(&k, &v, scale, Some(&mask), "")
+    }
+
+    /// [`Self::sparse_decode_attention_prefix`] over the whole cache.
+    pub(crate) fn sparse_decode_attention(
+        &mut self,
+        q: &MlxArray,
+        sel: &super::qsa::Selection,
+        scale: f32,
+    ) -> R<MlxArray> {
+        self.sparse_decode_attention_prefix(q, sel, scale, self.offset)
+    }
+
+    /// Empty the keys and values and return contiguous views over what they
+    /// held; the indexer cache stays.
     pub fn take_views(&mut self) -> R<Option<(MlxArray, MlxArray)>> {
         let views = self.views()?;
-        self.keys = KvBuf::default();
-        self.values = KvBuf::default();
+        {
+            let mut pool = self.pool.borrow_mut();
+            if self.reserved_extra > 0 {
+                pool.reserved -= self.reserved_extra;
+                self.reserved_extra = 0;
+            }
+            for id in self.blocks.drain(..) {
+                pool.release_block(id);
+            }
+            let _ = pool.shrink_if_sparse();
+        }
         self.offset = 0;
+        self.table_arr = None;
+        self.table_gen = 0;
+        self.reserve_target = 0;
+        self.pool = Rc::new(RefCell::new(KvPool::default()));
         Ok(views)
     }
 
-    /// Drop every position from `len` on; the buffers are kept.
+    /// Drop every position from `len` on; extra blocks are released.
     pub fn truncate(&mut self, len: usize) {
-        self.offset = self.offset.min(len);
+        let keep = len.min(self.offset);
+        let keep_blocks = keep.div_ceil(KV_BLOCK);
+        let mut pool = self.pool.borrow_mut();
+        while self.blocks.len() > keep_blocks {
+            let id = self.blocks.pop().expect("block");
+            pool.release_block(id);
+        }
+        let new_extra = self.reserve_target.saturating_sub(self.blocks.len());
+        adjust_reservation(&mut pool, &mut self.reserved_extra, new_extra);
+        // A rollback mark may be followed by another append with the same
+        // growth slack; do not compact here. Drop and take_views still shrink.
+        drop(pool);
+        if self.blocks.len() < self.blocks.capacity() || keep != self.offset {
+            self.invalidate_table();
+        }
+        self.offset = keep;
     }
 
-    /// A rollback mark: the length and the indexer cache, without the
-    /// buffers. Holding a mark does not keep the buffers shared, so the live
+    /// A rollback mark: the length and the indexer cache, without the block
+    /// table. Holding a mark does not keep the blocks shared, so the live
     /// cache keeps appending in place; [`Self::rollback`] restores it. A mark
     /// is not a cache: appending to one is an error.
     pub fn mark(&self) -> R<Self> {
@@ -261,32 +907,56 @@ impl KvCache {
     /// The mark of this cache's lineage at `offset` positions.
     pub fn mark_at(offset: usize, indexer: IndexerCache) -> Self {
         Self {
-            keys: KvBuf::default(),
-            values: KvBuf::default(),
+            pool: Rc::new(RefCell::new(KvPool::default())),
+            blocks: Vec::new(),
             offset,
             indexer,
+            table_arr: None,
+            table_gen: 0,
+            reserve_target: 0,
+            reserved_extra: 0,
         }
     }
 
-    /// The live arrays (key and value buffers, indexer cache), for an eval.
-    pub fn arrays(&self) -> Vec<&MlxArray> {
-        let mut out: Vec<&MlxArray> = [self.keys.0.as_ref(), self.values.0.as_ref()]
+    /// The live arrays (slab keys/values, indexer cache), for an eval.
+    pub fn arrays(&self) -> Vec<MlxArray> {
+        let pool = self.pool.borrow();
+        let mut out: Vec<MlxArray> = [pool.keys.as_ref(), pool.values.as_ref()]
             .into_iter()
             .flatten()
+            .cloned()
             .collect();
-        out.extend(self.indexer.arrays());
+        out.extend(self.indexer.arrays().into_iter().cloned());
         out
     }
 
-    /// Whether this is a [`Self::mark`] (positions but no buffers).
-    pub fn is_mark(&self) -> bool {
-        self.keys.0.is_none() && self.offset > 0
+    /// Physical slab bytes this cache's pool holds (keys and values, at the
+    /// pool's slab capacity), counted once per pool by [`bytes_for_caches`].
+    pub(crate) fn kv_bytes(&self) -> usize {
+        let pool = self.pool.borrow();
+        pool.cap * pool.block_bytes()
     }
 
-    /// Restore `to`: a mark taken from this cache earlier (the buffers only
-    /// grew by appends since, so the rows below the mark are untouched), or
-    /// any full cache, which replaces this one.
-    pub fn rollback(&mut self, to: Self) {
+    /// Identity of the pool shared by caches cloned from each other.
+    pub(crate) fn pool_id(&self) -> usize {
+        Rc::as_ptr(&self.pool) as usize
+    }
+
+    /// Bytes of the live rows an image would carry for this layer's KV.
+    pub(crate) fn image_bytes(&self) -> usize {
+        let pool = self.pool.borrow();
+        let item = pool.dtype.map_or(2, |d| d.bytes());
+        self.offset * pool.b * pool.heads * pool.dim * item * 2
+    }
+
+    /// Whether this is a [`Self::mark`] (positions but no block table).
+    pub fn is_mark(&self) -> bool {
+        self.blocks.is_empty() && self.offset > 0
+    }
+
+    /// Restore `to`: a mark taken from this cache earlier, or any full cache,
+    /// which replaces this one.
+    pub fn rollback(&mut self, mut to: Self) {
         if !to.is_mark() {
             *self = to;
             return;
@@ -297,34 +967,32 @@ impl KvCache {
             to.offset,
             self.offset
         );
-        self.offset = to.offset;
-        self.indexer = to.indexer;
+        self.truncate(to.offset);
+        self.indexer = std::mem::take(&mut to.indexer);
     }
 
-    /// A second handle on the same state. Buffers with slack are copied to
-    /// exact size and the copy is evaluated before returning: a snapshot that
-    /// shared them would pin the whole reserved capacity, and an unevaluated
-    /// copy would keep the live buffer from being written in place. Buffers
-    /// without slack (restored snapshots) are shared.
+    /// A second handle on the same blocks: every block's reference count is
+    /// raised, and the first write to a shared block copies it. Snapshots are
+    /// therefore free and a restored snapshot shares its prefix with the
+    /// cache it was taken from.
     pub(crate) fn try_clone(&self) -> R<Self> {
-        let (keys, kc) = self.keys.snapshot(self.offset)?;
-        let (values, vc) = self.values.snapshot(self.offset)?;
-        if kc || vc {
-            let pending: Vec<MlxArray> = [&keys, &values]
-                .into_iter()
-                .filter_map(|b| b.0.as_ref().map(MlxArray::try_clone))
-                .collect::<R<_>>()?;
-            tachyon_mlx::eval(&pending)?;
+        let mut pool = self.pool.borrow_mut();
+        for &id in &self.blocks {
+            pool.inc_ref(id);
         }
+        drop(pool);
         Ok(Self {
-            keys,
-            values,
+            pool: self.pool.clone(),
+            blocks: self.blocks.clone(),
             offset: self.offset,
             indexer: self.indexer.try_clone()?,
+            table_arr: None,
+            table_gen: 0,
+            reserve_target: 0,
+            reserved_extra: 0,
         })
     }
 }
-
 /// `QSAIndexer`'s `KVCache`, holding only the rows the reference reads back.
 ///
 /// The reference appends every raw indexer key to `keys` and writes, at each
@@ -484,8 +1152,9 @@ impl Cache {
     }
 
     /// A second handle on the same state: the linear-attention and indexer
-    /// arrays are shared; attention buffers with slack are copied to exact
-    /// size ([`KvCache::try_clone`]).
+    /// arrays are shared, and the attention cache shares its KV blocks with
+    /// reference counts ([`KvCache::try_clone`]); the clone carries no
+    /// reservation of its own.
     pub fn try_clone(&self) -> R<Self> {
         Ok(Self {
             layers: self
@@ -523,23 +1192,81 @@ impl Cache {
         self.len = to.len;
     }
 
-    /// Every live array of the cache (attention buffers, indexer, GDN and
-    /// PLE states). Evaluating them materializes the state after the last
-    /// forward without holding any extra handle once the eval returns.
-    pub fn arrays(&self) -> Vec<&MlxArray> {
+    /// Every live array of the cache (KV slabs, indexer, GDN and PLE states).
+    /// Evaluating them materializes the state after the last forward without
+    /// holding any extra handle once the eval returns.
+    pub fn arrays(&self) -> Vec<MlxArray> {
         let mut out = Vec::new();
         for layer in &self.layers {
             if let Some(kv) = &layer.kv {
                 out.extend(kv.arrays());
             }
             if let Some(gdn) = &layer.gdn {
-                out.extend(gdn.conv.iter().chain(gdn.recurrent.iter()));
+                out.extend(gdn.conv.iter().chain(gdn.recurrent.iter()).cloned());
             }
             if let Some(ple) = &layer.ple {
-                out.extend(ple.conv.iter());
+                out.extend(ple.conv.iter().cloned());
             }
         }
         out
+    }
+
+    /// Physical bytes this cache's KV pools hold plus its per-sequence indexer,
+    /// GDN and PLE states. A KV pool slab is counted once per pool, even when
+    /// several layers or caches share it.
+    pub fn bytes(&self) -> usize {
+        self.bytes_with_seen(&mut std::collections::HashSet::new())
+    }
+
+    /// Per-sequence arrays other than KV blocks (indexer, GDN and PLE state).
+    fn state_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for layer in &self.layers {
+            if let Some(kv) = &layer.kv {
+                total += kv
+                    .indexer
+                    .arrays()
+                    .into_iter()
+                    .map(array_bytes)
+                    .sum::<usize>();
+            }
+            if let Some(gdn) = &layer.gdn {
+                total += gdn
+                    .conv
+                    .iter()
+                    .chain(gdn.recurrent.iter())
+                    .map(array_bytes)
+                    .sum::<usize>();
+            }
+            if let Some(ple) = &layer.ple {
+                total += ple.conv.iter().map(array_bytes).sum::<usize>();
+            }
+        }
+        total
+    }
+
+    fn bytes_with_seen(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        let mut total = self.state_bytes();
+        for layer in &self.layers {
+            if let Some(kv) = &layer.kv
+                && seen.insert(kv.pool_id())
+            {
+                total += kv.kv_bytes();
+            }
+        }
+        total
+    }
+
+    /// Bytes an image of this cache would carry (live KV rows, not slab
+    /// capacity, plus the other arrays).
+    pub fn image_bytes(&self) -> usize {
+        let mut total = self.state_bytes();
+        for layer in &self.layers {
+            if let Some(kv) = &layer.kv {
+                total += kv.image_bytes();
+            }
+        }
+        total
     }
 
     /// Name the token a device step left as [`LAZY_TOKEN`] in the n-gram
@@ -555,6 +1282,124 @@ impl Cache {
             }
         }
     }
+}
+
+/// Physical bytes held by a set of caches, counting each shared KV pool slab
+/// once across all of them.
+pub fn bytes_for_caches<'a>(caches: impl IntoIterator<Item = &'a Cache>) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    caches
+        .into_iter()
+        .map(|cache| cache.bytes_with_seen(&mut seen))
+        .sum()
+}
+
+/// A pool's snapshot charge: blocks referenced by snapshots but by no live or
+/// parked cache, plus the pool's free slab rows once.
+struct SnapshotPool {
+    block_bytes: usize,
+    cap: usize,
+    live_blocks: usize,
+    /// Unallocated reservation rows of the live/parked caches in this pool,
+    /// already charged to their requests' reservations.
+    live_reserved: usize,
+    live_handles: std::collections::HashSet<u32>,
+    snapshot_handles: std::collections::HashSet<u32>,
+    charged: bool,
+}
+
+/// Physical bytes the prefix snapshots hold beyond the live and parked
+/// caches: each shared KV pool charges the blocks only snapshots reference
+/// plus its free slab rows once, and every snapshot's non-KV state is counted
+/// per snapshot. A snapshot sharing all its blocks with a live cache is
+/// therefore charged only the pool's free rows, not the live blocks already
+/// charged to that request.
+pub fn bytes_for_snapshots<'s, 'l>(
+    snapshots: impl IntoIterator<Item = &'s Cache>,
+    live: impl IntoIterator<Item = &'l Cache>,
+) -> usize {
+    let mut pools: std::collections::HashMap<usize, SnapshotPool> =
+        std::collections::HashMap::new();
+    let record =
+        |cache: &Cache, live: bool, pools: &mut std::collections::HashMap<usize, SnapshotPool>| {
+            for layer in &cache.layers {
+                let Some(kv) = &layer.kv else { continue };
+                let id = kv.pool_id();
+                let pool = kv.pool.borrow();
+                let entry = pools.entry(id).or_insert_with(|| SnapshotPool {
+                    block_bytes: pool.block_bytes(),
+                    cap: pool.cap,
+                    live_blocks: pool.live_blocks(),
+                    live_reserved: 0,
+                    live_handles: std::collections::HashSet::new(),
+                    snapshot_handles: std::collections::HashSet::new(),
+                    charged: false,
+                });
+                entry.block_bytes = pool.block_bytes();
+                entry.cap = pool.cap;
+                entry.live_blocks = pool.live_blocks();
+                if live {
+                    entry.live_handles.extend(kv.blocks.iter().copied());
+                    entry.live_reserved += kv.reserved_extra;
+                } else {
+                    entry.snapshot_handles.extend(kv.blocks.iter().copied());
+                }
+            }
+        };
+    for cache in live {
+        record(cache, true, &mut pools);
+    }
+    let mut total = 0usize;
+    for cache in snapshots {
+        total += cache.state_bytes();
+        for layer in &cache.layers {
+            if let Some(kv) = &layer.kv {
+                let id = kv.pool_id();
+                let pool = kv.pool.borrow();
+                let entry = pools.entry(id).or_insert_with(|| SnapshotPool {
+                    block_bytes: pool.block_bytes(),
+                    cap: pool.cap,
+                    live_blocks: pool.live_blocks(),
+                    live_reserved: 0,
+                    live_handles: std::collections::HashSet::new(),
+                    snapshot_handles: std::collections::HashSet::new(),
+                    charged: false,
+                });
+                entry.block_bytes = pool.block_bytes();
+                entry.cap = pool.cap;
+                entry.live_blocks = pool.live_blocks();
+                entry.charged = true;
+                entry.snapshot_handles.extend(kv.blocks.iter().copied());
+            }
+        }
+    }
+    for entry in pools.values() {
+        if !entry.charged {
+            continue;
+        }
+        let snapshot_only = entry
+            .snapshot_handles
+            .iter()
+            .filter(|id| !entry.live_handles.contains(id))
+            .count();
+        let reserved = entry.live_reserved.min(entry.cap);
+        let free_rows = entry
+            .cap
+            .saturating_sub(entry.live_blocks.saturating_add(reserved));
+        total += (snapshot_only + free_rows) * entry.block_bytes;
+    }
+    total
+}
+
+/// Bytes of `a`'s elements.
+fn array_bytes(a: &MlxArray) -> usize {
+    let item = match a.dtype().as_str() {
+        "bool" | "int8" | "uint8" => 1,
+        "bfloat16" | "float16" | "int16" | "uint16" => 2,
+        "int64" | "uint64" | "float64" | "complex64" => 8,
+        _ => 4,
+    };
+    a.shape().iter().product::<usize>() * item
 }
 
 /// `mx.contiguous(x[:, -n:])` for a `[B, L, D]` array.
@@ -576,6 +1421,8 @@ pub fn keep_last(x: &MlxArray, n: usize) -> R<MlxArray> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+
     /// Tests that read MLX buffer ids (in-place appends) or run heavy
     /// allocations hold this, so the allocator's reuse is not disturbed by
     /// another test thread.
@@ -584,387 +1431,601 @@ pub(crate) mod tests {
         LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    use super::*;
+    fn splitmix(seed: u64, i: u64) -> u64 {
+        let mut z = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(i.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
 
-    const H: usize = 2;
-    const D: usize = 8;
-
-    /// `[1, H, s, D]` bf16 values that identify their position `start..start+s`.
-    fn rows(start: usize, s: usize, salt: f32) -> MlxArray {
-        let mut v = Vec::with_capacity(H * s * D);
-        for h in 0..H {
-            for t in 0..s {
-                for d in 0..D {
-                    v.push(((start + t) * 16 + h * 8 + d) as f32 * 0.25 + salt);
-                }
-            }
-        }
-        MlxArray::from_f32(&[1, H, s, D], &v)
+    /// `[B, H, S, D]` bf16 values in `[-scale, scale]`.
+    fn bf16(seed: u64, shape: &[usize], scale: f32) -> MlxArray {
+        let n: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..n as u64)
+            .map(|i| {
+                let top = (splitmix(seed, i) >> 40) as i64 - (1 << 23);
+                top as f32 / (1u32 << 23) as f32 * scale
+            })
+            .collect();
+        MlxArray::from_f32(shape, &vals)
             .unwrap()
-            .astype(DType::F32)
+            .astype(DType::BF16)
             .unwrap()
     }
 
-    fn host(a: &MlxArray) -> Vec<f32> {
-        a.contiguous().unwrap().to_vec_f32().unwrap()
-    }
-
-    fn concat_ref(chunks: &[(usize, usize)], salt: f32) -> MlxArray {
-        let parts: Vec<MlxArray> = chunks.iter().map(|&(a, s)| rows(a, s, salt)).collect();
-        let refs: Vec<&MlxArray> = parts.iter().collect();
-        tachyon_mlx::concatenate(&refs, 2).unwrap()
-    }
-
-    fn feed(kv: &mut KvCache, chunks: &[(usize, usize)]) -> (MlxArray, MlxArray) {
-        let mut last = None;
-        for &(a, s) in chunks {
-            last = Some(kv.append(&rows(a, s, 0.0), &rows(a, s, 1.0)).unwrap());
-        }
-        last.unwrap()
-    }
-
-    #[test]
-    fn append_matches_concat_and_slack_is_bounded() {
-        // Prefill-like chunks, then single-token decode across a growth edge.
-        let mut chunks = vec![(0usize, 300usize), (300, 212)];
-        chunks.extend((512..530).map(|p| (p, 1usize)));
-        let mut kv = KvCache::default();
-        let mut at = 0;
-        for &(a, s) in &chunks {
-            let (k, v) = kv.append(&rows(a, s, 0.0), &rows(a, s, 1.0)).unwrap();
-            at += s;
-            assert_eq!(kv.len(), at);
-            assert!(kv.capacity() >= at && kv.capacity() - at <= KV_STEP + at / 16);
-            assert_eq!(kv.capacity() % KV_STEP, 0);
-            let seen: Vec<(usize, usize)> =
-                chunks.iter().copied().take_while(|c| c.0 <= a).collect();
-            assert_eq!(host(&k), host(&concat_ref(&seen, 0.0)));
-            assert_eq!(host(&v), host(&concat_ref(&seen, 1.0)));
-        }
-    }
-
-    #[test]
-    fn snapshot_restore_matches_fresh_run() {
-        let head = [(0usize, 300usize), (300, 1), (301, 1)];
-        let mut live = KvCache::default();
-        feed(&mut live, &head);
-        let snap = live.try_clone().unwrap();
-        // The live cache moves on and overwrites slots the snapshot ignores.
-        let tail: Vec<(usize, usize)> = (302..420).map(|p| (p, 1usize)).collect();
-        feed(&mut live, &tail);
-        // Restore (as the engine does: a second handle on the snapshot) and
-        // replay a different continuation; compare with a fresh run.
-        let mut restored = snap.try_clone().unwrap();
-        let alt: Vec<(usize, usize)> = (302..340).map(|p| (p + 1000, 1usize)).collect();
-        let (k, v) = feed(&mut restored, &alt);
-        let mut fresh = KvCache::default();
-        feed(&mut fresh, &head);
-        let (fk, fv) = feed(&mut fresh, &alt);
-        assert_eq!(host(&k), host(&fk));
-        assert_eq!(host(&v), host(&fv));
-        // The snapshot itself is untouched by both continuations.
-        let (sk, _) = snap.views().unwrap().unwrap();
-        assert_eq!(sk.shape()[2], 302);
-        assert_eq!(host(&sk), host(&concat_ref(&head, 0.0)));
-    }
-
-    #[test]
-    fn truncate_then_append_overwrites_rolled_back_rows() {
-        let mut kv = KvCache::default();
-        feed(&mut kv, &[(0, 40)]);
-        feed(&mut kv, &[(40, 1), (41, 1), (42, 1)]);
-        kv.truncate(41);
-        assert_eq!(kv.len(), 41);
-        let (k, _) = feed(&mut kv, &[(900, 1)]);
-        assert_eq!(
-            host(&k),
-            host(&concat_ref(&[(0, 40), (40, 1), (900, 1)], 0.0))
-        );
-    }
-
-    #[test]
-    fn decode_appends_write_in_place_until_a_snapshot_shares_the_buffer() {
-        let _alloc = alloc_guard();
-        let mut kv = KvCache::default();
-        feed(&mut kv, &[(0, 300)]);
-        let (k, v) = kv.views().unwrap().unwrap();
-        tachyon_mlx::eval(&[k, v]).unwrap();
-        let id = |kv: &KvCache| kv.keys.0.as_ref().unwrap().buffer_id().unwrap();
-        let first = id(&kv);
-        let mut same = 0;
-        for p in 300..340 {
-            sole_owner(&kv);
-            let (k, v) = kv.append(&rows(p, 1, 0.0), &rows(p, 1, 1.0)).unwrap();
-            tachyon_mlx::eval(&[k, v]).unwrap(); // views dropped by the end of the iteration
-            same += usize::from(id(&kv) == first);
-        }
-        // 300..512 fits the first growth step: every append wrote in place.
-        assert_eq!(same, 40, "decode appends copied the buffer");
-        // A snapshot is an exact-size copy: the live buffer stays in place and
-        // the snapshot keeps its 340 rows whatever the live cache does next.
-        let snap = kv.try_clone().unwrap();
-        assert_eq!(snap.len(), 340);
-        sole_owner(&kv);
-        let (k, v) = kv.append(&rows(340, 1, 0.0), &rows(340, 1, 1.0)).unwrap();
-        tachyon_mlx::eval(&[k, v]).unwrap();
-        assert_eq!(id(&kv), first, "a snapshot made the live append copy");
-        let (sk, _) = snap.views().unwrap().unwrap();
-        assert_eq!(host(&sk).len(), 340 * H * D);
-    }
-
-    fn kid(kv: &KvCache) -> u64 {
-        kv.keys.0.as_ref().unwrap().buffer_id().unwrap()
-    }
-
-    /// Wait until the cache owns its buffers alone (`is_donatable`, what MLX
-    /// checks before it writes an append in place), as it must once the
-    /// caller has dropped its views. `eval` returns when the GPU signals;
-    /// Metal's completion handler drops its handles on the buffer after that,
-    /// later still under load, and an append racing it is (correctly) copied.
-    /// A buffer still shared after 5 s is a handle the cache or test kept.
-    #[track_caller]
-    fn sole_owner(kv: &KvCache) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        for buf in [&kv.keys.0, &kv.values.0].into_iter().flatten() {
-            while !buf.is_donatable().unwrap() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the KV buffer is still shared 5 s after its last eval"
-                );
-                std::thread::sleep(std::time::Duration::from_micros(100));
-            }
-        }
-    }
-
-    /// Append `chunks`, evaluating each step and dropping its views; an append
-    /// that fits the capacity first waits for [`sole_owner`]. Returns the
-    /// buffer id after every append.
-    fn feed_eval(kv: &mut KvCache, chunks: &[(usize, usize)]) -> Vec<u64> {
-        let mut ids = Vec::new();
-        for &(a, s) in chunks {
-            if kv.len() + s <= kv.capacity() {
-                sole_owner(kv);
-            }
-            let (k, v) = kv.append(&rows(a, s, 0.0), &rows(a, s, 1.0)).unwrap();
-            tachyon_mlx::eval(&[k, v]).unwrap();
-            ids.push(kid(kv));
-        }
-        ids
-    }
-
-    fn chunked(total: usize, chunk: usize) -> Vec<(usize, usize)> {
-        (0..total.div_ceil(chunk))
-            .map(|i| (i * chunk, chunk.min(total - i * chunk)))
+    fn bits(a: &MlxArray) -> Vec<u32> {
+        a.astype(DType::F32)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
             .collect()
     }
 
     #[test]
-    fn grown_cap_policy_at_64k_and_128k() {
-        // Reserved: exactly the rounded reservation while it covers the length.
-        assert_eq!(grown_cap(1, 300), 512);
-        assert_eq!(grown_cap(512, 300), 512);
-        // Past it: len + len/16 (<= KV_GROW_MAX), rounded to KV_STEP.
-        assert_eq!(grown_cap(513, 300), 768);
-        for len in [65_537usize, 131_073] {
-            let cap = grown_cap(len, 0);
-            assert!(cap >= len && cap.is_multiple_of(KV_STEP));
-            assert!(
-                cap - len <= KV_GROW_MAX + KV_STEP,
-                "slack {} at {len}",
-                cap - len
-            );
-        }
-        // Decoding 4096 tokens past 64k: one growth instead of sixteen.
-        let growths = |from: usize, n: usize| {
-            let mut cap = grown_cap(from, 0);
-            let mut g = 1;
-            for len in from..from + n {
-                if len > cap {
-                    cap = grown_cap(len, 0);
-                    g += 1;
-                }
-            }
-            g
+    fn block_table_refcounts_cow_and_free() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let mut a = KvCache::default();
+        let k = bf16(1, &[1, h, 600, d], 1.0);
+        let v = bf16(2, &[1, h, 600, d], 1.0);
+        a.reserve(600 + KV_DECODE_HEADROOM);
+        a.append_paged(&k, &v).unwrap();
+        assert_eq!(a.len(), 600);
+        assert_eq!(a.block_table().len(), 3);
+        assert_eq!(a.capacity(), 3 * KV_BLOCK);
+        assert_eq!(a.block_refcounts(), vec![1, 1, 1]);
+
+        // A clone shares every block; the first write to a shared block
+        // copies it and leaves the original cache untouched.
+        let mut b = a.try_clone().unwrap();
+        assert_eq!(b.block_table(), a.block_table());
+        assert_eq!(b.block_refcounts(), vec![2, 2, 2]);
+        let extra = bf16(3, &[1, h, 1, d], 1.0);
+        let extra_v = bf16(4, &[1, h, 1, d], 1.0);
+        a.append_paged(&extra, &extra_v).unwrap();
+        assert_eq!(a.len(), 601);
+        assert_eq!(b.len(), 600);
+        assert_eq!(a.block_table()[0], b.block_table()[0]);
+        assert_eq!(a.block_table()[1], b.block_table()[1]);
+        assert_ne!(
+            a.block_table()[2],
+            b.block_table()[2],
+            "the shared tail block was not copied"
+        );
+        assert_eq!(b.block_refcounts(), vec![2, 2, 1]);
+        assert_eq!(a.block_refcounts(), vec![2, 2, 1]);
+        let (bk, _) = b.views().unwrap().unwrap();
+        assert_eq!(bk.shape(), vec![1, h, 600, d]);
+        let (ak, _) = a.views().unwrap().unwrap();
+        assert_eq!(ak.shape(), vec![1, h, 601, d]);
+
+        // Truncating both below the old tail block frees it, and the next
+        // block allocation reuses a freed physical slot.
+        let old = [a.block_table()[1], a.block_table()[2], b.block_table()[2]];
+        a.truncate(256);
+        b.truncate(256);
+        assert_eq!(a.block_refcounts(), vec![2]);
+        assert_eq!(b.block_refcounts(), vec![2]);
+        let kept = a.block_table()[0];
+        let k2 = bf16(5, &[1, h, 300, d], 1.0);
+        let v2 = bf16(6, &[1, h, 300, d], 1.0);
+        a.append_paged(&k2, &v2).unwrap();
+        assert_eq!(a.len(), 556);
+        assert_eq!(a.block_table().len(), 3);
+        assert_eq!(a.block_table()[0], kept);
+        assert!(
+            old.contains(&a.block_table()[1]),
+            "a freed slot was not reused: {:?} vs old {old:?}",
+            a.block_table()
+        );
+        assert_eq!(a.block_refcounts(), vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn prefix_sharing_keeps_shared_blocks_and_copies_only_the_tail() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let prefix = bf16(10, &[1, h, 512, d], 1.0);
+        let prefix_v = bf16(11, &[1, h, 512, d], 1.0);
+        let mut first = KvCache::default();
+        first.append_paged(&prefix, &prefix_v).unwrap();
+        let snap = first.try_clone().unwrap();
+        // Two sequences continue the same snapshot with different tails.
+        let mut s1 = snap.try_clone().unwrap();
+        let mut s2 = snap.try_clone().unwrap();
+        let t1 = bf16(12, &[1, h, 40, d], 1.0);
+        let t1v = bf16(13, &[1, h, 40, d], 1.0);
+        let t2 = bf16(14, &[1, h, 70, d], 1.0);
+        let t2v = bf16(15, &[1, h, 70, d], 1.0);
+        s1.append_paged(&t1, &t1v).unwrap();
+        s2.append_paged(&t2, &t2v).unwrap();
+        // The two full prefix blocks are shared by all three caches; each
+        // sequence copied only its own partial tail block.
+        assert_eq!(s1.block_table()[0], s2.block_table()[0]);
+        assert_eq!(s1.block_table()[1], s2.block_table()[1]);
+        assert_eq!(s1.block_table()[1], snap.block_table()[1]);
+        assert_ne!(s1.block_table()[2], s2.block_table()[2]);
+        assert_eq!(s1.block_refcounts()[0], 4);
+        assert_eq!(s2.block_refcounts()[0], 4);
+        assert_eq!(snap.len(), 512);
+        // The prefix bytes are identical in both tails' gathered views.
+        let (v1, _) = s1.views().unwrap().unwrap();
+        let (v2, _) = s2.views().unwrap().unwrap();
+        let p = |a: &MlxArray, n: usize| {
+            a.slice(
+                &[0, 0, 0, 0],
+                &[1, h as i32, n as i32, d as i32],
+                &[1, 1, 1, 1],
+            )
+            .unwrap()
         };
-        assert_eq!(growths(65_537, 4096), 1);
-        assert_eq!(grown_cap(65_537, 0), 69_888);
-        assert_eq!(grown_cap(131_073, 0), 135_424);
+        assert_eq!(bits(&p(&v1, 512)), bits(&p(&v2, 512)));
+        assert_eq!(bits(&p(&v1, 512)), bits(&p(&prefix, 512)));
     }
 
     #[test]
-    fn reserved_prefill_is_bit_equal_to_concat_in_place_across_chunk_sizes() {
-        let prompt = 2600;
-        let decode: Vec<(usize, usize)> = (prompt..prompt + 40).map(|p| (p, 1usize)).collect();
-        for chunk in [256usize, 1024, 2048] {
-            let mut kv = KvCache::default();
-            kv.reserve(prompt + 64);
-            let prefill = chunked(prompt, chunk);
-            let ids = feed_eval(&mut kv, &prefill);
-            let cap = (prompt + 64).div_ceil(KV_STEP) * KV_STEP;
-            assert_eq!(kv.capacity(), cap, "chunk {chunk}");
-            // One growth at the first append, then every chunk writes in place.
-            assert!(
-                ids.iter().all(|&i| i == ids[0]),
-                "chunk {chunk}: prefill copied {ids:?}"
-            );
-            let (k, v) = kv.views().unwrap().unwrap();
-            assert_eq!(host(&k), host(&concat_ref(&prefill, 0.0)), "chunk {chunk}");
-            assert_eq!(host(&v), host(&concat_ref(&prefill, 1.0)), "chunk {chunk}");
-            drop((k, v));
-            // Decode steps inside the headroom stay in the same buffer too.
-            let prefill_id = ids[0];
-            let ids = feed_eval(&mut kv, &decode);
-            assert!(ids.iter().all(|&i| i == prefill_id) && kv.capacity() == cap);
-            let (k, v) = kv.views().unwrap().unwrap();
-            let all: Vec<(usize, usize)> = prefill.iter().chain(&decode).copied().collect();
-            assert_eq!(host(&k), host(&concat_ref(&all, 0.0)), "chunk {chunk}");
-            assert_eq!(host(&v), host(&concat_ref(&all, 1.0)), "chunk {chunk}");
-        }
-    }
-
-    #[test]
-    fn a_snapshot_is_an_exact_size_copy_and_the_live_buffer_stays_in_place() {
+    fn rollback_and_truncate_release_extra_blocks() {
         let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
         let mut kv = KvCache::default();
-        kv.reserve(1000);
-        let ids = feed_eval(&mut kv, &[(0, 300)]);
-        assert_eq!(kv.capacity(), 1024);
-        let snap = kv.try_clone().unwrap();
-        // The snapshot's buffer holds exactly 300 rows and is not the live one.
-        let (sk, sv) = (
-            snap.keys.0.as_ref().unwrap(),
-            snap.values.0.as_ref().unwrap(),
-        );
-        assert_eq!(snap.capacity(), 300);
-        assert_eq!(sk.shape()[2], 300);
-        // Logical bytes (f32 rows): a contiguous copy owns exactly these.
-        let nbytes = |a: &MlxArray| a.shape().iter().product::<usize>() * 4;
-        assert_eq!(nbytes(sk), 300 * H * D * 4);
-        assert_eq!(nbytes(sv), 300 * H * D * 4);
-        assert_ne!(sk.buffer_id().unwrap(), ids[0]);
-        // Live appends neither copy nor touch the snapshot.
-        let more = feed_eval(&mut kv, &[(300, 1), (301, 1), (302, 200)]);
-        assert!(
-            more.iter().all(|&i| i == ids[0]),
-            "live append copied after a snapshot"
-        );
-        let (k, _) = snap.views().unwrap().unwrap();
-        assert_eq!(host(&k), host(&concat_ref(&[(0, 300)], 0.0)));
-        // A snapshot of an exact-size cache shares its buffer (nothing to pin).
-        let again = snap.try_clone().unwrap();
-        assert_eq!(kid(&again), kid(&snap));
-    }
-
-    #[test]
-    fn rollback_and_truncate_with_a_reservation() {
-        let _alloc = alloc_guard();
-        let mut kv = KvCache::default();
-        kv.reserve(700);
-        let ids = feed_eval(&mut kv, &[(0, 300)]);
+        kv.append_paged(
+            &bf16(20, &[1, h, 300, d], 1.0),
+            &bf16(21, &[1, h, 300, d], 1.0),
+        )
+        .unwrap();
         let mark = kv.mark().unwrap();
-        let more = feed_eval(
-            &mut kv,
-            &(300..310).map(|p| (p, 1usize)).collect::<Vec<_>>(),
-        );
-        assert!(
-            more.iter().all(|&i| i == ids[0]),
-            "a mark made appends copy"
-        );
+        kv.append_paged(
+            &bf16(22, &[1, h, 300, d], 1.0),
+            &bf16(23, &[1, h, 300, d], 1.0),
+        )
+        .unwrap();
+        assert_eq!(kv.len(), 600);
+        assert_eq!(kv.block_table().len(), 3);
         kv.rollback(mark);
         assert_eq!(kv.len(), 300);
-        let (k, _) = feed(&mut kv, &[(900, 1)]);
-        assert_eq!(host(&k), host(&concat_ref(&[(0, 300), (900, 1)], 0.0)));
-        kv.truncate(250);
-        let (k, v) = feed(&mut kv, &[(901, 2)]);
-        assert_eq!(host(&k), host(&concat_ref(&[(0, 250), (901, 2)], 0.0)));
-        assert_eq!(host(&v), host(&concat_ref(&[(0, 250), (901, 2)], 1.0)));
-        assert_eq!(kv.capacity(), 768);
+        assert_eq!(kv.block_table().len(), 2);
+        let (k, _) = kv
+            .append(&bf16(24, &[1, h, 1, d], 1.0), &bf16(25, &[1, h, 1, d], 1.0))
+            .unwrap();
+        assert_eq!(k.shape(), vec![1, h, 301, d]);
     }
 
     #[test]
-    fn restore_then_reserve_copies_the_snapshot_once_and_never_aliases_it() {
-        let _alloc = alloc_guard();
-        let mut live = KvCache::default();
-        live.reserve(1000);
-        feed_eval(&mut live, &[(0, 512)]);
-        let snap = live.try_clone().unwrap();
-        // The engine restores a second handle on the snapshot, then reserves.
-        let mut restored = snap.try_clone().unwrap();
-        assert_eq!(restored.capacity(), 512);
-        restored.reserve(1500);
-        let tail = [(512usize, 256usize), (768, 256), (1024, 1), (1025, 1)];
-        let ids = feed_eval(&mut restored, &tail);
-        assert_eq!(restored.capacity(), 1536);
-        assert_ne!(ids[0], kid(&snap), "restored cache aliased the snapshot");
-        assert!(
-            ids.iter().all(|&i| i == ids[0]),
-            "restored prefill copied again"
-        );
-        // Snapshot untouched, restored equals a fresh run.
-        let (sk, _) = snap.views().unwrap().unwrap();
-        assert_eq!(host(&sk), host(&concat_ref(&[(0, 512)], 0.0)));
-        let all = [
-            (0usize, 512usize),
-            (512, 256),
-            (768, 256),
-            (1024, 1),
-            (1025, 1),
-        ];
-        let (k, v) = restored.views().unwrap().unwrap();
-        assert_eq!(host(&k), host(&concat_ref(&all, 0.0)));
-        assert_eq!(host(&v), host(&concat_ref(&all, 1.0)));
-    }
-
-    #[test]
-    fn growth_past_the_reservation_is_bounded_geometric_and_bit_equal() {
-        let _alloc = alloc_guard();
+    fn sparse_decode_attention_matches_gathered_sdpa_bits() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        let (b, hkv, hq, d) = (1usize, 2usize, 4usize, 256usize);
+        let n = KV_BLOCK * 3 + 77;
         let mut kv = KvCache::default();
-        kv.reserve(300);
-        let mut chunks = vec![(0usize, 256usize), (256, 256)];
-        chunks.extend((512..1600).map(|p| (p, 1usize)));
-        let mut caps = vec![];
-        for &(a, s) in &chunks {
-            kv.append(&rows(a, s, 0.0), &rows(a, s, 1.0)).unwrap();
-            let at = a + s;
-            assert!(kv.capacity() >= at && kv.capacity() % KV_STEP == 0);
-            assert!(kv.capacity() - at <= KV_GROW_MAX + KV_STEP);
-            if caps.last() != Some(&kv.capacity()) {
-                caps.push(kv.capacity());
+        let k = bf16(301, &[b, hkv, n, d], 1.0);
+        let v = bf16(302, &[b, hkv, n, d], 1.0);
+        kv.append_paged(&k, &v).unwrap();
+        let q = bf16(303, &[b, hq, 1, d], 1.0);
+        let scale = 1.0 / (d as f32).sqrt();
+        let picks = 19usize;
+        let mut tok = Vec::with_capacity(picks * 4);
+        let mut x = 0x1234_5678u64;
+        for _ in 0..picks {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            tok.extend_from_slice(&(((x >> 33) as usize % n) as i32).to_le_bytes());
+        }
+        let sel = super::super::qsa::Selection {
+            tok: MlxArray::from_bytes(&[b, 1, picks], DType::I32, &tok).unwrap(),
+            valid: MlxArray::full_bool(&[b, 1, picks], true).unwrap(),
+        };
+        let got = kv.sparse_decode_attention(&q, &sel, scale).unwrap();
+        let (keys, values) = kv.views().unwrap().unwrap();
+        let want = super::super::qsa::sparse_decode(&q, &keys, &values, &sel, scale).unwrap();
+        assert_eq!(bits(&got), bits(&want));
+    }
+
+    /// A copy-on-write block carries the original rows, not zeros or stale
+    /// data, for prefixes ending inside a block and at a block boundary.
+    #[test]
+    fn cow_copy_preserves_block_contents_for_unaligned_prefixes() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        for (i, &n) in [1usize, 255, 256, 300, 600].iter().enumerate() {
+            let seed = 40 + i as u64 * 10;
+            let k = bf16(seed, &[1, h, n, d], 1.0);
+            let v = bf16(seed + 1, &[1, h, n, d], 1.0);
+            let tail = bf16(seed + 2, &[1, h, 1, d], 1.0);
+            let tail_v = bf16(seed + 3, &[1, h, 1, d], 1.0);
+            let mut source = KvCache::default();
+            source.append_paged(&k, &v).unwrap();
+            let snapshot = source.try_clone().unwrap();
+            let mut clone = source.try_clone().unwrap();
+            let shared_tail = source.block_table()[n.div_ceil(KV_BLOCK) - 1];
+            clone.append_paged(&tail, &tail_v).unwrap();
+            if !n.is_multiple_of(KV_BLOCK) {
+                assert_ne!(
+                    clone.block_table()[n.div_ceil(KV_BLOCK) - 1],
+                    shared_tail,
+                    "prefix {n} did not copy the shared tail block"
+                );
             }
+            let prefix_bits = |cache: &KvCache| {
+                let (ck, cv) = cache.views().unwrap().unwrap();
+                let cut = |a: &MlxArray| {
+                    a.slice(
+                        &[0, 0, 0, 0],
+                        &[1, h as i32, n as i32, d as i32],
+                        &[1, 1, 1, 1],
+                    )
+                    .unwrap()
+                };
+                (bits(&cut(&ck)), bits(&cut(&cv)))
+            };
+            assert_eq!(prefix_bits(&source), (bits(&k), bits(&v)), "source n={n}");
+            assert_eq!(
+                prefix_bits(&snapshot),
+                (bits(&k), bits(&v)),
+                "snapshot n={n}"
+            );
+            assert_eq!(prefix_bits(&clone), (bits(&k), bits(&v)), "clone n={n}");
+            let (ck, cv) = clone.views().unwrap().unwrap();
+            let last = |a: &MlxArray| {
+                a.slice(
+                    &[0, 0, n as i32, 0],
+                    &[1, h as i32, n as i32 + 1, d as i32],
+                    &[1, 1, 1, 1],
+                )
+                .unwrap()
+            };
+            assert_eq!(bits(&last(&ck)), bits(&tail));
+            assert_eq!(bits(&last(&cv)), bits(&tail_v));
         }
-        // 300 reserved -> 512, then len + len/16 rounded up to KV_STEP: below
-        // 4096 positions that is the old one-step growth (len/16 < KV_STEP).
-        assert_eq!(caps, vec![512, 768, 1024, 1280, 1536, 1792]);
-        let (k, v) = kv.views().unwrap().unwrap();
-        assert_eq!(host(&k), host(&concat_ref(&chunks, 0.0)));
-        assert_eq!(host(&v), host(&concat_ref(&chunks, 1.0)));
     }
 
+    /// A short snapshot must not keep a slab grown for a long sibling alive,
+    /// and the cache's byte accounting must report the physical slab.
     #[test]
-    fn a_mark_keeps_appends_in_place_and_rolls_back() {
+    fn small_snapshot_shrinks_shared_slab_and_reports_physical_bytes() {
         let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let prefix = bf16(50, &[1, h, KV_BLOCK, d], 1.0);
+        let prefix_v = bf16(51, &[1, h, KV_BLOCK, d], 1.0);
+        let mut live = KvCache::default();
+        live.reserve(22_048);
+        live.append_paged(&prefix, &prefix_v).unwrap();
+        let snapshot = live.try_clone().unwrap();
+        let one_block = KV_BLOCK * h * d * 2 * 2;
+        assert!(live.kv_bytes() > one_block);
+        let long = bf16(52, &[1, h, 19_456, d], 1.0);
+        let long_v = bf16(53, &[1, h, 19_456, d], 1.0);
+        live.append_paged(&long, &long_v).unwrap();
+        assert_eq!(live.len(), 19_712);
+        drop(live);
+        assert_eq!(snapshot.block_table().len(), 1);
+        assert_eq!(snapshot.kv_bytes(), one_block);
+        let (k, v) = snapshot.views().unwrap().unwrap();
+        assert_eq!(bits(&k), bits(&prefix));
+        assert_eq!(bits(&v), bits(&prefix_v));
+    }
+
+    /// Reservations from sibling sessions in one pool are summed, so filling
+    /// one reservation does not force a grow that copies the other's blocks.
+    #[test]
+    fn shared_reservations_do_not_grow_pool() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let mut base = KvCache::default();
+        base.append_paged(
+            &bf16(60, &[1, h, KV_BLOCK, d], 1.0),
+            &bf16(61, &[1, h, KV_BLOCK, d], 1.0),
+        )
+        .unwrap();
+        let mut s1 = base.try_clone().unwrap();
+        let mut s2 = base.try_clone().unwrap();
+        let total = KV_BLOCK + 8 * KV_BLOCK;
+        s1.reserve(total);
+        s2.reserve(total);
+        let k = bf16(62, &[1, h, 8 * KV_BLOCK, d], 1.0);
+        let v = bf16(63, &[1, h, 8 * KV_BLOCK, d], 1.0);
+        s1.append_paged(&k, &v).unwrap();
+        let cap = s1.pool.borrow().cap;
+        assert_eq!(cap, 1 + 16);
+        s2.append_paged(&k, &v).unwrap();
+        assert_eq!(s2.pool.borrow().cap, cap);
+        assert_eq!(s1.len(), total);
+        assert_eq!(s2.len(), total);
+    }
+
+    /// Pool slabs are charged once across snapshots that share them.
+    #[test]
+    fn shared_pool_bytes_are_counted_once() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
         let mut kv = KvCache::default();
-        feed(&mut kv, &[(0, 300)]);
-        let (k, v) = kv.views().unwrap().unwrap();
-        tachyon_mlx::eval(&[k, v]).unwrap();
-        let id = |kv: &KvCache| kv.keys.0.as_ref().unwrap().buffer_id().unwrap();
-        let first = id(&kv);
-        let mark = kv.mark().unwrap();
-        assert!(mark.is_mark());
-        let mut same = 0;
-        for p in 300..310 {
-            sole_owner(&kv);
-            let (k, v) = kv.append(&rows(p, 1, 0.0), &rows(p, 1, 1.0)).unwrap();
-            tachyon_mlx::eval(&[k, v]).unwrap();
-            same += usize::from(id(&kv) == first);
+        kv.append_paged(
+            &bf16(70, &[1, h, 300, d], 1.0),
+            &bf16(71, &[1, h, 300, d], 1.0),
+        )
+        .unwrap();
+        let one = Cache {
+            layers: vec![LayerCache {
+                kv: Some(kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 300,
+        };
+        let two = Cache {
+            layers: vec![LayerCache {
+                kv: Some(kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 300,
+        };
+        let slab = kv.kv_bytes();
+        assert_eq!(one.bytes(), slab);
+        assert_eq!(bytes_for_caches([&one, &two]), slab);
+    }
+
+    /// Snapshot accounting excludes blocks referenced by a live or parked
+    /// cache and counts a pool's free rows once across snapshots.
+    #[test]
+    fn snapshot_bytes_charge_only_blocks_outside_live_caches() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let mut base = KvCache::default();
+        base.append_paged(
+            &bf16(72, &[1, h, 2 * KV_BLOCK, d], 1.0),
+            &bf16(73, &[1, h, 2 * KV_BLOCK, d], 1.0),
+        )
+        .unwrap();
+        let live_kv = base.try_clone().unwrap();
+        let mut snap_kv = base.try_clone().unwrap();
+        drop(base);
+        snap_kv
+            .append_paged(
+                &bf16(74, &[1, h, KV_BLOCK, d], 1.0),
+                &bf16(75, &[1, h, KV_BLOCK, d], 1.0),
+            )
+            .unwrap();
+        let (block, cap, live_blocks) = {
+            let pool = snap_kv.pool.borrow();
+            (pool.block_bytes(), pool.cap, pool.live_blocks())
+        };
+        assert_eq!((cap, live_blocks), (4, 3));
+        let live = Cache {
+            layers: vec![LayerCache {
+                kv: Some(live_kv),
+                ..LayerCache::default()
+            }],
+            len: 2 * KV_BLOCK,
+        };
+        let snap = Cache {
+            layers: vec![LayerCache {
+                kv: Some(snap_kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 3 * KV_BLOCK,
+        };
+        let snap2 = Cache {
+            layers: vec![LayerCache {
+                kv: Some(snap_kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 3 * KV_BLOCK,
+        };
+        let slab = snap_kv.kv_bytes();
+        assert_eq!(slab, 4 * block);
+        // Two blocks are shared with live, one is snapshot-only and one row is free.
+        assert_eq!(bytes_for_snapshots([&snap], [&live]), 2 * block);
+        assert_eq!(
+            bytes_for_snapshots([&snap, &snap2], [&live]),
+            2 * block,
+            "shared snapshot blocks and free rows are charged once"
+        );
+        assert_eq!(bytes_for_caches([&snap]), slab);
+        assert_eq!(bytes_for_snapshots([&snap], []), slab);
+    }
+
+    /// Reservation rows of live/parked caches are already charged to their
+    /// requests, so snapshot accounting does not charge them again; an idle
+    /// cache with no reservation does not exempt its shared blocks.
+    #[test]
+    fn snapshot_bytes_exclude_live_reservations_but_not_idle_cache() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let mut live_kv = KvCache::default();
+        live_kv.reserve(4 * KV_BLOCK);
+        live_kv
+            .append_paged(
+                &bf16(80, &[1, h, 2 * KV_BLOCK, d], 1.0),
+                &bf16(81, &[1, h, 2 * KV_BLOCK, d], 1.0),
+            )
+            .unwrap();
+        let snap_kv = live_kv.try_clone().unwrap();
+        let (block, cap, live_blocks, reserved) = {
+            let pool = live_kv.pool.borrow();
+            (
+                pool.block_bytes(),
+                pool.cap,
+                pool.live_blocks(),
+                pool.reserved,
+            )
+        };
+        assert_eq!((cap, live_blocks, reserved), (4, 2, 2));
+        let live = Cache {
+            layers: vec![LayerCache {
+                kv: Some(live_kv),
+                ..LayerCache::default()
+            }],
+            len: 2 * KV_BLOCK,
+        };
+        let snap = Cache {
+            layers: vec![LayerCache {
+                kv: Some(snap_kv.try_clone().unwrap()),
+                ..LayerCache::default()
+            }],
+            len: 2 * KV_BLOCK,
+        };
+        let slab = snap_kv.kv_bytes();
+        assert_eq!(slab, 4 * block);
+        // All snapshot blocks are live and the two spare rows are reserved:
+        // the live request's reservation already pays for them.
+        assert_eq!(bytes_for_snapshots([&snap], [&live]), 0);
+        // Idle cache: its blocks are shared but it has no live reservation, so
+        // the snapshot pays for the whole slab.
+        assert_eq!(bytes_for_snapshots([&snap], []), slab);
+    }
+
+    /// Rollback after appending past the reservation keeps the slab large
+    /// enough for the next append's growth slack instead of shrinking and
+    /// regrowing on every step.
+    #[test]
+    fn rollback_past_reservation_does_not_shrink_and_regrow() {
+        let _alloc = alloc_guard();
+        let (h, d) = (1usize, 8usize);
+        let total = 61_440usize;
+        let mut kv = KvCache::default();
+        kv.append_paged(
+            &bf16(76, &[1, h, total, d], 1.0),
+            &bf16(77, &[1, h, total, d], 1.0),
+        )
+        .unwrap();
+        let cap = kv.pool.borrow().cap;
+        assert!(cap > total / KV_BLOCK);
+        // Fill the growth slack so the next append must grow the slab; a
+        // rollback then has spare rows above the shrink threshold.
+        let pad = (cap - total / KV_BLOCK) * KV_BLOCK;
+        kv.append_paged(
+            &bf16(82, &[1, h, pad, d], 1.0),
+            &bf16(83, &[1, h, pad, d], 1.0),
+        )
+        .unwrap();
+        {
+            let pool = kv.pool.borrow();
+            assert_eq!(pool.cap, pool.live_blocks(), "slab is filled to cap");
         }
-        assert_eq!(same, 10, "appends copied the buffer while a mark was held");
-        kv.rollback(mark);
-        assert_eq!(kv.len(), 300);
-        let (k, v) = feed(&mut kv, &[(900, 1)]);
-        assert_eq!(host(&k), host(&concat_ref(&[(0, 300), (900, 1)], 0.0)));
-        assert_eq!(host(&v), host(&concat_ref(&[(0, 300), (900, 1)], 1.0)));
-        let mut mark = kv.mark().unwrap();
-        assert!(mark.append(&rows(0, 1, 0.0), &rows(0, 1, 1.0)).is_err());
+        let short = bf16(78, &[1, h, 17, d], 1.0);
+        let short_v = bf16(79, &[1, h, 17, d], 1.0);
+        for _ in 0..16 {
+            let mark = kv.mark().unwrap();
+            kv.append_paged(&short, &short_v).unwrap();
+            let grown = kv.pool.borrow().cap;
+            assert!(grown >= cap);
+            kv.rollback(mark);
+            assert_eq!(
+                kv.pool.borrow().cap,
+                grown,
+                "rollback shrank the growth slack after a short append"
+            );
+        }
+        let tail = bf16(80, &[1, h, 1024, d], 1.0);
+        let tail_v = bf16(81, &[1, h, 1024, d], 1.0);
+        for _ in 0..12 {
+            let mark = kv.mark().unwrap();
+            kv.append_paged(&tail, &tail_v).unwrap();
+            let grown = kv.pool.borrow().cap;
+            assert!(grown >= cap);
+            kv.rollback(mark);
+            assert_eq!(
+                kv.pool.borrow().cap,
+                grown,
+                "rollback shrank the growth slack after a long append"
+            );
+        }
+    }
+
+    /// The paged kernel also reproduces MLX SDPA for the 128-wide ZAYA
+    /// geometry.
+    #[test]
+    fn paged_decode_128_matches_mlx_sdpa_bits() {
+        if !tachyon_mlx::metal_available() {
+            return;
+        }
+        let _alloc = alloc_guard();
+        let (hq, hkv, d) = (8usize, 2usize, 128usize);
+        let scale = (d as f32).powf(-0.5);
+        for (i, &n) in [1usize, 255, 256, 1024, 4096, 8192].iter().enumerate() {
+            let seed = 400 + i as u64 * 10;
+            let k = bf16(seed, &[1, hkv, n, d], 1.0);
+            let v = bf16(seed + 1, &[1, hkv, n, d], 1.0);
+            let mut kv = KvCache::default();
+            kv.append_paged(&k, &v).unwrap();
+            let q = bf16(seed + 2, &[1, hq, 1, d], 1.0);
+            let got = kv.dense_decode_attention(&q, scale).unwrap();
+            let (keys, values) = kv.views().unwrap().unwrap();
+            let want = q
+                .scaled_dot_product_attention(&keys, &values, scale, None, "")
+                .unwrap();
+            assert_eq!(bits(&got), bits(&want), "paged 128 decode differs at n={n}");
+        }
+    }
+
+    /// The paged decode kernel has MLX SDPA's bits across the single-pass and
+    /// two-pass dispatch boundaries and a non-contiguous block table.
+    #[test]
+    fn paged_decode_matches_mlx_sdpa_bits() {
+        if !tachyon_mlx::metal_available() {
+            return;
+        }
+        let _alloc = alloc_guard();
+        let (hq, hkv, d) = (16usize, 2usize, 256usize);
+        let scale = (d as f32).powf(-0.5);
+        for (i, &n) in [
+            1usize, 33, 255, 256, 257, 1023, 1024, 1025, 2048, 4096, 8192, 16384,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let seed = 100 + i as u64 * 10;
+            let k = bf16(seed, &[1, hkv, n, d], 1.0);
+            let v = bf16(seed + 1, &[1, hkv, n, d], 1.0);
+            let mut kv = KvCache::default();
+            kv.append_paged(&k, &v).unwrap();
+            if n >= KV_BLOCK * 3 {
+                // Rebuild with a non-monotonic block table: free the middle
+                // block of a shared pair, then let the surviving cache reuse
+                // that slot for its third logical block.
+                let part = |start: usize, end: usize| {
+                    (
+                        k.slice(
+                            &[0, 0, start as i32, 0],
+                            &[1, hkv as i32, end as i32, d as i32],
+                            &[1, 1, 1, 1],
+                        )
+                        .unwrap(),
+                        v.slice(
+                            &[0, 0, start as i32, 0],
+                            &[1, hkv as i32, end as i32, d as i32],
+                            &[1, 1, 1, 1],
+                        )
+                        .unwrap(),
+                    )
+                };
+                let (k0, v0) = part(0, KV_BLOCK);
+                let mut a = KvCache::default();
+                a.append_paged(&k0, &v0).unwrap();
+                let mut b = a.try_clone().unwrap();
+                let (k1, v1) = part(KV_BLOCK, 2 * KV_BLOCK);
+                a.append_paged(&k1, &v1).unwrap();
+                let (k2, v2) = part(KV_BLOCK, 2 * KV_BLOCK);
+                b.append_paged(&k2, &v2).unwrap();
+                drop(a);
+                let (rest_k, rest_v) = part(2 * KV_BLOCK, n);
+                b.append_paged(&rest_k, &rest_v).unwrap();
+                assert!(
+                    b.block_table()[2] < b.block_table()[1],
+                    "block table is not scrambled: {:?}",
+                    b.block_table()
+                );
+                kv = b;
+            }
+            let q = bf16(seed + 2, &[1, hq, 1, d], 1.0);
+            let got = kv.dense_decode_attention(&q, scale).unwrap();
+            let (keys, values) = kv.views().unwrap().unwrap();
+            let want = q
+                .scaled_dot_product_attention(&keys, &values, scale, None, "")
+                .unwrap();
+            assert_eq!(bits(&got), bits(&want), "paged decode differs at n={n}");
+        }
     }
 }

@@ -512,12 +512,12 @@ impl Cache {
     }
 
     /// Every live array, for an eval at a step boundary.
-    pub fn arrays(&self) -> Vec<&MlxArray> {
+    pub fn arrays(&self) -> Vec<MlxArray> {
         let mut out = Vec::new();
         for l in &self.layers {
             out.extend(l.kv.arrays());
-            out.extend(l.conv.as_ref());
-            out.extend(l.vdel.as_ref());
+            out.extend(l.conv.iter().cloned());
+            out.extend(l.vdel.iter().cloned());
         }
         out
     }
@@ -795,8 +795,12 @@ impl Cca {
         kv_cache: &mut KvCache,
     ) -> R<MlxArray> {
         let s = q.shape()[2];
-        let (keys, values) = kv_cache.append(k, v)?;
         let scale = 1.0 / (self.head_dim as f32).sqrt();
+        if s == 1 && q.shape()[0] == 1 {
+            kv_cache.append_paged(k, v)?;
+            return kv_cache.dense_decode_attention_prefix(q, scale, kv_cache.len());
+        }
+        let (keys, values) = kv_cache.append(k, v)?;
         // MLX's causal mode is aligned bottom-right: after `offset` cached
         // keys it is the offset mask, without building one per layer
         // (`gather::causal_alignment`).

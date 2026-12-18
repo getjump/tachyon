@@ -202,9 +202,10 @@ impl Cache {
     }
 
     /// [`Self::from_image`] for an image from [`CacheImage::read_mapped`]
-    /// over `map`: every array aliases the file's pages (no copy) and keeps
-    /// the mapping alive. Fails, building nothing, when a tensor cannot be
-    /// aliased (misaligned, or the allocator would copy).
+    /// over `map`: non-KV arrays alias the file's pages and keep the mapping
+    /// alive; KV is copied into fixed blocks like the read path. Fails,
+    /// building nothing, when a tensor cannot be aliased (misaligned, or the
+    /// allocator would copy).
     pub fn from_mapped_image(cfg: &Qwen4Config, image: CacheImage, map: &MappedFile) -> R<Self> {
         Self::build(cfg, image, Some(map))
     }
@@ -238,7 +239,7 @@ impl Cache {
                             {
                                 return Err(bad(format!("layer {index} KV length")));
                             }
-                            KvCache::from_arrays(keys.array(map)?, values.array(map)?)
+                            KvCache::from_arrays_with(keys.array(map)?, values.array(map)?)?
                         }
                         (None, None) if k.offset == 0 => KvCache::default(),
                         _ => return Err(bad(format!("layer {index} KV buffers"))),

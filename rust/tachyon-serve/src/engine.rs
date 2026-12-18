@@ -1795,6 +1795,19 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         emit: &mut dyn FnMut(Delta) -> bool,
         may_yield: bool,
     ) -> Result<Option<Live>, BackendError> {
+        let result = self.generate_alone_inner(req, emit, may_yield);
+        // Every exit, including an error after prefill or a failed pick in
+        // `begin`, leaves the live cache idle; only this request owned it.
+        self.graph.release_live();
+        result
+    }
+
+    fn generate_alone_inner(
+        &mut self,
+        req: GenerateRequest,
+        emit: &mut dyn FnMut(Delta) -> bool,
+        may_yield: bool,
+    ) -> Result<Option<Live>, BackendError> {
         let may_yield =
             may_yield && self.batch.is_some() && self.graph.drafts() && self.batchable(&req);
         let Some(mut live) = self.begin(req, emit, None)? else {
@@ -2972,6 +2985,7 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
         let live = match begun {
             Ok(Some(live)) => live,
             Ok(None) => {
+                self.graph.release_live();
                 self.held_reserved = self.held_reserved.saturating_sub(need);
                 if let Some((req, prepared)) = self.suspended_prepare.take() {
                     self.waiting = Some((req.request_id.clone(), prepared));
@@ -2982,6 +2996,7 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
                 return Admission::Taken;
             }
             Err(err) => {
+                self.graph.release_live();
                 self.held_reserved = self.held_reserved.saturating_sub(need);
                 sink.fail(err);
                 self.resume_preempted();
@@ -2992,6 +3007,7 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
         match self.graph.park() {
             Ok(id) => live.parked = Some(id),
             Err(err) => {
+                self.graph.release_live();
                 self.held_reserved = self.held_reserved.saturating_sub(need);
                 sink.fail(map_core(err));
                 self.resume_preempted();
@@ -3318,10 +3334,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                         continue;
                     }
                     self.graph.restore_prefill_chunk();
+                    self.graph.release_live();
                     return Err(map_core(e));
                 }
                 Err(e) => {
                     self.graph.restore_prefill_chunk();
+                    self.graph.release_live();
                     return Err(map_core(e));
                 }
             }
@@ -3380,6 +3398,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                         self.held.push(r.held);
                     }
                     Err(err) => {
+                        self.graph.release_live();
                         self.held_reserved = self.held_reserved.saturating_sub(r.held.reserved);
                         r.held.sink.fail(map_core(err));
                     }
@@ -3522,13 +3541,20 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                                 self.held_reserved += h.reserved;
                                 self.held.push(h);
                             }
-                            Err(err) => h.sink.fail(map_core(err)),
+                            Err(err) => {
+                                self.graph.release_live();
+                                h.sink.fail(map_core(err));
+                            }
                         },
                         Err(tachyon_core::Error::Cancelled) => {
                             h.live.cancelled = true;
                             self.finish_preempted(h);
+                            self.graph.release_live();
                         }
-                        Err(err) => h.sink.fail(map_core(err)),
+                        Err(err) => {
+                            self.graph.release_live();
+                            h.sink.fail(map_core(err));
+                        }
                     }
                 }
                 Err(err) => {

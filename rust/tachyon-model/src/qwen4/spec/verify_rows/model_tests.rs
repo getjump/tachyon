@@ -3,7 +3,7 @@
 
 use tachyon_mlx::MlxArray;
 
-use crate::qwen4::cache::Cache;
+use crate::qwen4::cache::{Cache, KV_BLOCK};
 use crate::qwen4::config::{OutputGate, Qwen4Config};
 use crate::qwen4::fused::tests::{Rng, gdn_layer, linear, mismatches, mixer, moe_layer, rand_bf16};
 use crate::qwen4::layers::{
@@ -296,6 +296,82 @@ fn verify_rows_model_past_budget() {
     run(&STACK, 2, 16, false, &[4, 20]);
 }
 
+/// Two sessions that share a prefix block table decode together through the
+/// paged attention path and keep the serial decode's logits bit for bit.
+#[test]
+fn decode_batch_reads_shared_block_tables_and_matches_serial() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    use crate::qwen4::argmax_rows;
+    let model = synthetic_model(&STACK, 2, 2048, false);
+    assert!(model.batch_supported());
+    let mut rng = Rng(77);
+    let prefix = tokens(&mut rng, KV_BLOCK * 2 + 37);
+    let mut base = model.new_cache();
+    base.reserve(prefix.len() + 64);
+    let head = prefix.len() - 1;
+    model
+        .forward_cached_last(&mut base, &prefix[..head])
+        .unwrap();
+    model
+        .forward_cached_last(&mut base, &prefix[head..])
+        .unwrap();
+    // Both sessions continue the same snapshot; their first one-token write
+    // copies only the shared partial tail block.
+    let mut c0 = base.try_clone().unwrap();
+    let mut c1 = base.try_clone().unwrap();
+    let (t0, t1) = {
+        let t = tokens(&mut rng, 2);
+        (t[0], t[1])
+    };
+    let l0 = model.forward_cached(&mut c0, &[t0]).unwrap();
+    let l1 = model.forward_cached(&mut c1, &[t1]).unwrap();
+    let layer = c0
+        .layers
+        .iter()
+        .position(|l| l.kv.is_some())
+        .expect("a full-attention layer");
+    let kv0 = c0.layers[layer].kv.as_ref().unwrap();
+    let kv1 = c1.layers[layer].kv.as_ref().unwrap();
+    assert_eq!(kv0.block_table()[0], kv1.block_table()[0]);
+    assert_eq!(kv0.block_table()[1], kv1.block_table()[1]);
+    assert_ne!(
+        kv0.block_table()[2],
+        kv1.block_table()[2],
+        "the shared tail block was not copied"
+    );
+    assert!(kv0.block_refcounts()[0] >= 2);
+    assert!(kv1.block_refcounts()[0] >= 2);
+
+    let mut want0 = c0.try_clone().unwrap();
+    let mut want1 = c1.try_clone().unwrap();
+    let mut got0 = c0.try_clone().unwrap();
+    let mut got1 = c1.try_clone().unwrap();
+    let (mut a, mut b) = (argmax_rows(&l0).unwrap()[0], argmax_rows(&l1).unwrap()[0]);
+    for step in 0..6 {
+        let s0 = model.forward_cached(&mut want0, &[a]).unwrap();
+        let s1 = model.forward_cached(&mut want1, &[b]).unwrap();
+        let logits = {
+            let mut refs = [&mut got0, &mut got1];
+            model.decode_batch(&mut refs, &[a, b]).unwrap()
+        };
+        assert_eq!(
+            mismatches(&row(&logits, 0), &s0),
+            0,
+            "batch row 0 step {step}"
+        );
+        assert_eq!(
+            mismatches(&row(&logits, 1), &s1),
+            0,
+            "batch row 1 step {step}"
+        );
+        let next = argmax_rows(&logits).unwrap();
+        a = next[0];
+        b = next[1];
+    }
+}
+
 fn dup_linear(l: &QuantLinear) -> QuantLinear {
     QuantLinear {
         weight: l.weight.clone(),
@@ -541,7 +617,7 @@ fn verify_rows_latency() {
     }
     let mut all = vec![];
     for a in base.arrays() {
-        all.push(a.clone());
+        all.push(a);
     }
     tachyon_mlx::eval(&all).unwrap();
     let reps: usize = std::env::var("TQ_REPEATS")
@@ -554,7 +630,7 @@ fn verify_rows_latency() {
         .unwrap_or(60);
     let outputs = |cache: &Cache, v: &Verified| -> Vec<MlxArray> {
         let mut out = vec![v.logits.clone(), v.hidden.clone()];
-        out.extend(cache.arrays().into_iter().cloned());
+        out.extend(cache.arrays());
         out
     };
     let counts: Vec<usize> = std::env::var("TQ_COUNTS")

@@ -26,6 +26,9 @@ MLX - https://github.com/ml-explore/mlx
   MIT License, Copyright (c) 2023 Apple Inc. (third_party/LICENSE.mlx)
   - rust/tachyon-model/src/qwen4/gdn_chunked.metal: ported from MLX PR #4020
     (merge commit 8f76a0aa), gated_delta_update.h.
+  - rust/tachyon-model/src/qwen4/paged_attention.metal: the sdpa_vector and
+    two-pass sdpa_vector kernels adapted from MLX v0.32.5
+    mlx/backend/metal/kernels/sdpa_vector.h to read a block table.
   - The engine links the MLX C++/Metal library at build time; MLX is not
     vendored in this repository.
 
