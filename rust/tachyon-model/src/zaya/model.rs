@@ -504,7 +504,8 @@ impl Cache {
     pub fn rollback(&mut self, mark: CacheMark) {
         assert!(mark.len <= self.len, "rollback mark past the live cache");
         for ((l, conv), vdel) in self.layers.iter_mut().zip(mark.conv).zip(mark.vdel) {
-            l.kv.truncate(mark.len);
+            l.kv.truncate(mark.len)
+                .expect("KV rollback truncate failed");
             l.conv = conv;
             l.vdel = vdel;
         }

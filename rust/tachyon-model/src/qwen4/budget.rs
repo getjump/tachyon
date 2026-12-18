@@ -62,14 +62,28 @@ pub fn request_from_env() -> R<Option<BudgetRequest>> {
 
 /// KV bytes per token and recurrent state bytes one request holds.
 pub fn per_request_bytes(cfg: &Qwen4Config) -> (usize, usize) {
+    per_request_bytes_with(cfg, 16)
+}
+
+/// [`per_request_bytes`] for `kv_bits` (8 stores completed blocks as int8
+/// with f32 per-block per-head scales, 16 keeps bf16).
+pub fn per_request_bytes_with(cfg: &Qwen4Config, kv_bits: u8) -> (usize, usize) {
     let full = cfg
         .layer_types
         .iter()
         .filter(|t| **t == LayerType::FullAttention)
         .count();
     let linear = cfg.layer_types.len() - full;
-    // bf16 keys and values, `[1, kv_heads, len, head_dim]` each.
-    let kv_bytes_per_token = full * 2 * cfg.n_kv_heads * cfg.head_dim * 2;
+    // Keys and values, `[1, kv_heads, len, head_dim]` each; int8 adds two f32
+    // scales per head per 256-token block (rounded up per token so admission
+    // never undercounts them).
+    let (item, scale_bytes) = if kv_bits == 8 {
+        let per_block = full * 2 * cfg.n_kv_heads * 4;
+        (1, per_block.div_ceil(crate::qwen4::cache::KV_BLOCK))
+    } else {
+        (2, 0)
+    };
+    let kv_bytes_per_token = full * 2 * cfg.n_kv_heads * cfg.head_dim * item + scale_bytes;
     let la = &cfg.linear;
     let conv_dim = 2 * la.num_key_heads * la.key_head_dim + la.num_value_heads * la.value_head_dim;
     // f32 `[1, Hv, Dv, Dk]` recurrent state plus the bf16 conv tail.
@@ -77,7 +91,14 @@ pub fn per_request_bytes(cfg: &Qwen4Config) -> (usize, usize) {
         + la.conv_kernel_dim.saturating_sub(1) * conv_dim * 2;
     // PLE short-conv tails, counted at f32 hidden width (an upper bound).
     let ple: usize = cfg.ple.iter().map(|p| p.state_len * cfg.hidden * 4).sum();
-    (kv_bytes_per_token, linear * gdn + ple)
+    // Int8 mode also keeps at least one bf16 tail block per full-attention
+    // layer: the partial block (or a spare row while the cache is aligned).
+    let tail = if kv_bits == 8 {
+        full * crate::qwen4::cache::KV_BLOCK * 2 * cfg.n_kv_heads * cfg.head_dim * 2
+    } else {
+        0
+    };
+    (kv_bytes_per_token, linear * gdn + ple + tail)
 }
 
 /// The plan's inputs from the config and the expert layout; `dense` is
@@ -88,8 +109,9 @@ pub fn sizes_from_model(
     dense: usize,
     context_cap: usize,
     host: usize,
+    kv_bits: u8,
 ) -> R<ModelSizes> {
-    let (kv_bytes_per_token, state_bytes) = per_request_bytes(cfg);
+    let (kv_bytes_per_token, state_bytes) = per_request_bytes_with(cfg, kv_bits);
     Ok(ModelSizes {
         dense,
         record_expert: layout.max_record_bytes(SideMode::Expert)?,
@@ -167,6 +189,25 @@ mod tests {
             + p.prefetch
             + p.overhead
             + p.experts
+    }
+
+    #[test]
+    fn int8_kv_bits_halve_the_kv_bytes_per_token() {
+        let cfg = Qwen4Config::from_json_str(include_str!("golden/qwen4_35b_config.json"))
+            .expect("config");
+        let (bf16_kv, bf16_state) = per_request_bytes_with(&cfg, 16);
+        let (int8_kv, int8_state) = per_request_bytes_with(&cfg, 8);
+        assert!(bf16_kv > 0);
+        // One bf16 tail block per full-attention layer is charged in state.
+        assert_eq!(
+            int8_state - bf16_state,
+            10 * crate::qwen4::cache::KV_BLOCK * 2 * cfg.n_kv_heads * cfg.head_dim * 2
+        );
+        assert!(
+            int8_kv * 2 <= bf16_kv + 4096,
+            "int8 {int8_kv} vs bf16 {bf16_kv}"
+        );
+        assert!(int8_kv * 100 >= bf16_kv * 49);
     }
 
     #[test]

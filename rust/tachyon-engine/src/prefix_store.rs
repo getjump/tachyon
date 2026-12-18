@@ -11,7 +11,7 @@
 //! ```
 //!
 //! The image starts on a [`DATA_ALIGN`] (16 KiB) boundary and keeps every
-//! tensor's data on one too (format 3), so a restore maps the file and hands
+//! tensor's data on one too (format 4, which also carries int8 KV images), so a restore maps the file and hands
 //! each tensor to MLX as a no-copy view of its pages: only the headers are
 //! parsed on the CPU and the checksum is the one pass over the data. Files of format 2 and older, whose tensors sit at
 //! arbitrary offsets, are refused like any other version mismatch (their keys
@@ -54,8 +54,9 @@ use tachyon_model::qwen4::{Cache, Qwen4Config};
 use crate::prefill::ChunkPlan;
 
 /// File layout version (2: the split points after the tokens; 3: the image
-/// and every tensor's data on 16 KiB boundaries, for mapped restores).
-pub const FORMAT_VERSION: u32 = 3;
+/// and every tensor's data on 16 KiB boundaries, for mapped restores; 4: the
+/// KV image mode byte and int8 KV fields).
+pub const FORMAT_VERSION: u32 = 4;
 /// Bump when a change makes a cache computed by an older build differ in bits
 /// from a fresh prefill (kernels, chunking, numerics defaults).
 /// 2: default chunk 1024 and chunk plans with split points.
@@ -75,6 +76,7 @@ const NUMERICS_ENV: &[&str] = &[
     "TACHYON_QSA",
     "TACHYON_DENSE_LONG",
     "TACHYON_FUSED",
+    "TACHYON_KV_BITS",
     "TACHYON_PLE_HOST",
     "TACHYON_VERIFY_EXACT",
     "TACHYON_ROWS_PAD",

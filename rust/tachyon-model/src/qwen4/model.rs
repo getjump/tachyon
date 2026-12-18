@@ -45,6 +45,8 @@ pub struct Model {
     pub(crate) moe_cache: Option<Rc<RefCell<ExpertCache>>>,
     /// `TACHYON_MEM_BUDGET`: the request and how it was split.
     pub(crate) fat_free: Option<(BudgetRequest, Plan)>,
+    /// `TACHYON_KV_BITS`: 8 for int8 attention KV, 16 for bf16.
+    pub(crate) kv_bits: u8,
 }
 
 impl Model {
@@ -179,6 +181,7 @@ impl Model {
             fused,
             moe_cache,
             fat_free: None,
+            kv_bits: super::cache::kv_bits_from_env(),
         };
         // `TACHYON_ANE_PREFILL=1`: load and check every Core ML model now; a failure is a failed load, never a GPU fallback.
         if super::ane::flag_from_env() {
@@ -263,8 +266,14 @@ impl Model {
             budget::process_footprint().map_or(0, |f| f.saturating_sub(mem.active + mem.cache));
         let context_cap =
             budget::context_cap(self.cfg.indexer_budget, dense_long_cap(), self.qsa_active());
-        let sizes =
-            budget::sizes_from_model(&self.cfg, cache.borrow().layout(), dense, context_cap, host)?;
+        let sizes = budget::sizes_from_model(
+            &self.cfg,
+            cache.borrow().layout(),
+            dense,
+            context_cap,
+            host,
+            self.kv_bits,
+        )?;
         let plan = budget::plan(&request, &sizes)?;
         {
             let mut c = cache.borrow_mut();
@@ -530,7 +539,18 @@ impl Model {
 
     /// An empty decode cache sized for this model's layers.
     pub fn new_cache(&self) -> Cache {
-        Cache::new_span(&self.cfg, self.span())
+        Cache::new_span_bits(&self.cfg, self.span(), self.kv_bits == 8)
+    }
+
+    /// `TACHYON_KV_BITS`: 8 for int8 attention KV, 16 for bf16.
+    pub fn kv_bits(&self) -> u8 {
+        self.kv_bits
+    }
+
+    /// Override the KV precision for caches created afterwards (the exactness
+    /// and performance harnesses compare both modes on one loaded model).
+    pub fn set_kv_bits(&mut self, bits: u8) {
+        self.kv_bits = if bits == 8 { 8 } else { 16 };
     }
 
     /// The global indices of the decoder layers this model holds: `0..n`

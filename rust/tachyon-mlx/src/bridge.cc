@@ -129,6 +129,7 @@ mx::Dtype parse_dtype(rust::Str dtype) {
   if (name == "float16" || name == "f16") return mx::float16;
   if (name == "bfloat16" || name == "bf16") return mx::bfloat16;
   if (name == "float32" || name == "f32") return mx::float32;
+  if (name == "int8" || name == "i8") return mx::int8;
   if (name == "int32" || name == "i32") return mx::int32;
   if (name == "uint32" || name == "u32") return mx::uint32;
   throw std::invalid_argument("unsupported dtype: " + name);
@@ -1338,6 +1339,7 @@ mx::array unary_op(
   if (name == "erf") return mx::erf(a, device);
   if (name == "rsqrt") return mx::rsqrt(a, device);
   if (name == "square") return mx::square(a, device);
+  if (name == "round") return mx::round(a, 0, device);
   throw std::invalid_argument("unknown unary op: " + name);
 }
 
@@ -1477,6 +1479,11 @@ Status array_reduce(
         return axis_list.empty()
                    ? mx::mean(get(a), keepdims, compute_device())
                    : mx::mean(get(a), axis_list, keepdims, compute_device());
+      }
+      if (op == "max") {
+        return axis_list.empty()
+                   ? mx::max(get(a), keepdims, compute_device())
+                   : mx::max(get(a), axis_list, keepdims, compute_device());
       }
       throw std::invalid_argument("unknown reduce op: " + op);
     }();

@@ -130,6 +130,7 @@ fn dtype_name(dtype: DType) -> &'static str {
         DType::F16 => "F16",
         DType::BF16 => "BF16",
         DType::F32 => "F32",
+        DType::I8 => "I8",
         DType::I32 => "I32",
         DType::U32 => "U32",
     }

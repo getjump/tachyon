@@ -942,6 +942,12 @@ impl Attention {
         let pos = offset as i32;
         let q = q.rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, pos)?;
         let k = k.rope(self.rope_dim as i32, false, Some(self.rope_theta), 1.0, pos)?;
+        // Register the intermediate prefix marks before the append: an int8
+        // block that fills during verification must keep its plain bf16 row
+        // while a mark can still roll back into it.
+        for i in 0..rows - 1 {
+            before[i].kv = Some(kv.mark_at_live(offset + i + 1, IndexerCache::default()));
+        }
         let batched = mlx_rows() && sels.iter().all(Option::is_none);
         let mut outs = Vec::with_capacity(rows);
         if batched {
@@ -972,14 +978,13 @@ impl Attention {
             }
         }
         for (i, b) in before.iter_mut().enumerate() {
-            b.kv = Some(KvCache::mark_at(
-                offset + i + 1,
-                index_before
+            if let Some(mark) = b.kv.as_mut() {
+                mark.indexer = index_before
                     .get(i)
                     .map(IndexerCache::try_clone)
                     .transpose()?
-                    .unwrap_or_default(),
-            ));
+                    .unwrap_or_default();
+            }
         }
         // Nothing reads the indexer cache below the budget: keep its graph
         // from growing, as `forward_cached` does, by evaluating it with this

@@ -187,6 +187,7 @@ pub(crate) fn synthetic_model(
         fused: true,
         moe_cache: None,
         fat_free: None,
+        kv_bits: 16,
         cfg,
     }
 }
@@ -296,6 +297,77 @@ fn verify_rows_model_past_budget() {
     run(&STACK, 2, 16, false, &[4, 20]);
 }
 
+/// Int8 KV: verification rows that cross a 256-token block boundary must see
+/// the same prefixes as single-token decode, and partial rollbacks must
+/// restore the exact bf16 rows of the block that filled.
+#[test]
+fn verify_rows_model_int8_across_block_boundary() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    for budget in [2048usize, 16] {
+        let mut model = synthetic_model(&STACK, 2, budget, false);
+        model.set_kv_bits(8);
+        for prefix in [254usize, 255] {
+            check_model(&model, &format!("int8 budget {budget}"), prefix, &[2, 4, 8]);
+        }
+    }
+}
+
+/// Int8 KV on the op-by-op `verify_rows` + `rollback` path: a rollback into a
+/// block that filled during verification restores the exact bf16 rows of that
+/// block, so the partial tail rows match the bf16-KV cache bit for bit.
+#[test]
+fn verify_rows_op_path_int8_rollback_restores_bf16() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    let mut int8 = synthetic_model(&STACK, 2, 2048, false);
+    int8.set_kv_bits(8);
+    let bf16 = synthetic_model(&STACK, 2, 2048, false);
+    let mut rng = Rng(99);
+    let prefix = tokens(&mut rng, 254);
+    let ids = tokens(&mut rng, 8);
+    let mut base8 = int8.new_cache();
+    let mut base16 = bf16.new_cache();
+    for &id in &prefix {
+        int8.forward_cached(&mut base8, &[id]).unwrap();
+        bf16.forward_cached(&mut base16, &[id]).unwrap();
+    }
+    for keep in [1usize, 2, 3, 7] {
+        let mut got8 = base8.try_clone().unwrap();
+        let mut got16 = base16.try_clone().unwrap();
+        let v8 = int8.verify_rows(&mut got8, &ids).unwrap();
+        let v16 = bf16.verify_rows(&mut got16, &ids).unwrap();
+        int8.rollback(&mut got8, &v8, keep).unwrap();
+        bf16.rollback(&mut got16, &v16, keep).unwrap();
+        let len = got8.len;
+        if len.is_multiple_of(KV_BLOCK) {
+            continue;
+        }
+        let from = (len / KV_BLOCK) * KV_BLOCK;
+        for (l8, l16) in got8.layers.iter().zip(&got16.layers) {
+            if let (Some(a), Some(b)) = (&l8.kv, &l16.kv) {
+                let (ak, av) = a.views().unwrap().unwrap();
+                let (bk, bv) = b.views().unwrap().unwrap();
+                let tail = |x: &MlxArray| {
+                    let shape = x.shape();
+                    let mut start = vec![0i32; shape.len()];
+                    let mut stop: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+                    start[2] = from as i32;
+                    stop[2] = len as i32;
+                    x.slice(&start, &stop, &vec![1; shape.len()])
+                        .unwrap()
+                        .contiguous()
+                        .unwrap()
+                };
+                assert_eq!(mismatches(&tail(&ak), &tail(&bk)), 0, "keys keep {keep}");
+                assert_eq!(mismatches(&tail(&av), &tail(&bv)), 0, "values keep {keep}");
+            }
+        }
+    }
+}
+
 /// Two sessions that share a prefix block table decode together through the
 /// paged attention path and keep the serial decode's logits bit for bit.
 #[test]
@@ -365,6 +437,69 @@ fn decode_batch_reads_shared_block_tables_and_matches_serial() {
             mismatches(&row(&logits, 1), &s1),
             0,
             "batch row 1 step {step}"
+        );
+        let next = argmax_rows(&logits).unwrap();
+        a = next[0];
+        b = next[1];
+    }
+}
+
+/// Batched decode over int8 KV caches matches serial int8 decode bit for bit,
+/// including the block-table and tail paths.
+#[test]
+fn decode_batch_int8_matches_serial() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    use crate::qwen4::argmax_rows;
+    let model = synthetic_model(&STACK, 2, 16, false);
+    let mut rng = Rng(78);
+    // Start just before a block boundary so the 6 batched steps fill block 2;
+    // the 16-token QSA budget also makes every step take the sparse path.
+    let prefix = tokens(&mut rng, KV_BLOCK * 3 - 4);
+    let mut base = Cache::new_span_bits(&model.cfg, model.span(), true);
+    let head = prefix.len() - 1;
+    model
+        .forward_cached_last(&mut base, &prefix[..head])
+        .unwrap();
+    model
+        .forward_cached_last(&mut base, &prefix[head..])
+        .unwrap();
+    assert!(
+        base.layers
+            .iter()
+            .filter_map(|l| l.kv.as_ref())
+            .all(|kv| kv.is_quantized())
+    );
+    let mut c0 = base.try_clone().unwrap();
+    let mut c1 = base.try_clone().unwrap();
+    let (t0, t1) = {
+        let t = tokens(&mut rng, 2);
+        (t[0], t[1])
+    };
+    let l0 = model.forward_cached(&mut c0, &[t0]).unwrap();
+    let l1 = model.forward_cached(&mut c1, &[t1]).unwrap();
+    let mut want0 = c0.try_clone().unwrap();
+    let mut want1 = c1.try_clone().unwrap();
+    let mut got0 = c0.try_clone().unwrap();
+    let mut got1 = c1.try_clone().unwrap();
+    let (mut a, mut b) = (argmax_rows(&l0).unwrap()[0], argmax_rows(&l1).unwrap()[0]);
+    for step in 0..6 {
+        let s0 = model.forward_cached(&mut want0, &[a]).unwrap();
+        let s1 = model.forward_cached(&mut want1, &[b]).unwrap();
+        let logits = {
+            let mut refs = [&mut got0, &mut got1];
+            model.decode_batch(&mut refs, &[a, b]).unwrap()
+        };
+        assert_eq!(
+            mismatches(&row(&logits, 0), &s0),
+            0,
+            "int8 batch row 0 step {step}"
+        );
+        assert_eq!(
+            mismatches(&row(&logits, 1), &s1),
+            0,
+            "int8 batch row 1 step {step}"
         );
         let next = argmax_rows(&logits).unwrap();
         a = next[0];
@@ -571,6 +706,7 @@ fn stack_of(kinds: &[Kind]) -> Model {
         fused: true,
         moe_cache: None,
         fat_free: None,
+        kv_bits: 16,
         cfg,
     }
 }

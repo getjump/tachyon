@@ -216,7 +216,7 @@ pub fn load_f32(dtype: DType, raw: &[u8], i: usize) -> f32 {
         DType::F32 => {
             f32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])
         }
-        DType::I32 | DType::U32 => unreachable!("Floats holds only float dtypes"),
+        DType::I8 | DType::I32 | DType::U32 => unreachable!("Floats holds only float dtypes"),
     }
 }
 

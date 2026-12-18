@@ -266,8 +266,15 @@ pub fn resolve(dir: &Path) -> Result<Plan, PlanError> {
     )
     .map_err(|_| gap("the checkpoint's dense bytes do not fit this build"))?;
     let host = process_footprint().unwrap_or(0);
-    let sizes =
-        sizes_from_model(&cfg, &layout, dense, context_for(&cfg, &map), host).map_err(gap)?;
+    let sizes = sizes_from_model(
+        &cfg,
+        &layout,
+        dense,
+        context_for(&cfg, &map),
+        host,
+        tachyon_model::qwen4::cache::kv_bits_from_env(),
+    )
+    .map_err(gap)?;
     let sizes = Sizes {
         model: sizes,
         expert_bytes,

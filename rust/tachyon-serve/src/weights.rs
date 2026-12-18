@@ -98,6 +98,7 @@ fn decode(dtype: DType, bytes: &[u8], out: &mut Vec<f32>) {
                 .iter()
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32),
         ),
+        DType::I8 => out.extend(bytes.iter().map(|&b| (b as i8) as f32)),
     }
 }
 
@@ -106,6 +107,7 @@ fn dtype_name(d: DType) -> &'static str {
         DType::F16 => "float16",
         DType::BF16 => "bfloat16",
         DType::F32 => "float32",
+        DType::I8 => "int8",
         DType::I32 => "int32",
         DType::U32 => "uint32",
     }

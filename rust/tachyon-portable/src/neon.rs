@@ -183,7 +183,7 @@ fn floats(dtype: DType, raw: &[u8], start: usize, out: &mut [f32]) {
                 *o = f32::from_le_bytes(*f);
             }
         }
-        DType::I32 | DType::U32 => unreachable!("scales hold only float dtypes"),
+        DType::I8 | DType::I32 | DType::U32 => unreachable!("scales hold only float dtypes"),
     }
 }
 

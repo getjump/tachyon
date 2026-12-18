@@ -156,6 +156,7 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_QSA` | `1` | sparse (picked-key) attention past the indexer budget, as in the reference; `0` turns it off. Needs Metal and the checkpoint's indexer weights |
 | `TACHYON_DENSE_LONG` | `0` | when QSA is off or unavailable, serve prompts past the indexer budget with dense attention: `1` unlimited, `N` up to N tokens, `0` refuse. Diverges from the reference above the budget |
 | `TACHYON_FUSED` | `1` | `0` runs every model op by op instead of on the fused Metal kernels and traced layers: the reference path for A/B and bug reports (Qwen4 decode and prefill, the expert cache's one-position steps, ZAYA). Always off without Metal |
+| `TACHYON_KV_BITS` | `16` | Attention KV precision for Qwen4: `16` keeps bf16 keys and values; `8` stores completed 256-token blocks as int8 with one f32 scale per block and KV head (the partial tail block stays bf16). Opt-in, changes output bits; snapshots, prefix sharing, COW, batched decode, exact verification and memory admission use the same blocks (a block that fills while a rollback mark can still return into it keeps its bf16 rows). Any other value means `16` |
 | `TACHYON_DEVICE_SAMPLING` | `1` | `0` moves plain sampling (no logprobs, no structured output) from the GPU to the host |
 | `TACHYON_ANE_PREFILL` | `0` | `1` splits prefill between the GPU and the Neural Engine (experimental; needs the Core ML models built by `tools/ane`) |
 

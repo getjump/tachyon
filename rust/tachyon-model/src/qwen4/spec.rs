@@ -294,7 +294,7 @@ impl MtpCache {
             return Ok(());
         }
         if let Some(kv) = &mut self.layer.kv {
-            kv.truncate(len);
+            kv.truncate(len)?;
         }
         self.len = len;
         Ok(())
@@ -789,6 +789,7 @@ impl Attention {
             .forward(&reshape(&kp, &[1, 2, self.n_kv_heads, self.head_dim])?)?
             .transpose(&[0, 2, 1, 3])?;
         let v = reshape(&vp, &[1, 2, self.n_kv_heads, self.head_dim])?.transpose(&[0, 2, 1, 3])?;
+        let before_mark = kv.mark_at_live(offset + 1, index_before);
         let offset = offset as i32;
         let q = q.rope(
             self.rope_dim as i32,
@@ -810,7 +811,7 @@ impl Attention {
         let q1 = q.slice(&[0, 0, 1, 0], &[1, hq, 2, hd], &[1, 1, 1, 1])?;
         let o0 = kv.dense_decode_attention_prefix(&q0, self.scale, offset as usize + 1)?;
         let o1 = kv.dense_decode_attention_prefix(&q1, self.scale, offset as usize + 2)?;
-        before.kv = Some(KvCache::mark_at(offset as usize + 1, index_before));
+        before.kv = Some(before_mark);
         let mut out = tachyon_mlx::concatenate(&[&o0, &o1], 2)?;
         // Nothing reads the indexer cache below the budget: keep its graph
         // from growing, as `forward_cached` does, by evaluating it with this
