@@ -3937,6 +3937,65 @@ mod tests {
         assert_eq!(last_row(&single, 1).unwrap(), vec![10.0, 20.0, 30.0]);
     }
 
+    /// Split prefill advances the same chunk plan and returns the same
+    /// last-row logits (bit for bit) as one unbounded prefill.
+    #[test]
+    fn split_prefill_matches_unsplit_prefill_exactly() {
+        use tachyon_model::sampling::argmax;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tachyon-torch/fixtures/tiny");
+        if !dir.join("model.safetensors").is_file() {
+            eprintln!("tiny qwen4 fixture absent, skipped");
+            return;
+        }
+        let tokens: Vec<u32> = (0..300u32).map(|i| (i * 7 + 3) % 512).collect();
+
+        let mut plain = ModelGraph::load(&dir).expect("load tiny checkpoint");
+        plain.set_prefix_enabled(false);
+        plain.prefix_disk = None;
+        let want = plain.prefill(&tokens).expect("unsplit prefill");
+        let want_token = plain.prefill_token(&tokens).expect("unsplit token");
+
+        let mut split = ModelGraph::load(&dir).expect("load tiny checkpoint");
+        split.set_prefix_enabled(false);
+        split.prefix_disk = None;
+        split.prefill_chunk = 64;
+        split.prefill_chunk_configured = 64;
+        let mut run = split
+            .prefill_begin(&tokens, false, false)
+            .expect("split prefill begin");
+        let mut pending = 0usize;
+        let got = loop {
+            let mut hidden: Option<&mut Vec<MlxArray>> = None;
+            match split
+                .prefill_advance(&mut run, 64, &mut hidden)
+                .expect("split prefill advance")
+            {
+                None => pending += 1,
+                Some(logits) => break logits.to_vec_f32().expect("split logits"),
+            }
+        };
+        assert!(pending >= 2, "the split prefill yielded between chunks");
+        assert_eq!(got, want, "split prefill logits differ from unsplit");
+        assert_eq!(argmax(&got), want_token);
+
+        let mut api = ModelGraph::load(&dir).expect("load tiny checkpoint");
+        api.set_prefix_enabled(false);
+        api.prefix_disk = None;
+        api.prefill_chunk = 64;
+        api.prefill_chunk_configured = 64;
+        assert!(api.start_split_prefill(&tokens, None).expect("start"));
+        let mut steps = 0usize;
+        let token = loop {
+            match api.step_split_prefill(64).expect("step") {
+                SplitPrefill::Pending => steps += 1,
+                SplitPrefill::Done(token) => break token,
+            }
+        };
+        assert!(steps >= 2, "step_split_prefill yielded between chunks");
+        assert_eq!(token, want_token);
+    }
+
     /// Differential on the dense prefill path at the first cached-decode
     /// divergence point. Python full prefill of `prompt + tokens[..19]` picks
     /// 7873; Python cached decode picks 11. Rust must match the prefill path.

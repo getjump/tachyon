@@ -104,10 +104,17 @@ struct Script {
     drafts: bool,
     /// Split prefill chunk in tokens (0 turns split prefill off).
     chunk: usize,
+    /// The chunk configured before a timeout retry shrank it.
+    chunk_configured: usize,
     /// Prompt of the split prefill in progress and how many tokens it has
     /// consumed.
     split: Option<Vec<u32>>,
     split_at: usize,
+    split_chunks: usize,
+    /// Split prefill attempts that fail with a GPU timeout before running.
+    split_timeouts: usize,
+    /// Return `Cancelled` after this many chunks of the active split prefill.
+    split_cancel_after: Option<usize>,
     /// Interleaved prefill chunks and parked decode steps, in order.
     events: Vec<String>,
 }
@@ -123,8 +130,12 @@ impl Script {
             limit: usize::MAX,
             drafts: false,
             chunk: 4,
+            chunk_configured: 4,
             split: None,
             split_at: 0,
+            split_chunks: 0,
+            split_timeouts: 0,
+            split_cancel_after: None,
             events: Vec::new(),
         }
     }
@@ -182,10 +193,32 @@ impl DecodeGraph for Script {
         }
         self.split = Some(tokens.to_vec());
         self.split_at = 0;
+        self.split_chunks = 0;
         self.events.push(format!("prefill-start {}", tokens.len()));
         Ok(true)
     }
     fn step_split_prefill(&mut self, budget: usize) -> Result<SplitPrefill, tachyon_core::Error> {
+        if self.split_timeouts > 0 {
+            // Run one chunk at the current size, then fail as if its command
+            // buffer timed out: the retry must drop the partial progress and
+            // shrink the chunk.
+            let tokens = self.split.as_ref().expect("split prefill in progress");
+            let head = tokens.len() - 1;
+            let end = (self.split_at + self.chunk).min(head);
+            let len = end - self.split_at;
+            if len > 0 {
+                self.events.push(format!("chunk {len}"));
+                self.split_at = end;
+                self.split_chunks += 1;
+            }
+            self.split_timeouts -= 1;
+            self.split = None;
+            self.split_at = 0;
+            self.split_chunks = 0;
+            return Err(tachyon_core::Error::CommandBufferTimeout(
+                "scripted timeout".into(),
+            ));
+        }
         let tokens = self.split.as_ref().expect("split prefill in progress");
         let head = tokens.len() - 1;
         let mut spent = 0usize;
@@ -197,16 +230,45 @@ impl DecodeGraph for Script {
             }
             self.events.push(format!("chunk {len}"));
             self.split_at = end;
+            self.split_chunks += 1;
             spent += len;
+        }
+        if self
+            .split_cancel_after
+            .is_some_and(|n| self.split_chunks >= n)
+            && self.split_at < head
+        {
+            self.split = None;
+            self.split_at = 0;
+            self.split_chunks = 0;
+            return Err(tachyon_core::Error::Cancelled);
         }
         if self.split_at < head {
             return Ok(SplitPrefill::Pending);
         }
         let tokens = self.split.take().expect("split prefill in progress");
         self.split_at = 0;
+        self.split_chunks = 0;
         self.live = tokens;
         self.events.push("prefill-done".into());
         Ok(SplitPrefill::Done(self.next(&self.live)))
+    }
+    fn shrink_prefill_chunk(&mut self) -> bool {
+        if self.chunk > 1 {
+            self.chunk = self.chunk.div_ceil(2);
+            true
+        } else {
+            false
+        }
+    }
+    fn restore_prefill_chunk(&mut self) {
+        self.chunk = self.chunk_configured;
+    }
+    fn discard_prefill_state(&mut self) {
+        self.split = None;
+        self.split_at = 0;
+        self.split_chunks = 0;
+        self.events.push("discard".into());
     }
     fn drafts(&self) -> bool {
         self.drafts
@@ -311,6 +373,16 @@ fn drain(rx: &mut Stream) -> Seen {
             Err(_) => seen.error = true,
         }
     }
+    seen
+}
+
+/// Drain what the stream has so far, then everything else until it closes.
+fn join_seen(mut seen: Seen, rx: &mut Stream) -> Seen {
+    let rest = drain(rx);
+    seen.text.push_str(&rest.text);
+    seen.finish = seen.finish.or(rest.finish);
+    seen.output_tokens = seen.output_tokens.max(rest.output_tokens);
+    seen.error |= rest.error;
     seen
 }
 
@@ -444,6 +516,128 @@ fn a_long_prefill_decodes_running_requests_between_chunks() {
     seen_a.error |= rest.error;
     assert_eq!(seen_a, want_a);
     assert_eq!(drain(&mut rx_b), want_b);
+}
+
+#[test]
+fn an_interleaved_prefill_retries_a_timeout_with_a_smaller_chunk() {
+    let mut solo = engine(None);
+    let a = request("The quick brown fox", 12, &[]);
+    let long_prompt = ["Once upon a time"; 3].join(" ");
+    let b = request(&long_prompt, 8, &[]);
+    let want_a = alone(&mut solo, a.clone());
+    let want_b = alone(&mut solo, b.clone());
+
+    let mut e = engine(Some(BatchConfig::DEFAULT));
+    e.graph.chunk = 8;
+    e.graph.chunk_configured = 8;
+    e.graph.split_timeouts = 2;
+    let (mut rx_a, taken) = admit(&mut e, a);
+    assert!(taken);
+    let (mut rx_b, taken) = admit(&mut e, b);
+    assert!(taken);
+    assert_eq!(e.counters.gpu_timeouts, 2);
+    assert_eq!(e.counters.gpu_timeout_retries, 2);
+    assert_eq!(e.graph.chunk, 8, "the configured chunk comes back");
+    let ev = &e.graph.events;
+    assert_eq!(
+        ev.iter().filter(|s| s.starts_with("prefill-start")).count(),
+        3,
+        "{ev:?}"
+    );
+    assert_eq!(ev.iter().filter(|s| *s == "discard").count(), 2, "{ev:?}");
+    let first_discard = ev.iter().position(|s| s == "discard").expect("discard");
+    let second_discard = ev
+        .iter()
+        .rposition(|s| s == "discard")
+        .expect("second discard");
+    assert!(
+        ev[..first_discard].contains(&"chunk 8".to_string()),
+        "the first attempt ran a chunk before the timeout: {ev:?}"
+    );
+    assert!(
+        ev[first_discard..second_discard].contains(&"chunk 4".to_string()),
+        "the retry ran a halved chunk before the second timeout: {ev:?}"
+    );
+    let last_start = ev
+        .iter()
+        .rposition(|s| s.starts_with("prefill-start"))
+        .expect("retry start");
+    let done = ev
+        .iter()
+        .position(|s| s == "prefill-done")
+        .expect("prefill done");
+    let retried = &ev[last_start..done];
+    assert!(
+        retried.iter().all(|s| {
+            s.strip_prefix("chunk ")
+                .is_none_or(|n| n.parse::<usize>().unwrap() <= 2)
+        }),
+        "the retried chunks use the halved chunk: {retried:?}"
+    );
+    assert!(
+        retried.iter().any(|s| s.starts_with("decode ")),
+        "running requests decode between the retried chunks: {retried:?}"
+    );
+
+    let mut steps = 0;
+    while e.held() > 0 {
+        e.step();
+        steps += 1;
+        assert!(steps < 100);
+    }
+    let mut seen_a = drain(&mut rx_a);
+    seen_a = join_seen(seen_a, &mut rx_a);
+    assert_eq!(seen_a, want_a);
+    assert_eq!(drain(&mut rx_b), want_b);
+}
+
+#[test]
+fn a_cancelled_interleaved_prefill_leaves_running_requests_going() {
+    let mut solo = engine(None);
+    let a = request("The quick brown fox", 12, &[]);
+    let long_prompt = ["Once upon a time"; 6].join(" ");
+    let want_a = alone(&mut solo, a.clone());
+
+    let mut e = engine(Some(BatchConfig::DEFAULT));
+    e.graph.split_cancel_after = Some(2);
+    let (mut rx_a, taken) = admit(&mut e, a);
+    assert!(taken);
+    let (mut rx_b, taken) = admit(&mut e, request(&long_prompt, 8, &[]));
+    assert!(taken);
+    assert_eq!(e.held(), 1, "the cancelled prefill is not held");
+    assert_eq!(e.counters.cancelled, 1);
+    let ev = &e.graph.events;
+    assert_eq!(
+        ev.iter().filter(|s| s.starts_with("chunk ")).count(),
+        2,
+        "{ev:?}"
+    );
+    assert!(
+        ev.iter().any(|s| s.starts_with("decode ")),
+        "the running request decoded before the cancellation: {ev:?}"
+    );
+    assert!(
+        !ev.iter().any(|s| *s == "prefill-done"),
+        "the cancelled prefill never finished: {ev:?}"
+    );
+    assert_eq!(e.traces.back().unwrap().finish, "cancelled");
+    let empty = Seen {
+        text: String::new(),
+        finish: None,
+        output_tokens: 0,
+        error: false,
+    };
+    assert_eq!(drain(&mut rx_b), empty);
+
+    let mut steps = 0;
+    while e.held() > 0 {
+        e.step();
+        steps += 1;
+        assert!(steps < 100);
+    }
+    let mut seen_a = drain(&mut rx_a);
+    seen_a = join_seen(seen_a, &mut rx_a);
+    assert_eq!(seen_a, want_a);
 }
 
 #[test]
