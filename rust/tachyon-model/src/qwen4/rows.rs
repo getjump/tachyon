@@ -25,7 +25,7 @@ use std::cell::{Cell, RefCell};
 use tachyon_core::Error;
 use tachyon_mlx::MlxArray;
 
-use super::cache::{Cache, IndexerCache};
+use super::cache::{Cache, IndexerCache, KV_BLOCK, KvCache};
 use super::layers::Mixer;
 use super::model::Model;
 use super::ops::tile_last;
@@ -166,6 +166,10 @@ pub struct RowsVerified {
     offset: usize,
     ids: Vec<u32>,
     layers: Vec<LayerTape>,
+    /// Marks registered on each layer's KV cache at the intermediate verified
+    /// positions, so an int8 block that fills during the forward keeps its
+    /// plain bf16 rows while a rollback can return into it.
+    _marks: Vec<Vec<KvCache>>,
 }
 
 impl RowsVerified {
@@ -222,9 +226,20 @@ impl Model {
         let h = self.embed.forward(&i32_array(&[1, s], &host)?)?;
         let mut h = tile_last(&h, 1, s, self.cfg.hidden, self.cfg.hc)?;
         let mut layers = Vec::with_capacity(self.layers.len());
+        let mut marks: Vec<Vec<KvCache>> = Vec::with_capacity(self.layers.len());
         {
             let _recording = Recording::start(verify_exact());
             for (index, layer) in self.layers.iter().enumerate() {
+                let mut layer_marks = Vec::new();
+                if let Some(kv) = &cache.layers[index].kv {
+                    for keep in 1..s {
+                        let pos = offset + keep;
+                        if pos > 0 && !pos.is_multiple_of(KV_BLOCK) {
+                            layer_marks.push(kv.mark_at_live(pos, IndexerCache::default()));
+                        }
+                    }
+                }
+                marks.push(layer_marks);
                 h = layer.forward_cached(&h, ids, 1, s, &mut cache.layers[index], offset)?;
                 let gdn = GDN.with(|t| t.borrow_mut().take());
                 let ple = PLE.with(|t| t.borrow_mut().take());
@@ -249,6 +264,7 @@ impl Model {
             offset,
             ids: ids.to_vec(),
             layers,
+            _marks: marks,
         })
     }
 

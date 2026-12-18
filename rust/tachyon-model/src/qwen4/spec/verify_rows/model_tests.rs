@@ -314,6 +314,60 @@ fn verify_rows_model_int8_across_block_boundary() {
     }
 }
 
+/// Int8 KV on the op-by-op `verify_rows` + `rollback` path: a rollback into a
+/// block that filled during verification restores the exact bf16 rows of that
+/// block, so the partial tail rows match the bf16-KV cache bit for bit.
+#[test]
+fn verify_rows_op_path_int8_rollback_restores_bf16() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    let mut int8 = synthetic_model(&STACK, 2, 2048, false);
+    int8.set_kv_bits(8);
+    let bf16 = synthetic_model(&STACK, 2, 2048, false);
+    let mut rng = Rng(99);
+    let prefix = tokens(&mut rng, 254);
+    let ids = tokens(&mut rng, 8);
+    let mut base8 = int8.new_cache();
+    let mut base16 = bf16.new_cache();
+    for &id in &prefix {
+        int8.forward_cached(&mut base8, &[id]).unwrap();
+        bf16.forward_cached(&mut base16, &[id]).unwrap();
+    }
+    for keep in [1usize, 2, 3, 7] {
+        let mut got8 = base8.try_clone().unwrap();
+        let mut got16 = base16.try_clone().unwrap();
+        let v8 = int8.verify_rows(&mut got8, &ids).unwrap();
+        let v16 = bf16.verify_rows(&mut got16, &ids).unwrap();
+        int8.rollback(&mut got8, &v8, keep).unwrap();
+        bf16.rollback(&mut got16, &v16, keep).unwrap();
+        let len = got8.len;
+        if len.is_multiple_of(KV_BLOCK) {
+            continue;
+        }
+        let from = (len / KV_BLOCK) * KV_BLOCK;
+        for (l8, l16) in got8.layers.iter().zip(&got16.layers) {
+            if let (Some(a), Some(b)) = (&l8.kv, &l16.kv) {
+                let (ak, av) = a.views().unwrap().unwrap();
+                let (bk, bv) = b.views().unwrap().unwrap();
+                let tail = |x: &MlxArray| {
+                    let shape = x.shape();
+                    let mut start = vec![0i32; shape.len()];
+                    let mut stop: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+                    start[2] = from as i32;
+                    stop[2] = len as i32;
+                    x.slice(&start, &stop, &vec![1; shape.len()])
+                        .unwrap()
+                        .contiguous()
+                        .unwrap()
+                };
+                assert_eq!(mismatches(&tail(&ak), &tail(&bk)), 0, "keys keep {keep}");
+                assert_eq!(mismatches(&tail(&av), &tail(&bv)), 0, "values keep {keep}");
+            }
+        }
+    }
+}
+
 /// Two sessions that share a prefix block table decode together through the
 /// paged attention path and keep the serial decode's logits bit for bit.
 #[test]

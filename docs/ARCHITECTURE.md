@@ -80,15 +80,18 @@ the partial tail block stays bf16. The block table, reference counts,
 copy-on-write, snapshots and image format carry both kinds, and the paged
 decode and sparse-gather kernels dequantize int8 rows on the fly (the int8
 kernels are not bit-identical to MLX SDPA over dequantized rows). Exact
-verification keeps the plain bf16 row of a block that fills while a live
-partial mark can still roll back into it, and a rollback restores those rows;
-a shared int8 block truncated to a partial block is copied before it is
-dequantized. Prefix snapshots, COW and batched decode work the same way; a
-snapshot image stores the int8 rows and scales of the full blocks plus the
-plain tail, including images shorter than one block (tail only, or empty).
-The int8 mode changes output bits, so it is part of the prefix snapshot
-identity; admission accounting and the memory plan charge the int8 bytes per
-token plus one bf16 tail block per full-attention layer.
+verification (fused and op-by-op) keeps the plain bf16 row of a block that
+fills while a live partial mark can still roll back into it, and a rollback
+restores those rows; a shared int8 block truncated to a partial block is
+copied before it is dequantized. A quant pool holds at most one partial tail
+row and one backup row per cache, and plain-slab compaction waits until no
+backup row is live. Prefix snapshots, COW and batched decode work the same
+way; a snapshot image stores the int8 rows and scales of the full blocks plus
+the plain tail, including images shorter than one block (tail only, or
+empty). The int8 mode changes output bits, so it is part of the prefix
+snapshot identity; admission accounting and the memory plan charge the int8
+bytes per token plus one bf16 tail block per full-attention layer (the two
+state copies charge the partial tail and a possible backup row).
 
 ## Memory
 

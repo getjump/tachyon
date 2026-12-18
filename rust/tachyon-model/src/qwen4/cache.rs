@@ -277,7 +277,10 @@ impl KvPool {
         }
         let need = self.plain_live_blocks() + 1;
         let target = if self.quant {
-            need + 1
+            // A quant pool holds at most one partial tail row and one backup
+            // row per cache; admission charges two state copies of the tail
+            // block, so do not add growth slack here.
+            need
         } else {
             self.alloc_slack(need)
         };
@@ -530,16 +533,21 @@ impl KvPool {
             }
             return Ok(());
         }
-        if self.cap < live + KV_SHRINK_MIN_SPARE_BLOCKS {
-            return Ok(());
-        }
         let mut order = Vec::with_capacity(live);
         for id in 0..self.allocated {
             if self.refs[id] > 0 && self.kind_of(id as u32) == KIND_PLAIN {
                 order.push(id);
             }
         }
-        debug_assert_eq!(order.len(), live);
+        if order.len() != live {
+            // Backup rows (plain rows with no handle) are live but not tied to
+            // a handle, so compaction cannot move them; keep the slab until
+            // they are freed.
+            return Ok(());
+        }
+        if self.cap < live + KV_SHRINK_MIN_SPARE_BLOCKS {
+            return Ok(());
+        }
         let mut idx_bytes = Vec::with_capacity(live * 4);
         for &id in &order {
             idx_bytes.extend_from_slice(&(self.phys[id] as i32).to_le_bytes());
@@ -3668,6 +3676,60 @@ pub(crate) mod tests {
         live.append_paged(&extra_k, &extra_v).unwrap();
         assert_eq!(live.len(), KV_BLOCK + 54);
         assert_eq!(snap.len(), n);
+    }
+
+    #[test]
+    fn int8_backup_rows_do_not_break_slab_shrink() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let prefix = bf16(601, &[1, h, 250, d], 1.0);
+        let pv = bf16(602, &[1, h, 250, d], 1.0);
+        let mut base = KvCache::new(true);
+        base.append_paged(&prefix, &pv).unwrap();
+        let mut clones = Vec::new();
+        for i in 0..20u64 {
+            let mut c = base.try_clone().unwrap();
+            let tk = bf16(700 + i, &[1, h, 1, d], 1.0);
+            let tv = bf16(800 + i, &[1, h, 1, d], 1.0);
+            c.append_paged(&tk, &tv).unwrap();
+            clones.push(c);
+        }
+        let mark = base.mark().unwrap();
+        let tk = bf16(901, &[1, h, 10, d], 1.0);
+        let tv = bf16(902, &[1, h, 10, d], 1.0);
+        base.append_paged(&tk, &tv).unwrap();
+        assert!(!base.backups.is_empty(), "no backup row was kept");
+        // Dropping the clones shrinks the pool while the backup row is live.
+        drop(clones);
+        base.rollback(mark);
+        assert!(base.backups.is_empty());
+        assert_eq!(base.pool.borrow().plain_live_blocks(), 1);
+    }
+
+    #[test]
+    fn int8_plain_slab_stays_within_two_tail_blocks() {
+        let _alloc = alloc_guard();
+        let (h, d) = (2usize, 8usize);
+        let k = bf16(611, &[1, h, 254, d], 1.0);
+        let v = bf16(612, &[1, h, 254, d], 1.0);
+        let mut kv = KvCache::new(true);
+        kv.reserve(2304);
+        kv.append_paged(&k, &v).unwrap();
+        let marks: Vec<_> = (1..8)
+            .map(|keep| kv.mark_at_live(254 + keep, IndexerCache::default()))
+            .collect();
+        let k2 = bf16(613, &[1, h, 8, d], 1.0);
+        let v2 = bf16(614, &[1, h, 8, d], 1.0);
+        kv.append_paged(&k2, &v2).unwrap();
+        {
+            let pool = kv.pool.borrow();
+            assert_eq!(pool.plain_live_blocks(), 2);
+            assert_eq!(
+                pool.cap, 2,
+                "plain slab grew past the two charged tail blocks"
+            );
+        }
+        drop(marks);
     }
 
     #[test]
