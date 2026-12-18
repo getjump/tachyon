@@ -51,9 +51,19 @@ behind this choice are in `docs/adr/0002-execution-model.md`.
 
 After a prefill the engine keeps snapshots of the model state at chunk
 boundaries. A new prompt that extends a stored prefix restores the snapshot
-and prefills only the tail. Snapshots live in RAM (a few slots, bounded by a
-token budget) and optionally on disk, keyed by the checkpoint, the ablation
+and prefills only the tail. Attention KV lives in fixed 256-token blocks in a
+per-layer slab; each sequence holds a block table and each physical block a
+reference count. Cloning a cache or restoring a snapshot takes references on
+the existing blocks, so sessions that share a prompt prefix share its blocks,
+and the first write to a shared block copies it (copy-on-write). A snapshot
+therefore stores only the blocks its prefix holds and shares them with the
+live cache and other snapshots. Snapshots live in RAM (a few slots, bounded by
+a token budget) and optionally on disk, keyed by the checkpoint, the ablation
 sidecar and every switch that changes numerics.
+
+Decode attention reads the sequence's block table directly in the attention
+kernel, for both dense and sparse attention; batched decode runs that path for
+each session, so no step gathers blocks into a contiguous copy.
 
 ## Memory
 

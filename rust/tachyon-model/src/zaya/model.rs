@@ -512,12 +512,12 @@ impl Cache {
     }
 
     /// Every live array, for an eval at a step boundary.
-    pub fn arrays(&self) -> Vec<&MlxArray> {
+    pub fn arrays(&self) -> Vec<MlxArray> {
         let mut out = Vec::new();
         for l in &self.layers {
             out.extend(l.kv.arrays());
-            out.extend(l.conv.as_ref());
-            out.extend(l.vdel.as_ref());
+            out.extend(l.conv.iter().cloned());
+            out.extend(l.vdel.iter().cloned());
         }
         out
     }

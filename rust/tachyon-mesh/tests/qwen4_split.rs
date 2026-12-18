@@ -27,12 +27,8 @@ fn greedy(logits: &MlxArray) -> u32 {
 }
 
 fn commit(cache: &Cache, outputs: &[&MlxArray]) {
-    let owned: Vec<MlxArray> = outputs
-        .iter()
-        .copied()
-        .chain(cache.arrays())
-        .map(|a| a.try_clone().unwrap())
-        .collect();
+    let mut owned: Vec<MlxArray> = outputs.iter().map(|a| a.try_clone().unwrap()).collect();
+    owned.extend(cache.arrays());
     tachyon_mlx::eval(&owned).unwrap();
 }
 

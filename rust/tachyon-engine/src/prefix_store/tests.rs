@@ -233,7 +233,12 @@ fn a_snapshot_with_spare_buffer_capacity_saves_only_the_live_length() {
     let back = read_file(&dir.join(file_name(1)), 1, &tokens(10), &[]).unwrap();
     let restored = Cache::from_image(&cfg, back).unwrap();
     let kv = restored.layers[first].kv.as_ref().unwrap();
-    assert_eq!((kv.len(), kv.capacity()), (10, 10));
+    // Paged blocks round capacity up to one block, never the spare capacity
+    // of the source buffer.
+    assert_eq!(
+        (kv.len(), kv.capacity()),
+        (10, tachyon_model::qwen4::cache::KV_BLOCK)
+    );
     same(&cache, &restored);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -53,12 +53,11 @@ impl MlxStage {
     /// Evaluate the step's outputs together with the whole cache, so no
     /// lazy state carries into the next step.
     fn commit(&self, outputs: &[&MlxArray]) -> Result<(), Error> {
-        let owned = outputs
+        let mut owned = outputs
             .iter()
-            .copied()
-            .chain(self.cache.arrays())
-            .map(MlxArray::try_clone)
+            .map(|a| a.try_clone())
             .collect::<Result<Vec<_>, _>>()?;
+        owned.extend(self.cache.arrays());
         tachyon_mlx::eval(&owned)
     }
 }

@@ -1208,6 +1208,29 @@ Status array_slice_update(
   });
 }
 
+Status array_slice_update_region(
+    const MlxArray& src,
+    const MlxArray& update,
+    rust::Slice<const int32_t> starts,
+    rust::Slice<const int32_t> stops,
+    rust::Slice<const int32_t> strides,
+    std::unique_ptr<MlxArray>& out) {
+  return guarded([&] {
+    auto s = get(src);
+    auto u = get(update);
+    auto to_shape = [](rust::Slice<const int32_t> values) {
+      mx::Shape shape;
+      shape.reserve(values.size());
+      for (int32_t v : values) shape.push_back(v);
+      return shape;
+    };
+    set_array(
+        out,
+        mx::slice_update(
+            s, u, to_shape(starts), to_shape(stops), to_shape(strides)));
+  });
+}
+
 Status array_buffer_id(const MlxArray& a, uint64_t& out) {
   return guarded([&] {
     out = reinterpret_cast<uint64_t>(a.array()->data<void*>());

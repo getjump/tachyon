@@ -1531,11 +1531,13 @@ impl ModelGraph {
                         crate::nice::prefill_chunk(t.elapsed());
                     }
                 }
-                let mut refs = self.cache.arrays();
+                let arrays = self.cache.arrays();
+                let mut refs: Vec<&MlxArray> = arrays.iter().collect();
                 refs.push(&row);
                 tachyon_mlx::async_eval(&refs)?;
                 submitted = Some(Instant::now());
                 drop(refs);
+                drop(arrays);
                 // A traced prefill times each chunk to its end.
                 if t0.is_some() {
                     row.eval()?;
@@ -2618,7 +2620,7 @@ fn ms_since(t0: Instant) -> f64 {
 
 /// Bytes a prefix snapshot's cache and draft context reference.
 fn prefix_snapshot_bytes(s: &PrefixSnapshot) -> usize {
-    let cache: usize = s.cache.arrays().into_iter().map(array_bytes).sum();
+    let cache = s.cache.bytes();
     let draft: usize = s
         .draft
         .as_ref()
@@ -2643,7 +2645,7 @@ impl ModelGraph {
         self.prefix
             .last()
             .filter(|s| s.tokens.len() == len)
-            .map_or(0, |s| s.cache.arrays().into_iter().map(array_bytes).sum())
+            .map_or(0, |s| s.cache.bytes())
     }
 }
 
@@ -2864,12 +2866,7 @@ impl ModelGraph {
         let snap = &self.prefix[i];
         // The image size the poll gate needs, without exporting: the cache's
         // array bytes are what the image carries (plus a few headers).
-        let need: u64 = snap
-            .cache
-            .arrays()
-            .into_iter()
-            .map(array_bytes)
-            .sum::<usize>() as u64;
+        let need: u64 = snap.cache.bytes() as u64;
         let (key, poll) = disk.poll(ident, &snap.tokens, &snap.splits, need, now);
         match poll {
             Poll::OnDisk => PrefixPersist::OnDisk,

@@ -372,7 +372,11 @@ recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
 
 A snapshot is keyed by the checkpoint, the ablation sidecar and the switches
 that change numerics, so a restart with different settings never restores a
-mismatched state.
+mismatched state. Attention KV is held in fixed 256-token blocks with a block
+table and reference counts per sequence: a restored snapshot or cloned cache
+shares the blocks of its prefix with the cache it came from, and the first
+write to a shared block copies it. There is no switch for this; it is the
+cache's only layout.
 
 ## Nice mode
 

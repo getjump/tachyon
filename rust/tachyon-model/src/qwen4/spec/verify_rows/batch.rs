@@ -292,7 +292,10 @@ impl Attention {
             self.n_kv_heads as i32,
             self.head_dim as i32,
         );
-        let mut outs = Vec::with_capacity(rows);
+        // Write every session's row into its block table before building any
+        // attention: sessions that share a prefix share the pool's slab, so
+        // the slab stays donatable while all appends run in place.
+        let mut qis = Vec::with_capacity(rows);
         for i in 0..rows {
             let at = i as i32;
             let qi = q
@@ -314,17 +317,24 @@ impl Attention {
                     offsets[i] as i32,
                 )?;
             let vi = v.slice(&[0, 0, at, 0], &[1, hkv, at + 1, hd], &[1, 1, 1, 1])?;
+            kvs[i].append_paged(&ki, &vi)?;
+            qis.push(qi);
+        }
+        let mut outs = Vec::with_capacity(rows);
+        for i in 0..rows {
             let kv = &mut *kvs[i];
-            let (keys, values) = kv.append(&ki, &vi)?;
-            let deps = kv.indexer.arrays();
-            let keys = if self.indexer.is_some() && !deps.is_empty() && sels[i].is_none() {
-                tachyon_mlx::depends(&[&keys], &deps)?.remove(0)
-            } else {
-                keys
-            };
+            let qi = &qis[i];
             outs.push(match sels.get(i).and_then(Option::as_ref) {
-                Some(sel) => crate::qwen4::qsa::attend(&qi, &keys, &values, sel, self.scale)?,
-                None => qi.scaled_dot_product_attention(&keys, &values, self.scale, None, "")?,
+                Some(sel) => kv.sparse_decode_attention(qi, sel, self.scale)?,
+                None => {
+                    let out = kv.dense_decode_attention(qi, self.scale)?;
+                    let deps = kv.indexer.arrays();
+                    if self.indexer.is_some() && !deps.is_empty() {
+                        tachyon_mlx::depends(&[&out], &deps)?.remove(0)
+                    } else {
+                        out
+                    }
+                }
             });
         }
         let refs: Vec<&MlxArray> = outs.iter().collect();

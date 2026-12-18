@@ -204,7 +204,7 @@ fn main() {
                 .forward_cached_last(&mut cache, &ids[done..end])
                 .expect("prefill");
             let arrays = cache.arrays();
-            let mut all: Vec<&tachyon_mlx::MlxArray> = arrays;
+            let mut all: Vec<&tachyon_mlx::MlxArray> = arrays.iter().collect();
             all.push(&logits);
             tachyon_mlx::async_eval(&all).expect("eval");
             logits.eval().expect("eval logits");
