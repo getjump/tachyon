@@ -30,7 +30,7 @@ weights. For gated repositories set
 `HF_TOKEN`; the token is sent to Hugging Face and never printed or logged.
 `HF_ENDPOINT` points `pull` at a mirror (default `https://huggingface.co`).
 
-Another directory works too: pass `--model DIR` or point `TACHYON_QWEN4_DIR`
+Another directory works too: pass `serve --model DIR` (or `run DIR`) or point `TACHYON_QWEN4_DIR`
 at it. Before reading weights, tachyon checks `architectures` in the root
 `config.json`. Qwen4 checkpoints declare `Qwen4MoeForConditionalGeneration`
 or `Qwen4MoeForCausalLM`. Single-machine MLX and torch also serve
@@ -43,6 +43,34 @@ keeps hot experts in RAM and reads the rest from disk, slower but without
 swapping (`docs/CONFIG.md`). When the budget holds every expert, the load
 reads them all before the server reports ready, so the first request runs at
 full speed; otherwise the load prints a warning with the budget that would.
+
+## Chat in the terminal
+
+```bash
+tachyon-cli run mlx-community/Qwen4-35B-A3B-4bit
+```
+
+`run OWNER/REPO[:REVISION]` pulls the model into the default checkpoint
+directory unless a complete `.tachyon-download.json` there names that repo
+and revision; anything else goes through `pull`, which verifies files or
+adopts ones that match exactly. A manifest for another repo is refused —
+point `TACHYON_QWEN4_DIR` at another directory or pass a local DIR. Where
+the planner covers the checkpoint it prints the memory plan, then loads
+the engine and opens an interactive chat: one line of input is one turn,
+answers stream token by token with the conversation kept as history
+(reasoning is kept out of the stored answer text). An answer cut off at
+`--max-tokens` is reported and dropped from the history rather than stored
+as complete. Ctrl-C stops the current generation first (that turn is
+dropped) and exits on the second press; Ctrl-C at the prompt exits too.
+`/exit` or `/quit` leaves, `/help` repeats this. A local directory works
+as the argument (`tachyon-cli run ~/.cache/qwen4-35b`); a missing one is
+an error. `--serve` only serves, forwarding the `serve` flags (`--addr`,
+`--mcp`, `--mesh`, ...); `--backend`, `--model-id`, `--tokenizer`,
+`--ablation`, `--ablation-default`, `--nice` and `--force-load` work in
+both modes, and `--max-tokens N` (default 4096) caps one chat answer
+(reasoning included). Reasoning streams dimmed by default;
+`--hide-reasoning` replaces it with a `[thinking...]` notice. Server-only
+flags without `--serve` are refused before any download.
 
 ## Build
 

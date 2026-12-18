@@ -28,6 +28,20 @@ fn endpoint() -> String {
         .unwrap_or_else(|| ENDPOINT.to_string())
 }
 
+/// `HF_TOKEN` when set (never printed), as `run` sends it for a pull.
+pub(crate) fn token() -> Option<String> {
+    std::env::var("HF_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Download `repo` at `revision` into `dest`, as `pull` does; `run` calls
+/// this when the checkpoint is missing.
+pub(crate) async fn pull_repo(repo: &str, revision: &str, dest: PathBuf) -> Result<String, String> {
+    pull(&endpoint(), repo, revision, dest, token()).await
+}
+
 /// Split `OWNER/REPO[:REVISION]` into the repo id and revision (`main` when
 /// absent). Refuses anything that is not a two-segment Hugging Face id.
 pub fn parse_spec(spec: &str) -> Result<(String, String), String> {
@@ -114,16 +128,12 @@ pub fn run() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     });
-    let token = std::env::var("HF_TOKEN")
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
     let dest = crate::model_dir();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    match runtime.block_on(pull(&endpoint(), &repo, &revision, dest, token)) {
+    match runtime.block_on(pull_repo(&repo, &revision, dest)) {
         Ok(message) => println!("tachyon pull: {message}"),
         Err(e) => {
             eprintln!("tachyon pull: {e}");
