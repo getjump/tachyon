@@ -43,7 +43,9 @@ behind this choice are in `docs/adr/0002-execution-model.md`.
 - Sampling runs in the graph; only the chosen token id is read back.
 - MLX command-buffer caps are set before MLX initializes (`docs/CONFIG.md`);
   set later they would be ignored.
-- Prefill commits per chunk; the chunk is the scheduling unit.
+- Prefill commits per chunk; the chunk is the scheduling unit. In a batch, a
+  scheduler step advances one chunk and decodes the running requests between
+  chunks.
 
 ## Prefix reuse
 
