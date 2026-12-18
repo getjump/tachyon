@@ -855,6 +855,7 @@ fn dtype_name(dtype: DType) -> &'static str {
         DType::F16 => "float16",
         DType::BF16 => "bfloat16",
         DType::F32 => "float32",
+        DType::I8 => "int8",
         DType::I32 => "int32",
         DType::U32 => "uint32",
     }
@@ -1411,6 +1412,11 @@ impl MlxArray {
         unary(self, "abs")
     }
 
+    /// `mx::round`.
+    pub fn round(&self) -> Result<Self> {
+        unary(self, "round")
+    }
+
     /// `mx::sign`.
     pub fn sign(&self) -> Result<Self> {
         unary(self, "sign")
@@ -1426,6 +1432,11 @@ impl MlxArray {
     /// `mx::sum(a, axes, keepdims)`; an empty `axes` reduces every axis.
     pub fn sum(&self, axes: &[i32], keepdims: bool) -> Result<Self> {
         reduce(self, "sum", axes, keepdims)
+    }
+
+    /// `mx::max(a, axes, keepdims)`; an empty `axes` reduces every axis.
+    pub fn max(&self, axes: &[i32], keepdims: bool) -> Result<Self> {
+        reduce(self, "max", axes, keepdims)
     }
 
     /// `mx::mean(a, axes, keepdims)`; an empty `axes` reduces every axis.

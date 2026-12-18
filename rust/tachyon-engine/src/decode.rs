@@ -2325,7 +2325,10 @@ impl DecodeGraph for ModelGraph {
             ),
         );
         let (kv_bytes_per_token, state_bytes) =
-            tachyon_model::qwen4::budget::per_request_bytes(&self.model.cfg);
+            tachyon_model::qwen4::budget::per_request_bytes_with(
+                &self.model.cfg,
+                self.model.kv_bits(),
+            );
         crate::worker::MemoryBudget {
             limit: Some(plan.budget),
             committed: plan.committed_bytes(snapshots),
@@ -3045,6 +3048,11 @@ impl ModelGraph {
     /// Tokens in the live decode cache.
     pub fn cached_len(&self) -> usize {
         self.cache.len
+    }
+
+    /// `(tokens, bytes)` of the live decode cache.
+    pub fn cache_bytes(&self) -> (usize, usize) {
+        (self.cache.len, self.cache.bytes())
     }
 }
 

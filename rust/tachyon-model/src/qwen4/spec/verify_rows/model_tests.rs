@@ -187,6 +187,7 @@ pub(crate) fn synthetic_model(
         fused: true,
         moe_cache: None,
         fat_free: None,
+        kv_bits: 16,
         cfg,
     }
 }
@@ -365,6 +366,67 @@ fn decode_batch_reads_shared_block_tables_and_matches_serial() {
             mismatches(&row(&logits, 1), &s1),
             0,
             "batch row 1 step {step}"
+        );
+        let next = argmax_rows(&logits).unwrap();
+        a = next[0];
+        b = next[1];
+    }
+}
+
+/// Batched decode over int8 KV caches matches serial int8 decode bit for bit,
+/// including the block-table and tail paths.
+#[test]
+fn decode_batch_int8_matches_serial() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    use crate::qwen4::argmax_rows;
+    let model = synthetic_model(&STACK, 2, 2048, false);
+    let mut rng = Rng(78);
+    let prefix = tokens(&mut rng, KV_BLOCK * 2 + 37);
+    let mut base = Cache::new_span_bits(&model.cfg, model.span(), true);
+    let head = prefix.len() - 1;
+    model
+        .forward_cached_last(&mut base, &prefix[..head])
+        .unwrap();
+    model
+        .forward_cached_last(&mut base, &prefix[head..])
+        .unwrap();
+    assert!(
+        base.layers
+            .iter()
+            .filter_map(|l| l.kv.as_ref())
+            .all(|kv| kv.is_quantized())
+    );
+    let mut c0 = base.try_clone().unwrap();
+    let mut c1 = base.try_clone().unwrap();
+    let (t0, t1) = {
+        let t = tokens(&mut rng, 2);
+        (t[0], t[1])
+    };
+    let l0 = model.forward_cached(&mut c0, &[t0]).unwrap();
+    let l1 = model.forward_cached(&mut c1, &[t1]).unwrap();
+    let mut want0 = c0.try_clone().unwrap();
+    let mut want1 = c1.try_clone().unwrap();
+    let mut got0 = c0.try_clone().unwrap();
+    let mut got1 = c1.try_clone().unwrap();
+    let (mut a, mut b) = (argmax_rows(&l0).unwrap()[0], argmax_rows(&l1).unwrap()[0]);
+    for step in 0..6 {
+        let s0 = model.forward_cached(&mut want0, &[a]).unwrap();
+        let s1 = model.forward_cached(&mut want1, &[b]).unwrap();
+        let logits = {
+            let mut refs = [&mut got0, &mut got1];
+            model.decode_batch(&mut refs, &[a, b]).unwrap()
+        };
+        assert_eq!(
+            mismatches(&row(&logits, 0), &s0),
+            0,
+            "int8 batch row 0 step {step}"
+        );
+        assert_eq!(
+            mismatches(&row(&logits, 1), &s1),
+            0,
+            "int8 batch row 1 step {step}"
         );
         let next = argmax_rows(&logits).unwrap();
         a = next[0];
@@ -571,6 +633,7 @@ fn stack_of(kinds: &[Kind]) -> Model {
         fused: true,
         moe_cache: None,
         fat_free: None,
+        kv_bits: 16,
         cfg,
     }
 }

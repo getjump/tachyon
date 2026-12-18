@@ -12,6 +12,7 @@ pub enum DType {
     F16,
     BF16,
     F32,
+    I8,
     I32,
     U32,
 }
@@ -19,6 +20,7 @@ pub enum DType {
 impl DType {
     pub const fn bytes(self) -> usize {
         match self {
+            DType::I8 => 1,
             DType::F16 | DType::BF16 => 2,
             DType::F32 | DType::I32 | DType::U32 => 4,
         }

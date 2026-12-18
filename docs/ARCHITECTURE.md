@@ -74,6 +74,17 @@ the block table per row; prefill chunks, the `TACHYON_VERIFY_EXACT=0` batched
 verification path and ZAYA multi-row or canvas paths still gather once per
 call.
 
+With `TACHYON_KV_BITS=8` (opt-in, Qwen4) completed 256-token blocks are stored
+as symmetric int8 keys and values with one f32 scale per block and KV head;
+the partial tail block stays bf16. The block table, reference counts,
+copy-on-write, snapshots and image format carry both kinds, and the paged
+decode and sparse-gather kernels dequantize int8 rows on the fly. Prefix
+snapshots, COW and batched decode work the same way; a snapshot image stores
+the int8 rows and scales of the full blocks plus the plain tail. The int8
+mode changes output bits, so it is part of the prefix snapshot identity and
+its KV bytes per token (about half of bf16) feed admission accounting and the
+memory plan.
+
 ## Memory
 
 The default path reads all weights into memory (~32 GB for Qwen4-35B-A3B

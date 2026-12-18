@@ -51,6 +51,7 @@ impl TensorImage {
             "float16" => DType::F16,
             "bfloat16" => DType::BF16,
             "float32" => DType::F32,
+            "int8" => DType::I8,
             "int32" => DType::I32,
             "uint32" => DType::U32,
             other => {
@@ -96,8 +97,15 @@ pub struct IndexerImage {
 
 pub struct KvImage {
     offset: usize,
+    /// Plain bf16 (or int8 raw rows of the full blocks) keys and values.
     keys: Option<TensorImage>,
     values: Option<TensorImage>,
+    /// Int8 mode: per-block scales and the plain tail block rows.
+    quant: bool,
+    k_scales: Option<TensorImage>,
+    v_scales: Option<TensorImage>,
+    tail_keys: Option<TensorImage>,
+    tail_values: Option<TensorImage>,
     indexer: IndexerImage,
 }
 
@@ -150,14 +158,36 @@ impl Cache {
                     if kv.is_mark() {
                         return Err(bad("rollback mark"));
                     }
-                    let (keys, values) = match kv.views()? {
-                        Some((k, v)) => (Some(TensorImage::of(&k)?), Some(TensorImage::of(&v)?)),
-                        None => (None, None),
-                    };
+                    let (quant, keys, values, k_scales, v_scales, tail_keys, tail_values) =
+                        if kv.is_quantized() {
+                            let (k, v, ks, vs, tk, tv) = kv.quant_image_tensors()?;
+                            (
+                                true,
+                                opt(k.as_ref())?,
+                                opt(v.as_ref())?,
+                                opt(ks.as_ref())?,
+                                opt(vs.as_ref())?,
+                                opt(tk.as_ref())?,
+                                opt(tv.as_ref())?,
+                            )
+                        } else {
+                            let (k, v) = match kv.views()? {
+                                Some((k, v)) => {
+                                    (Some(TensorImage::of(&k)?), Some(TensorImage::of(&v)?))
+                                }
+                                None => (None, None),
+                            };
+                            (false, k, v, None, None, None, None)
+                        };
                     Some(KvImage {
                         offset: kv.offset,
                         keys,
                         values,
+                        quant,
+                        k_scales,
+                        v_scales,
+                        tail_keys,
+                        tail_values,
                         indexer: IndexerImage {
                             tail: opt(kv.indexer.tail.as_ref())?,
                             blocks: opt(kv.indexer.blocks.as_ref())?,
@@ -230,19 +260,45 @@ impl Cache {
             let kv = match l.kv {
                 None => None,
                 Some(k) => {
-                    let mut cache = match (k.keys, k.values) {
-                        (Some(keys), Some(values)) => {
-                            if keys.shape.len() != 4
-                                || keys.shape[2] != k.offset
-                                || values.shape.len() != 4
-                                || values.shape[2] != k.offset
-                            {
-                                return Err(bad(format!("layer {index} KV length")));
+                    let mut cache = if k.quant {
+                        let keys = k
+                            .keys
+                            .ok_or_else(|| bad(format!("layer {index} int8 KV keys")))?;
+                        let values = k
+                            .values
+                            .ok_or_else(|| bad(format!("layer {index} int8 KV values")))?;
+                        let k_scales = k
+                            .k_scales
+                            .ok_or_else(|| bad(format!("layer {index} int8 KV k scales")))?;
+                        let v_scales = k
+                            .v_scales
+                            .ok_or_else(|| bad(format!("layer {index} int8 KV v scales")))?;
+                        let tail_keys = restore(k.tail_keys, map)?;
+                        let tail_values = restore(k.tail_values, map)?;
+                        KvCache::from_quant_image(
+                            keys.array(map)?,
+                            values.array(map)?,
+                            k_scales.array(map)?,
+                            v_scales.array(map)?,
+                            tail_keys,
+                            tail_values,
+                            k.offset,
+                        )?
+                    } else {
+                        match (k.keys, k.values) {
+                            (Some(keys), Some(values)) => {
+                                if keys.shape.len() != 4
+                                    || keys.shape[2] != k.offset
+                                    || values.shape.len() != 4
+                                    || values.shape[2] != k.offset
+                                {
+                                    return Err(bad(format!("layer {index} KV length")));
+                                }
+                                KvCache::from_arrays_with(keys.array(map)?, values.array(map)?)?
                             }
-                            KvCache::from_arrays_with(keys.array(map)?, values.array(map)?)?
+                            (None, None) if k.offset == 0 => KvCache::default(),
+                            _ => return Err(bad(format!("layer {index} KV buffers"))),
                         }
-                        (None, None) if k.offset == 0 => KvCache::default(),
-                        _ => return Err(bad(format!("layer {index} KV buffers"))),
                     };
                     cache.indexer = IndexerCache {
                         tail: restore(k.indexer.tail, map)?,
@@ -293,7 +349,14 @@ impl CacheImage {
             .iter()
             .map(|l| {
                 let kv = l.kv.as_ref().map_or(0, |k| {
-                    t(&k.keys) + t(&k.values) + t(&k.indexer.tail) + t(&k.indexer.blocks)
+                    t(&k.keys)
+                        + t(&k.values)
+                        + t(&k.k_scales)
+                        + t(&k.v_scales)
+                        + t(&k.tail_keys)
+                        + t(&k.tail_values)
+                        + t(&k.indexer.tail)
+                        + t(&k.indexer.blocks)
                 });
                 let gdn = l.gdn.as_ref().map_or(0, |g| t(&g.conv) + t(&g.recurrent));
                 let ple = l.ple.as_ref().map_or(0, |p| t(&p.conv));
@@ -315,8 +378,15 @@ impl CacheImage {
             w.write_all(&[flags])?;
             if let Some(k) = &l.kv {
                 put_u64(w, k.offset as u64)?;
+                w.write_all(&[u8::from(k.quant)])?;
                 put_tensor(w, &k.keys)?;
                 put_tensor(w, &k.values)?;
+                if k.quant {
+                    put_tensor(w, &k.k_scales)?;
+                    put_tensor(w, &k.v_scales)?;
+                    put_tensor(w, &k.tail_keys)?;
+                    put_tensor(w, &k.tail_values)?;
+                }
                 put_u64(w, k.indexer.len as u64)?;
                 put_tensor(w, &k.indexer.tail)?;
                 put_tensor(w, &k.indexer.blocks)?;
@@ -405,6 +475,7 @@ fn dtype_tag(d: DType) -> u8 {
         DType::F32 => 3,
         DType::I32 => 4,
         DType::U32 => 5,
+        DType::I8 => 6,
     }
 }
 
@@ -415,6 +486,7 @@ fn dtype_from(tag: u8) -> Option<DType> {
         3 => DType::F32,
         4 => DType::I32,
         5 => DType::U32,
+        6 => DType::I8,
         _ => return None,
     })
 }
@@ -577,8 +649,23 @@ impl Reader<'_> {
             let mut l = LayerImage::default();
             if flags & 1 != 0 {
                 let offset = self.u64()? as usize;
+                let quant = match self.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("KV quant tag")),
+                };
                 let keys = self.tensor()?;
                 let values = self.tensor()?;
+                let (k_scales, v_scales, tail_keys, tail_values) = if quant {
+                    (
+                        self.tensor()?,
+                        self.tensor()?,
+                        self.tensor()?,
+                        self.tensor()?,
+                    )
+                } else {
+                    (None, None, None, None)
+                };
                 let ilen = self.u64()? as usize;
                 let tail = self.tensor()?;
                 let blocks = self.tensor()?;
@@ -586,6 +673,11 @@ impl Reader<'_> {
                     offset,
                     keys,
                     values,
+                    quant,
+                    k_scales,
+                    v_scales,
+                    tail_keys,
+                    tail_values,
                     indexer: IndexerImage {
                         tail,
                         blocks,
@@ -642,6 +734,11 @@ mod tests {
                 offset: 5,
                 keys: host(DType::BF16, &[1, 2, 5, 3], 1),
                 values: host(DType::BF16, &[1, 2, 5, 3], 2),
+                quant: false,
+                k_scales: None,
+                v_scales: None,
+                tail_keys: None,
+                tail_values: None,
                 indexer: IndexerImage {
                     tail: host(DType::BF16, &[1, 1, 3], 3),
                     blocks: None,
