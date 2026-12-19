@@ -103,6 +103,9 @@ pub struct Attention<'a> {
     /// Absolute position of row 0; row `r` attends to positions `0..=offset + r`.
     pub offset: usize,
     pub scale: f32,
+    /// Sliding window: row `r` attends only to the last `window` positions up
+    /// to and including its own. 0 attends to all of them.
+    pub window: usize,
 }
 
 /// The gated delta rule over `tokens` steps. Per value head `h` with key head

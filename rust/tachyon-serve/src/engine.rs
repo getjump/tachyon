@@ -782,6 +782,33 @@ impl EngineBackend {
     /// (`tachyon_model::family::of(architecture).template`).
     pub fn spawn_graph_for<G, F>(
         template: TemplateFamily,
+        make_graph: F,
+        tokenizer_path: impl Into<PathBuf>,
+        models: Vec<String>,
+    ) -> Self
+    where
+        G: DecodeGraph + Introspect + 'static,
+        F: FnMut() -> Result<G, tachyon_core::Error> + Send + 'static,
+    {
+        Self::spawn_graph_with_eos(
+            template,
+            Vec::new(),
+            None,
+            make_graph,
+            tokenizer_path,
+            models,
+        )
+    }
+
+    /// [`spawn_graph_for`](Self::spawn_graph_for) stopping on `eos`, the
+    /// checkpoint's own end-of-turn ids (the first one ends a constrained
+    /// answer); empty keeps the tokenizer's ChatML defaults. `context` is the
+    /// longest context the model can hold (see
+    /// [`GraphEngine::with_context_limit`]).
+    pub fn spawn_graph_with_eos<G, F>(
+        template: TemplateFamily,
+        eos: Vec<u32>,
+        context: Option<usize>,
         mut make_graph: F,
         tokenizer_path: impl Into<PathBuf>,
         models: Vec<String>,
@@ -794,8 +821,11 @@ impl EngineBackend {
         Self::spawn_named(
             "graph",
             move || {
-                GraphEngine::load_graph(&tokenizer_path, &mut make_graph)
-                    .map(|engine| engine.with_chat_family(template, Vec::new()))
+                GraphEngine::load_graph(&tokenizer_path, &mut make_graph).map(|engine| {
+                    engine
+                        .with_chat_family(template, eos.clone())
+                        .with_context_limit(context)
+                })
             },
             models,
         )
@@ -1655,11 +1685,12 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         let mut text = match &req.prompt {
             Some(prompt) => prompt.clone(),
             None => {
-                let messages: Vec<TemplateMessage> = req
+                let mut messages: Vec<TemplateMessage> = req
                     .messages
                     .iter()
                     .map(template_message)
                     .collect::<Result<_, _>>()?;
+                name_tool_results(&req.messages, &mut messages);
                 let tools: Vec<TemplateTool> = req
                     .tools
                     .iter()
@@ -1952,6 +1983,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         // Without a request setting, the family's template decides: Qwen4
         // opens the reasoning block, Qwen3.5 closes it.
         let thinking_on = req.prompt.is_none()
+            && self.family.uses_think_tags()
             && req.prefill.is_empty()
             && req
                 .thinking
@@ -3775,10 +3807,26 @@ fn template_role(role: Role) -> TemplateRole {
     }
 }
 
-fn template_effort(effort: ReasoningEffort) -> TemplateEffort {
+/// A tool message names its function for templates that print it (Muse
+/// Glimmer's): the one its `tool_call_id` was issued for.
+fn name_tool_results(source: &[Message], messages: &mut [TemplateMessage]) {
+    for (m, out) in source.iter().zip(messages.iter_mut()) {
+        let Some(id) = m.tool_call_id.as_deref().filter(|_| m.role == Role::Tool) else {
+            continue;
+        };
+        out.name = source
+            .iter()
+            .flat_map(|earlier| &earlier.tool_calls)
+            .find(|call| call.id == id)
+            .map(|call| call.name.clone());
+    }
+}
+
+fn template_effort(effort: ReasoningEffort, family: TemplateFamily) -> TemplateEffort {
     match effort {
         ReasoningEffort::None => TemplateEffort::Off,
         ReasoningEffort::Minimal | ReasoningEffort::Low => TemplateEffort::Low,
+        ReasoningEffort::Medium if family == TemplateFamily::Glimmer => TemplateEffort::Medium,
         ReasoningEffort::Medium | ReasoningEffort::High => TemplateEffort::High,
         ReasoningEffort::XHigh | ReasoningEffort::Max => TemplateEffort::XHigh,
     }
@@ -3795,7 +3843,7 @@ fn template_for(family: TemplateFamily, thinking: Option<Thinking>) -> ChatTempl
         }
         Some(thinking) => {
             template.enable_thinking = Some(true);
-            template.reasoning_effort = thinking.effort.map(template_effort);
+            template.reasoning_effort = thinking.effort.map(|e| template_effort(e, family));
         }
     }
     template

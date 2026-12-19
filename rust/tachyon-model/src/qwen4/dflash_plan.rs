@@ -22,7 +22,10 @@ struct RawConfig {
     num_attention_heads: usize,
     num_key_value_heads: usize,
     head_dim: usize,
-    rope_theta: f64,
+    #[serde(default)]
+    rope_theta: Option<f64>,
+    #[serde(default)]
+    rope_parameters: Option<RawRope>,
     #[serde(default)]
     is_causal: Option<bool>,
     #[serde(default)]
@@ -44,6 +47,12 @@ struct RawConfig {
     #[serde(default)]
     has_embed_tokens: Option<bool>,
     dflash_config: RawDflash,
+}
+
+#[derive(Deserialize)]
+struct RawRope {
+    #[serde(default)]
+    rope_theta: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +126,16 @@ impl From<&Qwen4Config> for TargetDims {
             hidden: c.hidden,
             vocab: c.vocab,
             layers: c.n_layers,
+        }
+    }
+}
+
+impl From<&crate::muse_glimmer::config::GlimmerConfig> for TargetDims {
+    fn from(c: &crate::muse_glimmer::config::GlimmerConfig) -> Self {
+        Self {
+            hidden: c.hidden,
+            vocab: c.vocab,
+            layers: c.layers,
         }
     }
 }
@@ -197,6 +216,12 @@ impl DflashConfig {
         if d.block_size < 2 {
             return refuse("a block needs the anchor and one proposal");
         }
+        let Some(rope_theta) = raw
+            .rope_theta
+            .or_else(|| raw.rope_parameters.as_ref().and_then(|r| r.rope_theta))
+        else {
+            return refuse("no rope_theta (nor rope_parameters.rope_theta)");
+        };
         let sliding = raw.use_sliding_window.unwrap_or(false)
             && raw
                 .layer_types
@@ -210,7 +235,7 @@ impl DflashConfig {
             kv_heads: raw.num_key_value_heads,
             head_dim: raw.head_dim,
             eps: raw.rms_norm_eps,
-            rope_theta: raw.rope_theta as f32,
+            rope_theta: rope_theta as f32,
             block: d.block_size,
             target_layers: d.target_layer_ids.clone(),
             mask_token: d.mask_token_id,
@@ -530,5 +555,112 @@ pub(crate) mod tests {
         }
         assert_eq!(seen, 81);
         assert_eq!(header.as_object().unwrap().len() - 1, 81, "extra tensors");
+    }
+
+    const GLIMMER_DRAFT_CONFIG: &str = r#"{
+      "architectures": ["DFlash2DraftModel"], "model_type": "qwen3",
+      "hidden_size": 6656, "intermediate_size": 19968, "num_hidden_layers": 5,
+      "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+      "rms_norm_eps": 1e-05, "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+      "vocab_size": 202048, "hidden_act": "silu", "attention_bias": false,
+      "tie_word_embeddings": false, "is_causal": false, "num_target_layers": 52,
+      "dflash_config": {"block_size": 16, "mask_token_id": 201818,
+        "target_layer_ids": [1, 13, 25, 37, 49], "conv_kernel_size": 2,
+        "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16},
+      "sliding_window": 2048, "use_sliding_window": true,
+      "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+        "sliding_attention", "sliding_attention"]
+    }"#;
+
+    pub(crate) const GLIMMER_DIMS: TargetDims = TargetDims {
+        hidden: 6656,
+        vocab: 202048,
+        layers: 52,
+    };
+
+    fn glimmer_config() -> DflashConfig {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-glimmer-draft-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), GLIMMER_DRAFT_CONFIG).unwrap();
+        let cfg = DflashConfig::from_dir(&dir, GLIMMER_DIMS);
+        std::fs::remove_dir_all(&dir).ok();
+        cfg.unwrap()
+    }
+
+    #[test]
+    fn glimmer_draft_config_is_read() {
+        let cfg = glimmer_config();
+        assert_eq!(
+            (cfg.hidden, cfg.layers, cfg.heads, cfg.kv_heads),
+            (6656, 5, 32, 8)
+        );
+        assert_eq!((cfg.block, cfg.mask_token, cfg.top_k), (16, 201818, 16));
+        assert_eq!(cfg.rope_theta, 500000.0);
+        assert_eq!(cfg.window, Some(2048));
+        assert!(!cfg.causal);
+        assert_eq!(cfg.output_multiplier, 1.0);
+        assert_eq!(cfg.capture_layers(), vec![2, 14, 26, 38, 50]);
+        let names = expected_tensors(&cfg, GLIMMER_DIMS.vocab);
+        assert_eq!(names.len(), 81);
+        let fc = names.iter().find(|(n, _)| n == "fc.weight").unwrap();
+        assert_eq!(fc.1, vec![6656, 33280]);
+    }
+
+    #[test]
+    fn glimmer_draft_refuses_a_smaller_target() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-glimmer-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), GLIMMER_DRAFT_CONFIG).unwrap();
+        let small = TargetDims {
+            layers: 50,
+            ..GLIMMER_DIMS
+        };
+        let err = DflashConfig::from_dir(&dir, small);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.is_err());
+    }
+
+    /// With `TACHYON_GLIMMER_DRAFT_DIR` naming a drafter directory whose
+    /// `model.safetensors` (or `.part`) header is readable: every tensor of
+    /// the expected list is there with its shape, and nothing else.
+    #[test]
+    fn glimmer_draft_header_matches_expected_tensors() {
+        let Some(dir) = std::env::var_os("TACHYON_GLIMMER_DRAFT_DIR").map(std::path::PathBuf::from)
+        else {
+            eprintln!("skipped: TACHYON_GLIMMER_DRAFT_DIR is not set");
+            return;
+        };
+        let file = ["model.safetensors", "model.safetensors.part"]
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|p| p.is_file())
+            .expect("no safetensors file");
+        let cfg = DflashConfig::from_dir(&dir, GLIMMER_DIMS).unwrap();
+        let mut f = std::fs::File::open(file).unwrap();
+        let mut len = [0u8; 8];
+        std::io::Read::read_exact(&mut f, &mut len).unwrap();
+        let mut head = vec![0u8; u64::from_le_bytes(len) as usize];
+        std::io::Read::read_exact(&mut f, &mut head).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&head).unwrap();
+        for (name, shape) in expected_tensors(&cfg, GLIMMER_DIMS.vocab) {
+            let t = &header[&name];
+            assert_eq!(t["dtype"], "BF16", "{name}");
+            let got: Vec<usize> = t["shape"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} not in the checkpoint"))
+                .iter()
+                .map(|v| v.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(got, shape, "{name}");
+        }
+        let extra = header
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| *k != "__metadata__")
+            .count();
+        assert_eq!(extra, 81, "extra tensors");
     }
 }

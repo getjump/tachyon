@@ -177,7 +177,7 @@ fn tool_json(out: &mut String, tool: &ToolSpec) -> Result<(), TemplateError> {
     Ok(())
 }
 
-fn py_json(out: &mut String, value: &Value) {
+pub(crate) fn py_json(out: &mut String, value: &Value) {
     match value {
         Value::Array(items) => {
             out.push('[');

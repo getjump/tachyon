@@ -1272,7 +1272,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kld-q4-threshold-64k", type=float, default=0.04,
                         help="per-model KV-4bit audit threshold at 64k")
     parser.add_argument("--family", default=None,
-                        help="model family the runner must serve (qwen4, zaya); "
+                        help="model family the runner must serve (qwen4, zaya, glimmer); "
                              "unset: whatever the runner reports")
     parser.add_argument("--kv-quant", choices=("q8", "q4", "none"), default=None,
                         help="KV mode of the served candidate (default: the "

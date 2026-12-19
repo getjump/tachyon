@@ -203,7 +203,12 @@ pub fn attention(a: &Attention<'_>, out: &mut [f32]) {
         let kv = h / group;
         let q = &a.q[idx * hd..(idx + 1) * hd];
         let upto = a.offset + r + 1;
-        let mut scores: Vec<f32> = (0..upto)
+        let lo = if a.window > 0 {
+            upto.saturating_sub(a.window)
+        } else {
+            0
+        };
+        let mut scores: Vec<f32> = (lo..upto)
             .map(|t| dot(q, &a.k[t * stride + kv * hd..][..hd]) * a.scale)
             .collect();
         let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -213,7 +218,7 @@ pub fn attention(a: &Attention<'_>, out: &mut [f32]) {
             sum += *s;
         }
         o.fill(0.0);
-        for (t, s) in scores.iter().enumerate() {
+        for (t, s) in (lo..).zip(&scores) {
             let p = s / sum;
             for (oi, vi) in o.iter_mut().zip(&a.v[t * stride + kv * hd..][..hd]) {
                 *oi += p * vi;

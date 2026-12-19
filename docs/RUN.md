@@ -222,6 +222,33 @@ Qwen3.5 0.8B and 2B (4-bit MLX checkpoints) on tachyon's own portable
 runtime, on the phone's CPU. Build and usage:
 `rust/tachyon-desktop/README.md`; the share listener: `docs/API.md`.
 
+### Muse Glimmer 1.5
+
+Muse Glimmer 1.5 30B (text only) runs from its `UD-Q4_K_XL` GGUF on `mlx` and
+on the portable backends. `--model` takes the `.gguf` file or a directory that
+holds it; `tokenizer.json` is read from the same directory (`--tokenizer`
+names another). The family is recognized from the directory's `config.json`
+or, without one, from the GGUF's `general.architecture`:
+
+```sh
+tachyon serve --backend mlx --model /path/to/glimmer-dir
+tachyon serve --backend cpu --model /path/to/model.gguf
+```
+
+`Q4_K` super-blocks load as 4-bit affine matrices (scale `d * sc`, bias
+`-dmin * m`, group 32) without requantizing, so the weights equal llama.cpp's.
+On `mlx`, `TACHYON_DFLASH=<drafter dir>` drafts with the DFlash-2 drafter and
+`TACHYON_DFLASH_COPY` adds the copy lookup. `TACHYON_VERIFY_EXACT=0` covers
+Glimmer too: batched verification rows may round differently, so greedy output
+can differ from plain decoding; the default `1` keeps it identical, but it
+verifies row by row and is not faster than plain decoding on this model. Set
+`0` to gain speed from the drafter.
+
+Reasoning is a message to the recipient `self`: it comes back as reasoning,
+and `reasoning_effort` takes `low`, `medium`, `high` and `xhigh` (the default).
+`none` or `enable_thinking: false` opens the answer message directly. See
+`docs/API.md` for tool calls.
+
 ### The desktop app's signature
 
 macOS ties an app's Microphone, Accessibility, Screen Recording and Keychain

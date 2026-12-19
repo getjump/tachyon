@@ -54,6 +54,14 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
   output matched mlx_lm in f32 token for token on a chat prompt (24
   generated tokens). The phone app runs these models (`rust/tachyon-desktop`).
 
+- **Muse Glimmer** (`muse_glimmer`): a GGUF file, or a directory that holds
+  one, loads through `GlimmerFile`. Its `Q4_K` matrices are converted one at a
+  time to 4-bit affine weights with groups of 32 and f32 scales and biases
+  (0.75 bytes a weight, held in process memory, not mapped). Sliding-window
+  layers keep their last `window - 1` positions plus at most 256 older ones;
+  the full-attention layers keep every position. `Attention` and `AttnShape`
+  carry the window (0 is unbounded, as before).
+
 - **Weights** are read in place from the memory-mapped safetensors shards:
   no copy at load, and pages a step does not need are never read. 2-, 4- and
   8-bit affine weights with any group size, and dense BF16/F16/F32.

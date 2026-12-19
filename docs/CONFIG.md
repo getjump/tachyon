@@ -267,6 +267,7 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_ZAYA_DIR` | `~/.cache/zaya1.5-8b-diffusion` | checkpoint directory for tests and benches |
+| `TACHYON_GLIMMER_DIR` | `~/.cache/muse-glimmer-1.5-30b` | Muse Glimmer checkpoint directory (the GGUF, `tokenizer.json`, optionally `config.json`) for tests and benches |
 | `TACHYON_ZAYA_BITS` | `8` | load precision: `16` (bf16), `8` or `4` (affine MLX quantization of linears, experts, embedding and head; 4 bits does not pass parity) |
 | `TACHYON_ZAYA_GROUP` | `64` | quantization group size; must be positive and divide `hidden_size`, `num_attention_heads * head_dim` and `moe_intermediate_size` for the weights the load quantizes |
 | `TACHYON_ZAYA_HEAD_BITS` | unset | LM head at `4`, `5`, `6` or `8` bits as its own copy (the embedding lookup keeps `TACHYON_ZAYA_BITS`); `6` and `5` stay within the 8-bit parity bounds (teacher-forced greedy 63/64 and 60/64), `4` at group 64 does not |
@@ -413,17 +414,17 @@ The on-demand launcher (`harness/ondemand`) has matching flags: `--nice`,
 | variable | default | meaning |
 |---|---|---|
 | `TACHYON_MTP` | unset | directory of an MTP draft head; enables MTP rounds |
-| `TACHYON_DFLASH` | unset | directory of a DFlash draft model; enables DFlash rounds (takes precedence over `TACHYON_MTP`) |
+| `TACHYON_DFLASH` | unset | directory of a DFlash draft model; enables DFlash rounds (takes precedence over `TACHYON_MTP`). On Muse Glimmer it names the DFlash 2 drafter of that model (`Muse-Glimmer-1.5-30B-assistant`); it reads the target's raw token-table rows and the raw head product, and the residual stream entering layers `target_layer_ids + 1`; unset decodes plainly |
 | `TACHYON_DFLASH_WIDTH` | draft block size | DFlash verification width (the next token plus proposals), at least 2 |
 | `TACHYON_DFLASH_CONF_CUM` | unset | cut each DFlash block before the first proposal whose cumulative draft probability (product of the pick probabilities) falls below this value; unset: no cut |
-| `TACHYON_DFLASH_COPY` | unset | copy chain: when the last `n` tokens occurred earlier in the prompt or output, verify that earlier continuation instead of drafting (code edits, agent turns quoting files); unset or `0`: off |
+| `TACHYON_DFLASH_COPY` | unset | copy chain: when the last `n` tokens occurred earlier in the prompt or output, verify that earlier continuation instead of drafting (code edits, agent turns quoting files); unset or `0`: off. On Muse Glimmer it also works without a draft: with `TACHYON_DFLASH` unset and this set, rounds verify copied continuations only and every other step is a plain step |
 | `TACHYON_DFLASH_BITS` | `4` | precision of the draft's projections: `4` or `8` quantizes them at load (affine, groups of 64), `16` keeps bf16; the draft only proposes, so the output does not change |
 | `TACHYON_DFLASH_SAMPLED` | `0` | `1` also drafts sampled requests (temperature above 0, `1 <= top_k <= 256`) with DFlash, using speculative sampling |
 | `TACHYON_DFLASH_SAMPLE_DRAFT` | `walk` | proposals of sampled rounds: `walk` draws them from the draft's transition scores, `point` takes the greedy walk |
 | `TACHYON_DFLASH_DRAFT_T` | the request's temperature | temperature of the `walk` draws |
 | `TACHYON_DFLASH_VERIFY` | `block` | acceptance rule of sampled rounds: `block` (block verification) or `token` (token-wise rejection) |
 | `TACHYON_VERIFY_EVAL_LAYERS` | `1` | layers the K-row verify builds before it submits them to the GPU, so the GPU runs the first layers while the host builds the rest of the graph; `0` builds the whole graph first. Evaluation boundaries change no kernel, so the output bits are the same |
-| `TACHYON_VERIFY_EXACT` | `1` | `0` verifies drafted rows with batched kernels: on the fused path the dense projections (GDN and attention projections, the LM head) run as MLX's multi-row quantized matmul, which reads each weight tile once for every row but rounds a few outputs per thousand differently from the one-row kernel, and past the QSA indexer's key budget all rows pick their keys in one multi-position selection and attend in one sparse kernel, as prefill does, so greedy output can depart from plain decoding; `1` gives every verified row the bits of a decode step |
+| `TACHYON_VERIFY_EXACT` | `1` | `0` verifies drafted rows (Qwen4 and Muse Glimmer) with batched kernels: on the fused path the dense projections (GDN and attention projections, the LM head) run as MLX's multi-row quantized matmul, which reads each weight tile once for every row but rounds a few outputs per thousand differently from the one-row kernel, and past the QSA indexer's key budget all rows pick their keys in one multi-position selection and attend in one sparse kernel, as prefill does, so greedy output can depart from plain decoding; `1` gives every verified row the bits of a decode step |
 | `TACHYON_ROWS_PAD` | `0` | batch-invariant rows (experimental): `P > 0` makes a decode step round like the K-row verification instead of the verification replaying the one-row kernels. Quantized products of up to 16 rows run padded to at least `P` rows through MLX's multi-row matmul, whose rows never mix (a weight shape whose rows round differently somewhere in `P..16` pads to 16, reported once on stderr), and the hyper-connection mix runs on per-position matrix tiles. Verification then costs about what `TACHYON_VERIFY_EXACT=0` costs and greedy output stays identical to plain decoding in this mode, but plain decoding's own bits change and a decode step costs more; `4` is the smallest pad from which MLX 0.32.5 on Apple M4 Pro dispatches one kernel. There, at `4`: an 8-row verification 30.6 ms (39.5 with the exact rows kernels, 29.0 with `TACHYON_VERIFY_EXACT=0`), a decode step 16.3 ms (13.7); DFlash width 8 over 37 prompts of 256 tokens 98.3 tokens/s against 92.2 exact (one pass), and plain decoding without a draft about a fifth slower |
 
 Both keep greedy output identical to plain decoding (unless
@@ -493,6 +494,10 @@ Both files hold the conversation in clear text.
 |---|---|---|
 | `TACHYON_RUN_QWEN4` | unset | `1` runs the tests that load the 32 GB checkpoint |
 | `TACHYON_RUN_ZAYA` | unset | `1` runs the tests that load the ZAYA checkpoint |
+| `TACHYON_GLIMMER_DRAFT_DIR` | unset | Muse Glimmer DFlash-2 drafter directory for the drafting tests and `glimmer_dflash` bench |
+| `TACHYON_GLIMMER_PRECISIONS` | `bf16` | comma list of activation precisions the real-checkpoint Glimmer checks run |
+| `TACHYON_GLIMMER_REF` | unset | directory with the llama.cpp reference captures the real-checkpoint Glimmer checks compare with |
+| `TACHYON_RUN_GLIMMER` | unset | `1` runs the tests that load the Muse Glimmer GGUF |
 | `TACHYON_MESH_CUT`, `TACHYON_MESH_STEPS` | `20`, `48` | layer where the mesh split test cuts the model, and decode steps it compares |
 | `MLX_ROOT` | `.venv/.../site-packages/mlx` | MLX install the build links against (builds with the `mlx` feature) |
 

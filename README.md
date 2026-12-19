@@ -57,6 +57,7 @@ change without notice.
 | model | checkpoint | backends | not supported |
 |---|---|---|---|
 | Qwen4-35B-A3B | `mlx-community/Qwen4-35B-A3B-4bit`: affine 4-bit, group 64, 32 GB | `mlx`; `cpu` and `neon-i8` (portable); split across machines (`docs/MESH.md`); `torch` (experimental) | on `cpu` and `neon-i8`: speculative decoding, prefix snapshots, probes, steering, ablation; on `torch`: prefix snapshots, probes, steering, ablation, sparse attention past the indexer budget, speculative decoding of sampled requests |
+| Muse Glimmer 1.5 30B | the `UD-Q4_K_XL` GGUF (all matrices `Q4_K`, 17 GB), read as is: no requantizing | `mlx`; `cpu` and `neon-i8` (portable) | vision and video; on `cpu` and `neon-i8`: speculative decoding (`docs/RUN.md`) |
 | ZAYA1.5-8B | `Zyphra/ZAYA1.5-8B-Diffusion`: bf16, 18 GB, quantized to 8 bits at load (9.4 GB resident) | `mlx` | prefix reuse, speculative decoding, the diffusion canvas (`docs/ZAYA.md`) |
 
 Speed at batch 1, greedy, speculative decoding off:

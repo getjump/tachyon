@@ -1168,6 +1168,7 @@ pub(crate) fn attention<D: Device>(
         head_dim: hd,
         offset,
         scale: 1.0 / (hd as f32).sqrt(),
+        window: 0,
     };
     let mut out = dev.attention(&q, k_cache, v_cache, &shape)?;
     if let Some(gate) = gate {

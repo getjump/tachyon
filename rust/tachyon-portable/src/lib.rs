@@ -10,6 +10,7 @@
 pub mod device;
 pub mod kernels;
 mod model;
+mod muse_glimmer;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 mod prefetch;
@@ -26,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tachyon_core::Error;
 use tachyon_core::architecture::{self, Architecture};
 use tachyon_engine::worker::DecodeGraph;
+use tachyon_model::muse_glimmer::weights::GlimmerFile;
 use tachyon_model::qwen3_5::Qwen35Config;
 use tachyon_model::qwen4::config::Qwen4Config;
 
@@ -33,6 +35,7 @@ pub use device::{Device, Host};
 pub use kernels::Kernels;
 
 use model::{Model, State};
+use muse_glimmer::MuseGlimmer;
 use qwen3_5::Qwen35;
 use weights::Checkpoint;
 
@@ -45,7 +48,7 @@ pub fn available() -> Vec<&'static str> {
 /// What a loaded checkpoint is, for logs and the MCP `runtime_stats` tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
-    /// `qwen4` or `qwen3_5`.
+    /// `qwen4`, `qwen3_5` or `muse_glimmer`.
     pub family: &'static str,
     pub layers: usize,
     pub hidden: usize,
@@ -134,7 +137,7 @@ pub const DEFAULT_PREFILL_CHUNK: usize = 256;
 /// chat turn that resends the history), and otherwise starts over.
 pub struct PortableGraph {
     run: Box<dyn Run>,
-    checkpoint: Checkpoint,
+    mapped_bytes: u64,
     seen: Vec<u32>,
     last: Vec<f32>,
     reused: usize,
@@ -170,6 +173,9 @@ impl PortableGraph {
         mut dev: D,
     ) -> Result<Self, Error> {
         let dir = dir.as_ref();
+        if muse_glimmer::is_gguf(dir) {
+            return Self::glimmer(dir, dev);
+        }
         let root = tachyon_core::config::read_checkpoint(dir)?;
         let family = architecture::require(
             &root,
@@ -197,14 +203,30 @@ impl PortableGraph {
                 })
             }
         };
+        Ok(Self::of_run(run, checkpoint.mapped_bytes()))
+    }
+
+    /// A Muse Glimmer GGUF file, or a directory that holds one.
+    fn glimmer<D: Device + 'static>(path: &Path, mut dev: D) -> Result<Self, Error> {
+        let file = GlimmerFile::open(path)?;
+        let model = MuseGlimmer::load(&file, &mut dev)?;
+        let run = Box::new(Runner {
+            dev,
+            model,
+            state: None,
+        });
+        Ok(Self::of_run(run, 0))
+    }
+
+    fn of_run(run: Box<dyn Run>, mapped_bytes: u64) -> Self {
         let chunk = std::env::var("TACHYON_PORTABLE_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| n > 0)
             .unwrap_or(DEFAULT_PREFILL_CHUNK);
-        Ok(Self {
+        Self {
             run,
-            checkpoint,
+            mapped_bytes,
             seen: Vec::new(),
             last: Vec::new(),
             reused: 0,
@@ -212,7 +234,7 @@ impl PortableGraph {
             cancel: None,
             chunk,
             chunk_configured: chunk,
-        })
+        }
     }
 
     pub fn shape(&self) -> Shape {
@@ -260,7 +282,7 @@ impl PortableGraph {
             self.run.device(),
             self.run.shape().layers,
             self.run.linears(),
-            self.checkpoint.mapped_bytes() >> 20
+            self.mapped_bytes >> 20
         )
     }
 

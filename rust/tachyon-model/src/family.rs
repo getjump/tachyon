@@ -67,12 +67,16 @@ pub struct GoldenRow {
 pub struct GoldenLogits {
     /// The prompt the greedy tokens were decoded from.
     pub prompt_ids: Vec<u32>,
-    /// The prompt the rows were captured on (a prefix of `prompt_ids`, or
-    /// the whole prompt).
+    /// The prompt the rows were captured on: a prefix of `prompt_ids`, or
+    /// `prompt_ids` followed by teacher-forced greedy tokens.
     pub logits_ids: Vec<u32>,
     pub rows: Vec<GoldenRow>,
     /// Reference greedy tokens after `prompt_ids`.
     pub tokens: Vec<u32>,
+    /// The rows hold log-probabilities (`"kind": "logprobs"` in the file),
+    /// not logits: the reference server cannot return raw logits. The test
+    /// shifts its own rows by their logsumexp before comparing.
+    pub logprobs: bool,
 }
 
 /// A loaded checkpoint reduced to the two calls the shared golden test needs.
@@ -124,6 +128,7 @@ pub const FAMILIES: &[Family] = &[
     crate::qwen4::family::FAMILY,
     crate::zaya::family::FAMILY,
     crate::qwen3_5::family::FAMILY,
+    crate::muse_glimmer::family::FAMILY,
 ];
 
 /// The registry entry of `architecture`.
@@ -197,7 +202,14 @@ impl Family {
             enable_thinking: kwargs.get("enable_thinking").and_then(Value::as_bool),
             reasoning_effort: effort,
             preserve_thinking: kwargs.get("preserve_thinking").and_then(Value::as_bool),
-            add_generation_prompt: true,
+            add_generation_prompt: kwargs
+                .get("add_generation_prompt")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            current_date: kwargs
+                .get("current_date")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         };
         (self.render)(&template, &messages, &tools)
     }
@@ -224,8 +236,8 @@ fn parse_goldens(text: &str) -> Result<GoldenLogits, String> {
     if prompt_ids.is_empty() || logits_ids.is_empty() {
         return Err("empty prompt".into());
     }
-    if !prompt_ids.starts_with(&logits_ids) {
-        return Err("logits_ids is not a prefix of prompt_ids".into());
+    if !prompt_ids.starts_with(&logits_ids) && !logits_ids.starts_with(&prompt_ids) {
+        return Err("logits_ids and prompt_ids are not prefixes of one another".into());
     }
     let mut rows = Vec::new();
     for row in value["rows"]
@@ -271,5 +283,6 @@ fn parse_goldens(text: &str) -> Result<GoldenLogits, String> {
         logits_ids,
         rows,
         tokens,
+        logprobs: value["kind"].as_str() == Some("logprobs"),
     })
 }

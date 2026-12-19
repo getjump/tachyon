@@ -154,12 +154,15 @@ impl Role {
 pub enum ReasoningEffort {
     XHigh,
     High,
+    /// A step only Muse Glimmer's template has; the other families round it
+    /// up to `High`.
+    Medium,
     Low,
     Off,
 }
 
 impl ReasoningEffort {
-    /// Every supported effort, in template order.
+    /// Every effort the Qwen-shape families support, in template order.
     pub const ALL: [ReasoningEffort; 4] = [
         ReasoningEffort::XHigh,
         ReasoningEffort::High,
@@ -172,6 +175,7 @@ impl ReasoningEffort {
         match s {
             "xhigh" => Ok(ReasoningEffort::XHigh),
             "high" => Ok(ReasoningEffort::High),
+            "medium" => Ok(ReasoningEffort::Medium),
             "low" => Ok(ReasoningEffort::Low),
             "off" => Ok(ReasoningEffort::Off),
             other => Err(TemplateError::UnknownEffort(other.to_string())),
@@ -183,6 +187,7 @@ impl ReasoningEffort {
         match self {
             ReasoningEffort::XHigh => "xhigh",
             ReasoningEffort::High => "high",
+            ReasoningEffort::Medium => "medium",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Off => "off",
         }
@@ -377,6 +382,9 @@ pub struct Message {
     /// Reasoning text, as data; rendered inside the `thinking` tags.
     pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    /// For a `tool` message: the name of the function whose result it is.
+    /// Only the Muse Glimmer template prints it.
+    pub name: Option<String>,
 }
 
 impl Message {
@@ -430,11 +438,13 @@ impl Message {
                 )));
             }
         };
+        let name = map.get("name").and_then(Value::as_str).map(str::to_string);
         Ok(Self {
             role,
             content,
             reasoning,
             tool_calls,
+            name,
         })
     }
 }
@@ -448,6 +458,8 @@ pub enum TemplateFamily {
     Zaya,
     /// Qwen3.5 text chats (`crate::qwen3_5::template`).
     Qwen35,
+    /// Muse Glimmer 1.5 (`crate::muse_glimmer::template`).
+    Glimmer,
 }
 
 impl TemplateFamily {
@@ -455,6 +467,12 @@ impl TemplateFamily {
     /// request does not say (Qwen3.5 closes it unless `enable_thinking`).
     pub const fn thinks_by_default(self) -> bool {
         !matches!(self, Self::Qwen35)
+    }
+
+    /// Whether reasoning is a `think` block in the text. Muse Glimmer's is a
+    /// message to the recipient `self`, which its output parser reads.
+    pub const fn uses_think_tags(self) -> bool {
+        !matches!(self, Self::Glimmer)
     }
 }
 
@@ -471,6 +489,9 @@ pub struct ChatTemplate {
     pub preserve_thinking: Option<bool>,
     /// Append the assistant generation prefix.
     pub add_generation_prompt: bool,
+    /// `current_date` as `YYYY-MM-DD`; `None` means today (UTC). Only the
+    /// Muse Glimmer template prints a date.
+    pub current_date: Option<String>,
 }
 
 impl ChatTemplate {
@@ -485,6 +506,14 @@ impl ChatTemplate {
 
     /// Resolve `enable_thinking` and `reasoning_effort` to one effort.
     pub fn effort(&self) -> Result<ReasoningEffort, TemplateError> {
+        let effort = self.resolve_effort()?;
+        if effort == ReasoningEffort::Medium && self.family != TemplateFamily::Glimmer {
+            return Ok(ReasoningEffort::High);
+        }
+        Ok(effort)
+    }
+
+    fn resolve_effort(&self) -> Result<ReasoningEffort, TemplateError> {
         match self.enable_thinking {
             None => Ok(self.reasoning_effort.unwrap_or(ReasoningEffort::High)),
             Some(true) => {
@@ -523,6 +552,9 @@ impl ChatTemplate {
         }
         if self.family == TemplateFamily::Qwen35 {
             return crate::qwen3_5::template::render(self, messages, tools);
+        }
+        if self.family == TemplateFamily::Glimmer {
+            return crate::muse_glimmer::template::render(self, messages, tools);
         }
         let effort = self.effort()?;
         let preserve_thinking = self.preserve_thinking.unwrap_or(true);

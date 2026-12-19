@@ -23,7 +23,7 @@ Soak messages: ``soak`` issues streaming completions and emits one bucket per
 ``bucket_s`` with TTFT/ITL, tokens, swap and wired memory. A wall meter is not
 read here; leave ``--require-energy`` off unless another process supplies it.
 
-The model family (``qwen4`` or ``zaya``) comes from ``--model-dir``'s
+The model family (``qwen4``, ``zaya`` or ``glimmer``) comes from ``--model-dir``'s
 config.json or ``--family``; ``families.py`` holds each family's reference
 implementation, logprobs dialect and defaults (``docs/QUALITY.md``).
 

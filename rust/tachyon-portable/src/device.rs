@@ -72,6 +72,8 @@ pub struct AttnShape {
     /// Absolute position of row 0; row `r` attends to positions `0..=offset + r`.
     pub offset: usize,
     pub scale: f32,
+    /// See [`Attention::window`]; 0 is unbounded.
+    pub window: usize,
 }
 
 /// The gated delta rule; see [`Gdn`] for the recurrence.
@@ -402,6 +404,7 @@ pub trait Device: Send {
                 head_dim: s.head_dim,
                 offset: s.offset,
                 scale: s.scale,
+                window: s.window,
             },
             &mut out,
         );
@@ -744,6 +747,7 @@ impl Device for Host {
                 head_dim: s.head_dim,
                 offset: s.offset,
                 scale: s.scale,
+                window: s.window,
             },
             &mut out,
         )?;
