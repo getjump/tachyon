@@ -66,6 +66,17 @@ FAMILIES: dict[str, Family] = {
         quant="affine-8bit-g64",
         dir_env="TACHYON_ZAYA_DIR",
     ),
+    "glimmer": Family(
+        name="glimmer",
+        architectures=("MuseGlimmerForConditionalGeneration",),
+        # llama.cpp reads the same Q4_K GGUF, so the weights are equal and the
+        # KLD measures the kernels. It takes logprobs=K.
+        reference="llama-server (same Q4_K GGUF)",
+        reference_dialect="tachyon",
+        served_kv_quant="none",
+        quant="gguf-q4_k",
+        dir_env="TACHYON_GLIMMER_DIR",
+    ),
 }
 
 

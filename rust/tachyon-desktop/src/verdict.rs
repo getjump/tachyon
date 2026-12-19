@@ -71,7 +71,8 @@ pub enum State {
     TooBig,
     /// An architecture tachyon does not serve.
     Unsupported,
-    /// Served, but there are no 4-bit MLX weights to load.
+    /// Served, but not from the weights in this repo (no 4-bit MLX weights,
+    /// or a GGUF is needed).
     NoWeights,
     /// Nothing is known to say.
     Unknown,
@@ -426,6 +427,10 @@ fn place(w: &Weights, family: Architecture, size: Option<u64>, mach: &Machine) -
             ),
         },
         Architecture::Zaya => zaya(weights, mach),
+        Architecture::MuseGlimmer => verdict_of(
+            State::NoWeights,
+            "Muse Glimmer runs from its Q4_K GGUF only: download the GGUF and start it with `tachyon serve --model FILE.gguf`.",
+        ),
         // Qwen35 is served by the cpu backend only; Qwen4 runs there too.
         _ => cpu(weights, mach, family),
     };

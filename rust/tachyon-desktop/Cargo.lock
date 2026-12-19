@@ -4961,6 +4961,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachyon-formats"
+version = "0.0.2"
+
+[[package]]
 name = "tachyon-ggml"
 version = "0.0.1"
 dependencies = [
@@ -4986,10 +4990,12 @@ dependencies = [
 name = "tachyon-model"
 version = "0.0.2"
 dependencies = [
+ "memmap2",
  "serde",
  "serde_json",
  "sha2",
  "tachyon-core",
+ "tachyon-formats",
  "tokenizers",
 ]
 

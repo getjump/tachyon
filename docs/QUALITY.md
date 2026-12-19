@@ -87,20 +87,20 @@ The family comes from `--model-dir`'s `config.json` (`architectures`), or from
 refused, as is a `--family` that differs from the one the runner reports. The
 reports carry it as `env.family`, and a gate needs it.
 
-| | `qwen4` | `zaya` |
-|---|---|---|
-| `architectures` | `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM` | `ZayaForCausalLM` |
-| checkpoint directory | `$TACHYON_QWEN4_DIR` | `$TACHYON_ZAYA_DIR` |
-| reference for KLD | `mlx_lm.server`, fp16 KV, same checkpoint (logprobs dialect `mlx`) | `tachyon-cli serve --backend torch`, bf16, no quantization (dialect `tachyon`); `mlx_lm` does not serve ZAYA |
-| candidate | `--backend mlx` | `--backend mlx`, weights at `TACHYON_ZAYA_BITS` (default 8) |
-| KV label (`--served-kv-quant`) | `q8` | `none`: the engine does not quantize the ZAYA cache |
-| weight label (`config.quant`) | `affine-4bit-g64` | `affine-8bit-g64` |
-| context limit | `max_position_embeddings` of the config (`text_config`) | `max_position_embeddings` of the config |
+| | `qwen4` | `zaya` | `glimmer` |
+|---|---|---|---|
+| `architectures` | `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM` | `ZayaForCausalLM` | `MuseGlimmerForConditionalGeneration` |
+| checkpoint directory | `$TACHYON_QWEN4_DIR` | `$TACHYON_ZAYA_DIR` | `$TACHYON_GLIMMER_DIR` (the GGUF, `tokenizer.json`, `config.json`) |
+| reference for KLD | `mlx_lm.server`, fp16 KV, same checkpoint (logprobs dialect `mlx`) | `tachyon-cli serve --backend torch`, bf16, no quantization (dialect `tachyon`); `mlx_lm` does not serve ZAYA | llama.cpp `llama-server`, the same `Q4_K` GGUF (dialect `tachyon`) |
+| candidate | `--backend mlx` | `--backend mlx`, weights at `TACHYON_ZAYA_BITS` (default 8) | `--backend mlx` |
+| KV label (`--served-kv-quant`) | `q8` | `none`: the engine does not quantize the ZAYA cache | `none` |
+| weight label (`config.quant`) | `affine-4bit-g64` | `affine-8bit-g64` | `gguf-q4_k` |
+| context limit | `max_position_embeddings` of the config (`text_config`) | `max_position_embeddings` of the config | as `qwen4` |
 
 All of these are per-family defaults of `runner.py`; the harness adopts the
 runner's declaration for `--kv-quant` and `--quant` unless they are passed. The
 prompts are raw `/v1/completions` text with a few-shot format: no chat template
-is applied for either family, so a template difference cannot change the
+is applied for any family, so a template difference cannot change the
 comparison. A context above the checkpoint's `max_position_embeddings` is
 refused when the runner starts (and when the reference is recorded) instead of
 being truncated by the server. The thresholds are the same for every family;
@@ -120,7 +120,7 @@ can exhaust the machine. The reference for KLD is the family's independent
 implementation (table above; for `qwen4`, MLX `mlx_lm` serves the same
 checkpoint over `/v1/completions`). Keep the candidate and reference on the
 same checkpoint and tokenizer. The commands below are for `qwen4`; the release
-checklist has both families spelled out.
+checklist has every family spelled out.
 
 1. Reference pass. Serve the reference, record what KLD needs (top-5 logprobs
    per generated position, the prompt token count and a hash of the prompt) to
@@ -240,8 +240,8 @@ A release names the model families it claims (release notes). For each one,
 before the draft is published (`docs/RELEASING.md`), on one quiet host with
 nothing else holding a model, run the steps below in order and keep the two
 reports. Every command runs alone: stop each server before starting the next.
-`FAMILY` is `qwen4` or `zaya`, `DIR` the checkpoint directory
-(`$TACHYON_QWEN4_DIR` or `$TACHYON_ZAYA_DIR`), `DIALECT` the reference's
+`FAMILY` is `qwen4`, `zaya` or `glimmer`, `DIR` the checkpoint directory
+(`$TACHYON_QWEN4_DIR`, `$TACHYON_ZAYA_DIR` or `$TACHYON_GLIMMER_DIR`), `DIALECT` the reference's
 logprobs dialect (`mlx` or `tachyon`, table above).
 
 Step 1 starts the family's reference server. It is the only family-specific
@@ -256,6 +256,8 @@ step.
   `target/release/tachyon-cli serve --backend torch --model "$DIR" --addr
   127.0.0.1:8000`. The file written in step 2 keys tokens by id, so it can be
   recorded on another host and copied.
+- `glimmer`: `llama-server -m "$DIR"/MODEL.gguf --port 8000` from a llama.cpp
+  build that knows the `muse-glimmer` architecture.
 
 ```bash
 # 2. while the reference is up: record what KLD needs, then score the
