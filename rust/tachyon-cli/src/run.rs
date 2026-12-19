@@ -39,9 +39,13 @@ const VALUE_FLAGS: &[&str] = &[
     "--mcp-host",
     "--allow-host",
     "--allow-origin",
+    #[cfg(feature = "mesh")]
     "--mesh",
+    #[cfg(feature = "mesh")]
     "--mesh-split",
+    #[cfg(feature = "mesh")]
     "--mesh-mem-gb",
+    #[cfg(feature = "mesh")]
     "--mesh-balance",
 ];
 /// Serve flags `run` forwards to `serve` in `--serve` mode, without values.
