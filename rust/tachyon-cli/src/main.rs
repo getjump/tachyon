@@ -748,6 +748,24 @@ struct Load {
 #[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
 use tachyon_core::architecture::Architecture;
 
+/// The directory that holds `tokenizer.json`: the checkpoint directory, or
+/// the one a `.gguf` file given as `--model` sits in.
+#[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
+fn checkpoint_dir(model: &std::path::Path) -> &std::path::Path {
+    tachyon_model::muse_glimmer::family::checkpoint_dir(model)
+}
+
+/// Stop tokens of a Muse Glimmer GGUF, end-of-turn first, and its longest
+/// context.
+#[cfg(any(feature = "mlx", feature = "portable"))]
+fn glimmer_limits(path: &std::path::Path) -> (Vec<u32>, Option<usize>) {
+    let file = tachyon_model::muse_glimmer::weights::GlimmerFile::open(path)
+        .unwrap_or_else(|e| fail(format!("checkpoint {}: {e}", path.display())));
+    let mut eos = file.config().eos.clone();
+    eos.sort_by_key(|&id| id != tachyon_model::muse_glimmer::config::EOT_ID);
+    (eos, Some(file.config().max_positions))
+}
+
 /// Start the backend `load.kind` names and wait for its weights; any problem
 /// ends the process with a message, as `serve` always did.
 #[cfg_attr(not(feature = "mlx"), allow(unused_variables))]
@@ -763,12 +781,13 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
     } = load;
     #[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
     let architecture = |backend: tachyon_core::architecture::Backend| {
-        let config = tachyon_core::config::read_checkpoint(model_dir).unwrap_or_else(|e| {
-            fail(format!(
-                "checkpoint {} (pass --model): {e}",
-                model_dir.display()
-            ))
-        });
+        let config = tachyon_model::muse_glimmer::family::read_checkpoint(model_dir)
+            .unwrap_or_else(|e| {
+                fail(format!(
+                    "checkpoint {} (pass --model): {e}",
+                    model_dir.display()
+                ))
+            });
         tachyon_core::architecture::require(&config, &tachyon_core::architecture::serving(backend))
             .unwrap_or_else(|e| fail(format!("checkpoint {}: {e}", model_dir.display())))
     };
@@ -836,6 +855,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                     vec![model_id],
                 ),
                 Architecture::Qwen35 => fail("Qwen3.5 checkpoints need --backend cpu"),
+                Architecture::MuseGlimmer => fail("Muse Glimmer GGUFs need --backend mlx or cpu"),
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
@@ -847,9 +867,11 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
         "mlx" => {
             let tokenizer = tokenizer
                 .clone()
-                .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+                .unwrap_or_else(|| checkpoint_dir(&model_dir).join("tokenizer.json"));
             let family = architecture(tachyon_core::architecture::Backend::Mlx);
-            if !model_dir.join("model.safetensors.index.json").is_file() {
+            if family != Architecture::MuseGlimmer
+                && !model_dir.join("model.safetensors.index.json").is_file()
+            {
                 fail(format!(
                     "checkpoint absent at {} (pass --model)",
                     model_dir.display()
@@ -882,6 +904,21 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                     *ablation_default,
                 ),
                 Architecture::Qwen35 => fail("Qwen3.5 checkpoints need --backend cpu"),
+                Architecture::MuseGlimmer => {
+                    if ablation.is_some() {
+                        fail("--ablation is Qwen4-only; this checkpoint is Muse Glimmer");
+                    }
+                    let (eos, context) = glimmer_limits(&model_dir);
+                    let path = model_dir;
+                    EngineBackend::spawn_graph_with_eos(
+                        tachyon_model::family::of(family).template,
+                        eos,
+                        context,
+                        move || tachyon_engine::glimmer::GlimmerGraph::load(&path),
+                        tokenizer,
+                        vec![model_id],
+                    )
+                }
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
@@ -896,7 +933,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             }
             let tokenizer = tokenizer
                 .clone()
-                .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+                .unwrap_or_else(|| checkpoint_dir(&model_dir).join("tokenizer.json"));
             let family = architecture(tachyon_core::architecture::Backend::Portable);
             if !tokenizer.is_file() {
                 fail(format!(
@@ -917,6 +954,17 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                     tokenizer,
                     vec![model_id],
                 ),
+                Architecture::MuseGlimmer => {
+                    let (eos, context) = glimmer_limits(&dir);
+                    EngineBackend::spawn_graph_with_eos(
+                        tachyon_model::family::of(family).template,
+                        eos,
+                        context,
+                        move || tachyon_portable::PortableGraph::load(&dir, &name),
+                        tokenizer,
+                        vec![model_id],
+                    )
+                }
                 Architecture::Zaya => fail("ZAYA has no portable loader"),
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {

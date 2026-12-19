@@ -141,6 +141,11 @@ impl Lin {
         match bits {
             Some(bits) => {
                 let (weight, scales, biases) = tachyon_mlx::quantize(&w, 64, bits, "affine")?;
+                // Quantize now, one projection at a time: lazily, every bf16
+                // source stays resident until the first proposal.
+                let mut parts = vec![weight.clone(), scales.clone()];
+                parts.extend(biases.clone());
+                tachyon_mlx::eval(&parts)?;
                 Ok(Self::Quant(QuantLinear {
                     weight,
                     scales,

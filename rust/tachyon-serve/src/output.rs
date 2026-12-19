@@ -17,6 +17,22 @@
 //! Arguments stream as JSON text, one fragment per completed parameter, typed
 //! by the tool's JSON Schema (`string` stays a string, other types parse as
 //! JSON when they can).
+//!
+//! Muse Glimmer writes messages instead: `to=RECIPIENT<|message|>BODY` closed
+//! by `<|eom|>` or `<|eot|>`, each after `<|start|>assistant`. A message to
+//! `self` is reasoning, to `user` or `commentary` the answer, and to any
+//! other recipient a call written as
+//!
+//! ```text
+//! <atem:function_calls>
+//! <atem:invoke name="NAME">
+//! <atem:parameter name="KEY">VALUE</atem:parameter>
+//! </atem:invoke>
+//! </atem:function_calls>
+//! ```
+//!
+//! The parser switches to that grammar when the output opens with `to=` or
+//! `<|start|>`; every other output keeps the grammar above.
 
 use serde_json::Value;
 
@@ -35,6 +51,17 @@ const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAM_OPEN: &str = "<parameter=";
 const PARAM_CLOSE: &str = "</parameter>";
+const MSG_START: &str = "<|start|>";
+const MSG_BODY: &str = "<|message|>";
+const MSG_EOM: &str = "<|eom|>";
+const MSG_EOT: &str = "<|eot|>";
+const MSG_ENDS: [&str; 3] = [MSG_EOM, MSG_EOT, MSG_START];
+const ATEM_INVOKE: &str = "<atem:invoke name=\"";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAM: &str = "<atem:parameter name=\"";
+const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
+/// A header that has not reached `<|message|>` after this many bytes is text.
+const MAX_HEADER: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutEvent {
@@ -59,6 +86,17 @@ enum Mode {
     Reasoning,
     Content,
     Call(CallSt),
+    Msg(MsgSt),
+}
+
+/// Where the Muse Glimmer grammar is inside a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MsgSt {
+    /// Before `<|message|>`: `<|start|>assistant to=RECIPIENT`.
+    Header,
+    Reasoning,
+    Content,
+    Call,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +132,18 @@ pub struct OutputParser {
     /// `finish` closed a call that had not seen its closing tag: the call is
     /// cut (max_tokens), and its arguments are incomplete.
     truncated_call: bool,
+    /// Muse Glimmer: a reasoning block is open (consecutive messages to
+    /// `self` form one block).
+    msg_reasoning: bool,
+    /// Muse Glimmer: an answer message was already emitted.
+    msg_content: bool,
+    /// Muse Glimmer: the call message's `<atem:invoke>` was read.
+    call_started: bool,
+    /// Muse Glimmer: the call's arguments are closed.
+    call_closed: bool,
+    /// Whether a parameter value loses one newline at each end (the Qwen
+    /// format prints them on their own lines; Muse Glimmer's values are exact).
+    strip_value: bool,
 }
 
 impl OutputParser {
@@ -112,6 +162,11 @@ impl OutputParser {
             id_seed,
             tags: TOOL_TAGS[0],
             truncated_call: false,
+            msg_reasoning: false,
+            msg_content: false,
+            call_started: false,
+            call_closed: false,
+            strip_value: true,
         }
     }
 
@@ -149,6 +204,7 @@ impl OutputParser {
                     out.push(OutEvent::Content(std::mem::take(&mut self.buf)));
                 }
             }
+            Mode::Msg(st) => self.finish_msg(st, &mut out),
             Mode::Call(st) => {
                 // Body/Key/Value mean the closing tag never arrived: the call
                 // was cut by max_tokens (Open/Name were not a call yet; Close
@@ -186,6 +242,7 @@ impl OutputParser {
                 Mode::Reasoning => self.step_reasoning(out),
                 Mode::Content => self.step_content(out),
                 Mode::Call(st) => self.step_call(st, out),
+                Mode::Msg(st) => self.step_msg(st, out),
             };
             if !progressed {
                 break;
@@ -202,11 +259,236 @@ impl OutputParser {
             out.push(OutEvent::ReasoningStart);
             return true;
         }
-        if !eof && THINK_OPEN.starts_with(trimmed) {
+        if trimmed.starts_with("to=") || trimmed.starts_with(MSG_START) {
+            self.strip_value = false;
+            self.mode = Mode::Msg(MsgSt::Header);
+            return true;
+        }
+        if !eof
+            && (THINK_OPEN.starts_with(trimmed)
+                || "to=".starts_with(trimmed)
+                || MSG_START.starts_with(trimmed))
+        {
             return false;
         }
         self.mode = Mode::Content;
         true
+    }
+
+    fn step_msg(&mut self, st: MsgSt, out: &mut Vec<OutEvent>) -> bool {
+        match st {
+            MsgSt::Header => {
+                let Some(at) = self.buf.find(MSG_BODY) else {
+                    if self.buf.len() > MAX_HEADER {
+                        self.mode = Mode::Content;
+                        return true;
+                    }
+                    return false;
+                };
+                let header: String = self.buf.drain(..at).collect();
+                self.buf.drain(..MSG_BODY.len());
+                let header = header.trim();
+                let header = header
+                    .strip_prefix(MSG_START)
+                    .unwrap_or(header)
+                    .trim_start();
+                let header = header.strip_prefix("assistant").unwrap_or(header).trim();
+                let recipient = header.strip_prefix("to=").map_or("user", str::trim);
+                match recipient {
+                    "self" => {
+                        if !self.msg_reasoning {
+                            self.msg_reasoning = true;
+                            out.push(OutEvent::ReasoningStart);
+                        }
+                        self.mode = Mode::Msg(MsgSt::Reasoning);
+                    }
+                    "user" | "commentary" => {
+                        self.close_reasoning(out);
+                        if self.msg_content {
+                            out.push(OutEvent::Content("\n\n".into()));
+                        }
+                        self.mode = Mode::Msg(MsgSt::Content);
+                    }
+                    other if !self.parse_tools => {
+                        let _ = other;
+                        self.close_reasoning(out);
+                        self.mode = Mode::Msg(MsgSt::Content);
+                    }
+                    other => {
+                        self.close_reasoning(out);
+                        self.name = other.to_string();
+                        self.call_started = false;
+                        self.call_closed = false;
+                        self.mode = Mode::Msg(MsgSt::Call);
+                    }
+                }
+                true
+            }
+            MsgSt::Reasoning | MsgSt::Content => {
+                let end = msg_end(&self.buf);
+                let limit = match end {
+                    Some((at, _)) => at,
+                    None => self.buf.len() - partial_suffix(&self.buf, &MSG_ENDS),
+                };
+                if limit > 0 {
+                    let text: String = self.buf.drain(..limit).collect();
+                    if st == MsgSt::Reasoning {
+                        out.push(OutEvent::Reasoning(text));
+                    } else {
+                        self.msg_content |= !text.trim().is_empty();
+                        out.push(OutEvent::Content(text));
+                    }
+                }
+                self.end_msg(end.map(|(_, tag)| tag))
+            }
+            MsgSt::Call => {
+                self.step_atem(out);
+                let Some((at, tag)) = msg_end(&self.buf) else {
+                    return false;
+                };
+                let rest: String = self.buf.drain(..at).collect();
+                self.end_call(rest, out);
+                self.end_msg(Some(tag))
+            }
+        }
+    }
+
+    /// Leave the message whose end marker `tag` starts `buf`.
+    fn end_msg(&mut self, tag: Option<&'static str>) -> bool {
+        let Some(tag) = tag else {
+            return false;
+        };
+        if tag != MSG_START {
+            self.buf.drain(..tag.len());
+        }
+        self.mode = Mode::Msg(MsgSt::Header);
+        true
+    }
+
+    fn close_reasoning(&mut self, out: &mut Vec<OutEvent>) {
+        if self.msg_reasoning {
+            self.msg_reasoning = false;
+            out.push(OutEvent::ReasoningEnd);
+        }
+    }
+
+    /// Parse the call message in `buf` up to its end marker. Complete tags are consumed,
+    /// incomplete ones wait.
+    fn step_atem(&mut self, out: &mut Vec<OutEvent>) {
+        loop {
+            let limit = match msg_end(&self.buf) {
+                Some((at, _)) => at,
+                None => self.buf.len() - partial_suffix(&self.buf, &MSG_ENDS),
+            };
+            let region = &self.buf[..limit];
+            if !self.call_started {
+                let Some(at) = region.find(ATEM_INVOKE) else {
+                    return;
+                };
+                let after = at + ATEM_INVOKE.len();
+                let Some(close) = region[after..].find("\">") else {
+                    return;
+                };
+                let name = unescape_attr(&region[after..after + close]);
+                self.buf.drain(..after + close + 2);
+                let name = if name.is_empty() {
+                    self.name.clone()
+                } else {
+                    name
+                };
+                self.start_call(name, out);
+                continue;
+            }
+            if self.call_closed {
+                self.buf.drain(..limit);
+                return;
+            }
+            let param = region.find(ATEM_PARAM);
+            let close = region.find(ATEM_INVOKE_CLOSE);
+            match (param, close) {
+                (Some(p), c) if c.is_none_or(|c| p < c) => {
+                    let after = p + ATEM_PARAM.len();
+                    let Some(quote) = region[after..].find("\">") else {
+                        return;
+                    };
+                    let value_at = after + quote + 2;
+                    let Some(end) = region[value_at..].find(ATEM_PARAM_CLOSE) else {
+                        return;
+                    };
+                    self.key = unescape_attr(&region[after..after + quote]);
+                    self.value = region[value_at..value_at + end].to_string();
+                    self.buf.drain(..value_at + end + ATEM_PARAM_CLOSE.len());
+                    self.emit_param(out);
+                }
+                (_, Some(c)) => {
+                    self.buf.drain(..c + ATEM_INVOKE_CLOSE.len());
+                    self.finish_call(out);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn start_call(&mut self, name: String, out: &mut Vec<OutEvent>) {
+        self.name = name.clone();
+        let index = self.calls;
+        self.calls += 1;
+        self.params = 0;
+        self.call_started = true;
+        self.truncated_call = false;
+        out.push(OutEvent::ToolStart {
+            index,
+            id: call_id(self.id_seed, index),
+            name,
+        });
+    }
+
+    fn finish_call(&mut self, out: &mut Vec<OutEvent>) {
+        if !self.call_closed {
+            self.call_closed = true;
+            self.close_args(out);
+        }
+    }
+
+    /// A call message ended with `rest` unparsed. Without an invoke tag it
+    /// never was a call and stays text; an invoke that was not closed is
+    /// reported as cut.
+    fn end_call(&mut self, rest: String, out: &mut Vec<OutEvent>) {
+        if !self.call_started {
+            if !rest.trim().is_empty() {
+                self.msg_content = true;
+                out.push(OutEvent::Content(rest));
+            }
+        } else if !self.call_closed {
+            self.truncated_call = true;
+            self.finish_call(out);
+        }
+    }
+
+    fn finish_msg(&mut self, st: MsgSt, out: &mut Vec<OutEvent>) {
+        let rest = std::mem::take(&mut self.buf);
+        match st {
+            MsgSt::Header => {
+                if !rest.trim().is_empty() {
+                    out.push(OutEvent::Content(rest));
+                }
+            }
+            MsgSt::Reasoning => {
+                if !rest.is_empty() {
+                    out.push(OutEvent::Reasoning(rest));
+                }
+            }
+            MsgSt::Content => {
+                if !rest.is_empty() {
+                    out.push(OutEvent::Content(rest));
+                }
+            }
+            MsgSt::Call => {
+                self.end_call(rest, out);
+            }
+        }
+        self.close_reasoning(out);
+        self.mode = Mode::Content;
     }
 
     fn step_reasoning(&mut self, out: &mut Vec<OutEvent>) -> bool {
@@ -384,8 +666,12 @@ impl OutputParser {
     }
 
     fn emit_param(&mut self, out: &mut Vec<OutEvent>) {
-        let raw = self.value.strip_prefix('\n').unwrap_or(&self.value);
-        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let raw = if self.strip_value {
+            let raw = self.value.strip_prefix('\n').unwrap_or(&self.value);
+            raw.strip_suffix('\n').unwrap_or(raw)
+        } else {
+            &self.value
+        };
         let value = typed_value(&self.tools, &self.name, &self.key, raw);
         let key = serde_json::to_string(&self.key).unwrap();
         let value = serde_json::to_string(&value).unwrap();
@@ -413,6 +699,23 @@ impl OutputParser {
         });
         self.params = usize::MAX / 2;
     }
+}
+
+/// The first message end marker in `buf`, with its position.
+fn msg_end(buf: &str) -> Option<(usize, &'static str)> {
+    MSG_ENDS
+        .iter()
+        .filter_map(|&tag| buf.find(tag).map(|at| (at, tag)))
+        .min_by_key(|&(at, _)| at)
+}
+
+/// Undo the template's attribute escaping (`esc_attr`).
+fn unescape_attr(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Length of the longest suffix of `buf` that is a proper prefix of a tag.
@@ -509,6 +812,118 @@ mod tests {
             }
         }
         (reasoning, content, calls)
+    }
+
+    fn chunked(tools: Vec<ToolSpec>, text: &str, step: usize) -> Vec<OutEvent> {
+        let mut chars = text.chars().peekable();
+        let mut chunks = Vec::new();
+        while chars.peek().is_some() {
+            chunks.push(chars.by_ref().take(step).collect::<String>());
+        }
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        run(tools, &refs)
+    }
+
+    const GLIMMER_CALL: &str = " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris & Rome</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+
+    #[test]
+    fn glimmer_reasoning_and_answer() {
+        let text = " to=self<|message|>plan it<|eom|><|start|>assistant to=user<|message|>Paris.";
+        for step in [1usize, 2, 5, text.len()] {
+            let events = chunked(Vec::new(), text, step);
+            let (r, c, calls) = merge(&events);
+            assert_eq!(
+                (r.as_str(), c.as_str()),
+                ("plan it", "Paris."),
+                "step {step}"
+            );
+            assert!(calls.is_empty());
+            assert_eq!(events.first(), Some(&OutEvent::ReasoningStart));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| **e == OutEvent::ReasoningEnd)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn glimmer_messages_to_self_form_one_block_and_answers_are_separated() {
+        let text = " to=self<|message|>a<|eom|><|start|>assistant to=self<|message|>b<|eom|><|start|>assistant to=commentary<|message|>One.<|eom|><|start|>assistant to=user<|message|>Two.<|eot|>";
+        let events = chunked(Vec::new(), text, 3);
+        let (r, c, _) = merge(&events);
+        assert_eq!((r.as_str(), c.as_str()), ("ab", "One.\n\nTwo."));
+        let starts = events
+            .iter()
+            .filter(|e| **e == OutEvent::ReasoningStart)
+            .count();
+        assert_eq!(starts, 1);
+    }
+
+    #[test]
+    fn glimmer_tool_call_streams_typed_arguments() {
+        let text = format!(
+            " to=self<|message|>look<|eom|><|start|>assistant{GLIMMER_CALL}<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        for step in [1usize, 4, 9, text.len()] {
+            let ev = chunked(weather(), &text, step);
+            let (r, c, calls) = merge(&ev);
+            assert_eq!(r, "look");
+            assert_eq!(c, "", "step {step}");
+            assert_eq!(calls.len(), 2, "step {step}");
+            let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+            assert_eq!(args, json!({"city": "Paris & Rome", "days": 3}));
+            assert_eq!(calls[1].1, "{}");
+        }
+    }
+
+    #[test]
+    fn glimmer_call_keeps_values_exact_and_survives_a_cut() {
+        let text = " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">\n Oslo\n</atem:parameter>\n<atem:parameter name=\"days\">4";
+        let mut p = OutputParser::new(weather(), 1);
+        let mut events = p.push(text);
+        events.extend(p.finish());
+        assert!(p.call_truncated());
+        let (_, _, calls) = merge(&events);
+        assert_eq!(calls[0].1, "{\"city\": \"\\n Oslo\\n\"}");
+    }
+
+    #[test]
+    fn glimmer_malformed_call_messages_are_not_complete_calls() {
+        for step in [1usize, 5, 200] {
+            let text = " to=get_weather<|message|>city Oslo<|eot|>";
+            let (_, c, calls) = merge(&chunked(weather(), text, step));
+            assert!(calls.is_empty(), "step {step}");
+            assert_eq!(c, "city Oslo", "step {step}");
+        }
+        let open = " to=get_weather<|message|><atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Os<|eot|>";
+        let mut p = OutputParser::new(weather(), 1);
+        p.push(open);
+        assert!(p.call_truncated());
+        p.finish();
+        assert!(p.call_truncated());
+
+        let mut p = OutputParser::new(weather(), 1);
+        p.push(&format!("{GLIMMER_CALL}<|eot|>"));
+        p.finish();
+        assert!(!p.call_truncated());
+    }
+
+    #[test]
+    fn glimmer_call_text_is_content_without_tools() {
+        let (_, c, calls) = merge(&chunked(Vec::new(), GLIMMER_CALL, 7));
+        assert!(calls.is_empty());
+        assert!(c.contains("<atem:function_calls>"));
+    }
+
+    #[test]
+    fn glimmer_plain_answer_and_other_openings_are_unchanged() {
+        let (r, c, _) = merge(&chunked(Vec::new(), "Paris, of course.", 2));
+        assert_eq!((r.as_str(), c.as_str()), ("", "Paris, of course."));
+        let (_, c, _) = merge(&chunked(Vec::new(), "to be or not to be", 2));
+        assert_eq!(c, "to be or not to be");
     }
 
     #[test]

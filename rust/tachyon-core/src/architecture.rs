@@ -10,6 +10,9 @@ pub enum Architecture {
     Zaya,
     /// Qwen3.5 dense text models (the vision tower is not read).
     Qwen35,
+    /// Muse Glimmer dense text models, served from a `Q4_K` GGUF (the vision
+    /// tower is not read).
+    MuseGlimmer,
 }
 
 /// A way this build can serve a checkpoint. The CLI, the mesh and the
@@ -73,6 +76,14 @@ pub const SPECS: &[Spec] = &[
         names: &["Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"],
         backends: &[Backend::Portable],
         cache_bits: Some(4),
+        memory_plan: false,
+    },
+    Spec {
+        architecture: Architecture::MuseGlimmer,
+        id: "glimmer",
+        names: &["MuseGlimmerForConditionalGeneration"],
+        backends: &[Backend::Mlx, Backend::Portable],
+        cache_bits: None,
         memory_plan: false,
     },
 ];
@@ -183,6 +194,20 @@ mod tests {
     }
 
     #[test]
+    fn muse_glimmer_runs_on_mlx_and_the_portable_backend() {
+        let cfg = json!({"architectures": ["MuseGlimmerForConditionalGeneration"]});
+        for backend in [Backend::Mlx, Backend::Portable] {
+            assert_eq!(
+                require(&cfg, &serving(backend)).unwrap(),
+                Architecture::MuseGlimmer
+            );
+        }
+        for other in [Backend::Torch, Backend::Mesh] {
+            assert!(require(&cfg, &serving(other)).is_err());
+        }
+    }
+
+    #[test]
     fn recognized_classes_are_backend_specific() {
         for class in ["Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"] {
             let cfg = json!({"architectures": [class]});
@@ -204,7 +229,11 @@ mod tests {
         );
         assert_eq!(
             serving(Backend::Portable),
-            [Architecture::Qwen4, Architecture::Qwen35]
+            [
+                Architecture::Qwen4,
+                Architecture::Qwen35,
+                Architecture::MuseGlimmer
+            ]
         );
         assert_eq!(serving(Backend::Mesh), [Architecture::Qwen4]);
         let error = require(&cfg, &serving(Backend::Portable)).unwrap_err();
@@ -215,16 +244,20 @@ mod tests {
 
     /// Fails to compile when a variant is added without being listed here;
     /// the next test then requires its `SPECS` entry.
-    fn variants() -> [Architecture; 3] {
+    fn variants() -> [Architecture; 4] {
         fn listed(a: Architecture) {
             match a {
-                Architecture::Qwen4 | Architecture::Zaya | Architecture::Qwen35 => {}
+                Architecture::Qwen4
+                | Architecture::Zaya
+                | Architecture::Qwen35
+                | Architecture::MuseGlimmer => {}
             }
         }
         let all = [
             Architecture::Qwen4,
             Architecture::Zaya,
             Architecture::Qwen35,
+            Architecture::MuseGlimmer,
         ];
         all.into_iter().for_each(listed);
         all

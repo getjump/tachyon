@@ -167,6 +167,37 @@ impl Introspect for tachyon_engine::zaya::ZayaGraph {
 }
 
 #[cfg(feature = "mlx")]
+impl Introspect for tachyon_engine::glimmer::GlimmerGraph {
+    fn backend_name(&self) -> &'static str {
+        "mlx-glimmer"
+    }
+
+    fn runtime(&self) -> Value {
+        let cfg = self.config();
+        let memory = tachyon_mlx::memory();
+        json!({
+            "model": {
+                "family": "glimmer",
+                "layers": cfg.layers,
+                "hidden": cfg.hidden,
+                "vocab": cfg.vocab,
+                "drafting": self.drafting(),
+            },
+            "cache": {"tokens": self.cached_len()},
+            "memory": {
+                "active_bytes": memory.active,
+                "cache_bytes": memory.cache,
+                "peak_bytes": memory.peak,
+            },
+        })
+    }
+
+    fn cached_tokens(&self) -> u32 {
+        self.last_reused as u32
+    }
+}
+
+#[cfg(feature = "mlx")]
 impl Introspect for ModelGraph {
     fn backend_name(&self) -> &'static str {
         "mlx"

@@ -16,6 +16,8 @@ pub mod decode;
 #[cfg(feature = "mlx")]
 pub mod dflash_rounds;
 #[cfg(feature = "mlx")]
+pub mod glimmer_dflash;
+#[cfg(feature = "mlx")]
 pub mod mtp_rounds;
 pub mod nice;
 pub mod prefill;
@@ -27,6 +29,8 @@ pub mod spec;
 #[cfg(feature = "mlx")]
 pub mod spec_sample;
 
+#[cfg(feature = "mlx")]
+pub mod glimmer;
 pub mod worker;
 #[cfg(feature = "mlx")]
 pub mod zaya;

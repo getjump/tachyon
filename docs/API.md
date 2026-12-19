@@ -103,7 +103,15 @@ follows `--ablation-default`.
   set, no developer role) and tool format, and its calls are read back from
   the same `<tool_call><function=...><parameter=...>` XML as Qwen4's; the
   Python-style `True`, `False` and `None` its template prints are typed by
-  the tool's schema. Tool results are ordinary messages: `role: "tool"` on
+  the tool's schema. Muse Glimmer writes messages (`to=RECIPIENT<|message|>`
+  ... `<|eom|>`): a message to `self` is reasoning, to `user` or `commentary`
+  the answer, and to any other recipient a call in
+  `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">`
+  form, whose values are typed by the tool's schema and keep their exact
+  text. Its template has `low`, `medium`, `high` and `xhigh` efforts (the
+  other families round `medium` up to `high`), takes a tool result's function
+  name from the call its `tool_call_id` answers, and prints today's date (UTC)
+  in the system message. Tool results are ordinary messages: `role: "tool"` on
   Chat Completions, `tool_result` blocks (with `is_error`) on Messages.
   Messages takes `tool_choice` `auto`, `any`, `tool` (forces that tool; the
   thinking block is then skipped) and `none`, and

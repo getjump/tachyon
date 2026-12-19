@@ -106,10 +106,8 @@ fn every_family_parses_its_golden_checkpoint() {
                 family.id()
             );
         }
-        assert_eq!(
-            &goldens.prompt_ids[..goldens.logits_ids.len()],
-            &goldens.logits_ids[..]
-        );
+        let shared = goldens.prompt_ids.len().min(goldens.logits_ids.len());
+        assert_eq!(&goldens.prompt_ids[..shared], &goldens.logits_ids[..shared]);
         let mut seen = std::collections::BTreeSet::new();
         for row in &goldens.rows {
             assert!(
@@ -242,8 +240,11 @@ fn every_family_matches_its_golden_logits() {
         // The variable is an explicit opt-in: a missing piece is a failure,
         // not a skip.
         let dir = family.checkpoint_dir();
+        let present = dir.join("model.safetensors.index.json").is_file()
+            || (family.id() == "glimmer"
+                && tachyon_model::muse_glimmer::weights::GlimmerFile::resolve(&dir).is_ok());
         assert!(
-            dir.join("model.safetensors.index.json").is_file(),
+            present,
             "{}: {}=1 but no checkpoint at {}",
             family.id(),
             family.run_env,
@@ -277,14 +278,17 @@ fn every_family_matches_its_golden_logits() {
         );
         for row in &goldens.rows {
             let start = row.pos * vocab;
-            let line = check_row(
-                family.id(),
-                row,
-                &rows[start..start + vocab],
-                tol.argmax_margin,
-                tol.logit,
-            )
-            .unwrap_or_else(|e| panic!("{e}"));
+            let ours = &rows[start..start + vocab];
+            let shifted: Vec<f32>;
+            let ours = if goldens.logprobs {
+                let lse = logsumexp(ours) as f32;
+                shifted = ours.iter().map(|v| v - lse).collect();
+                &shifted[..]
+            } else {
+                ours
+            };
+            let line = check_row(family.id(), row, ours, tol.argmax_margin, tol.logit)
+                .unwrap_or_else(|e| panic!("{e}"));
             eprintln!("{line}");
         }
 

@@ -120,6 +120,19 @@ both print; a family with another call syntax adds its tags there.
 `apply_chat_template` and stored with the messages, tools, kwargs and the
 exact text; add cases by editing the script, never the JSON.
 
+Muse Glimmer (the GGUF is the checkpoint; `llama-server` is the reference,
+the template cases come from the original `chat_template.jinja`; run the
+capture under `tools/bench-guard.sh --plan-mb 22000 --`):
+
+```sh
+cp <checkpoint dir>/config.json rust/tachyon-model/src/muse_glimmer/golden/
+.venv/bin/python rust/tachyon-model/src/muse_glimmer/golden/template_cases.py \
+  <checkpoint dir> rust/tachyon-model/src/muse_glimmer/golden/template_cases.json
+.venv/bin/python rust/tachyon-model/src/muse_glimmer/golden/capture_logits.py \
+  --gguf <model.gguf> --checkpoint <checkpoint dir> \
+  --out rust/tachyon-model/src/muse_glimmer/golden/logits.json
+```
+
 ## Golden formats
 
 `template_cases.json` is an array of
@@ -138,10 +151,15 @@ with the family's `ChatTemplate` and requires byte equality.
 ```
 
 - `prompt_ids` starts the greedy run; `logits_ids` is its prefix the rows
-  were captured on.
+  were captured on, or `prompt_ids` plus teacher-forced greedy tokens.
 - `rows[].pos` indexes a row of the prefill of `logits_ids`; `ids` and
   `logits` are the reference's top-k for that row, best first.
 - `tokens` are the reference's teacher-forced greedy continuation.
+- `"kind": "logprobs"` (optional) says `rows[].logits` are log-probabilities.
+  llama-server returns those, not logits, so the capture cannot give a row's
+  logsumexp (`null`). The shared test then shifts its own row by its logsumexp
+  before it compares: argmax margins use differences, which are exact logit
+  differences; the drift is `|ours - logsumexp(ours) - logprob|`.
 
 ## Tolerances
 
@@ -157,6 +175,7 @@ records the measurements they come from.
 | ZAYA | bf16 | 0.0 | 1.0 | logged, not gated |
 | ZAYA | 8-bit | 0.5 | >= 0.9 | logged, not gated |
 | ZAYA | 4-bit | 1.5 | >= 0.75 | logged, not gated |
+| Muse Glimmer | Q4_K GGUF read as 4-bit affine (reference: llama.cpp, log-probabilities) | 0.05 | >= 0.875 | <= 0.05 (measured 0.015) |
 | Qwen3.5 | no loader here (the portable backend's parity tests bound it) | 0.0 | 1.0 | logged, not gated |
 
 ZAYA also records a minimum expert agreement (>= 0.98 bf16, >= 0.95 8-bit,

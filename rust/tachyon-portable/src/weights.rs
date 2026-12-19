@@ -41,6 +41,18 @@ impl Bytes {
         }
     }
 
+    /// `len` bytes of anonymous process memory, filled by `fill`, for weights
+    /// that a loader converted from a file format the mapping cannot serve.
+    pub fn owned(len: usize, fill: impl FnOnce(&mut [u8])) -> std::io::Result<Bytes> {
+        let mut map = memmap2::MmapMut::map_anon(len.max(1))?;
+        fill(&mut map[..len]);
+        Ok(Bytes {
+            map: Arc::new(map.make_read_only()?),
+            start: 0,
+            len,
+        })
+    }
+
     /// A copy in anonymous process memory. The OS drops a clean page of the
     /// file mapping under memory pressure and reads it back on the next
     /// touch; a copy stays (or goes to swap, as any process memory), so the
@@ -172,6 +184,19 @@ impl Floats {
         Ok(Floats {
             dtype: self.dtype,
             bytes: self.bytes.resident()?,
+        })
+    }
+
+    /// `values` as little-endian f32 in process memory.
+    pub fn from_f32(values: &[f32]) -> std::io::Result<Self> {
+        let bytes = Bytes::owned(values.len() * 4, |out| {
+            for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                o.copy_from_slice(&v.to_le_bytes());
+            }
+        })?;
+        Ok(Self {
+            dtype: DType::F32,
+            bytes,
         })
     }
 

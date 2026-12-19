@@ -253,3 +253,62 @@ impl Kernels for NeonI8 {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weights::{Bytes, Floats};
+
+    /// Group 32 with f32 scales and biases, the layout of a converted
+    /// `Q4_K` checkpoint, against the reference kernel.
+    #[test]
+    fn matches_the_reference_on_group_32_f32_scales() {
+        if !supported() {
+            return;
+        }
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let unit = |v: u64| (v >> 40) as f32 / (1u64 << 24) as f32;
+        let (rows, cols) = (40, 224);
+        let groups = rows * cols / 32;
+        let packed = Bytes::owned(rows * cols / 2, |o| {
+            o.iter_mut().for_each(|b| *b = rnd() as u8)
+        })
+        .unwrap();
+        let scales: Vec<f32> = (0..groups).map(|_| 0.01 + 0.03 * unit(rnd())).collect();
+        let biases: Vec<f32> = scales
+            .iter()
+            .map(|s| -8.0 * s + 0.01 * unit(rnd()))
+            .collect();
+        let w = Linear {
+            id: 0,
+            rows,
+            cols,
+            weights: Weights::Quantized(QuantWeights {
+                bits: 4,
+                group: 32,
+                packed,
+                scales: Floats::from_f32(&scales).unwrap(),
+                biases: Floats::from_f32(&biases).unwrap(),
+            }),
+        };
+        let neon = NeonI8::new().unwrap();
+        for n in [1, 4] {
+            let x: Vec<f32> = (0..n * cols).map(|_| 4.0 * unit(rnd()) - 2.0).collect();
+            let (mut a, mut b) = (vec![0f32; n * rows], vec![0f32; n * rows]);
+            reference::linear(&w, &x, n, &mut a);
+            neon.linear(&w, &x, n, &mut b).unwrap();
+            let scale = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let diff = a
+                .iter()
+                .zip(&b)
+                .fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+            assert!(diff <= 1e-3 * scale, "{n} rows: {diff} of {scale}");
+        }
+    }
+}
